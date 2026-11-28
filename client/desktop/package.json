@@ -1,7 +1,7 @@
 {
   "name": "kinto-desktop",
   "productName": "Kinto",
-  "version": "1.10.132",
+  "version": "1.10.133",
   "description": "Kinto для Windows",
   "author": "Kinto",
   "main": "main.js",

@@ -11,20 +11,18 @@ import { useStore } from '../state/useStore';
 export type { Session } from '../crypto/core';
 
 /**
- * Прямые адреса серверов кластера (DNS без Cloudflare, свой сертификат): если Cloudflare отправляет запрос на
- * выключенный сервер или сам недоступен, клиент переключается на живой сервер напрямую. На каждом сервере
- * этих доменов nginx проксирует /api, /v1 и /ws на локальный Hub (общая БД Patroni).
+ * Запасные адреса — только домены за Cloudflare (адреса серверов в клиент не вшиваются). Если Cloudflare раздал запрос
+ * на упавший сервер, повтор по другому имени уходит на другую запись пула; пул живых серверов ведёт
+ * scripts/dns-failover.mjs (проверка здоровья раз в минуту, мёртвый сервер убирается из DNS).
  */
-export const DIRECT_ORIGINS = ['https://ru2.kintoapp.xyz', 'https://eu1.kintoapp.xyz', 'https://ru1.kintoapp.xyz'];
 const NATIVE_API_CANDIDATES = [
-  // Основной домен Hub (за Cloudflare).
   'https://hub.kintoapp.xyz/api',
-  ...DIRECT_ORIGINS.map((o) => `${o}/api`),
   'https://kintoapp.xyz/api',
+  'https://hub.kintoapp.xyz/api',
 ];
 const DEFAULT_NATIVE_API = NATIVE_API_CANDIDATES[0];
 /** Web: сначала тот же origin (/api), затем прямые адреса серверов. */
-const WEB_API_CANDIDATES = ['/api', ...DIRECT_ORIGINS.map((o) => `${o}/api`)];
+const WEB_API_CANDIDATES = ['/api', 'https://hub.kintoapp.xyz/api', 'https://kintoapp.xyz/api'];
 const API_CANDIDATES = Platform.OS === 'web' ? WEB_API_CANDIDATES : NATIVE_API_CANDIDATES;
 const BASE = (process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' ? '/api' : DEFAULT_NATIVE_API)).replace(/\/+$/, '');
 
@@ -146,27 +144,46 @@ export async function ensureAccessToken(force = false): Promise<string | null> {
   }
 
   const task = (async () => {
+    // Другая вкладка/окно могло уже обновить токены — берём свежую сессию из хранилища.
+    let base = current;
     try {
-      const res = await fetch(`${apiBase}/v1/auth/refresh`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ refreshToken: current.refreshToken }),
-      });
-      if (!res.ok) return false;
-      const data = (await res.json()) as { accessToken?: string; refreshToken?: string; expiresIn?: number; meshRelayKey?: string };
-      if (!data?.accessToken) return false;
-      const next: Session = {
-        ...current,
-        accessToken: data.accessToken,
-        refreshToken: data.refreshToken || current.refreshToken,
-        accessExp: Date.now() + Number(data.expiresIn || 900) * 1000,
-        meshRelayKey: data.meshRelayKey || current.meshRelayKey,
-      };
-      await setSession(next);
-      return true;
+      const stored = await storage.loadSession();
+      if (stored && stored.refreshToken !== current.refreshToken && Number(stored.accessExp || 0) > Number(current.accessExp || 0)) {
+        base = stored;
+        session = stored;
+        if (!force && Number(stored.accessExp) > Date.now() + 60_000) return true;
+      }
     } catch {
-      return false;
+      /* хранилище недоступно — используем память */
     }
+    // Сетевые сбои и 5xx не считаются отказом: повторяем с паузой, сессию не трогаем.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const res = await fetch(`${apiBase}/v1/auth/refresh`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ refreshToken: base.refreshToken }),
+        });
+        if (res.status >= 500 || res.status === 429) throw new Error(`refresh ${res.status}`);
+        if (!res.ok) return false;
+        const data = (await res.json()) as { accessToken?: string; refreshToken?: string; expiresIn?: number; meshRelayKey?: string };
+        if (!data?.accessToken) return false;
+        const next: Session = {
+          ...base,
+          accessToken: data.accessToken,
+          refreshToken: data.refreshToken || base.refreshToken,
+          accessExp: Date.now() + Number(data.expiresIn || 900) * 1000,
+          meshRelayKey: data.meshRelayKey || base.meshRelayKey,
+        };
+        await setSession(next);
+        return true;
+      } catch {
+        const alt = nextApiBase();
+        if (alt) apiBase = alt;
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+    return false;
   })();
 
   refreshPromise = task;
@@ -201,12 +218,13 @@ export function nodeUrl(url: string): string {
  * Запасной адрес WebSocket в обход Cloudflare (если сеть пользователя сбрасывает соединения до него):
  * тот же Hub напрямую по HTTPS с валидным сертификатом. Только для web-клиента на домене проекта.
  */
+const WS_ALT_HOSTS = ['hub.kintoapp.xyz', 'kintoapp.xyz'];
 let wsAltIndex = 0;
-/** Запасной адрес WebSocket: прямой сервер кластера (если Cloudflare/основной сервер недоступен). По кругу. */
+/** Запасной адрес WebSocket: другое имя из пула Cloudflare (попадает на другой сервер). */
 export function wsFallbackUrl(token: string): string | null {
-  const origin = DIRECT_ORIGINS[wsAltIndex % DIRECT_ORIGINS.length]!;
+  const host = WS_ALT_HOSTS[wsAltIndex % WS_ALT_HOSTS.length]!;
   wsAltIndex += 1;
-  return `wss://${origin.replace(/^https?:\/\//, '')}/ws?token=${encodeURIComponent(token)}`;
+  return `wss://${host}/ws?token=${encodeURIComponent(token)}`;
 }
 
 export function wsUrl(token: string): string {
@@ -1081,6 +1099,8 @@ export const api = {
     );
   },
 
+  resendVerify: (email: string) =>
+    req<{ ok: true }>('/v1/auth/resend-verify', { method: 'POST', body: JSON.stringify({ email }) }),
   resetRequest: (email: string) =>
     req<{ ok: true; devCode?: string }>('/v1/auth/reset/request', {
       method: 'POST',

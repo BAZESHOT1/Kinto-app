@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import { verifyEmail } from '../../src/data/auth';
+import * as apiMod from '../../src/data/api';
 import { getSession } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
 import { Btn } from '../../src/components/Btn';
@@ -56,23 +57,24 @@ export default function VerifyScreen() {
         <Text style={{ color: theme.textSecondary, fontSize: 12, marginBottom: 6 }}>Код из письма</Text>
         <TextInput
           value={code}
-          onChangeText={setCode}
-          autoCapitalize="characters"
+          onChangeText={(v) => setCode(v.replace(/\D/g, '').slice(0, 4))}
+          maxLength={4}
+          autoCapitalize="none"
           autoComplete="one-time-code"
           spellCheck={false}
           inputMode="numeric"
           accessibilityLabel="Код подтверждения"
-          placeholder="XXXXXX…"
+          placeholder="0000"
           placeholderTextColor={theme.textDisabled}
           style={[styles.input, { backgroundColor: theme.surface, color: theme.textPrimary, borderColor: theme.line }]}
         />
 
         {error ? <Text style={{ color: theme.danger, fontSize: 13, marginTop: 10 }}>{error}</Text> : null}
 
-        <Btn title="Подтвердить" loading={busy} disabled={!code} accessibilityLabel="Подтвердить" style={{ marginTop: 16 }} onPress={submit} />
+        <Btn title="Подтвердить" loading={busy} disabled={code.length !== 4} accessibilityLabel="Подтвердить" style={{ marginTop: 16 }} onPress={submit} />
 
         <Text
-          onPress={canResend ? () => { setResendLeft(60); setTimesSent((c) => c + 1); } : undefined}
+          onPress={canResend ? () => { setResendLeft(60); setTimesSent((c) => c + 1); setError(''); void apiMod.api.resendVerify(email).catch((e: unknown) => setError(humanError(e))); } : undefined}
           style={{ color: canResend ? theme.accent : theme.textDisabled, marginTop: 14, textAlign: 'center', fontSize: 13 }}
           accessibilityLabel={canResend ? 'Отправить код заново' : `Повторная отправка доступна через ${resendLeft} секунд`}
         >
