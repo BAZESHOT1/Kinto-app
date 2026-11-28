@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
-import { verifyEmail } from '../../src/data/auth';
+import { verifyEmail, logout } from '../../src/data/auth';
 import * as apiMod from '../../src/data/api';
 import { getSession } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
@@ -36,6 +36,7 @@ export default function VerifyScreen() {
       // После регистрации сессия уже есть в api, но не в store — иначе
       // (app)-layout сразу уводит обратно на логин.
       const session = getSession();
+      useStore.getState().setPendingVerifyEmail(null);
       if (session) useStore.getState().setSession(session);
       useStore.getState().pushToast({ kind: 'success', message: 'Email подтверждён' });
       // Навигацию на /chats выполнит RootLayout после появления сессии в store.
@@ -79,6 +80,13 @@ export default function VerifyScreen() {
           accessibilityLabel={canResend ? 'Отправить код заново' : `Повторная отправка доступна через ${resendLeft} секунд`}
         >
           {canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft} с`}
+        </Text>
+        <Text
+          onPress={() => { useStore.getState().setPendingVerifyEmail(null); void logout(); }}
+          style={{ color: theme.textSecondary, marginTop: 10, textAlign: 'center', fontSize: 12 }}
+          accessibilityLabel="Выйти из аккаунта"
+        >
+          Выйти из аккаунта
         </Text>
       </AuthShell>
     </View>

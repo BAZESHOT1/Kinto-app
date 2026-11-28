@@ -1057,6 +1057,7 @@ function RealtimeBridge() {
 export default function RootLayout() {
   const theme = useTheme();
   const segments = useSegments();
+  const pendingVerify = useStore((s) => s.pendingVerifyEmail);
   const router = useRouter();
   const pathname = usePathname();
   const params = useLocalSearchParams<{ next?: string }>();
@@ -1254,9 +1255,13 @@ export default function RootLayout() {
       router.replace(to as never);
     };
 
-    if (hasSession && inAuth) go(nextPath);
+    // После регистрации остаёмся на экране ввода кода из письма, пока почта не подтверждена.
+    const verifying = Boolean(useStore.getState().pendingVerifyEmail);
+    if (hasSession && inAuth && verifying) {
+      if (segments[segments.length - 1] !== 'verify') go(`/verify?email=${encodeURIComponent(String(useStore.getState().pendingVerifyEmail))}`);
+    } else if (hasSession && inAuth) go(nextPath);
     else if (!hasSession && !inAuth && !isJoin) go('/login');
-  }, [ready, segments, router, params.next, pathname, sessionState]);
+  }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify]);
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>

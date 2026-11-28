@@ -244,6 +244,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
     try {
       const res = await doRegister({ email, username, password, displayName: displayName || username });
       if (res.needEmailVerify) {
+        useStore.getState().setPendingVerifyEmail(res.user.email);
         router.replace(`/verify?email=${encodeURIComponent(res.user.email)}` as never);
       } else {
         // RootLayout уведёт на /chats после появления сессии в store.

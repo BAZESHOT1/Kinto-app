@@ -304,7 +304,7 @@ export function FlashStep({
           </View>
           <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
             {secure
-              ? 'Скачайте готовый .bin и прошейте его с компьютера через esptool или Arduino IDE. После первой прошивки модуль сможет обновляться по OTA.'
+              ? 'Скачайте готовый .bin и прошейте его с компьютера через esptool или PlatformIO. После первой прошивки модуль сможет обновляться по OTA.'
               : 'Откройте сайт по HTTPS, чтобы браузер разрешил доступ к USB-порту. После принятия самоподписанного сертификата вернитесь на этот шаг.'}
           </Text>
           <View style={{ height: 12 }} />

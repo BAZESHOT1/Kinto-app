@@ -1,24 +1,10 @@
-#!/usr/bin/env python3
-"""
-Прошивка-референс ESP32-модуля Klinto (Arduino/PlatformIO-совместимый файл).
-Хранится как reference: залить можно Arduino IDE 1.8+/esptool.
+# Прошивка kMesh
 
-Режимы работы (единая прошивка):
-  1) Базовый модуль: WiFi + BLE  (kind: wifi)
-  2) LoRa-модуль:      WiFi + BLE + LoRa SX1276 (kind: lora)
+Единственная актуальная прошивка — `klinto_core` (портируемое C++-ядро + платформенный слой ESP32). Сборка — PlatformIO.
 
-Библиотеки:
-  WiFi.h, HTTPClient.h, NimBLE-Arduino (или BLE-совместимая), Async HTTPS.
-  Для LoRa: Sandeep Mistry arduino-LoRa.
+- `klinto_core/` — исходники (`src/`, `include/`), `platformio.ini`, `partitions/`, host-тесты (`Makefile`, `run_tests.ps1`).
+- `FLASHING.md` — сборка и прошивка.
 
-Поля основного JSON в /v1/modules/checkin:
-  {
-    "battery": 76,
-    "firmware": "1.0.0",
-    "gateway": true,
-    "neighbors": [{"uuid":"esp32-xxx","rssi":-58,"channel":"ble","hasGateway":false}]
-  }
+Версия — `klinto_core/VERSION`, монотонный номер сборки — `klinto_core/BUILD` (поднимаются при любом изменении прошивки). Платформа pioarduino 55.03.312 (Arduino-ESP32 3.3.12), библиотеки зафиксированы: RadioLib 8.0.0, ArduinoJson 7.4.3, NimBLE-Arduino 2.5.2.
 
-Аутентификация Hub: Bearer <module_token> в Header `Authorization`.
-Токен выдаётся при привязке из клиентского приложения по BLE.
-"""
+Боевые образы собирает `services/firmware-builder` (PlatformIO в Docker, `config.h` из мастера клиента кладётся в `src/`).

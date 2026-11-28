@@ -74,6 +74,9 @@ interface AppState {
   setSession: (s: SessionSummary | null) => void;
   ready: boolean;
   setReady: (v: boolean) => void;
+  /** Почта, ожидающая подтверждения кодом сразу после регистрации: до ввода кода приложение не уходит с экрана подтверждения. */
+  pendingVerifyEmail: string | null;
+  setPendingVerifyEmail: (email: string | null) => void;
   me: User | null;
   setMe: (u: User | null) => void;
   activeChat: Chat | null;
@@ -163,6 +166,8 @@ export const useStore = create<AppState>((set, get) => ({
   setSession: (session) => set({ session }),
   ready: false,
   setReady: (ready) => set({ ready }),
+  pendingVerifyEmail: null,
+  setPendingVerifyEmail: (email) => set({ pendingVerifyEmail: email }),
   me: null,
   setMe: (me) => set({ me }),
   activeChat: null,
