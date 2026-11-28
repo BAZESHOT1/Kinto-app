@@ -29,7 +29,10 @@ export interface MapLink {
   a: number;
   b: number;
   rssi: number;
+  /** true — линия LoRa (пунктир), false — ESP-NOW. Для пары, слышащей друг друга по обоим радио, есть две записи. */
   lora: boolean;
+  /** Для пары есть и LoRa-, и ESP-NOW-связь: линии разносятся, чтобы не накладываться. */
+  both?: boolean;
 }
 
 const NODE = 44;
@@ -87,11 +90,14 @@ export function ClusterMap({ nodes, links }: { nodes: MapNode[]; links: MapLink[
                   top: (p1.y + p2.y) / 2 - 1,
                   width: len,
                   height: active ? 3 : 2,
-                  borderRadius: 2,
-                  backgroundColor: rssiColor(l.rssi, theme),
-                  opacity: selected == null || active ? 0.75 : 0.2,
+                  borderRadius: l.lora ? 0 : 2,
+                  // LoRa — пунктир, ESP-NOW — сплошная линия.
+                  backgroundColor: l.lora ? 'transparent' : rssiColor(l.rssi, theme),
+                  borderWidth: l.lora ? 1.5 : 0,
+                  borderColor: rssiColor(l.rssi, theme),
+                  opacity: selected == null || active ? 0.8 : 0.2,
                   borderStyle: l.lora ? 'dashed' : 'solid',
-                  transform: [{ rotate: `${angle}deg` }],
+                  transform: [{ rotate: `${angle}deg` }, { translateY: l.both ? (l.lora ? 3 : -3) : 0 }],
                 }}
               />
             );

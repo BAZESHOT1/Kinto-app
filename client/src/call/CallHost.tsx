@@ -3,6 +3,7 @@
  * (звонок продолжается), тогда сверху на всех экранах показывается зелёная полоса 10 px
  * с названием и таймером; нажатие разворачивает звонок на весь экран.
  */
+import { playCallConnect, playCallLeave, playMic, startLoop, stopLoop } from './callSounds';
 import React from 'react';
 import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -134,6 +135,8 @@ function ActiveCall({ session }: { session: CallSession }) {
     async (endForAll: boolean, silent = false) => {
       if (closedRef.current) return;
       closedRef.current = true;
+      stopLoop();
+      if (connectedAtRef.current) playCallLeave();
       setPhase('ended');
       const id = callIdRef.current;
       await roomRef.current?.disconnect();
@@ -172,7 +175,7 @@ function ActiveCall({ session }: { session: CallSession }) {
         onParticipants: (list) => !closedRef.current && setParticipants(list),
         onPhase: (p, reason) => {
           if (closedRef.current) return;
-          if (p === 'connected' && !connectedAtRef.current) { connectedAtRef.current = Date.now(); useCallStore.getState().setConnectedAt(connectedAtRef.current); }
+          if (p === 'connected' && !connectedAtRef.current) { connectedAtRef.current = Date.now(); useCallStore.getState().setConnectedAt(connectedAtRef.current); playCallConnect(); }
           if (p === 'disconnected') {
             if (reason) console.warn('[call] disconnected', reason);
             // Тот же аккаунт вошёл на другом устройстве — тихо выходим.
@@ -266,6 +269,7 @@ function ActiveCall({ session }: { session: CallSession }) {
           meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' });
           connectedAtRef.current = Date.now();
           useCallStore.getState().setConnectedAt(connectedAtRef.current);
+          playCallConnect();
           setPhase('connected');
           setParticipants([{ id: 'me', name: 'Вы', local: true, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]);
           return;
@@ -344,10 +348,20 @@ function ActiveCall({ session }: { session: CallSession }) {
     return () => clearTimeout(t);
   }, [participants, isDirect, phase, leave]);
 
+  // Исходящий личный звонок: гудки ожидания, пока собеседник не вошёл.
+  React.useEffect(() => {
+    const waiting = isDirect && !joinId && phase === 'connected' && !sawPeerRef.current && !participants.some((p) => !p.local);
+    if (waiting) startLoop('ringback');
+    else stopLoop('ringback');
+    return undefined;
+  }, [isDirect, joinId, phase, participants]);
+  React.useEffect(() => () => stopLoop('ringback'), []);
+
   const toggleMuteRef = React.useRef<() => Promise<void>>(async () => undefined);
   const toggleMute = async () => {
     const next = !muted;
     setMuted(next);
+    playMic(!next);
     await roomRef.current?.setMuted(next);
     meshRef.current?.setMuted(next);
   };

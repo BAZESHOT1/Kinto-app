@@ -213,12 +213,25 @@ void KlintoRouter::learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi,
     if (neighbors_[i].last_seen_ms < oldest->last_seen_ms) oldest = &neighbors_[i];
   }
   if (!slot) slot = oldest;
+  if (!slot->used || slot->node_id != node_id) {
+    slot->espnow_ms = 0;
+    slot->lora_ms = 0;
+    slot->espnow_rssi = -127;
+    slot->lora_rssi = -127;
+  }
   slot->node_id = node_id;
   slot->iface = iface;
   slot->rssi = rssi;
   slot->hops = hops;
   slot->last_seen_ms = now_ms;
   slot->is_gateway = is_gateway;
+  if (iface == KL_IFACE_LORA) {
+    slot->lora_ms = now_ms ? now_ms : 1;
+    slot->lora_rssi = rssi;
+  } else if (iface == KL_IFACE_ESPNOW) {
+    slot->espnow_ms = now_ms ? now_ms : 1;
+    slot->espnow_rssi = rssi;
+  }
   slot->used = true;
 }
 
@@ -1115,23 +1128,47 @@ void KlintoRouter::maybe_presence(uint32_t now_ms) {
   telemetry.battery_pct = charging_ ? 255 : battery_;
   telemetry.owner_net_id = owner_net_id_;
 
-  uint8_t payload[80];
+  uint8_t payload[120];
   size_t plen = kl_codec_encode_presence_ex(payload, sizeof(payload), battery_, last_rssi_,
                                             (uint8_t)cfg_.role, capabilities_, &telemetry);
   if (!plen) return;
   {
-    /* Соседи для карты сети на Hub: [count][id u32][rssi i8][flags u8]... */
+    /* Соседи для карты сети на Hub: [count][id u32][rssi i8][flags u8]...
+     * flags: бит0 — шлюз, бит1 — слышен по LoRa, бит2 — слышен по ESP-NOW (за 120 с).
+     * Хвост (тег 0xA1): [lora_state][lora_err i8][n] + n × [id u32][lora_rssi i8] — состояние LoRa и LoRa-соседи. */
     const size_t count_pos = plen++;
     uint8_t count = 0;
-    for (uint16_t i = 0; i < KL_NEIGHBOR_TABLE && count < 8 && plen + 6 <= sizeof(payload); ++i) {
+    uint8_t lora_ids = 0;
+    uint32_t lora_id[6];
+    int8_t lora_rs[6];
+    for (uint16_t i = 0; i < KL_NEIGHBOR_TABLE && count < 8 && plen + 6 <= 68 + 20; ++i) {
       if (!neighbors_[i].used || now_ms - neighbors_[i].last_seen_ms > 120000u) continue;
+      const bool via_lora = neighbors_[i].lora_ms && now_ms - neighbors_[i].lora_ms <= 120000u;
+      const bool via_espnow = neighbors_[i].espnow_ms && now_ms - neighbors_[i].espnow_ms <= 120000u;
+      const int16_t shown = via_espnow ? neighbors_[i].espnow_rssi : (via_lora ? neighbors_[i].lora_rssi : neighbors_[i].rssi);
       kl_write_le32(payload + plen, neighbors_[i].node_id);
-      payload[plen + 4] = (uint8_t)(int8_t)(neighbors_[i].rssi < -127 ? -127 : neighbors_[i].rssi);
-      payload[plen + 5] = (uint8_t)((neighbors_[i].is_gateway ? 1 : 0) | (neighbors_[i].iface == KL_IFACE_LORA ? 2 : 0));
+      payload[plen + 4] = (uint8_t)(int8_t)(shown < -127 ? -127 : shown);
+      payload[plen + 5] = (uint8_t)((neighbors_[i].is_gateway ? 1 : 0) | (via_lora ? 2 : 0) | (via_espnow ? 4 : 0));
       plen += 6;
       count++;
+      if (via_lora && lora_ids < 6) {
+        lora_id[lora_ids] = neighbors_[i].node_id;
+        lora_rs[lora_ids] = (int8_t)(neighbors_[i].lora_rssi < -127 ? -127 : neighbors_[i].lora_rssi);
+        lora_ids++;
+      }
     }
     payload[count_pos] = count;
+    if (plen + 4 + lora_ids * 5 <= sizeof(payload)) {
+      payload[plen++] = 0xA1;
+      payload[plen++] = lora_state_;
+      payload[plen++] = (uint8_t)(int8_t)(lora_err_ < -127 ? -127 : lora_err_ > 127 ? 127 : lora_err_);
+      payload[plen++] = lora_ids;
+      for (uint8_t k = 0; k < lora_ids; ++k) {
+        kl_write_le32(payload + plen, lora_id[k]);
+        payload[plen + 4] = (uint8_t)lora_rs[k];
+        plen += 5;
+      }
+    }
   }
   kl_packet_t pkt;
   kl_packet_init(&pkt, KL_TYPE_NODE_PRESENCE, cfg_.node_id, KL_ANY_GATEWAY_ID, KL_BROADCAST_ID,

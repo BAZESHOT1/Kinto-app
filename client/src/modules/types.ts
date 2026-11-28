@@ -49,7 +49,10 @@ export interface ModuleInfo {
   /** Кого модуль слышит напрямую: [nodeId, rssi, flags(1 шлюз, 2 LoRa)]. */
   /** Удалённо настраиваемое железо (прошивка 177+): b — пин батареи (-1 нет), r — коэф×100, c — чип LoRa, l — пины, e/w — мощность ESP-NOW/LoRa, lb — LoRa есть в сборке. */
   hw?: ModuleHw;
-  nb?: Array<[number, number, number]>;
+  /** Соседи: [id, rssi, flags(1 шлюз, 2 LoRa, 4 ESP-NOW), rssi LoRa, rssi ESP-NOW]. */
+  nb?: number[][];
+  /** Состояние LoRa: [state (0 нет, 1 работает, 2 ошибка), код ошибки RadioLib]. */
+  lora?: [number, number];
 }
 
 /** Входящий конверт из mesh-сети. */
@@ -163,7 +166,10 @@ export function normalizeInfo(raw: {
   bleMod6?: string;
   name?: string;
   hw?: ModuleHw;
-  nb?: Array<[number, number, number]>;
+  /** Соседи: [id, rssi, flags(1 шлюз, 2 LoRa, 4 ESP-NOW), rssi LoRa, rssi ESP-NOW]. */
+  nb?: number[][];
+  /** Состояние LoRa: [state (0 нет, 1 работает, 2 ошибка), код ошибки RadioLib]. */
+  lora?: [number, number];
 }): ModuleInfo {
   const role = raw.role === 'wearable' || raw.role === 'repeater' || raw.role === 'gateway' ? raw.role : 'gateway';
   // Прошивка отдаёт gateway/border как 0/1, старые версии — как boolean.
@@ -193,6 +199,7 @@ export function normalizeInfo(raw: {
     name: raw.name,
     hw: raw.hw,
     nb: raw.nb,
+    lora: raw.lora,
   };
 }
 

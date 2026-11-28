@@ -692,7 +692,7 @@ void KlintoClientBridge::flush_statuses() {
 }
 
 bool KlintoClientBridge::send_info() {
-  char info[1200];
+  char info[1500];
   const bool gateway = cfg_.role == KL_ROLE_GATEWAY ||
                        (router_ && router_->gateway_route()->valid) ||
                        (router_ && router_->mobile_gateway_active());
@@ -701,7 +701,7 @@ bool KlintoClientBridge::send_info() {
       "{\"v\":3,\"kind\":\"info\",\"nodeId\":%lu,\"role\":%u,\"mtu\":%u,\"queue\":%u,"
       "\"gateway\":%s,\"ownerNetId\":%lu,\"ownerPrefix\":\"%s\",\"bleMod6\":\"%s\","
       "\"hardwareId\":\"%s\",\"firmware\":\"" KL_FIRMWARE_VERSION "\",\"build\":%u,\"battery\":%u,\"attached\":true,"
-      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u]}",
+      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d]}",
       (unsigned long)cfg_.node_id, (unsigned)cfg_.role,
       (unsigned)(link_ ? link_->mtu() : 0), (unsigned)(outbox_ ? outbox_->count() : 0),
       gateway ? "true" : "false",
@@ -716,7 +716,8 @@ bool KlintoClientBridge::send_info() {
        * ld: нагрузка эфира за 10 с, % — [LoRa, ESP-NOW]. */
       (unsigned)((router_ && router_->gateway_route()->valid) ? router_->gateway_route()->iface : (gateway ? 254 : 255)),
       (unsigned)kl_load_percent(kl_load_meter(), KL_IFACE_LORA, kl_uptime_ms()),
-      (unsigned)kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, kl_uptime_ms()));
+      (unsigned)kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, kl_uptime_ms()),
+      (unsigned)(router_ ? router_->lora_state() : 0), (int)(router_ ? router_->lora_err() : 0));
   if (n <= 0 || (size_t)n >= sizeof(info)) return false;
   /* Карта кластера: имя модуля и соседи, которых он слышит напрямую за последние 60 с.
    * nb: [[nodeId, rssi, flags]], flags: 1 — шлюз, 2 — по LoRa. */
@@ -745,9 +746,13 @@ bool KlintoClientBridge::send_info() {
     int count = 0;
     for (uint16_t i = 0; i < KL_NEIGHBOR_TABLE && count < 12; ++i) {
       if (!nb[i].used || now - nb[i].last_seen_ms > 60000u) continue;
-      const unsigned flags = (nb[i].is_gateway ? 1u : 0u) | (nb[i].iface == KL_IFACE_LORA ? 2u : 0u);
-      w = snprintf(info + used, sizeof(info) - used, "%s[%lu,%d,%u]", count ? "," : "",
-                   (unsigned long)nb[i].node_id, (int)nb[i].rssi, flags);
+      const bool via_lora = nb[i].lora_ms && now - nb[i].lora_ms <= 60000u;
+      const bool via_espnow = nb[i].espnow_ms && now - nb[i].espnow_ms <= 60000u;
+      const unsigned flags = (nb[i].is_gateway ? 1u : 0u) | (via_lora ? 2u : 0u) | (via_espnow ? 4u : 0u);
+      /* [id, rssi (ESP-NOW, иначе LoRa), flags, rssi LoRa, rssi ESP-NOW] */
+      w = snprintf(info + used, sizeof(info) - used, "%s[%lu,%d,%u,%d,%d]", count ? "," : "",
+                   (unsigned long)nb[i].node_id, (int)(via_espnow ? nb[i].espnow_rssi : (via_lora ? nb[i].lora_rssi : nb[i].rssi)),
+                   flags, via_lora ? (int)nb[i].lora_rssi : 0, via_espnow ? (int)nb[i].espnow_rssi : 0);
       if (w <= 0 || (size_t)w >= sizeof(info) - used - 4) break;
       used += (size_t)w;
       count++;

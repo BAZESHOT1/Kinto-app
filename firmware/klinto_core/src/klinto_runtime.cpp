@@ -447,6 +447,9 @@ bool KlintoNode::begin() {
 #endif
     if (cfg_.espnow_enabled) radio_caps |= KL_RADIO_WIFI_MESH;
     router_.set_telemetry((uint16_t)KL_FIRMWARE_BUILD, (uint8_t)KL_CHIP_ARCH, radio_caps);
+    /* LoRa: 0 — модуля нет, 1 — работает, 2 — ошибка инициализации (код RadioLib уходит на Hub и в карточку модуля). */
+    if (!cfg_.lora_present) router_.set_lora_status(0, 0);
+    else router_.set_lora_status(lora_.initState() == 0 ? 1 : 2, lora_.initState());
     router_.set_owner_net_id(cfg_.owner_net_id);
   }
   boot_valid_ms_ = millis();

@@ -142,9 +142,26 @@ bool KlintoGateway::publish_presence_locked(const kl_packet_t *pkt, int16_t rssi
   (void)rflags;
   (void)chat;
   char nb[200] = {0};
+  char lnb[120] = {0};
+  uint8_t lora_state = 0;
+  int lora_err = 0;
   if (pkt->payload_len > 19) {
     const uint8_t count = pkt->payload[19];
     size_t pos = 20, used = 0;
+    const size_t nb_end = pos + (size_t)count * 6;
+    /* Хвост 0xA1: состояние LoRa и LoRa-соседи (см. maybe_presence). */
+    if (nb_end + 4 <= pkt->payload_len && pkt->payload[nb_end] == 0xA1) {
+      lora_state = pkt->payload[nb_end + 1];
+      lora_err = (int)(int8_t)pkt->payload[nb_end + 2];
+      const uint8_t ln = pkt->payload[nb_end + 3];
+      size_t lp = nb_end + 4, lu = 0;
+      for (uint8_t i = 0; i < ln && lp + 5 <= pkt->payload_len; ++i, lp += 5) {
+        const int w = snprintf(lnb + lu, sizeof(lnb) - lu, "%s%lu:%d", i ? ";" : "",
+                               (unsigned long)kl_read_le32(pkt->payload + lp), (int)(int8_t)pkt->payload[lp + 4]);
+        if (w <= 0 || (size_t)w >= sizeof(lnb) - lu) break;
+        lu += (size_t)w;
+      }
+    }
     for (uint8_t i = 0; i < count && pos + 6 <= pkt->payload_len; ++i, pos += 6) {
       const int w = snprintf(nb + used, sizeof(nb) - used, "%s%lu:%d:%u", i ? ";" : "",
                              (unsigned long)kl_read_le32(pkt->payload + pos), (int)(int8_t)pkt->payload[pos + 4],
@@ -160,12 +177,13 @@ bool KlintoGateway::publish_presence_locked(const kl_packet_t *pkt, int16_t rssi
       "{\"v\":3,\"kind\":\"presence\",\"gateway_id\":%lu,\"node_id\":%lu,"
       "\"rssi\":%d,\"hops\":%u,\"iface\":%u,\"battery\":%u,\"role\":%u,\"ts\":%llu,"
       "\"routing_op\":%u,\"fw_build\":%u,\"chip_arch\":%u,\"node_role\":%u,"
-      "\"radio_caps\":%u,\"ota_state\":%u,\"battery_pct\":%u,\"owner_net_id\":%lu,\"nb\":\"%s\"}",
+      "\"radio_caps\":%u,\"ota_state\":%u,\"battery_pct\":%u,\"owner_net_id\":%lu,\"nb\":\"%s\","
+      "\"lora_state\":%u,\"lora_err\":%d,\"lnb\":\"%s\"}",
       (unsigned long)cfg_.gateway_id, (unsigned long)pkt->src_id, (int)rssi,
       (unsigned)pkt->hop_count, (unsigned)iface, (unsigned)battery, (unsigned)role,
       (unsigned long long)kl_epoch_ms(), (unsigned)op, (unsigned)fw_build, (unsigned)chip_arch,
       (unsigned)node_role, (unsigned)radio_caps, (unsigned)ota_state, (unsigned)battery_pct,
-      (unsigned long)owner_net_id, nb);
+      (unsigned long)owner_net_id, nb, (unsigned)lora_state, lora_err, lnb);
   if (n <= 0 || (size_t)n >= sizeof(json)) return false;
   return publish_json("presence", json, (size_t)n);
 }

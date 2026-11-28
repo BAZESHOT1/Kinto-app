@@ -4,7 +4,7 @@
 
 /* Период полного обхода каналов при подключённом телефоне (BLE quiet-режим):
  * редкие короткие сканы не рвут BLE постоянно, но возвращают узел к шлюзу. */
-static constexpr uint32_t KL_QUIET_RESCAN_MS = 15000u;
+static constexpr uint32_t KL_QUIET_RESCAN_MS = 9000u;
 
 KlintoCellManager::KlintoCellManager()
     : state_(KL_CELL_LOCKED),
@@ -33,7 +33,7 @@ void KlintoCellManager::init(const kl_config_t *cfg, const kl_cell_host_t *host)
 
   cell_.role = cfg_.role;
   cell_.fallback_channel = KL_FALLBACK_OFFLINE_CHANNEL;
-  cell_.scan_dwell_ms = 160;
+  cell_.scan_dwell_ms = 320;       /* шлюз отвечает маяком на пробу; 160 мс не хватало при загруженном шлюзе/BLE-коэкзистенции */
   cell_.rescan_interval_ms = 0;      /* здоровую соту не трогаем */
   cell_.offline_rescan_ms = 6000;    /* быстрый возврат к поиску шлюза */
   cell_.handover_rssi = -85;
@@ -110,7 +110,7 @@ void KlintoCellManager::start_scan(uint32_t now_ms, uint8_t reason) {
 }
 
 void KlintoCellManager::arm_probes(uint32_t now_ms) {
-  probes_left_ = 2;
+  probes_left_ = 3;
   probe_next_ms_ = now_ms + 8;
 }
 
@@ -228,7 +228,7 @@ void KlintoCellManager::tick(uint32_t now_ms) {
   if (state_ == KL_CELL_SCANNING) {
     if (probes_left_ > 0 && now_ms >= probe_next_ms_) {
       probes_left_--;
-      probe_next_ms_ = now_ms + 70;
+      probe_next_ms_ = now_ms + 100;
       if (host_.send_probe) host_.send_probe(host_.ctx);
     }
     if (long_first_ && scan_index_ == 0 && probes_left_ == 0 && now_ms >= probe_next_ms_) {

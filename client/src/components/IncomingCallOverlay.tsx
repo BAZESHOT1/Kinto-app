@@ -11,6 +11,7 @@ import { useTheme } from '../theme/useTheme';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { useCallStore } from '../call/callStore';
 import { Avatar } from './Avatar';
+import { startLoop, stopLoop } from '../call/callSounds';
 
 const RING_TIMEOUT_MS = 45_000;
 
@@ -24,9 +25,11 @@ export function IncomingCallOverlay() {
   React.useEffect(() => {
     if (!incoming) return undefined;
     if (Platform.OS !== 'web') Vibration.vibrate([0, 600, 500], true);
+    startLoop('ring');
     const timer = setTimeout(() => setIncoming(null), RING_TIMEOUT_MS);
     return () => {
       clearTimeout(timer);
+      stopLoop('ring');
       if (Platform.OS !== 'web') Vibration.cancel();
     };
   }, [incoming, setIncoming]);

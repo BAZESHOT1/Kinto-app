@@ -1929,8 +1929,9 @@ export const api = {
       ok: true;
       root: number;
       nodes: Array<{ nodeId: number; name: string; gatewayId: number; hub: boolean; online: boolean; rssi: number;
-        battery: number | null; role: number; sameCluster: boolean; lastSeenAt: string }>;
-      links: Array<{ a: number; b: number; rssi: number; flags: number }>;
+        battery: number | null; role: number; sameCluster: boolean; lastSeenAt: string;
+        loraState?: number; loraErr?: number; hasLora?: boolean }>;
+      links: Array<{ a: number; b: number; rssi: number; flags: number; loraRssi?: number; espnowRssi?: number }>;
     }>(`/v1/kmesh/v1/topology${nodeId ? `?node_id=${nodeId}` : ''}`),
 
   /** Копия чужого KMesh-сообщения с подписью автора (выгружает любой участник чата). */
@@ -1956,8 +1957,8 @@ export const api = {
       body: JSON.stringify({ chat_id: chatId }),
     }),
 
-  kmeshV1Links: (nodeId: number, nb: Array<[number, number, number]>) =>
-    req<{ ok: true }>('/v1/kmesh/v1/links', { method: 'POST', body: JSON.stringify({ node_id: nodeId, nb }) }),
+  kmeshV1Links: (nodeId: number, nb: number[][], lora?: [number, number]) =>
+    req<{ ok: true }>('/v1/kmesh/v1/links', { method: 'POST', body: JSON.stringify({ node_id: nodeId, nb, ...(lora ? { lora } : {}) }) }),
 
   kmeshV1Modules: () =>
     req<{
@@ -1981,6 +1982,13 @@ export const api = {
         fwVersion?: string;
         chip?: string;
         roleName?: string;
+        radioCaps?: number;
+        /** 0 — LoRa нет, 1 — работает, 2 — ошибка инициализации (loraErr — код RadioLib). */
+        loraState?: number;
+        loraErr?: number;
+        loraRssi?: number | null;
+        espnowRssi?: number | null;
+        loraNeighbors?: number;
       }>;
       incoming: Array<{
         id: string;
@@ -2134,6 +2142,11 @@ export const api = {
     radio_caps?: number;
     ota_state?: number;
     battery_pct?: number;
+    /** Соседи «id:rssi:flags;…», LoRa-соседи «id:rssi;…» и состояние LoRa из хвоста presence (прошивка ≥1.5.8). */
+    nb?: string;
+    lnb?: string;
+    lora_state?: number;
+    lora_err?: number;
   }) =>
     req<{ ok: true }>('/v1/kmesh/v1/mobile/presence', {
       method: 'POST',

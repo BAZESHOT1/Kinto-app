@@ -55,6 +55,11 @@ struct kl_neighbor_t {
   uint32_t last_seen_ms;
   bool is_gateway;
   bool used;
+  /* Отдельно по каждому радио: когда и с каким RSSI слышали соседа (для карты связей LoRa / ESP-NOW). */
+  uint32_t espnow_ms;
+  uint32_t lora_ms;
+  int16_t espnow_rssi;
+  int16_t lora_rssi;
 };
 
 struct kl_gw_route_t {
@@ -186,6 +191,13 @@ class KlintoRouter {
     radio_caps_ = radio_caps;
   }
   void set_ota_state(uint8_t state) { ota_state_ = state; }
+  /** Состояние LoRa для телеметрии: 0 — нет модуля, 1 — работает, 2 — ошибка инициализации (err — код RadioLib). */
+  void set_lora_status(uint8_t state, int16_t err) {
+    lora_state_ = state;
+    lora_err_ = err;
+  }
+  uint8_t lora_state() const { return lora_state_; }
+  int16_t lora_err() const { return lora_err_; }
   void set_owner_net_id(uint32_t id) { owner_net_id_ = id; }
   uint32_t owner_net_id() const { return owner_net_id_; }
   uint16_t fw_build() const { return fw_build_; }
@@ -304,6 +316,8 @@ class KlintoRouter {
   uint16_t fw_build_;
   uint8_t chip_arch_;
   uint8_t radio_caps_;
+  uint8_t lora_state_ = 0;
+  int16_t lora_err_ = 0;
   uint8_t ota_state_;
   uint32_t owner_net_id_;
   uint32_t last_presence_ms_;

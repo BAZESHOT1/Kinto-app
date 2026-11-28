@@ -2,7 +2,7 @@
  * iOS / Android: тот же GLSL через expo-gl (WebGL2). Статичный кадр по умолчанию, анимация — по настройке (~30 кадров/с).
  */
 import React from 'react';
-import { PixelRatio, StyleSheet, View } from 'react-native';
+import { PixelRatio, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { baseCss, createRunner, type Runner } from './runner';
 import type { ProceduralSettings } from './catalog';
 
@@ -11,6 +11,9 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { GLView } = require('expo-gl') as typeof import('expo-gl');
   const stopRef = React.useRef<(() => void) | null>(null);
+  // Размер фона = размер окна (на iOS он не меняется при открытии клавиатуры): родитель сжимается из-за KeyboardAvoidingView,
+  // а перерасчёт буфера GLView на ходу оставлял чёрный/пустой кадр.
+  const win = useWindowDimensions();
   React.useEffect(() => () => stopRef.current?.(), []);
 
   const onContext = (ctx: unknown) => {
@@ -36,6 +39,10 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
     let clock = 0;
     let last = 0;
     const render = () => {
+      view.canvasW = gl.drawingBufferWidth;
+      view.canvasH = gl.drawingBufferHeight;
+      view.logicalW = gl.drawingBufferWidth / dpr;
+      view.logicalH = gl.drawingBufferHeight / dpr;
       runner.draw(clock, view, null);
       gl.endFrameEXP();
     };
@@ -61,7 +68,9 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
 
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: baseCss(dark) }]}>
-      <GLView key={`${settings.id}:${settings.color}:${settings.animated}:${dark}`} style={StyleSheet.absoluteFill} onContextCreate={onContext} />
+      <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, width: win.width, height: win.height }}>
+        <GLView key={`${settings.id}:${settings.color}:${settings.animated}:${dark}`} style={StyleSheet.absoluteFill} onContextCreate={onContext} />
+      </View>
       {dim > 0 ? <View style={[StyleSheet.absoluteFill, { backgroundColor: `rgba(0,0,0,${dim})` }]} /> : null}
     </View>
   );

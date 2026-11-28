@@ -32,6 +32,34 @@ interface UplinkItem {
 
 const MAX_QUEUE = 60;
 
+
+/** Хвост NODE_PRESENCE (прошивка ≥1.5.8): соседи [count@19][id u32,rssi i8,flags u8]… и тег 0xA1 [lora_state][lora_err][n][id u32,rssi i8]… */
+export function presenceExtras(payload: Uint8Array): { nb?: string; lnb?: string; lora_state?: number; lora_err?: number } {
+  const out: { nb?: string; lnb?: string; lora_state?: number; lora_err?: number } = {};
+  if (payload.length <= 19) return out;
+  const count = payload[19];
+  let pos = 20;
+  const nb: string[] = [];
+  for (let i = 0; i < count && pos + 6 <= payload.length; i += 1, pos += 6) {
+    const id = (payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24)) >>> 0;
+    nb.push(`${id}:${(payload[pos + 4] << 24) >> 24}:${payload[pos + 5]}`);
+  }
+  if (nb.length) out.nb = nb.join(';');
+  if (pos + 4 <= payload.length && payload[pos] === 0xa1) {
+    out.lora_state = payload[pos + 1];
+    out.lora_err = (payload[pos + 2] << 24) >> 24;
+    const n = payload[pos + 3];
+    const l: string[] = [];
+    let lp = pos + 4;
+    for (let i = 0; i < n && lp + 5 <= payload.length; i += 1, lp += 5) {
+      const id = (payload[lp] | (payload[lp + 1] << 8) | (payload[lp + 2] << 16) | (payload[lp + 3] << 24)) >>> 0;
+      l.push(`${id}:${(payload[lp + 4] << 24) >> 24}`);
+    }
+    if (l.length) out.lnb = l.join(';');
+  }
+  return out;
+}
+
 export interface MobileGatewayHandle {
   stop: () => void;
   /** Отправить актуальный INET_STATUS (например, сразу после подключения). */
@@ -171,6 +199,7 @@ export function startMobileGateway(client: KMeshV1Client): MobileGatewayHandle {
           radio_caps: packet.payload.length >= 13 ? packet.payload[12] : 0,
           ota_state: packet.payload.length >= 14 ? packet.payload[13] : 0,
           battery_pct: packet.payload.length >= 15 ? packet.payload[14] : battery,
+          ...presenceExtras(packet.payload),
         })
         .catch(() => undefined);
       return;

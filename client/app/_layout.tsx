@@ -605,6 +605,8 @@ function RealtimeBridge() {
             void qc.invalidateQueries({ queryKey: ['topics', event.chatId] });
           } else if (event.type === 'call_replaced' && typeof event.callId === 'string') {
             useCallStore.getState().onCallReplaced(event.callId, String(event.exceptKey ?? ''));
+          } else if (event.type === 'call_answered' && typeof event.callId === 'string') {
+            useCallStore.getState().onCallAnswered(event.callId);
           } else if (event.type === 'call_ended' && typeof event.callId === 'string') {
             useCallStore.getState().onCallEnded(event.callId);
           } else if (event.type === 'account_suspended' || event.type === 'account_restored') {

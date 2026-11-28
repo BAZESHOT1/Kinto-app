@@ -89,7 +89,7 @@ type Tone = { freq: number; at: number; duration: number; type?: OscillatorType 
  * Планирует последовательность коротких тонов. Перед стартом обязательно
  * повторно resume(): на Safari это критично после возврата из фона.
  */
-function playTones(tones: Tone[]): void {
+export function playTones(tones: Tone[]): void {
   try {
     const ctx = getContext();
     if (!ctx) return;
@@ -132,7 +132,7 @@ function playTones(tones: Tone[]): void {
   }
 }
 
-function readEnabled(): boolean {
+export function readEnabled(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     return window.localStorage.getItem(STORAGE_KEY) !== '0';

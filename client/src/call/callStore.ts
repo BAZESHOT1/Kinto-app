@@ -42,6 +42,7 @@ type CallStoreState = {
   setIncoming: (call: IncomingCall | null) => void;
   setActiveCallId: (id: string | null) => void;
   /** Звонок завершён сервером: убираем приглашение и активный звонок. */
+  onCallAnswered: (callId: string) => void;
   onCallEnded: (callId: string) => void;
   /** Звонок перехвачен другим устройством аккаунта: закрываем его у себя без обращения к серверу. */
   replacedCallId: string | null;
@@ -73,6 +74,10 @@ export const useCallStore = create<CallStoreState>((set, get) => ({
   onCallReplaced: (callId, exceptKey) => {
     const s = get();
     if (s.session && s.activeCallId === callId && s.session.key !== exceptKey) set({ replacedCallId: callId });
+    if (s.incoming?.callId === callId) set({ incoming: null });
+  },
+  onCallAnswered: (callId) => {
+    const s = get();
     if (s.incoming?.callId === callId) set({ incoming: null });
   },
   onCallEnded: (callId) => {

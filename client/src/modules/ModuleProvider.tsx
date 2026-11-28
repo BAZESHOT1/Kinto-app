@@ -1184,7 +1184,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     if (!nb || !nb.length || !nodeId || !useStore.getState().transportOnline) return;
     if (Date.now() - linksSentRef.current < 30_000) return;
     linksSentRef.current = Date.now();
-    void api.kmeshV1Links(nodeId, nb).catch(() => undefined);
+    void api.kmeshV1Links(nodeId, nb, info?.lora).catch(() => undefined);
   }, [info]);
 
   // Место сообщения в очереди отправки в модуль: «Очередь: N» вместо безымянных часов.

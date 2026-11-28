@@ -31,6 +31,7 @@ import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
 import { useShellMetrics } from '../../../src/components/AppShell';
 import { contentWidth, listBottomReserve, spacing } from '../../../src/theme/layout';
 import { Wallpaper } from '../../../src/components/Wallpaper';
+import { EdgeSwipeBack } from '../../../src/components/EdgeSwipeBack';
 import { ActiveCallBanner } from '../../../src/components/chat/ActiveCallBanner';
 import { TopicsBar } from '../../../src/components/chat/TopicsBar';
 import { HoldOverlay } from '../../../src/components/chat/HoldOverlay';
@@ -2000,6 +2001,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         }}
       >
         <Wallpaper image={chat?.background ?? null} bleed />
+        <EdgeSwipeBack />
         {/* Шапка и всё, что под ней, — прозрачный оверлей: история уходит под него и плавно размывается к краю. */}
         <View
           pointerEvents="box-none"

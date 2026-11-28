@@ -6,6 +6,7 @@
  *   await sendMeshText(...)   — сохранить локально и передать;
  *   await syncKMeshV1()       — выгрузить очередь при восстановлении сети.
  */
+import { presenceExtras } from './mobileGateway';
 import { KMeshV1Client, type KMeshV1ClientOptions } from './client';
 import { BleKMeshV1Link } from '../../modules/bleKMeshV1';
 import { api } from '../../data/api';
@@ -76,6 +77,7 @@ export async function connectKMeshV1(
               radio_caps: packet.payload.length >= 13 ? packet.payload[12] : 0,
               ota_state: packet.payload.length >= 14 ? packet.payload[13] : 0,
               battery_pct: packet.payload.length >= 15 ? packet.payload[14] : battery,
+              ...presenceExtras(packet.payload),
             })
             .catch(() => undefined);
           return;

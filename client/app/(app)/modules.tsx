@@ -174,6 +174,72 @@ function MiniStat({
   );
 }
 
+/** Сводка по радио модуля: ESP-NOW и LoRa (уровень сигнала, соседи, ошибка инициализации LoRa). */
+type RadioSummary = {
+  espnowRssi: number | null;
+  hasLora: boolean;
+  loraState: number;
+  loraErr: number;
+  loraRssi: number | null;
+  loraNeighbors: number;
+};
+
+function summarizeNb(
+  nb: number[][] | undefined,
+  lora: [number, number] | undefined,
+  hasLora: boolean,
+  fallbackRssi: number | null,
+): RadioSummary {
+  let esp: number | null = null;
+  let loraRssi: number | null = null;
+  let loraNeighbors = 0;
+  for (const e of nb ?? []) {
+    const flags = Number(e[2] ?? 0);
+    const viaLora = (flags & 2) !== 0;
+    const viaEsp = (flags & 4) !== 0 || !viaLora;
+    if (viaEsp) {
+      const r = Number(e[4] || e[1] || 0);
+      if (r && (esp == null || r > esp)) esp = r;
+    }
+    if (viaLora) {
+      loraNeighbors += 1;
+      const r = Number(e[3] || e[1] || 0);
+      if (r && (loraRssi == null || r > loraRssi)) loraRssi = r;
+    }
+  }
+  return {
+    espnowRssi: esp ?? fallbackRssi,
+    hasLora: hasLora || (lora?.[0] ?? 0) !== 0,
+    loraState: lora?.[0] ?? 0,
+    loraErr: lora?.[1] ?? 0,
+    loraRssi,
+    loraNeighbors,
+  };
+}
+
+/** Значки радио: ESP-NOW — сигнал, LoRa — сигнал / «нет соседей» / ошибка инициализации. */
+function RadioBadges({ r, online }: { r: RadioSummary; online: boolean }) {
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      <StatusBadge
+        text={r.espnowRssi != null && r.espnowRssi !== 0 ? `ESP-NOW ${r.espnowRssi} dBm` : online ? 'ESP-NOW: нет сигнала' : 'ESP-NOW'}
+        tone={r.espnowRssi != null && r.espnowRssi !== 0 ? 'success' : 'neutral'}
+      />
+      {r.hasLora ? (
+        r.loraState === 2 ? (
+          <StatusBadge text={`LoRa: ошибка инициализации (${r.loraErr})`} tone="danger" />
+        ) : r.loraRssi != null ? (
+          <StatusBadge text={`LoRa ${r.loraRssi} dBm · соседей ${r.loraNeighbors}`} tone="accent" />
+        ) : r.loraState === 1 ? (
+          <StatusBadge text="LoRa: работает, соседей нет" tone="neutral" />
+        ) : (
+          <StatusBadge text="LoRa" tone="neutral" />
+        )
+      ) : null}
+    </View>
+  );
+}
+
 /** Карточка носимого модуля, который сейчас подключён к клиенту напрямую. */
 function ConnectedModuleCard({
   module,
@@ -181,6 +247,7 @@ function ConnectedModuleCard({
   battery,
   rssi,
   firmware,
+  radio,
   onDisconnect,
   onBlock,
   onUnbind,
@@ -191,6 +258,7 @@ function ConnectedModuleCard({
   battery: number;
   rssi: number;
   firmware: string;
+  radio?: RadioSummary;
   onDisconnect: () => void;
   onBlock: () => void;
   onUnbind: () => void;
@@ -285,6 +353,8 @@ function ConnectedModuleCard({
               </Text>
             </View>
           </View>
+
+          {radio ? <RadioBadges r={radio} online /> : null}
 
           {/* Показатели: каждый один раз, крупно. */}
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -752,10 +822,18 @@ export default function ModulesScreen() {
     if (!root) return { nodes: [] as MapNode[], links: [] as MapLink[], byNode };
     const nodes = new Map<number, MapNode>();
     const linkMap = new Map<string, MapLink>();
-    const addLink = (a: number, b: number, rssi: number, flags: number) => {
-      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
-      const prev = linkMap.get(key);
-      if (!prev || rssi > prev.rssi) linkMap.set(key, { a, b, rssi, lora: (flags & 2) !== 0 });
+    // Пара, слышащая друг друга по двум радио, получает две линии: ESP-NOW (сплошная) и LoRa (пунктир).
+    const addLink = (a: number, b: number, rssi: number, flags: number, loraRssi = 0, espRssi = 0) => {
+      const viaLora = (flags & 2) !== 0;
+      const viaEsp = (flags & 4) !== 0 || !viaLora;
+      const base = a < b ? `${a}:${b}` : `${b}:${a}`;
+      const put = (lora: boolean, r: number) => {
+        const key = `${base}:${lora ? 'l' : 'e'}`;
+        const prev = linkMap.get(key);
+        if (!prev || r > prev.rssi) linkMap.set(key, { a, b, rssi: r, lora, both: viaLora && viaEsp });
+      };
+      if (viaEsp) put(false, espRssi || rssi);
+      if (viaLora) put(true, loraRssi || rssi);
     };
     const label = (id: number, fallback?: string) =>
       byNode.get(id)?.name || fallback || `Узел ${id.toString(16).slice(-4)}`;
@@ -775,13 +853,13 @@ export default function ModulesScreen() {
       mine: true,
     });
     const direct = new Set<number>();
-    for (const [id, rssi, flags] of liveNb ?? []) {
+    for (const [id, rssi, flags, loraR, espR] of liveNb ?? []) {
       direct.add(id >>> 0);
-      addLink(root, id >>> 0, rssi, flags);
+      addLink(root, id >>> 0, rssi, flags, loraR, espR);
     }
     for (const l of topo?.links ?? []) {
       if (!liveNb && (l.a === root || l.b === root)) direct.add(l.a === root ? l.b : l.a);
-      addLink(l.a, l.b, l.rssi, l.flags);
+      addLink(l.a, l.b, l.rssi, l.flags, l.loraRssi, l.espnowRssi);
     }
     for (const n of topo?.nodes ?? []) {
       if (n.nodeId === root) continue;
@@ -834,6 +912,7 @@ export default function ModulesScreen() {
     rssi: number | null;
     battery: number | null;
     lora?: boolean;
+    radio?: RadioSummary;
     mesh?: NonNullable<typeof meshModules>['modules'][number];
     legacy?: ModuleRow;
   };
@@ -853,7 +932,15 @@ export default function ModulesScreen() {
           ] ?? (node?.layer === 0 ? 'носимый' : node?.gateway ? 'шлюз' : ''),
         online: Boolean(m.online || node?.online),
         // 0 дБм — «нет данных», а не реальный сигнал: берём из карты связей или статуса Hub.
-        lora: ((m.radioCaps ?? 0) & 2) !== 0,
+        lora: ((m.radioCaps ?? 0) & 1) !== 0,
+        radio: {
+          espnowRssi: m.espnowRssi ?? ((node?.rssi || (m as { rssi?: number | null }).rssi) || null),
+          hasLora: ((m.radioCaps ?? 0) & 1) !== 0 || (m.loraState ?? 0) !== 0,
+          loraState: m.loraState ?? 0,
+          loraErr: m.loraErr ?? 0,
+          loraRssi: m.loraRssi ?? null,
+          loraNeighbors: m.loraNeighbors ?? 0,
+        },
         rssi: (node?.rssi || (m as { rssi?: number | null }).rssi) || null,
         battery: node?.battery ?? null,
         mesh: m,
@@ -873,7 +960,10 @@ export default function ModulesScreen() {
         battery: live ? directInfo.battery : prev?.battery ?? (mod.battery != null ? Number(mod.battery) : null),
         mesh: prev?.mesh,
         legacy: mod,
-         lora: prev?.lora,
+        lora: prev?.lora,
+        radio: live
+          ? summarizeNb(directInfo.nb, directInfo.lora, Boolean(prev?.lora), Number(directInfo.rssi || 0) || null)
+          : prev?.radio,
       };
       out.set(key, merged);
     }
@@ -927,6 +1017,7 @@ export default function ModulesScreen() {
             battery={Number(directInfo?.battery ?? directModule.battery ?? 0)}
             rssi={Number(directInfo?.rssi || directModule.rssi || 0)}
             firmware={directInfo?.firmware || directModule.firmware || ''}
+            radio={summarizeNb(directInfo?.nb, directInfo?.lora, Boolean(directInfo?.hw && (Number(directInfo.hw.i ?? 0) & 2) !== 0), Number(directInfo?.rssi || 0) || null)}
             onDisconnect={() => void disconnectCurrent()}
             onBlock={() => {
               setBlockReason('');
@@ -1080,7 +1171,6 @@ export default function ModulesScreen() {
                       {r.name}
                     </Text>
                     {r.role ? <StatusBadge text={r.role} tone="neutral" /> : null}
-                    {r.lora ? <StatusBadge text="LoRa" tone="accent" /> : null}
                     {hasUpdate ? <StatusBadge text="обновление" tone="accent" /> : null}
                     <View style={{ flex: 1 }} />
                     <Text
@@ -1091,6 +1181,7 @@ export default function ModulesScreen() {
                       {r.battery != null ? `${r.battery}%` : ''}
                     </Text>
                   </View>
+                  {r.radio ? <RadioBadges r={r.radio} online={r.online} /> : null}
                   {/* Где модуль и когда о нём было слышно. */}
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                     <Ionicons name="git-network-outline" size={12} color={theme.textSecondary} />
