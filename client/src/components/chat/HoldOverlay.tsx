@@ -48,12 +48,12 @@ export function HoldOverlay({
   const measured = React.useRef({ r: false, a: false, m: false });
   const lockedOrder = React.useRef<Array<'R' | 'M' | 'A'> | null>(null);
   const [ready, setReady] = React.useState(false);
-  const anchorKey = anchor ? `${Math.round(anchor.x)}|${Math.round(anchor.y)}|${Math.round(anchor.height)}` : 'none';
+  // Оверлей монтируется заново при каждом удержании (Modal), поэтому сброс по смене якоря не нужен.
+  // Страховка: если какой-то блок не прислал размер, показываем через 700 мс всё равно.
   React.useEffect(() => {
-    measured.current = { r: false, a: false, m: false };
-    lockedOrder.current = null;
-    setReady(false);
-  }, [anchorKey]);
+    const t = setTimeout(() => setReady(true), 700);
+    return () => clearTimeout(t);
+  }, []);
   const markReady = () => {
     const m = measured.current;
     if (m.r && m.a && m.m && !ready) setReady(true);
