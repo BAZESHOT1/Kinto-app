@@ -22,9 +22,13 @@ export default function FirmwareScreen() {
     setCfgNote('');
     try {
       const c = await api.api.kmeshBuildConfig();
-      const text = `#pragma once\n#define KL_TEMP_MESH_KEY "${c.tempMeshKey}"\n#define KL_HUB_URL "${c.hubUrl}"\n// #define KL_WIFI_SSID "..."   // только для шлюза\n// #define KL_WIFI_PASS "..."\n`;
+      const text = `#pragma once
+#define KL_HUB_URL "${c.hubUrl}"
+// #define KL_WIFI_SSID "..."   // только для шлюза
+// #define KL_WIFI_PASS "..."
+`;
       await Clipboard.setStringAsync(text);
-      setCfgNote('Скопировано. Вставьте в firmware/klinto_core/pio/local.h (файл в .gitignore, в git не попадёт).');
+      setCfgNote('Скопировано. Вставьте в firmware/klinto_core/pio/local.h (в git не попадает). Ключ шифрования модуль получит от Hub сам при подключении к приложению.');
     } catch (e) {
       setCfgNote(e instanceof Error ? e.message : 'Не удалось получить параметры сети');
     }
@@ -41,7 +45,7 @@ export default function FirmwareScreen() {
           size="s"
           onPress={() => setCustom((v) => !v)}
         />
-        <Btn title="Своя сборка из исходников: скопировать pio/local.h" variant="ghost" size="s" onPress={() => void copyLocalConfig()} />
+        <Btn title="Своя сборка из исходников: параметры pio/local.h" variant="ghost" size="s" onPress={() => void copyLocalConfig()} />
         {cfgNote ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>{cfgNote}</Text> : null}
         {custom ? <FlashStep build={null} onDownload={() => undefined} onDone={() => undefined} /> : null}
         <FirmwareWizard />

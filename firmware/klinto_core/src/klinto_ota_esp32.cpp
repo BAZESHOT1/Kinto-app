@@ -1,6 +1,7 @@
 #include "klinto_ota_esp32.h"
 #include "klinto_ota_pubkey.h"
 #include "klinto_util.h"
+#include "klinto_platform_esp32.h"
 
 #if defined(ESP32)
 
@@ -579,9 +580,9 @@ int httpGet(const HttpUrl &url, const char *token, char *body, size_t cap) {
   char request[384];
   const int n = snprintf(request, sizeof(request),
                          "GET %s HTTP/1.0\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                         "x-kmesh-key: %s\r\n"
+                         "x-kmesh-key: %s\r\nx-gateway-id: %lu\r\n"
                          "Accept: application/json\r\nConnection: close\r\n\r\n",
-                         url.path, url.host, token ? token : "", token ? token : "");
+                         url.path, url.host, token ? token : "", token ? token : "", (unsigned long)kl_node_id_from_mac());
   if (n <= 0 || (size_t)n >= sizeof(request)) {
     client->stop();
     return -1;
@@ -641,8 +642,8 @@ bool downloadPatch(const HttpUrl &base, const char *token, const char *path, uin
   char request[384];
   const int n = snprintf(request, sizeof(request),
                          "GET %s HTTP/1.0\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                         "x-kmesh-key: %s\r\nConnection: close\r\n\r\n",
-                         url.path, url.host, token ? token : "", token ? token : "");
+                         "x-kmesh-key: %s\r\nx-gateway-id: %lu\r\nConnection: close\r\n\r\n",
+                         url.path, url.host, token ? token : "", token ? token : "", (unsigned long)kl_node_id_from_mac());
   if (n <= 0 || (size_t)n >= sizeof(request)) {
     client->stop();
     return false;
@@ -706,8 +707,8 @@ bool downloadFull(const HttpUrl &base, const char *token, const char *path, uint
   char request[384];
   const int n = snprintf(request, sizeof(request),
                          "GET %s HTTP/1.0\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                         "x-kmesh-key: %s\r\nConnection: close\r\n\r\n",
-                         url.path, url.host, token ? token : "", token ? token : "");
+                         "x-kmesh-key: %s\r\nx-gateway-id: %lu\r\nConnection: close\r\n\r\n",
+                         url.path, url.host, token ? token : "", token ? token : "", (unsigned long)kl_node_id_from_mac());
   if (n <= 0 || (size_t)n >= sizeof(request)) {
     client->stop();
     return false;
@@ -790,8 +791,8 @@ bool httpGetRange(const HttpUrl &base, const char *token, const char *path, uint
   char request[448];
   const int n = snprintf(request, sizeof(request),
                          "GET %s HTTP/1.0\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                         "x-kmesh-key: %s\r\nRange: bytes=%lu-%lu\r\nConnection: close\r\n\r\n",
-                         url.path, url.host, token ? token : "", token ? token : "",
+                         "x-kmesh-key: %s\r\nx-gateway-id: %lu\r\nRange: bytes=%lu-%lu\r\nConnection: close\r\n\r\n",
+                         url.path, url.host, token ? token : "", token ? token : "", (unsigned long)kl_node_id_from_mac(),
                          (unsigned long)offset, (unsigned long)(offset + len - 1));
   if (n <= 0 || (size_t)n >= sizeof(request)) {
     client->stop();

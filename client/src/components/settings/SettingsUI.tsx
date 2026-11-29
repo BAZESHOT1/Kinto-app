@@ -167,12 +167,15 @@ export function SettingsPage({
   children,
   right,
   scroll = true,
+  fullBleed = false,
 }: {
   title: string;
   subtitle?: string;
   children: React.ReactNode;
   right?: React.ReactNode;
   scroll?: boolean;
+  /** Содержимое на всю область под шапкой, без отступов и прокрутки (карта). */
+  fullBleed?: boolean;
 }) {
   const theme = useTheme();
   const body = (
@@ -204,7 +207,9 @@ export function SettingsPage({
         </View>
         {right}
       </View>
-      {scroll ? (
+      {fullBleed ? (
+        <View style={{ flex: 1 }}>{children}</View>
+      ) : scroll ? (
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingTop: 14 }}>
           {body}
         </ScrollView>

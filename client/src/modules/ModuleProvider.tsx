@@ -1188,6 +1188,29 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     void api.kmeshV1Links(nodeId, nb, info?.lora).catch(() => undefined);
   }, [info]);
 
+  // Личный ключ шифрования модуля: у каждого модуля свой, его выдаёт Hub. При подключении (BLE/USB) приложение
+  // проверяет статус и, если ключа нет или он стареет (>7 дней), передаёт модулю новый (подписано Hub, только владельцу).
+  const keyCheckedRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    const hw = info?.hardwareId;
+    const v1 = v1ClientRef.current;
+    if (!hw || !v1 || !connectionRef.current?.isOpen || !useStore.getState().transportOnline) return;
+    const last = keyCheckedRef.current.get(hw) ?? 0;
+    if (Date.now() - last < 30 * 60_000) return;
+    keyCheckedRef.current.set(hw, Date.now());
+    void (async () => {
+      try {
+        const st = await api.kmeshV1ModuleKeyStatus(hw);
+        if (!st.needsRekey) return;
+        const token = await api.kmeshV1ModuleRekeyToken(hw);
+        const ok = await v1.sendHwConfig(token.p, token.epoch, token.sig);
+        if (ok) useStore.getState().pushToast({ kind: 'info', message: 'Модуль получил личный ключ шифрования от Hub и перезагрузится.' });
+      } catch {
+        /* нет прав владельца или Hub недоступен — повторим при следующем подключении */
+      }
+    })();
+  }, [info?.hardwareId]);
+
   // Коллективная карта: измерения RSSI из INFO + геопозиция телефона (только при согласии и открытом приложении).
   useEffect(() => {
     feedModuleInfo(info);

@@ -266,6 +266,11 @@ bool KlintoNode::loadConfig() {
    * ключ, иначе шлюз не сможет расшифровать пакеты кластера. */
   kl_config_set_temp_key_hex(&cfg_, KL_TEMP_MESH_KEY);
 #endif
+  /* Личный ключ, выданный Hub, главнее вшитого (вшитый нужен только стенду разработчика). */
+  {
+    char mk[72] = {0};
+    if (kl_nvs_get_str("hw", "mk", mk, sizeof(mk)) && strlen(mk) == 64) kl_config_set_temp_key_hex(&cfg_, mk);
+  }
 #ifdef KL_HUB_URL
   /* Hub URL тоже задаёт сборка: после переезда на hub.kintoapp.xyz старый
    * адрес в NVS не должен удерживать шлюз на прежнем домене. */
@@ -915,7 +920,8 @@ void KlintoNode::onOwnerChanged(void *ctx, const char *prefix, uint32_t net_id, 
  * Подписывает Hub (ключ OTA/владельца): sha256("KLINTO-CFG1|<mod6>|<epoch>|<p>"). Эпоха строго растёт. */
 struct HwParsed {
   bool has_b = false, has_c = false, has_l = false, has_e = false, has_w = false, has_r = false;
-  bool has_i = false, has_d = false;
+  bool has_i = false, has_d = false, has_k = false;
+  char key_hex[65] = {0};
   int ifc = 3;
   int led = -1;
   int b_pin = -1;
@@ -985,6 +991,15 @@ static bool hw_parse(const char *p, HwParsed *o) {
         if (!hw_parse_ints(val, v, 1) || v[0] < -1 || v[0] > 48) return false;
         o->has_d = true; o->led = v[0];
         break;
+      case 'k': {
+        /* Личный транспортный ключ модуля (64 hex), выданный Hub. */
+        if (strlen(val) != 64) return false;
+        for (int i = 0; i < 64; ++i) if (!isxdigit((unsigned char)val[i])) return false;
+        memcpy(o->key_hex, val, 64);
+        o->key_hex[64] = '\0';
+        o->has_k = true;
+        break;
+      }
       default:
         return false;
     }
@@ -1108,9 +1123,11 @@ bool KlintoNode::applySignedHw(const char *p, uint32_t epoch, const uint8_t *sig
   }
   if (hp.has_i) kl_nvs_set_uint("hw", "if", (uint32_t)hp.ifc);
   if (hp.has_d) kl_nvs_set_uint("hw", "ld", (uint32_t)(hp.led + 1));
+  if (hp.has_k && kl_config_set_temp_key_hex(&cfg_, hp.key_hex)) kl_nvs_set_str("hw", "mk", hp.key_hex);
   kl_nvs_set_uint("hw", "ev", epoch);
   cfg_.hw_epoch = epoch;
-  Serial.printf("[klinto] hw config applied (epoch %lu): %s — restart\n", (unsigned long)epoch, p);
+  /* Ключ в журнал не пишем. */
+  Serial.printf("[klinto] hw config applied (epoch %lu): %s — restart\n", (unsigned long)epoch, hp.has_k ? "node key updated" : p);
   restart_at_ms_ = millis() + 1500;
   if (!restart_at_ms_) restart_at_ms_ = 1;
   return true;

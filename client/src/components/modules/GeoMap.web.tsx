@@ -1,4 +1,4 @@
-/** Географическая карта модулей (web/PWA): iframe с /geomap.html (Leaflet + тайлы OpenStreetMap), данные — postMessage. */
+/** Географическая карта модулей (web/PWA): iframe с /geomap.html (MapLibre + OpenFreeMap), данные — postMessage. */
 import React from 'react';
 import type { GeoNode } from '../../data/api';
 
@@ -8,10 +8,10 @@ export type GeoMapProps = {
   focusId?: number | null;
   onSelect: (nodeId: number) => void;
   onTilesError?: () => void;
-  height?: number;
+  height?: number | string;
 };
 
-export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = 380 }: GeoMapProps) {
+export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
   const ref = React.useRef<HTMLIFrameElement | null>(null);
   const [ready, setReady] = React.useState(false);
   React.useEffect(() => {
@@ -35,6 +35,6 @@ export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = 38
     ref,
     src: '/geomap.html',
     title: 'Карта модулей',
-    style: { width: '100%', height, border: 0, borderRadius: 14, background: '#0f1115' },
+    style: { width: '100%', height, border: 0, background: '#0f1115', display: 'block' },
   });
 }

@@ -92,6 +92,7 @@ function AppStack() {
         <Stack.Screen name="settings/notifications" options={backGesture} />
         <Stack.Screen name="settings/appearance" options={backGesture} />
         <Stack.Screen name="settings/security" options={backGesture} />
+        <Stack.Screen name="settings/api-keys" options={backGesture} />
         <Stack.Screen name="settings/privacy" options={backGesture} />
         <Stack.Screen name="settings/about" options={backGesture} />
         <Stack.Screen name="settings/logs" options={backGesture} />

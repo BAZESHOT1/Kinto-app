@@ -81,6 +81,14 @@ const SECTION_ROWS: SectionRow[] = [
     keywords: ['безопасность', 'пароль', 'сессии', 'устройства', 'удаление', 'аккаунт'],
   },
   {
+    key: 'api-keys',
+    icon: 'key-outline',
+    title: 'API-ключи',
+    subtitle: 'Доступ к аккаунту для модулей и своих приложений',
+    route: '/settings/api-keys',
+    keywords: ['api', 'ключ', 'ключи', 'токен', 'разработчик', 'виджет', 'интеграция'],
+  },
+  {
     key: 'about',
     icon: 'information-circle-outline',
     title: 'О приложении',

@@ -1,9 +1,9 @@
 /**
- * Карта модулей: открытая картографическая подложка (OpenStreetMap), оценённые положения стационарных узлов и своих
+ * Карта модулей: подложка OpenFreeMap (MapLibre), оценённые положения стационарных узлов и своих
  * модулей, области слышимости ESP-NOW/LoRa. Данные — коллективные измерения по согласию пользователей (Hub).
  */
 import React from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
@@ -22,10 +22,11 @@ function ago(iso: string): string {
 
 export function GeoMapPanel() {
   const theme = useTheme();
+  const { width } = useWindowDimensions();
   const [state, setState] = React.useState<'loading' | 'ready' | 'error'>('loading');
   const [nodes, setNodes] = React.useState<GeoNode[]>([]);
   const [selected, setSelected] = React.useState<number | null>(null);
-  const [focusId, setFocusId] = React.useState<number | null>(null);
+  const [focusId] = React.useState<number | null>(null);
   const [tilesError, setTilesError] = React.useState(false);
   const [sharing, setSharing] = React.useState(true);
 
@@ -61,35 +62,46 @@ export function GeoMapPanel() {
       </View>
     );
   }
+  const wide = width >= 760;
+  const cardPos = wide
+    ? ({ position: 'absolute', left: 12, top: 12, width: 340 } as const)
+    : ({ position: 'absolute', left: 8, right: 8, bottom: 8 } as const);
+  const radios = [sel?.hasEspnow ? 'ESP-NOW' : null, sel?.hasLora ? 'LoRa' : null].filter(Boolean).join(' + ') || 'нет данных';
+  const hint = tilesError
+    ? 'Не удаётся загрузить подложку карты (OpenFreeMap).'
+    : nodes.length === 0
+      ? 'Пока нет оценённых положений: они появятся, когда участники пройдут рядом со стационарными узлами.'
+      : !sharing
+        ? 'Геопозиция не разрешена: ваши измерения не отправляются, карта по данным других участников.'
+        : '';
   return (
-    <View style={{ gap: 10, padding: 10 }}>
-      {tilesError ? (
-        <Text style={{ color: theme.warning, fontSize: 12.5 }}>Не удаётся загрузить подложку карты (OpenFreeMap). Точки ниже доступны списком.</Text>
-      ) : null}
+    <View style={{ flex: 1, minHeight: 320, position: 'relative' }}>
       <GeoMap nodes={nodes} focusId={focusId} onSelect={setSelected} onTilesError={() => setTilesError(true)} />
-      {!sharing ? (
-        <Text style={muted}>Геопозиция не разрешена (или участие выключено): ваши измерения на сервер не отправляются, карта показывается по данным других участников.</Text>
-      ) : null}
-      {nodes.length === 0 ? (
-        <Text style={muted}>Пока нет оценённых положений: они появятся, когда участники пройдут рядом со стационарными узлами.</Text>
+      {hint ? (
+        <View pointerEvents="none" style={{ position: 'absolute', top: 8, left: wide ? 364 : 8, right: 56, backgroundColor: theme.surface + 'EE', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}>
+          <Text style={{ color: tilesError ? theme.warning : theme.textSecondary, fontSize: 12 }}>{hint}</Text>
+        </View>
       ) : null}
       {sel ? (
-        <View style={{ gap: 3, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: theme.line }}>
-          <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 14 }}>{sel.name || `Узел ${sel.nodeId.toString(16)}`} · {sel.type}</Text>
+        <View style={[cardPos, { gap: 2, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 10, elevation: 6 }]}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={{ flex: 1, color: theme.textPrimary, fontWeight: '800', fontSize: 14 }} numberOfLines={1}>
+              {sel.name || `Узел ${sel.nodeId.toString(16)}`} · {sel.type}
+            </Text>
+            <Pressable onPress={() => setSelected(null)} hitSlop={10} accessibilityRole="button" accessibilityLabel="Закрыть карточку">
+              <Ionicons name="close" size={20} color={theme.textSecondary} />
+            </Pressable>
+          </View>
           {sel.official ? (
-            <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>Это штатный узел покрытия Kinto и принадлежит команде разработчиков.</Text>
+            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>Это штатный узел покрытия Kinto и принадлежит команде разработчиков.</Text>
           ) : null}
-          <Text style={muted}>ID {sel.nodeId.toString(16)} · heartbeat: {ago(sel.lastHeartbeatAt)}</Text>
           <Text style={muted}>
-            Заряд: {sel.externalPower ? 'внешнее питание' : sel.battery != null ? `${sel.battery}%` : 'нет данных'} · радио: {[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' + ') || 'нет данных'}
+            Заряд: {sel.externalPower ? 'внешнее питание' : sel.battery != null ? `${sel.battery}%` : 'нет данных'} · Радио: {radios}
           </Text>
-          <Text style={muted}>Измерений: {sel.measurements} (независимых измерителей {sel.observers}) · последнее {new Date(sel.lastMeasuredAt).toLocaleString('ru-RU')}</Text>
-          <Text style={muted}>Погрешность положения ±{sel.accuracyM} м · уверенность {Math.round(sel.confidence * 100)}%</Text>
-          <Btn title="Показать на карте" size="s" variant="ghost" onPress={() => setFocusId(sel.nodeId)} />
+          <Text style={muted}>Измерений: {sel.measurements} (от {sel.observers} участн.) · последнее {new Date(sel.lastMeasuredAt).toLocaleString('ru-RU')}</Text>
+          <Text style={muted}>Heartbeat: {ago(sel.lastHeartbeatAt)} · точность ±{sel.accuracyM} м · уверенность {Math.round(sel.confidence * 100)}%</Text>
         </View>
-      ) : (
-        <Text style={muted}>Нажмите на точку, чтобы увидеть сведения об узле. Границы зон — приближённая оценка, а не гарантия покрытия.</Text>
-      )}
+      ) : null}
     </View>
   );
 }

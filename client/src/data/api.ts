@@ -267,6 +267,12 @@ export type GeoMeasurement = {
   /** id модуля-измерителя */
   own?: number;
 };
+export interface ApiKeyItem {
+  id: string; name: string; prefix: string; scopes: string[]; chatIds: string[] | null;
+  allowedIps: string[] | null; allowedOrigins: string[] | null; ratePerMin: number; enabled: boolean;
+  expiresAt: string | null; createdAt: string; lastUsedAt: string | null; useCount: number;
+}
+
 export type GeoNode = {
   nodeId: number;
   name: string;
@@ -2006,7 +2012,7 @@ export const api = {
   geoSendMeasurements: (items: GeoMeasurement[]) =>
     req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', { method: 'POST', body: JSON.stringify({ items }) }),
   geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
-  kmeshBuildConfig: () => req<{ ok: true; tempMeshKey: string; hubUrl: string }>('/v1/kmesh/v1/build-config'),
+  kmeshBuildConfig: () => req<{ ok: true; hubUrl: string }>('/v1/kmesh/v1/build-config'),
 
   kmeshV1Modules: () =>
     req<{
@@ -2086,6 +2092,27 @@ export const api = {
     req<{ ok: true; moduleMac: string; mod6: string; epoch: number; p: string; sig: string }>(
       `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/config`,
       { method: 'POST', body: JSON.stringify({ p }) },
+    ),
+
+  apiKeysList: () => req<{ ok: true; scopes: Record<string, string>; keys: ApiKeyItem[] }>('/v1/api-keys'),
+  apiKeysCreate: (body: { name: string; scopes: string[]; expiresInDays?: number; chatIds?: string[]; allowedIps?: string[]; allowedOrigins?: string[]; ratePerMin?: number }) =>
+    req<{ ok: true; key: string; item: ApiKeyItem }>('/v1/api-keys', { method: 'POST', body: JSON.stringify(body) }),
+  apiKeysPatch: (id: string, body: { enabled?: boolean; name?: string; scopes?: string[]; chatIds?: string[]; allowedIps?: string[]; allowedOrigins?: string[]; ratePerMin?: number; expiresInDays?: number }) =>
+    req<{ ok: true; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  apiKeysRotate: (id: string) => req<{ ok: true; key: string; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
+  apiKeysDelete: (id: string) => req<{ ok: true }>(`/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** Личный ключ модуля: статус (самого ключа Hub не отдаёт). */
+  kmeshV1ModuleKeyStatus: (moduleMac: string) =>
+    req<{ ok: true; hasKey: boolean; pending: boolean; expiresAt: string | null; expired: boolean; needsRekey: boolean }>(
+      `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/key-status`,
+    ),
+
+  /** Новый личный ключ модуля: Hub генерирует его и подписывает команду; модуль применяет её по BLE/USB или по mesh. */
+  kmeshV1ModuleRekeyToken: (moduleMac: string) =>
+    req<{ ok: true; moduleMac: string; mod6: string; epoch: number; p: string; sig: string }>(
+      `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/config`,
+      { method: 'POST', body: JSON.stringify({ rekey: true }) },
     ),
 
   /** Hub сам доставит подписанную настройку через шлюз кластера (kMesh downlink). */

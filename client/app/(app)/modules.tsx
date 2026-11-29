@@ -1008,6 +1008,7 @@ export default function ModulesScreen() {
   return (
     <SettingsPage
       title="Модули kMesh"
+      fullBleed={tab === 'map'}
       subtitle={subtitle}
       right={
         <View style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, gap: 2 }}>
@@ -1026,11 +1027,7 @@ export default function ModulesScreen() {
       }
     >
       {tab === 'map' ? (
-        <SettingsSection title="Карта модулей" delay={0}>
-          <GlassCard>
-            <GeoMapPanel />
-          </GlassCard>
-        </SettingsSection>
+        <GeoMapPanel />
       ) : (
       <>
       {/* Добавить модуль — крупная кнопка */}

@@ -1,4 +1,4 @@
-/** Географическая карта модулей (iOS/Android): WebView с той же страницей /geomap.html (Leaflet + OpenStreetMap). */
+/** Географическая карта модулей (iOS/Android): WebView с той же страницей /geomap.html (MapLibre + OpenFreeMap). */
 import React from 'react';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { View } from 'react-native';
@@ -10,12 +10,12 @@ export type GeoMapProps = {
   focusId?: number | null;
   onSelect: (nodeId: number) => void;
   onTilesError?: () => void;
-  height?: number;
+  height?: number | string;
 };
 
 const MAP_URL = 'https://kintoapp.xyz/geomap.html?native=1';
 
-export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = 380 }: GeoMapProps) {
+export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
   const ref = React.useRef<WebView | null>(null);
   const [ready, setReady] = React.useState(false);
   const send = React.useCallback((msg: unknown) => {
@@ -33,7 +33,7 @@ export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = 38
     } catch { /* игнор */ }
   };
   return (
-    <View style={{ height, borderRadius: 14, overflow: 'hidden', backgroundColor: '#0f1115' }}>
+    <View style={{ height: height as never, width: '100%', overflow: 'hidden', backgroundColor: '#0f1115' }}>
       <WebView ref={ref} source={{ uri: MAP_URL }} onMessage={onMessage} originWhitelist={['https://*']} javaScriptEnabled domStorageEnabled
         setSupportMultipleWindows={false} style={{ backgroundColor: '#0f1115' }} />
     </View>
