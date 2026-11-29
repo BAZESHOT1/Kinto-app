@@ -64,7 +64,7 @@ export function GeoMapPanel() {
   return (
     <View style={{ gap: 10, padding: 10 }}>
       {tilesError ? (
-        <Text style={{ color: theme.warning, fontSize: 12.5 }}>Не удаётся загрузить подложку карты (OpenStreetMap). Точки ниже доступны списком.</Text>
+        <Text style={{ color: theme.warning, fontSize: 12.5 }}>Не удаётся загрузить подложку карты (OpenFreeMap). Точки ниже доступны списком.</Text>
       ) : null}
       <GeoMap nodes={nodes} focusId={focusId} onSelect={setSelected} onTilesError={() => setTilesError(true)} />
       {!sharing ? (

@@ -57,8 +57,11 @@
     });
   }
   maplibregl.addProtocol('kc', function (params) {
-    var url = decodeURIComponent(params.url.slice(3));
-    return cachedFetch(url).then(function (r) { return r.arrayBuffer().then(function (data) { return { data: data }; }); });
+    var url = decodeURIComponent(params.url.replace(/^kc:\/\//, ''));
+    return cachedFetch(url).then(function (r) {
+      if (params.type === 'json') return r.json().then(function (data) { return { data: data }; });
+      return r.arrayBuffer().then(function (data) { return { data: data }; });
+    });
   });
   function viaCache(url) { return url.indexOf('https://tiles.openfreemap.org/') === 0 ? 'kc://' + encodeURIComponent(url) : url; }
 
@@ -102,7 +105,9 @@
       post({ type: 'ready' });
       if (pending) { setNodes(pending); pending = null; }
     });
-    map.on('error', function (e) { if (e && e.error && /offline|http|timeout/.test(String(e.error.message || ''))) post({ type: 'tiles-error' }); });
+    // отдельные ошибки тайлов/глифов не фатальны; сообщаем об ошибке, только если карта так и не отрисовалась
+    setTimeout(function () { if (map && !map.loaded() && !map.isStyleLoaded()) post({ type: 'tiles-error' }); }, 20000);
+    map.on('error', function (e) { try { console.warn('map error', e && e.error && e.error.message); } catch (x) {} });
   }
 
   var selected = null, fitted = false;
