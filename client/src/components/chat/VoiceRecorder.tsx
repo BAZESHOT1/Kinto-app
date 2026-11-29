@@ -298,7 +298,8 @@ export function VoiceRecorder({
           from={{ opacity: 0, translateY: 6 }}
           animate={{ opacity: 1, translateY: 0 }}
           transition={{ type: 'timing', duration: 160 }}
-          style={styles.timerPill}
+          // Кнопка при удержании увеличивается ×1.25 (выступает ещё на ~6 px с каждой стороны): плашка отодвигается, чтобы не уходить под неё.
+          style={[styles.timerPill, { right: phase === 'holding' ? 88 : 72 }]}
           pointerEvents="box-none"
         >
           <Glass transparent radius={18} fill={GLASS_FILL_BUTTON} style={styles.timerInner}>
@@ -312,7 +313,7 @@ export function VoiceRecorder({
             {phase === 'locked' ? (
               <Text
                 onPress={() => void end(true)}
-                style={{ color: theme.danger, fontSize: 13, fontWeight: '700', marginLeft: 6 }}
+                style={{ color: theme.danger, fontSize: 13, fontWeight: '700', marginLeft: 10, paddingVertical: 2 }}
                 accessibilityRole="button"
               >
                 Отмена
@@ -370,9 +371,9 @@ export function VoiceRecorder({
 const styles = StyleSheet.create({
   wrap: { position: 'relative', alignItems: 'center', justifyContent: 'flex-end' },
   btn: { width: 52, height: 52, alignItems: 'center', justifyContent: 'center' },
-  timerPill: { position: 'absolute', bottom: 4, right: 62, zIndex: 20 },
+  timerPill: { position: 'absolute', bottom: 8, right: 72, zIndex: 20 },
   timerInner: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8 },
   dot: { width: 9, height: 9, borderRadius: 5 },
-  lockHint: { position: 'absolute', bottom: 66, alignSelf: 'center', zIndex: 21 },
+  lockHint: { position: 'absolute', bottom: 80, alignSelf: 'center', zIndex: 21 },
   lockInner: { alignItems: 'center', paddingHorizontal: 8, paddingVertical: 8, gap: 1 },
 });

@@ -9,7 +9,7 @@ import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
 import * as api from '../../data/api';
 import type { GeoNode } from '../../data/api';
-import { isGeoEnabled, setGeoEnabled } from '../../geo/geoCollector';
+import { isGeoEnabled } from '../../geo/geoCollector';
 import { GeoMap } from './GeoMap';
 
 function ago(iso: string): string {
@@ -22,20 +22,18 @@ function ago(iso: string): string {
 
 export function GeoMapPanel() {
   const theme = useTheme();
-  const [state, setState] = React.useState<'loading' | 'off' | 'ready' | 'error'>('loading');
+  const [state, setState] = React.useState<'loading' | 'ready' | 'error'>('loading');
   const [nodes, setNodes] = React.useState<GeoNode[]>([]);
   const [selected, setSelected] = React.useState<number | null>(null);
   const [focusId, setFocusId] = React.useState<number | null>(null);
   const [tilesError, setTilesError] = React.useState(false);
-  const [note, setNote] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
+  const [sharing, setSharing] = React.useState(true);
 
   const load = React.useCallback(async () => {
     try {
-      const enabled = await isGeoEnabled();
       const res = await api.api.geoMap();
-      if (!enabled || !res.consent) { setState('off'); return; }
       setNodes(res.nodes);
+      setSharing(await isGeoEnabled());
       setState('ready');
     } catch {
       setState((s) => (s === 'ready' ? s : 'error'));
@@ -48,35 +46,11 @@ export function GeoMapPanel() {
     return () => clearInterval(t);
   }, [load]);
 
-  const enable = async () => {
-    setBusy(true);
-    setNote('');
-    const res = await setGeoEnabled(true);
-    if (!res.ok) setNote(res.reason ?? 'Не удалось включить');
-    await load();
-    setBusy(false);
-  };
-
   const sel = nodes.find((n) => n.nodeId === selected) ?? null;
   const muted = { color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 } as const;
 
   if (state === 'loading') {
     return <View style={{ padding: 24, alignItems: 'center' }}><ActivityIndicator color={theme.accent} /></View>;
-  }
-  if (state === 'off') {
-    return (
-      <View style={{ padding: 18, gap: 10, alignItems: 'center' }}>
-        <Ionicons name="map-outline" size={28} color={theme.textDisabled} />
-        <Text style={{ color: theme.textPrimary, fontWeight: '700', fontSize: 14 }}>Коллективная карта модулей</Text>
-        <Text style={[muted, { textAlign: 'center' }]}>
-          Карта строится по добровольным измерениям участников: примерная геопозиция телефона (только пока приложение открыто)
-          сопоставляется с уровнем сигнала услышанных модулей. Измерения хранятся до 14 дней; положение носимых модулей другим
-          пользователям не показывается. Включить или отключить участие можно в «Настройки → Приватность».
-        </Text>
-        {note ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{note}</Text> : null}
-        <Btn title="Участвовать в карте" loading={busy} onPress={() => void enable()} />
-      </View>
-    );
   }
   if (state === 'error') {
     return (
@@ -93,6 +67,9 @@ export function GeoMapPanel() {
         <Text style={{ color: theme.warning, fontSize: 12.5 }}>Не удаётся загрузить подложку карты (OpenStreetMap). Точки ниже доступны списком.</Text>
       ) : null}
       <GeoMap nodes={nodes} focusId={focusId} onSelect={setSelected} onTilesError={() => setTilesError(true)} />
+      {!sharing ? (
+        <Text style={muted}>Геопозиция не разрешена (или участие выключено): ваши измерения на сервер не отправляются, карта показывается по данным других участников.</Text>
+      ) : null}
       {nodes.length === 0 ? (
         <Text style={muted}>Пока нет оценённых положений: они появятся, когда участники пройдут рядом со стационарными узлами.</Text>
       ) : null}

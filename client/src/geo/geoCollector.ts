@@ -13,7 +13,8 @@ import type { GeoMeasurement } from '../data/api';
 import { useStore } from '../state/useStore';
 import type { ModuleInfo } from '../modules/types';
 
-const ENABLED_KEY = 'sg:geo:enabled';
+const OPTOUT_KEY = 'sg:geo:optout';
+const ASKED_KEY = 'sg:geo:asked';
 const QUEUE_KEY = 'sg:geo:queue';
 const MIN_SAMPLE_MS = 20_000;
 const FLUSH_MS = 45_000;
@@ -24,7 +25,9 @@ const MAX_FIX_SKEW_MS = 10_000;
 const MAX_SPEED_MS = 8; // быстрее ~29 км/ч (транспорт): замеры с большой задержкой сопоставления недостоверны
 const MAX_JUMP_M = 400;
 
-let enabled = false;
+let optedOut = false;
+let permOk = false;
+let consentSynced = false;
 let loaded = false;
 let queue: GeoMeasurement[] = [];
 let lastSampleAt = 0;
@@ -48,7 +51,7 @@ async function load(): Promise<void> {
   if (loaded) return;
   loaded = true;
   try {
-    enabled = (await kv.get(ENABLED_KEY)) === '1';
+    optedOut = (await kv.get(OPTOUT_KEY)) === '1';
     const raw = await kv.get(QUEUE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as GeoMeasurement[];
@@ -64,9 +67,51 @@ function persistQueue(): void {
   void kv.set(QUEUE_KEY, JSON.stringify(queue)).catch(() => undefined);
 }
 
+/** Участие активно: пользователь не отключил его в настройках и разрешил геопозицию устройству. */
 export async function isGeoEnabled(): Promise<boolean> {
   await load();
-  return enabled;
+  return !optedOut && permOk;
+}
+
+/** Текущее состояние разрешения на геопозицию без запроса. */
+async function currentPermission(): Promise<'granted' | 'denied' | 'prompt' | 'unavailable'> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) return 'unavailable';
+      const perms = (navigator as Navigator & { permissions?: { query: (d: { name: string }) => Promise<{ state: string }> } }).permissions;
+      if (!perms) return 'prompt';
+      const st = await perms.query({ name: 'geolocation' });
+      return st.state === 'granted' ? 'granted' : st.state === 'denied' ? 'denied' : 'prompt';
+    }
+    const Location = await import('expo-location');
+    const p = await Location.getForegroundPermissionsAsync();
+    return p.granted ? 'granted' : p.canAskAgain ? 'prompt' : 'denied';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/**
+ * Запуск при входе в приложение: один раз спрашиваем разрешение на геопозицию; если не выдано — просто ничего не
+ * отправляем (карта при этом показывается). Согласие на сервере выставляется автоматически, когда разрешение есть.
+ */
+export async function initGeo(): Promise<void> {
+  await load();
+  if (optedOut) return;
+  let st = await currentPermission();
+  if (st === 'prompt' && (await kv.get(ASKED_KEY)) !== '1') {
+    await kv.set(ASKED_KEY, '1').catch(() => undefined);
+    st = (await requestGeoPermission()) === 'granted' ? 'granted' : 'denied';
+  }
+  permOk = st === 'granted';
+  if (permOk && !consentSynced) {
+    try {
+      await api.api.geoSetConsent(true);
+      consentSynced = true;
+    } catch {
+      /* повтор при следующем запуске */
+    }
+  }
 }
 
 /** Разовая геопозиция. Нативно — expo-location (foreground, сбалансированная точность), web — navigator.geolocation. */
@@ -109,7 +154,7 @@ export async function requestGeoPermission(): Promise<'granted' | 'denied' | 'un
   }
 }
 
-/** Включить/выключить участие. Выключение удаляет локальную очередь и (на сервере) свои измерения. */
+/** Ручное включение/выключение участия (Настройки → Приватность). Выключение удаляет локальную очередь и свои измерения на сервере. */
 export async function setGeoEnabled(next: boolean): Promise<{ ok: boolean; reason?: string }> {
   await load();
   if (next) {
@@ -121,8 +166,10 @@ export async function setGeoEnabled(next: boolean): Promise<{ ok: boolean; reaso
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : 'Нет связи с сервером' };
   }
-  enabled = next;
-  await kv.set(ENABLED_KEY, next ? '1' : '0').catch(() => undefined);
+  optedOut = !next;
+  permOk = next ? true : permOk;
+  consentSynced = next;
+  await kv.set(OPTOUT_KEY, next ? '0' : '1').catch(() => undefined);
   if (!next) {
     queue = [];
     seen.clear();
@@ -143,10 +190,7 @@ async function flush(): Promise<void> {
     persistQueue();
   } catch (e) {
     const msg = e instanceof Error ? e.message : '';
-    if (/geo_consent_required/.test(msg)) {
-      enabled = false;
-      await kv.set(ENABLED_KEY, '0').catch(() => undefined);
-    }
+    if (/geo_consent_required/.test(msg)) consentSynced = false;
     /* прочие ошибки — очередь остаётся, повтор позже */
   }
 }
@@ -156,9 +200,7 @@ export function feedModuleInfo(info: ModuleInfo | null | undefined): void {
   if (!info || busy) return;
   void (async () => {
     await load();
-    if (!enabled || AppState.currentState !== 'active') {
-      return;
-    }
+    if (optedOut || !permOk || AppState.currentState !== 'active') return;
     const nb = info.nb;
     const now = Date.now();
     if (!nb?.length || now - lastSampleAt < MIN_SAMPLE_MS) {

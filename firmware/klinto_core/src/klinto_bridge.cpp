@@ -427,7 +427,9 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
   const uint64_t uuid = kl_read_le64(payload + 5);
   const uint8_t *rpc = payload + KL_CLIENT_UP_HEADER;
   const size_t rpc_len = len - KL_CLIENT_UP_HEADER;
-  if (!rpc_len || rpc_len > KL_MAX_TEXT + 8) {
+  /* DATA_PAYLOAD переносит до KL_MAX_PAYLOAD байт (клиент режет конверты ровно по 200). Прежний предел KL_MAX_TEXT+8=168
+   * отбрасывал все сегменты 169..200 байт — запросы к Hub через шлюз (список чатов, профили) не уходили. */
+  if (!rpc_len || rpc_len > KL_MAX_PAYLOAD) {
     dbg_line("[rpc] reject len=%u", (unsigned)rpc_len);
     status(uuid, 0, KL_STATUS_FAILED);
     return;
