@@ -817,8 +817,21 @@ static void test_channel_plan(void) {
       CHECK(e->wifi_channel == ch);
       CHECK(e->lora_bw_khz == 250);
       CHECK(e->lora_sync_word == (uint8_t)(0x10 + ch));
-      CHECK(e->lora_freq_hz == 869525000u);
+      CHECK(e->lora_freq_hz >= 869300000u && e->lora_freq_hz <= 869750000u);
     }
+  }
+  {
+    /* Минимум 6 разных частот; пара (частота, sync word) уникальна для каждой соты. */
+    uint32_t seen[KL_CHANNEL_COUNT];
+    uint8_t distinct = 0;
+    for (uint8_t ch = 1; ch <= KL_CHANNEL_COUNT; ++ch) {
+      const uint32_t f = kl_channel_plan_entry(ch, KL_BAND_868)->lora_freq_hz;
+      bool dup = false;
+      for (uint8_t i = 0; i < distinct; ++i) dup |= seen[i] == f;
+      if (!dup) seen[distinct++] = f;
+    }
+    CHECK(distinct >= 6);
+    CHECK(kl_channel_plan_entry(1, KL_BAND_868)->lora_freq_hz == 869525000u);
   }
   for (uint8_t ch = 1; ch <= KL_CHANNEL_COUNT; ++ch) {
     const kl_channel_plan_entry_t *a = kl_channel_plan_entry(ch, KL_BAND_868);

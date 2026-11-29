@@ -132,8 +132,12 @@ void EspNowInterface::on_sent(const wifi_tx_info_t *info, esp_now_send_status_t 
 
 bool EspNowInterface::enqueue_tx(const uint8_t *data, size_t len, uint32_t next_hop) {
   if (!data || len == 0 || len > KL_MAX_PACKET_SIZE) return false;
-  const uint8_t next = (uint8_t)((tx_head_ + 1) % KL_ESPNOW_TX_QUEUE);
-  if (next == tx_tail_) return false; /* очередь переполнена: кадр теряется */
+  uint8_t next = (uint8_t)((tx_head_ + 1) % KL_ESPNOW_TX_QUEUE);
+  if (next == tx_tail_) {
+    /* Очередь полна: выбрасываем самый СТАРЫЙ кадр (маяк/ACK трёхсекундной давности бесполезен), а не новый. */
+    tx_tail_ = (uint8_t)((tx_tail_ + 1) % KL_ESPNOW_TX_QUEUE);
+    tx_dropped_old_++;
+  }
   TxSlot &slot = tx_[tx_head_];
   slot.len = (uint16_t)len;
   slot.next_hop = next_hop;
@@ -157,32 +161,36 @@ bool EspNowInterface::transmit(const uint8_t *data, size_t len) {
 
 bool EspNowInterface::sendPacket(const uint8_t *data, size_t len, uint32_t next_hop_id,
                                  uint8_t priority) {
-  (void)priority;
   if (!inited_ || !data || len == 0 || len > KL_MAX_PACKET_SIZE) return false;
 
   /* Жёсткий TX pacing: даже если приложение просит отправить пачку,
    * кадры уходят не чаще одного раза в 25 мс. */
   const uint32_t now = millis();
   const bool queue_empty = tx_head_ == tx_tail_;
-  if (queue_empty && now - last_tx_ms_ >= KL_ESPNOW_MIN_TX_GAP_MS) {
+  /* ACK, RREP, маяки-ответы и прямые сообщения (HIGH/MEDIUM) уходят сразу, не стоя за фоновыми кадрами в очереди:
+   * esp_now_send сам буферизует передачу в драйвере Wi-Fi. */
+  const bool urgent = priority <= KL_PRIO_MEDIUM;
+  if ((queue_empty || urgent) && now - last_tx_ms_ >= KL_ESPNOW_MIN_TX_GAP_MS) {
     if (transmit(data, len)) return true;
   }
   return enqueue_tx(data, len, next_hop_id);
 }
 
 void EspNowInterface::pump_tx(uint32_t now_ms) {
-  if (tx_tail_ == tx_head_) return;
-  if (now_ms - last_tx_ms_ < KL_ESPNOW_MIN_TX_GAP_MS) return;
-
-  TxSlot &slot = tx_[tx_tail_];
-  if (transmit(slot.data, slot.len)) {
-    tx_tail_ = (uint8_t)((tx_tail_ + 1) % KL_ESPNOW_TX_QUEUE);
-    return;
-  }
-  slot.tries++;
-  if (slot.tries >= KL_ESPNOW_MAX_RETRIES) {
-    /* Три неудачи подряд — выбрасываем кадр, чтобы не зациклить эфир. */
-    tx_tail_ = (uint8_t)((tx_tail_ + 1) % KL_ESPNOW_TX_QUEUE);
+  (void)now_ms;
+  /* Пачка за проход: при вызове раз в ~10 мс одиночная отправка давала ≤100 кадров/с и очередь залипала. */
+  for (int burst = 0; burst < 8 && tx_tail_ != tx_head_; ++burst) {
+    TxSlot &slot = tx_[tx_tail_];
+    if (transmit(slot.data, slot.len)) {
+      tx_tail_ = (uint8_t)((tx_tail_ + 1) % KL_ESPNOW_TX_QUEUE);
+      continue;
+    }
+    slot.tries++;
+    if (slot.tries >= KL_ESPNOW_MAX_RETRIES) {
+      /* Три неудачи подряд — выбрасываем кадр, чтобы не зациклить эфир. */
+      tx_tail_ = (uint8_t)((tx_tail_ + 1) % KL_ESPNOW_TX_QUEUE);
+    }
+    break; /* драйвер занят — продолжим в следующем проходе */
   }
 }
 

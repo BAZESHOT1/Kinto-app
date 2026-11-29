@@ -4,7 +4,7 @@
 
 /* Период полного обхода каналов при подключённом телефоне (BLE quiet-режим):
  * редкие короткие сканы не рвут BLE постоянно, но возвращают узел к шлюзу. */
-static constexpr uint32_t KL_QUIET_RESCAN_MS = 9000u;
+static constexpr uint32_t KL_QUIET_RESCAN_MS = 20000u;
 
 KlintoCellManager::KlintoCellManager()
     : state_(KL_CELL_LOCKED),

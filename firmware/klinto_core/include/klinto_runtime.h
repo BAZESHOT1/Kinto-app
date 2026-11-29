@@ -97,6 +97,21 @@ class KlintoNode {
   IClientLink *client_link_;
   KlintoClientBridge bridge_;
   KlintoFlashQueue up_queue_;
+  /* Uplink шлюза: радио-путь кладёт пакеты в RAM-очередь (микросекунды), HTTP и запись во флеш делает задача шлюза.
+   * Раньше каждый принятый пакет писался во флеш прямо под блокировкой роутера — запись на ESP32 останавливает кеш и Wi-Fi,
+   * ESP-NOW шлюза почти переставал отвечать (очередь передачи залипала). */
+  struct RamUp {
+    kl_packet_t pkt;
+    int16_t rssi;
+    uint8_t iface;
+  };
+  static constexpr uint8_t kRamUpSlots = 12;
+  RamUp ram_up_[kRamUpSlots];
+  volatile uint8_t ram_up_head_ = 0;
+  volatile uint8_t ram_up_tail_ = 0;
+  portMUX_TYPE ram_up_mux_ = portMUX_INITIALIZER_UNLOCKED;
+  bool ramUpPush(const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
+  bool ramUpPop(RamUp *out);
   KlintoFlashQueue down_queue_;
   HttpGatewayTransport http_gateway_;
   KlintoGateway gateway_;

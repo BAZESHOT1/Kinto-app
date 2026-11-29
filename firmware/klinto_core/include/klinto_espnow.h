@@ -62,6 +62,7 @@ class EspNowInterface : public INetInterface {
   TxSlot tx_[KL_ESPNOW_TX_QUEUE];
   volatile uint8_t tx_head_;
   volatile uint8_t tx_tail_;
+  uint32_t tx_dropped_old_ = 0;
   volatile bool inited_;
   uint32_t self_id_;
   bool self_gateway_;

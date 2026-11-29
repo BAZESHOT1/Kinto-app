@@ -647,16 +647,19 @@ void KlintoNode::sinkDeliver(void *ctx, const kl_packet_t *pkt, int16_t rssi, ui
   }
   if ((self->cfg_.role == KL_ROLE_GATEWAY || self->router_.mobile_gateway_active()) &&
       ((pkt->flags & KL_FLAG_TO_INTERNET) || pkt->dst_id == KL_ANY_GATEWAY_ID)) {
-    Serial.printf("[TRACE 2/4] ESPNOW->GW: rx packet msg_uuid=%08lx%08lx src=%lu type=%u\n",
-                  (unsigned long)(pkt->msg_uuid >> 32),
-                  (unsigned long)(pkt->msg_uuid & 0xFFFFFFFFu),
-                  (unsigned long)pkt->src_id, (unsigned)pkt->type);
+    static uint32_t trace_win = 0;
+    static uint8_t trace_n = 0;
+    if (kl_log_budget(&trace_win, &trace_n)) {
+      Serial.printf("[TRACE 2/4] ESPNOW->GW: rx packet msg_uuid=%08lx%08lx src=%lu type=%u\n",
+                    (unsigned long)(pkt->msg_uuid >> 32), (unsigned long)(pkt->msg_uuid & 0xFFFFFFFFu),
+                    (unsigned long)pkt->src_id, (unsigned)pkt->type);
+    }
     if (self->router_.mobile_gateway_active()) {
       /* Мобильный шлюз: телефон-курьер отправляет пакет на Hub. */
       self->bridge_.proxy_uplink(pkt);
     } else {
-      /* Стационарный шлюз: не блокируем mesh-задачу на TLS. */
-      self->up_queue_.push(pkt);
+      /* Стационарный шлюз: не блокируем mesh-задачу ни на TLS, ни на записи во флеш. */
+      self->ramUpPush(pkt, (int16_t)rssi, iface);
     }
     return;
   }
@@ -668,25 +671,69 @@ void KlintoNode::sinkStatus(void *ctx, uint64_t msg_uuid, uint32_t packet_id, ui
   self->bridge_.status(msg_uuid, packet_id, status);
 }
 
+bool KlintoNode::ramUpPush(const kl_packet_t *pkt, int16_t rssi, uint8_t iface) {
+  portENTER_CRITICAL(&ram_up_mux_);
+  uint8_t next = (uint8_t)((ram_up_head_ + 1) % kRamUpSlots);
+  bool dropped_old = false;
+  if (next == ram_up_tail_) {
+    /* Полна: теряем самый старый (повторы сообщений придут от отправителя, а Hub получит свежее). */
+    ram_up_tail_ = (uint8_t)((ram_up_tail_ + 1) % kRamUpSlots);
+    dropped_old = true;
+  }
+  RamUp &slot = ram_up_[ram_up_head_];
+  slot.pkt = *pkt;
+  slot.rssi = rssi;
+  slot.iface = iface;
+  ram_up_head_ = next;
+  portEXIT_CRITICAL(&ram_up_mux_);
+  return !dropped_old;
+}
+
+bool KlintoNode::ramUpPop(RamUp *out) {
+  bool ok = false;
+  portENTER_CRITICAL(&ram_up_mux_);
+  if (ram_up_tail_ != ram_up_head_) {
+    *out = ram_up_[ram_up_tail_];
+    ram_up_tail_ = (uint8_t)((ram_up_tail_ + 1) % kRamUpSlots);
+    ok = true;
+  }
+  portEXIT_CRITICAL(&ram_up_mux_);
+  return ok;
+}
+
+/* Не больше 6 строк лога в секунду на источник: UART/USB-CDC при полном буфере блокирует задачу, и радио голодает. */
+static bool kl_log_budget(uint32_t *window_ms, uint8_t *count) {
+  const uint32_t now = millis();
+  if (now - *window_ms >= 1000u) {
+    *window_ms = now;
+    *count = 0;
+  }
+  return (*count)++ < 6;
+}
+
 void KlintoNode::sinkArchive(void *ctx, const kl_packet_t *pkt) {
   KlintoNode *self = (KlintoNode *)ctx;
   if (!pkt) return;
   if (self->router_.mobile_gateway_active()) {
     self->bridge_.proxy_uplink(pkt);
   } else {
-    self->up_queue_.push(pkt);
+    self->ramUpPush(pkt, 0, 0xFF);
   }
 }
 
 void KlintoNode::sinkPresence(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface) {
   KlintoNode *self = (KlintoNode *)ctx;
   if (!pkt) return;
-  Serial.printf("[kmesh] presence src=%lu rssi=%d iface=%u\n", (unsigned long)pkt->src_id,
-                (int)rssi, (unsigned)iface);
+  static uint32_t log_win = 0;
+  static uint8_t log_n = 0;
+  if (kl_log_budget(&log_win, &log_n)) {
+    Serial.printf("[kmesh] presence src=%lu rssi=%d iface=%u\n", (unsigned long)pkt->src_id, (int)rssi,
+                  (unsigned)iface);
+  }
   if (self->router_.mobile_gateway_active()) {
     self->bridge_.proxy_uplink(pkt);
   } else {
-    self->up_queue_.push(pkt);
+    self->ramUpPush(pkt, (int16_t)rssi, iface);
   }
 }
 
@@ -697,8 +744,12 @@ void KlintoNode::sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uin
   uint32_t gateway_id = pkt->src_id;
   if (pkt->payload_len >= 8) gateway_id = kl_read_le32(pkt->payload + 4);
   const uint8_t advertised_channel = pkt->payload_len >= 11 ? pkt->payload[10] : 0;
-  Serial.printf("[kmesh] beacon gw=%lu rssi=%d ch=%u\n", (unsigned long)gateway_id, (int)rssi,
-                (unsigned)advertised_channel);
+  static uint32_t log_win = 0;
+  static uint8_t log_n = 0;
+  if (kl_log_budget(&log_win, &log_n)) {
+    Serial.printf("[kmesh] beacon gw=%lu rssi=%d ch=%u\n", (unsigned long)gateway_id, (int)rssi,
+                  (unsigned)advertised_channel);
+  }
   self->cell_.on_beacon(gateway_id, pkt->hop_count, rssi, kl_uptime_ms(),
                         advertised_channel);
 }
@@ -1259,6 +1310,14 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
   uint32_t source_limit = KL_OTA_SOURCE_ROTATE_MS;
   for (;;) {
     const uint32_t now = kl_uptime_ms();
+    {
+      /* Пакеты из радио-пути: HTTP-публикация (при отказе — во флеш-очередь) здесь, не под блокировкой роутера. */
+      RamUp item;
+      for (int budget = 4; budget > 0 && self->ramUpPop(&item); --budget) {
+        if (item.pkt.type == KL_TYPE_NODE_PRESENCE) self->gateway_.publish_presence(&item.pkt, item.rssi, item.iface, now);
+        else self->gateway_.publish_archive(&item.pkt, item.rssi, item.iface, now);
+      }
+    }
     self->gateway_.loop(now);
 
     /* Раздача одного образа не должна длиться вечно: ротация по чипам/вариантам кластера. */

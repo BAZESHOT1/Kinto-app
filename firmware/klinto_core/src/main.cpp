@@ -35,6 +35,11 @@ static bool readCharging() {
 
 void setup() {
   Serial.begin(115200);
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  /* Нет читателя USB — буфер CDC заполняется, и Serial.write ждёт до 100 мс на КАЖДОЕ обращение: mesh-задача (радио) голодала.
+   * С нулевым таймаутом лишний вывод просто отбрасывается. */
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(50);
   kl_ota_esp32_early_guard();
   KlintoNode::instance().begin();
