@@ -7,6 +7,13 @@
 #include <LittleFS.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_now.h>
+#include <esp_coexist.h>
+#include <esp_timer.h>
+#include <esp_attr.h>
+#include <esp_system.h>
+#include <hal/wdt_hal.h>
+#include <soc/rtc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <string.h>
@@ -268,8 +275,24 @@ bool KlintoNode::loadConfig() {
 #endif
   /* Личный ключ, выданный Hub, главнее вшитого (вшитый нужен только стенду разработчика). */
   {
+#ifdef KL_TEMP_MESH_KEY
+    /* Личный ключ, вшитый при этой прошивке, сохраняем в NVS: он переживает OTA (образы OTA общие и без ключа).
+     * «mkb» — отпечаток вшитого ключа: после новой прошивки берётся новый, а после ротации старый не возвращается. */
+    if (kl_config_set_temp_key_hex(&cfg_, KL_TEMP_MESH_KEY)) {
+      uint8_t d[32];
+      kl_sha256(KL_TEMP_MESH_KEY, strlen(KL_TEMP_MESH_KEY), d);
+      char fp[17] = {0};
+      for (int i = 0; i < 8; ++i) snprintf(fp + i * 2, 3, "%02x", d[i]);
+      char seen[24] = {0};
+      if (!kl_nvs_get_str("hw", "mkb", seen, sizeof(seen)) || strcmp(seen, fp) != 0) {
+        kl_nvs_set_str("hw", "mk", KL_TEMP_MESH_KEY);
+        kl_nvs_set_str("hw", "mkb", fp);
+      }
+    }
+#endif
     char mk[72] = {0};
     if (kl_nvs_get_str("hw", "mk", mk, sizeof(mk)) && strlen(mk) == 64) kl_config_set_temp_key_hex(&cfg_, mk);
+    Serial.printf("[klinto] node key: %s\n", cfg_.has_temp_key ? "present" : "MISSING (flash via app or connect module to app)");
   }
 #ifdef KL_HUB_URL
   /* Hub URL тоже задаёт сборка: после переезда на hub.kintoapp.xyz старый
@@ -498,6 +521,14 @@ bool KlintoNode::begin() {
     Serial.printf("[klinto3] heap before BLE: free=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getMaxAllocHeap());
     ble_.begin(ble_name);
+    if (cfg_.espnow_enabled) {
+      /* Wi-Fi + BLE на одной антенне: сосуществование требует modem sleep, а без окна пробуждения ESP-NOW в этом
+       * режиме почти не принимает (не подключён к точке доступа). Держим окно приёма максимальным. */
+      esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+      esp_wifi_connectionless_module_set_wake_interval(100);
+      esp_now_set_wake_window(100);
+      esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    }
     Serial.printf("[klinto3] heap after BLE: free=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getMaxAllocHeap());
     ble_.setReceiveCallback(&KlintoNode::onClientLink, this);
@@ -1187,13 +1218,93 @@ void KlintoNode::onConfigJson(const char *json, size_t len) {
   }
 }
 
+/* ---- сторож задач ------------------------------------------------------------
+ * Таймер esp_timer не зависит от задач модуля: если mesh-цикл (а у шлюза и цикл связи с Hub) перестал крутиться,
+ * печатаем, где застряли, и перезагружаемся — зависший узел не должен молча выпадать из сети. */
+static volatile uint32_t g_beat_mesh = 0;
+static volatile uint32_t g_beat_gw = 0;
+static volatile const char *g_gw_stage = "off";
+
+/* Аппаратный RTC-сторож: перезагружает чип, даже если встали все задачи и таймеры (или вывод паники). */
+static wdt_hal_context_t g_rwdt = RWDT_HAL_CONTEXT_DEFAULT();
+struct kl_crumb_t { uint32_t magic, uptime_ms, heap, min_heap; char stage[12]; };
+static RTC_NOINIT_ATTR kl_crumb_t g_crumb;
+
+static void kl_rwdt_start() {
+  const uint32_t ticks = (uint32_t)((uint64_t)12500 /* RWDT stage0 аппаратно удваивается: ~25 с */ * rtc_clk_slow_freq_get_hz() / 1000);
+  wdt_hal_write_protect_disable(&g_rwdt);
+  wdt_hal_init(&g_rwdt, WDT_RWDT, 0, false);
+  wdt_hal_config_stage(&g_rwdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+  wdt_hal_enable(&g_rwdt);
+  wdt_hal_write_protect_enable(&g_rwdt);
+}
+
+static void kl_rwdt_feed(uint32_t now) {
+  static uint32_t last = 0;
+  if (now - last < 500u) return;
+  last = now;
+  wdt_hal_write_protect_disable(&g_rwdt);
+  wdt_hal_feed(&g_rwdt);
+  wdt_hal_write_protect_enable(&g_rwdt);
+  g_crumb.magic = 0x4B4C4342u;
+  g_crumb.uptime_ms = now;
+  g_crumb.heap = ESP.getFreeHeap();
+  g_crumb.min_heap = ESP.getMinFreeHeap();
+  strncpy(g_crumb.stage, (const char *)g_gw_stage, sizeof(g_crumb.stage) - 1);
+  g_crumb.stage[sizeof(g_crumb.stage) - 1] = '\0';
+}
+
+static void kl_crash_report() {
+  const int reason = (int)esp_reset_reason();
+  if (g_crumb.magic == 0x4B4C4342u) {
+    g_crumb.stage[sizeof(g_crumb.stage) - 1] = '\0';
+    Serial.printf("[crash] reset reason=%d; before: up=%lus heap=%lu min=%lu stage=%s\n", reason,
+                  (unsigned long)(g_crumb.uptime_ms / 1000), (unsigned long)g_crumb.heap,
+                  (unsigned long)g_crumb.min_heap, g_crumb.stage);
+  } else {
+    Serial.printf("[crash] reset reason=%d\n", reason);
+  }
+}
+
+static void kl_watchdog_tick(void *) {
+  const uint32_t now = kl_uptime_ms();
+  const uint32_t mesh = g_beat_mesh, gw = g_beat_gw;
+  const uint32_t mesh_age = mesh ? now - mesh : 0, gw_age = gw ? now - gw : 0;
+  if (mesh_age < 10000u && gw_age < 60000u) return;
+  TaskHandle_t m = xTaskGetHandle("kl_mesh"), g = xTaskGetHandle("kl_gateway");
+  Serial.printf("[watchdog] stall mesh=%lums(state %d stack %u) gw=%lums(state %d stack %u) stage=%s heap=%u min=%u\n",
+                (unsigned long)mesh_age, m ? (int)eTaskGetState(m) : -1, m ? (unsigned)uxTaskGetStackHighWaterMark(m) : 0u,
+                (unsigned long)gw_age, g ? (int)eTaskGetState(g) : -1, g ? (unsigned)uxTaskGetStackHighWaterMark(g) : 0u,
+                (const char *)g_gw_stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+  /* Долгие операции связи с Hub (OTA) допустимы — по gw перезагружаем только после 5 минут. */
+  if (mesh_age >= 30000u || gw_age >= 300000u) {
+    Serial.println("[watchdog] restart");
+    Serial.flush();
+    esp_restart();
+  }
+}
+
+static void kl_watchdog_start() {
+  static esp_timer_handle_t timer = nullptr;
+  if (timer) return;
+  esp_timer_create_args_t args = {};
+  args.callback = &kl_watchdog_tick;
+  args.name = "kl_wdt";
+  if (esp_timer_create(&args, &timer) == ESP_OK) esp_timer_start_periodic(timer, 5000000ULL);
+}
+
 void KlintoNode::meshTaskEntry(void *arg) {
   KlintoNode *self = (KlintoNode *)arg;
+  kl_watchdog_start();
+  kl_crash_report();
+  kl_rwdt_start();
   uint32_t last_tick = 0;
   uint32_t last_ota_tick = 0;
   uint32_t last_stat = 0;
   for (;;) {
     const uint32_t now = kl_uptime_ms();
+    g_beat_mesh = now ? now : 1;
+    kl_rwdt_feed(now);
     if (self->cfg_.espnow_enabled) self->espnow_.poll(now);
     if (self->cfg_.lora_present) self->lora_.poll(now);
     if (now - last_tick >= 10) {
@@ -1212,13 +1323,13 @@ void KlintoNode::meshTaskEntry(void *arg) {
     if (now - last_stat >= 5000) {
       last_stat = now;
       const kl_router_stats_t *st = self->router_.stats();
-      Serial.printf("[mesh] t=%lus ch=%u cell=%u rx=%lu tx=%lu bcn_rx=%lu bcn_tx=%lu probes=%lu/%lu gw_age=%ld heap=%u\n",
+      Serial.printf("[mesh] t=%lus ch=%u cell=%u rx=%lu tx=%lu bcn_rx=%lu bcn_tx=%lu probes=%lu/%lu gw_age=%ld heap=%u min=%u\n",
                     (unsigned long)(now / 1000), (unsigned)self->cell_.channel(),
                     (unsigned)self->cell_.state(), (unsigned long)st->rx_packets,
                     (unsigned long)st->tx_packets, (unsigned long)self->router_.beacons_rx(),
                     (unsigned long)st->beacons_sent, (unsigned long)st->probes_rx,
                     (unsigned long)st->probes_replied, (long)self->router_.gateway_age_ms(now),
-                    (unsigned)ESP.getFreeHeap());
+                    (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
       /* OTA: прогресс загрузки и причина отказа от анонса — без этого раскатку не отладить. */
       {
         static uint8_t logged_reject = 0;
@@ -1331,12 +1442,16 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
     {
       /* Пакеты из радио-пути: HTTP-публикация (при отказе — во флеш-очередь) здесь, не под блокировкой роутера. */
       RamUp item;
+      g_beat_gw = now ? now : 1;
+      g_gw_stage = "uplink";
       for (int budget = 4; budget > 0 && self->ramUpPop(&item); --budget) {
         if (item.pkt.type == KL_TYPE_NODE_PRESENCE) self->gateway_.publish_presence(&item.pkt, item.rssi, item.iface, now);
         else self->gateway_.publish_archive(&item.pkt, item.rssi, item.iface, now);
       }
     }
+    g_gw_stage = "hub-loop";
     self->gateway_.loop(now);
+    g_gw_stage = "ota";
 
     /* Раздача одного образа не должна длиться вечно: ротация по чипам/вариантам кластера. */
     if (self->ota_.source_active() && source_started && now - source_started > source_limit) {
@@ -1366,6 +1481,8 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
         kl_ota_manifest_t m;
         char path[128];
         bool full = false;
+        /* OTA открывает своё TLS-соединение: на два сразу памяти C3 не хватает. */
+        self->http_gateway_.release();
         /* 1) Сначала обновляется сам шлюз (админ включил раздачу для его кластера). */
         if (kl_ota_esp32_query(url, token, my_chip, my_arch, 1, (uint16_t)KL_FIRMWARE_BUILD,
                                self->cfg_.node_id, true, &m, path, sizeof(path), &full) &&

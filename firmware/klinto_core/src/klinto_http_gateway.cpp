@@ -89,29 +89,130 @@ bool HttpGatewayTransport::connect() {
   return false;
 }
 
-void HttpGatewayTransport::disconnect() {
-  plain_.stop();
-  tls_client_.stop();
-}
+void HttpGatewayTransport::disconnect() { release(); }
 
 bool HttpGatewayTransport::connected() const {
   return enabled_ && WiFi.status() == WL_CONNECTED;
 }
 
+bool HttpGatewayTransport::open_request(const String &url) {
+  http_.setReuse(true);
+  http_.setTimeout(4000);
+  http_.setConnectTimeout(5000);
+  /* Память C3: TLS-контекст занимает ~45 КБ. Старый обязан освободиться до нового рукопожатия, а без запаса кучи
+   * рукопожатие не начинаем — иначе Wi-Fi остаётся без буферов и шлюз встаёт целиком. */
+  if (tls_ && !tls_client_.connected()) {
+    http_.end();
+    tls_client_.stop();
+    if (ESP.getFreeHeap() < 44000u) {
+      Serial.printf("[gw] low heap %u: skip hub connect\n", (unsigned)ESP.getFreeHeap());
+      return false;
+    }
+  } else if (ESP.getFreeHeap() < 9000u) {
+    Serial.printf("[gw] low heap %u: dropping hub connection\n", (unsigned)ESP.getFreeHeap());
+    release();
+    return false;
+  }
+  return tls_ ? http_.begin(tls_client_, url) : http_.begin(plain_, url);
+}
+
+void HttpGatewayTransport::add_auth_headers() {
+  http_.addHeader("x-gateway-id", String((unsigned long)cfg_.gateway_id));
+  if (key_hex_[0]) http_.addHeader("x-kmesh-key", key_hex_);
+  if (cfg_.module_token[0]) {
+    http_.addHeader("authorization", String("Bearer ") + cfg_.module_token);
+  }
+}
+
+bool HttpGatewayTransport::read_exact(size_t n, uint32_t deadline_ms, char *out, size_t cap, size_t *used) {
+  NetworkClient *c = http_.getStreamPtr();
+  uint8_t tmp[256];
+  while (n) {
+    if (!c || (int32_t)(millis() - deadline_ms) >= 0) return false;
+    const int avail = c->available();
+    if (avail <= 0) {
+      if (!c->connected()) return false;
+      delay(2);
+      continue;
+    }
+    size_t take = n < sizeof(tmp) ? n : sizeof(tmp);
+    if ((size_t)avail < take) take = (size_t)avail;
+    const int got = c->read(tmp, take);
+    if (got <= 0) {
+      delay(2);
+      continue;
+    }
+    for (int i = 0; i < got; ++i) {
+      if (out && *used + 1 < cap) out[(*used)++] = (char)tmp[i];
+    }
+    n -= (size_t)got;
+  }
+  return true;
+}
+
+int HttpGatewayTransport::read_line(char *line, size_t cap, uint32_t deadline_ms) {
+  size_t len = 0;
+  for (;;) {
+    char ch[2];
+    size_t used = 0;
+    if (!read_exact(1, deadline_ms, ch, sizeof(ch), &used)) return -1;
+    if (ch[0] == '\n') break;
+    if (ch[0] != '\r' && len + 1 < cap) line[len++] = ch[0];
+  }
+  line[len] = '\0';
+  return (int)len;
+}
+
+bool HttpGatewayTransport::read_body(char *out, size_t cap, size_t *len) {
+  size_t used = 0;
+  const uint32_t deadline = millis() + 4000u;
+  const int size = http_.getSize();
+  bool ok = true;
+  if (size >= 0) {
+    ok = read_exact((size_t)size, deadline, out, cap, &used);
+  } else {
+    /* Transfer-Encoding: chunked (ответ без Content-Length). */
+    for (;;) {
+      char line[24];
+      if (read_line(line, sizeof(line), deadline) < 0) { ok = false; break; }
+      char *end = nullptr;
+      const unsigned long chunk = strtoul(line, &end, 16);
+      if (end == line || chunk > 32768u) { ok = false; break; }
+      if (chunk == 0) {
+        ok = read_line(line, sizeof(line), deadline) >= 0; /* пустая строка в конце */
+        break;
+      }
+      if (!read_exact(chunk, deadline, out, cap, &used) || read_line(line, sizeof(line), deadline) != 0) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (out && cap) out[used] = '\0';
+  if (len) *len = used;
+  return ok;
+}
+
+void HttpGatewayTransport::release() {
+  http_.end();
+  plain_.stop();
+  tls_client_.stop();
+}
+
 bool HttpGatewayTransport::post(const String &url, const char *body, size_t len) {
   if (!body || len == 0) return false;
-  HTTPClient http;
-  http.setTimeout(4000);
-  const bool begun = tls_ ? http.begin(tls_client_, url) : http.begin(plain_, url);
-  if (!begun) return false;
-  http.addHeader("content-type", "application/json");
-  http.addHeader("x-gateway-id", String((unsigned long)cfg_.gateway_id));
-  if (key_hex_[0]) http.addHeader("x-kmesh-key", key_hex_);
-  if (cfg_.module_token[0]) {
-    http.addHeader("authorization", String("Bearer ") + cfg_.module_token);
+  int code = -1;
+  /* Вторая попытка — если сервер уже закрыл простаивавшее соединение. */
+  for (int attempt = 0; attempt < 2 && code < 0; ++attempt) {
+    if (!open_request(url)) return false;
+    http_.addHeader("content-type", "application/json");
+    add_auth_headers();
+    code = http_.POST((uint8_t *)body, len);
+    /* тело нужно дочитать, иначе соединение нельзя использовать снова */
+    const bool drained = code > 0 && read_body(nullptr, 0, nullptr);
+    http_.end();
+    if (!drained) release();
   }
-  const int code = http.POST((uint8_t *)body, len);
-  http.end();
   const bool ok = code >= 200 && code < 300;
   if (ok) {
     g_kl_hub_ok_ms = millis() ? millis() : 1;
@@ -134,25 +235,22 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   last_poll_ms_ = now_ms;
   String url = String(base_) + "/v1/kmesh/v1/downlink?gateway_id=" +
                String((unsigned long)cfg_.gateway_id) + "&since=" + String((unsigned long)cursor_);
-  HTTPClient http;
-  http.setTimeout(4000);
-  const bool begun = tls_ ? http.begin(tls_client_, url) : http.begin(plain_, url);
-  if (!begun) return false;
-  http.addHeader("x-gateway-id", String((unsigned long)cfg_.gateway_id));
-  if (key_hex_[0]) http.addHeader("x-kmesh-key", key_hex_);
-  if (cfg_.module_token[0]) {
-    http.addHeader("authorization", String("Bearer ") + cfg_.module_token);
-  }
-  const int code = http.GET();
+  if (!open_request(url)) return false;
+  add_auth_headers();
+  const int code = http_.GET();
   if (code < 200 || code >= 300) {
-    http.end();
+    http_.end();
+    if (code < 0) release();
     return false;
   }
-  String payload = http.getString();
-  http.end();
-  const size_t n = payload.length() < sizeof(body_) - 1 ? payload.length() : sizeof(body_) - 1;
-  memcpy(body_, payload.c_str(), n);
-  body_[n] = '\0';
+  size_t n = 0;
+  const bool complete = read_body(body_, sizeof(body_), &n);
+  http_.end();
+  if (!complete) {
+    Serial.println("[gw] hub response incomplete: reconnect");
+    release();
+    return false;
+  }
   body_len_ = n;
   parse_pos_ = 0;
   uint32_t next_cursor = cursor_;

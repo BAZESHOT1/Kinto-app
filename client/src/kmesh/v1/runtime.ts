@@ -48,9 +48,10 @@ export async function requestKmeshSearch(query: string, type = 0): Promise<boole
   return withRetry((client) => client.search(reqId, query, type));
 }
 
+/** Старые служебные команды прошивка отбрасывает: лента и история идут обычными запросами через туннель DATA
+ * (meshHttp). Ничего не отправляем, чтобы не занимать эфир. */
 export async function requestKmeshFeed(lastSyncTs: number): Promise<boolean> {
-  if (!active) return false;
-  return withRetry((client) => client.syncFeed(lastSyncTs >>> 0));
+  return false;
 }
 
 /**
@@ -70,9 +71,10 @@ export function sendKmeshAudio(roomId: string, seq: number, opus: Uint8Array): b
   return true;
 }
 
+/** Старые служебные команды прошивка отбрасывает: лента и история идут обычными запросами через туннель DATA
+ * (meshHttp). Ничего не отправляем, чтобы не занимать эфир. */
 export async function requestKmeshHistory(chatRef: number, limit = 8): Promise<boolean> {
-  if (!active) return false;
-  return withRetry((client) => client.chatHistory(chatRef, 0n, limit));
+  return false;
 }
 
 /** Квитанция о прочтении по kMesh (9 байт на сообщение, без ACK). */
@@ -81,6 +83,6 @@ export function sendKmeshReadReceipt(
   chatRef: number,
   entries: Array<{ msgUuid: string; read: boolean }>,
 ): boolean {
-  if (!active || !entries.length) return false;
-  return active.sendReceipt(chatId, chatRef, entries);
+  /* Бинарную квитанцию прошивка отбрасывает; прочтение уходит обычным запросом (markRead) через туннель DATA. */
+  return false;
 }

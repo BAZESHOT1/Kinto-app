@@ -23,12 +23,13 @@ export default function FirmwareScreen() {
     try {
       const c = await api.api.kmeshBuildConfig();
       const text = `#pragma once
+#define KL_TEMP_MESH_KEY "${c.bootKey}"  // личный ключ одной прошивки, не публикуйте
 #define KL_HUB_URL "${c.hubUrl}"
 // #define KL_WIFI_SSID "..."   // только для шлюза
 // #define KL_WIFI_PASS "..."
 `;
       await Clipboard.setStringAsync(text);
-      setCfgNote('Скопировано. Вставьте в firmware/klinto_core/pio/local.h (в git не попадает). Ключ шифрования модуль получит от Hub сам при подключении к приложению.');
+      setCfgNote('Скопировано. Вставьте в firmware/klinto_core/pio/local.h (в git не попадает). В нём личный ключ для одного модуля (первое включение — в течение 14 дней); для следующего модуля скопируйте заново.');
     } catch (e) {
       setCfgNote(e instanceof Error ? e.message : 'Не удалось получить параметры сети');
     }

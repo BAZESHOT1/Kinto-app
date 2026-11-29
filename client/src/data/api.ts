@@ -2012,7 +2012,7 @@ export const api = {
   geoSendMeasurements: (items: GeoMeasurement[]) =>
     req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', { method: 'POST', body: JSON.stringify({ items }) }),
   geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
-  kmeshBuildConfig: () => req<{ ok: true; hubUrl: string }>('/v1/kmesh/v1/build-config'),
+  kmeshBuildConfig: () => req<{ ok: true; hubUrl: string; bootKey: string }>('/v1/kmesh/v1/build-config'),
 
   kmeshV1Modules: () =>
     req<{

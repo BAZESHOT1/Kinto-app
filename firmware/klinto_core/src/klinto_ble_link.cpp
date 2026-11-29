@@ -31,7 +31,8 @@ class KlintoBleServerCallbacks : public NimBLEServerCallbacks {
      * (меньше борьбы за эфир), интервал 20..50 мс, latency 0, supervision 5 с. Разрыв через
      * ~5 с после подключения давали скачки Wi-Fi по каналам при поиске шлюза — теперь их нет. */
     NimBLEDevice::getAdvertising()->stop();
-    server->updateConnParams(info.getConnHandle(), 6, 12, 0, 500); /* 7.5..15 мс: больше событий соединения при общем с ESP-NOW радио */
+    /* Радио общее с ESP-NOW: интервал 30..50 мс. С 7.5..15 мс и приоритетом BT носимый переставал слышать mesh. */
+    server->updateConnParams(info.getConnHandle(), 24, 40, 0, 500);
     owner_->onConnected(info.getConnHandle(), info.getMTU());
   }
   void onDisconnect(NimBLEServer *server, NimBLEConnInfo &info, int reason) override {
@@ -220,8 +221,8 @@ void BleClientLink::onConnected(uint16_t conn_id, uint16_t mtu) {
   connected_ = true;
   tx_subscribed_ = false;
   rx_subscribed_ = false;
-  /* Пока телефон подключён, эфир приоритетнее отдаём BLE. */
-  esp_coex_preference_set(ESP_COEX_PREFER_BT);
+  /* BLE-пакеты редкие и повторяются сами, а пропущенный ESP-NOW кадр теряется: приоритет BLE не задаём. */
+  esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
   Serial.printf("[ble] connected handle=%u mtu=%u\n", (unsigned)conn_id, (unsigned)mtu_);
   if (hook_) hook_(hook_ctx_, true);
 }

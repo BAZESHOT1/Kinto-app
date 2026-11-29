@@ -4,7 +4,7 @@
 
 /* Период полного обхода каналов при подключённом телефоне (BLE quiet-режим):
  * редкие короткие сканы не рвут BLE постоянно, но возвращают узел к шлюзу. */
-static constexpr uint32_t KL_QUIET_RESCAN_MS = 20000u;
+static constexpr uint32_t KL_QUIET_RESCAN_MS = 8000u;
 
 KlintoCellManager::KlintoCellManager()
     : state_(KL_CELL_LOCKED),
@@ -38,7 +38,7 @@ void KlintoCellManager::init(const kl_config_t *cfg, const kl_cell_host_t *host)
   cell_.offline_rescan_ms = 6000;    /* быстрый возврат к поиску шлюза */
   cell_.handover_rssi = -85;
   cell_.beacon_miss_limit = 3;
-  cell_.beacon_timeout_ms = 11000;   /* два пропущенных маяка по 5 с */
+  cell_.beacon_timeout_ms = 13000;   /* два интервала маяка по 5 с (плюс повторы по ESP-NOW) */
   cell_.max_scan_cycles = 3;
 
   state_ = cfg_.role == KL_ROLE_GATEWAY ? KL_CELL_LOCKED : KL_CELL_SCANNING;
@@ -104,7 +104,8 @@ void KlintoCellManager::start_scan(uint32_t now_ms, uint8_t reason) {
   lock_now_ = false;
   pending_channel_ = 0;
   apply(channel_at(0));
-  long_first_ = (reason == KL_SCAN_BOOT && pref_channel_ >= 1 && pref_channel_ <= KL_CHANNEL_COUNT);
+  /* Любой поиск начинается с долгой проверки прежнего канала: чаще всего кластер всё ещё там. */
+  long_first_ = (pref_channel_ >= 1 && pref_channel_ <= KL_CHANNEL_COUNT);
   scan_deadline_ms_ = now_ms + (long_first_ ? 1800u : (uint32_t)cell_.scan_dwell_ms);
   arm_probes(now_ms);
 }
@@ -259,12 +260,13 @@ void KlintoCellManager::tick(uint32_t now_ms) {
         recover_started_ms_ = now_ms;
         recover_probe_ms_ = 0;
       }
-      if (now_ms - recover_probe_ms_ >= 2000) {
+      if (now_ms - recover_probe_ms_ >= 800) {
         recover_probe_ms_ = now_ms;
         if (host_.send_probe) host_.send_probe(host_.ctx);
       }
-      /* 3 попытки по 2 с на прежнем канале, затем поиск кластеров вокруг. */
-      if (now_ms - recover_started_ms_ >= 6000u) {
+      /* ~12 с настойчивых проб на прежнем канале (шлюз отвечает маяком), и только потом поиск вокруг: уход с
+       * рабочего канала стоит десятков секунд без связи. */
+      if (now_ms - recover_started_ms_ >= 12000u) {
         recover_started_ms_ = 0;
         start_scan(now_ms, KL_SCAN_BEACON_LOST);
       }
@@ -277,6 +279,11 @@ void KlintoCellManager::tick(uint32_t now_ms) {
   }
 
   if (state_ == KL_CELL_OFFLINE) {
+    /* Офлайн-узел стоит на прежнем канале и продолжает спрашивать шлюз. */
+    if (now_ms - quiet_probe_ms_ >= 1500) {
+      quiet_probe_ms_ = now_ms;
+      if (host_.send_probe) host_.send_probe(host_.ctx);
+    }
     if (now_ms - last_scan_ms_ > cell_.offline_rescan_ms) {
       start_scan(now_ms, KL_SCAN_PERIODIC);
     }

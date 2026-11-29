@@ -926,7 +926,7 @@ static void test_cell_manager(void) {
   CHECK(!cell.scanning());
   CHECK(cell.channel() == 3);
 
-  /* Маяки пропали: 3 пробы по 2 с на том же канале, без смены канала. */
+  /* Маяки пропали: настойчивые пробы на том же канале, без смены канала. */
   const int probes_before = host.probes;
   cell.tick(6001 + 12000);
   CHECK(!cell.scanning());
@@ -939,12 +939,12 @@ static void test_cell_manager(void) {
   CHECK(!cell.scanning());
   CHECK(cell.channel() == 3);
 
-  /* Шлюз пропал совсем: после 6 с на прежнем канале начинается поиск. */
-  cell.tick(6001 + 15000 + 12000);
-  cell.tick(6001 + 15000 + 12000 + 6500);
+  /* Шлюз пропал совсем: после ~12 с на прежнем канале начинается поиск. */
+  cell.tick(6001 + 15000 + 14000);
+  cell.tick(6001 + 15000 + 14000 + 12500);
   CHECK(cell.scanning());
 
-  t = 6001 + 15000 + 12000 + 6500;
+  t = 6001 + 15000 + 14000 + 12500;
   for (int step = 0; step < 60 && cell.scanning(); ++step) {
     t += 90;
     cell.tick(t);

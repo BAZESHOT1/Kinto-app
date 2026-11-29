@@ -1021,6 +1021,13 @@ void KlintoRouter::tick(uint32_t now_ms) {
 
   if (is_gateway() && (last_beacon_ms_ == 0 || now_ms - last_beacon_ms_ >= cfg_.gw_beacon_interval_ms)) {
     emit_gateway_beacon_locked(now_ms, false);
+  } else if (is_gateway() && cached_beacon_valid_ && (iface_mask_ & (1u << KL_IFACE_ESPNOW)) &&
+             now_ms - last_beacon_ms_ >= 2400u && now_ms - cached_beacon_ms_ < 5000u &&
+             espnow_repeat_ms_ != last_beacon_ms_) {
+    /* Повтор маяка посередине интервала только по ESP-NOW: один потерянный кадр не должен уводить носимые с канала.
+     * Эфир LoRa (ограничение по времени передачи) не расходуется. */
+    espnow_repeat_ms_ = last_beacon_ms_;
+    if (transmit(&cached_beacon_, KL_IFACE_ESPNOW, KL_BROADCAST_ID, now_ms)) stats_.beacons_sent++;
   }
 
   if (mobile_gateway_active() &&

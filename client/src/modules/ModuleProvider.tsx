@@ -26,7 +26,7 @@ import { rememberIdentity } from '../mesh/MeshIdentityService';
 import { flushRelayQueue, queueRelay } from '../kmesh/v1/relay';
 import { emitMeshEnvelope, onMeshTextGaveUp, setMeshCapabilities, setMeshSender, setMeshV1Sender } from './meshLink';
 import { KMeshV1Client, messageRefForMsgUuid } from '../kmesh/v1/client';
-import { peekServerChatKey, storeServerChatKey } from '../data/chatkit';
+import { getServerChatKey, peekServerChatKey, storeServerChatKey } from '../data/chatkit';
 import { loadCachedMessages, saveMessages } from '../data/cache';
 import { crc16 } from '../kmesh/v1/protocol';
 import { emitKmeshFeed, emitKmeshHistory, emitKmeshSearch, emitKmeshAudio, emitKmeshDataPayload, emitKmeshDataSegment } from '../kmesh/v1/events';
@@ -753,8 +753,9 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
               if (typeof chat?.id !== 'string' || chat.encryption === 'e2e') continue;
               if (v1ClientRef.current !== v1) return;
               if (await peekServerChatKey(chat.id).catch(() => null)) continue;
-              await v1.requestChatKey(chat.id, refOf(chat.id)).catch(() => false);
-              await new Promise((resolve) => setTimeout(resolve, 900));
+              // Обычный запрос ключа: без интернета он сам идёт туннелем через kMesh. Старую служебную команду
+              // модуль отбрасывает (прошивка переносит только универсальный DATA).
+              await getServerChatKey(chat.id).catch(() => undefined);
             }
           })();
         }

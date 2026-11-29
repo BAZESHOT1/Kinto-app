@@ -9,6 +9,12 @@
 
 #include "klinto_util.h"
 
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h> /* цель чипа должна быть известна во всех единицах трансляции */
+#endif
+#if !defined(KL_DEDUP_SIZE) && defined(CONFIG_IDF_TARGET_ESP32C3)
+#define KL_DEDUP_SIZE 192
+#endif
 #ifndef KL_DEDUP_SIZE
 #define KL_DEDUP_SIZE 512
 #endif

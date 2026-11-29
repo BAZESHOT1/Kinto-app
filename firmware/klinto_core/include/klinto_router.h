@@ -15,6 +15,13 @@
 #include "klinto_dedup.h"
 #include "klinto_net.h"
 
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h> /* цель чипа должна быть известна во всех единицах трансляции */
+#endif
+#if !defined(KL_ROUTE_TABLE_SIZE) && defined(CONFIG_IDF_TARGET_ESP32C3)
+/* C3: память нужна TLS-соединению шлюза с Hub. */
+#define KL_ROUTE_TABLE_SIZE 96
+#endif
 #ifndef KL_ROUTE_TABLE_SIZE
 #define KL_ROUTE_TABLE_SIZE 256
 #endif
@@ -286,6 +293,8 @@ class KlintoRouter {
   kl_packet_t cached_beacon_;
   bool cached_beacon_valid_ = false;
   uint32_t cached_beacon_ms_ = 0;
+  /** Последний дополнительный повтор маяка только по ESP-NOW. */
+  uint32_t espnow_repeat_ms_ = 0;
   uint32_t last_probe_reply_ms_ = 0;
   void maybe_presence(uint32_t now_ms);
 

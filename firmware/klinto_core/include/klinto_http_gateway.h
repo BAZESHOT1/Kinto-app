@@ -21,6 +21,7 @@
 #include <Arduino.h>
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 
 class HttpGatewayTransport : public IGatewayTransport {
  public:
@@ -33,6 +34,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   bool publish(const char *topic, const uint8_t *data, size_t len) override;
   int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) override;
   void loop() override;
+  /** Закрыть постоянное соединение с Hub (освободить память TLS перед OTA-запросами). */
+  void release();
 
  private:
   bool post(const String &url, const char *body, size_t len);
@@ -45,6 +48,15 @@ class HttpGatewayTransport : public IGatewayTransport {
   bool enabled_;
   WiFiClient plain_;
   WiFiClientSecure tls_client_;
+  /* Один HTTPClient на всё время: keep-alive, без нового TLS-рукопожатия на каждый пакет (куча и задержка). */
+  HTTPClient http_;
+  bool open_request(const String &url);
+  void add_auth_headers();
+  /* Тело ответа с жёстким пределом времени. HTTPClient::getString() читает без таймаута: на испорченном
+   * keep-alive соединении он крутился бесконечно и останавливал весь шлюз. out==nullptr — только дочитать. */
+  bool read_body(char *out, size_t cap, size_t *len);
+  bool read_exact(size_t n, uint32_t deadline_ms, char *out, size_t cap, size_t *used);
+  int read_line(char *line, size_t cap, uint32_t deadline_ms);
   char base_[192];
   char key_hex_[65];
   uint32_t cursor_;
