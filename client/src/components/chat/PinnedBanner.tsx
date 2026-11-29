@@ -1,3 +1,4 @@
+import { Plate } from './Plate';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,6 +25,7 @@ export function PinnedBanner({
       transition={{ type: 'spring', damping: 24, stiffness: 300 }}
       style={[styles.wrap, { backgroundColor: 'transparent', borderColor: theme.line }]}
     >
+      <Plate radius={12} style={StyleSheet.absoluteFillObject}><View /></Plate>
       <Pressable
         onPress={onPress}
         accessibilityRole="button"

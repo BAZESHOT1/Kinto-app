@@ -1,3 +1,4 @@
+import { Plate, plateFill, PLATE_BLUR } from './chat/Plate';
 import React from 'react';
 import { Alert, Animated, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -141,6 +142,7 @@ export function SystemMessage({
         accessibilityLabel={`Системное сообщение: ${text}`}
         style={({ pressed }) => [styles.systemPress, { opacity: pressed && onOpenMenu ? 0.65 : 1 }]}
       >
+        <Plate radius={16} style={{ paddingHorizontal: 14, paddingVertical: 7, alignItems: 'center' }}>
         <Text style={[styles.systemText, { color: theme.textSecondary }]}>
           {chunks.map((chunk, i) =>
             chunk.name ? (
@@ -158,6 +160,7 @@ export function SystemMessage({
           )}
         </Text>
         <Text style={[styles.systemTime, { color: theme.textSecondary }]}>{fmtTime(item.createdAt)}</Text>
+        </Plate>
       </Pressable>
     </View>
   );
@@ -194,10 +197,13 @@ export function MessageBubble({
   viewsCount,
   post = false,
   overlay = false,
+  plate = false,
   onDoubleTap,
 }: {
   item: ViewMessage;
   group?: BubbleGroup;
+  /** Личный чат: свои сообщения на размытой затемнённой (светлой) подложке — читаются на любом кастомном фоне. */
+  plate?: boolean;
   onCopy: (text: string) => void;
   onReply: () => void;
   onDelete: () => void;
@@ -369,7 +375,9 @@ export function MessageBubble({
   const onMine = glassBubbles ? '#FFFFFF' : theme.onAccent;
   const mineSub = glassBubbles ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)';
   // Тёмная тема: полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете).
-  const bubbleColor = theme.dark
+  const bubbleColor = plate && item.mine
+    ? plateFill(theme.dark)
+    : theme.dark
     ? item.mine
       ? 'rgba(255,255,255,0.12)'
       : 'rgba(10,10,12,0.90)'
@@ -508,7 +516,7 @@ export function MessageBubble({
               borderColor: highlightActive ? theme.accent : theme.dark ? 'rgba(255,255,255,0.07)' : item.mine ? 'transparent' : theme.line,
               borderWidth: highlightActive ? 1.5 : 1,
               ...(Platform.OS === 'web'
-                ? ({ backdropFilter: 'blur(24px) saturate(1.4)', WebkitBackdropFilter: 'blur(24px) saturate(1.4)' } as object)
+                ? ({ backdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)', WebkitBackdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)' } as object)
                 : null),
             },
             first && styles.bubbleFirst,

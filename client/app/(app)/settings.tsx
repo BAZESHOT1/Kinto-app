@@ -81,14 +81,6 @@ const SECTION_ROWS: SectionRow[] = [
     keywords: ['безопасность', 'пароль', 'сессии', 'устройства', 'удаление', 'аккаунт'],
   },
   {
-    key: 'network',
-    icon: 'server-outline',
-    title: 'Сеть',
-    subtitle: 'Монитор узлов, вклад и частые вопросы',
-    route: '/nodes',
-    keywords: ['сеть', 'узлы', 'монитор', 'статистика', 'хранилище', 'квота', 'трафик', 'вклад'],
-  },
-  {
     key: 'about',
     icon: 'information-circle-outline',
     title: 'О приложении',

@@ -91,7 +91,6 @@ function AppStack() {
         <Stack.Screen name="settings/params" options={backGesture} />
         <Stack.Screen name="settings/notifications" options={backGesture} />
         <Stack.Screen name="settings/appearance" options={backGesture} />
-        <Stack.Screen name="settings/network" options={backGesture} />
         <Stack.Screen name="settings/security" options={backGesture} />
         <Stack.Screen name="settings/privacy" options={backGesture} />
         <Stack.Screen name="settings/about" options={backGesture} />
@@ -99,7 +98,6 @@ function AppStack() {
         <Stack.Screen name="modules" options={backGesture} />
         <Stack.Screen name="modules-add" options={backGesture} />
         <Stack.Screen name="firmware" options={backGesture} />
-        <Stack.Screen name="nodes" options={backGesture} />
         <Stack.Screen name="language" options={backGesture} />
         <Stack.Screen name="admin" options={backGesture} />
         <Stack.Screen name="chat/[id]" options={backGesture} />

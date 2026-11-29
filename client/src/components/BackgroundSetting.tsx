@@ -45,7 +45,7 @@ export function BackgroundSetting({
   const abortRef = React.useRef<AbortController | null>(null);
 
   const currentProc = parseProcedural(current);
-  const [sel, setSel] = React.useState<ProceduralSettings>({ id: 'aurora', color: null, animated: false });
+  const [sel, setSel] = React.useState<ProceduralSettings>({ id: 'aurora', color: null, animated: false, speed: 1 });
   React.useEffect(() => setPreview(null), [current?.objectId]);
   React.useEffect(() => {
     if (open && currentProc) setSel(currentProc);
@@ -227,6 +227,28 @@ export function BackgroundSetting({
                     </View>
                     <Switch value={sel.animated} onValueChange={(v) => setSel((s) => ({ ...s, animated: v }))} trackColor={{ true: theme.accent }} accessibilityLabel="Анимация фона" />
                   </View>
+
+                  {sel.animated ? (
+                    <View style={{ gap: 8 }}>
+                      <Text style={{ color: theme.textPrimary, fontWeight: '700', fontSize: 14 }}>Скорость анимации</Text>
+                      <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                        {[0.25, 0.5, 1, 1.5, 2, 3].map((v) => {
+                          const active = Math.abs((sel.speed ?? 1) - v) < 0.01;
+                          return (
+                            <Pressable
+                              key={v}
+                              onPress={() => setSel((s) => ({ ...s, speed: v }))}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Скорость ${v}×`}
+                              style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: 12, borderWidth: 1, borderColor: active ? theme.accent : theme.line, backgroundColor: active ? theme.accentSoft : 'transparent' }}
+                            >
+                              <Text style={{ color: active ? theme.accent : theme.textPrimary, fontWeight: '700', fontSize: 13 }}>{v}×</Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : null}
 
                   <Btn title={busy ? 'Сохранение…' : 'Применить'} loading={busy} disabled={busy || removing} onPress={() => void applyProcedural()} />
                 </>

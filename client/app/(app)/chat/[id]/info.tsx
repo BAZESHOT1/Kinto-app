@@ -1,3 +1,4 @@
+import { ConfirmDialog } from '../../../../src/components/chat/ConfirmDialog';
 import { useCallStore } from '../../../../src/call/callStore';
 import { DirectChatResolver, directPeerFromParam } from '../../../../src/components/chat/DirectChatResolver';
 import { safeBack } from '../../../../src/navigation/safeBack';
@@ -297,10 +298,10 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }
 
-  async function doDelete() {
+  async function doDelete(scope: 'all' | 'me' = 'all') {
     try {
-      await deleteChat.mutateAsync(chatId);
-      pushToast({ kind: 'success', message: 'Чат удалён' });
+      await deleteChat.mutateAsync({ id: chatId, scope });
+      pushToast({ kind: 'success', message: scope === 'me' ? 'Чат удалён у вас' : 'Чат удалён у всех' });
       setConfirm('');
       router.replace('/chats' as never);
     } catch (e: unknown) {
@@ -813,20 +814,17 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
         onClose={() => setConfirm('')}
         onConfirm={() => void doLeave()}
       />
-      <ConfirmModal
+      <ConfirmDialog
         visible={confirm === 'delete'}
         title="Удалить чат?"
-        message={
-          isDirect
-            ? 'Диалог и его локальная история будут удалены. Это действие нельзя отменить.'
-            : isChannel
-              ? 'Канал и его история будут удалены для всех подписчиков. Это действие нельзя отменить.'
-              : 'Группа и её история будут удалены для всех участников. Это действие нельзя отменить.'
-        }
-        confirmLabel="Удалить"
-        loading={deleteChat.isPending}
-        onClose={() => setConfirm('')}
-        onConfirm={() => void doDelete()}
+        message={'«Удалить у всех» — чат и сообщения удалятся на серверах (хранятся ещё 7 дней на случай обращения в поддержку).
+«Удалить только у себя» — чат и сообщения исчезнут только у вас, на сервере они сохранятся.'}
+        confirmLabel="Удалить у всех"
+        secondaryLabel="Удалить только у себя"
+        onSecondary={() => void doDelete('me')}
+        busy={deleteChat.isPending}
+        onCancel={() => setConfirm('')}
+        onConfirm={() => void doDelete('all')}
       />
       <ConfirmModal
         visible={confirm === 'block'}

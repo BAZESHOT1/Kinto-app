@@ -8,16 +8,14 @@ import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../src/data/api';
-import type { AdminChatRef, AdminReport } from '../../src/data/api';
+import type { AdminReport } from '../../src/data/api';
 import { EmptyState } from '../../src/components/EmptyState';
 import { Btn } from '../../src/components/Btn';
 import { useTheme } from '../../src/theme/useTheme';
 import {
   humanError,
-  useAdminChatView,
   useAdminDeleteMessage,
   useAdminReports,
-  useAdminUserChats,
   useResolveReport,
   useWarnUser,
 } from '../../src/data/queries';
@@ -380,8 +378,6 @@ export default function AdminScreen() {
           ) : (
             (users.data ?? []).map((user) => {
               const used = Number(user.used_bytes ?? 0);
-              const quota = Number(user.quota_bytes ?? 0);
-              const pct = quota > 0 ? Math.min(100, (used / quota) * 100) : 0;
               const blocked = user.status !== 'active';
               return (
                 <GlassCard key={user.id} style={{ marginBottom: 8 }}>
@@ -407,15 +403,9 @@ export default function AdminScreen() {
                       <StatusBadge text={`с ${formatRelative(user.created_at)}`} tone="neutral" />
                     </View>
 
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
-                        Хранилище {formatBytes(used)} из {formatBytes(quota)}
-                      </Text>
-                      <Text style={{ color: theme.textPrimary, fontSize: 11.5, fontWeight: '700', fontVariant: ['tabular-nums'] as never }}>
-                        {quota > 0 ? `${Math.round(pct)}%` : '—'}
-                      </Text>
-                    </View>
-                    <ProgressBar pct={pct} tone={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'accent'} />
+                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
+                      Хранилище: {formatBytes(used)}
+                    </Text>
 
                     <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
                       <Btn
@@ -727,7 +717,6 @@ function ReportsTab() {
   const [filter, setFilter] = useState<'open' | 'all'>('open');
   const reports = useAdminReports(filter);
   const [active, setActive] = useState<AdminReport | null>(null);
-  const [chatRef, setChatRef] = useState<AdminChatRef | null>(null);
   const [toast, setToast] = useState('');
 
   useEffect(() => {
@@ -841,12 +830,6 @@ function ReportsTab() {
         report={active}
         onClose={() => setActive(null)}
         onToast={setToast}
-        onOpenChat={setChatRef}
-      />
-      <AdminChatViewModal
-        chat={chatRef}
-        onClose={() => setChatRef(null)}
-        onToast={setToast}
       />
     </View>
   );
@@ -856,16 +839,13 @@ function ReportModal({
   report,
   onClose,
   onToast,
-  onOpenChat,
 }: {
   report: AdminReport | null;
   onClose: () => void;
   onToast: (text: string) => void;
-  onOpenChat: (chat: AdminChatRef) => void;
 }) {
   const theme = useTheme();
   const qc = useQueryClient();
-  const chats = useAdminUserChats(report?.target.userId ?? null);
   const resolveReport = useResolveReport();
   const warnUser = useWarnUser();
 
@@ -888,7 +868,6 @@ function ReportModal({
 
   const target = report?.target;
   const blocked = targetStatus !== 'active';
-  const chatList = chats.data ?? [];
 
   const runConfirm = async () => {
     if (!confirm) return;
@@ -955,21 +934,6 @@ function ReportModal({
     } finally {
       setBusy(false);
     }
-  };
-
-  const requestDeleteChat = (chat: AdminChatRef) => {
-    if (!report) return;
-    setConfirm({
-      title: 'Удалить чат?',
-      message: `Чат «${chat.title || chat.type}» и все его сообщения будут удалены без возможности восстановления.`,
-      label: 'Удалить чат',
-      danger: true,
-      run: async () => {
-        await api.api.adminChatDelete(chat.id, note.trim() || report.reason);
-        await qc.invalidateQueries({ queryKey: ['admin'] });
-        onToast('Чат удалён');
-      },
-    });
   };
 
   return (
@@ -1046,45 +1010,6 @@ function ReportModal({
               </View>
             </GlassCard>
 
-            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700', letterSpacing: 0.5, marginBottom: 6 }}>
-              ЧАТЫ НАРУШИТЕЛЯ
-            </Text>
-            <ErrorBanner text={chats.error ? humanError(chats.error) : ''} />
-            {chats.isLoading ? (
-              <GlassCard style={{ marginBottom: 14 }}>
-                <View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загрузка чатов…</Text></View>
-              </GlassCard>
-            ) : chatList.length === 0 ? (
-              <GlassCard style={{ marginBottom: 14 }}>
-                <View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Пользователь не состоит в чатах.</Text></View>
-              </GlassCard>
-            ) : (
-              chatList.map((chat) => (
-                <GlassCard key={chat.id} style={{ marginBottom: 8 }}>
-                  <View style={{ padding: 12, gap: 8 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                      <View style={{ width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.accentSoft }}>
-                        <Text style={{ fontSize: 16 }}>{chatIcon(chat.type)}</Text>
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }} numberOfLines={1}>
-                          {chat.title || chat.type}
-                        </Text>
-                        <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
-                          участников {chat.membersCount} · сообщений {chat.lastSeq}
-                        </Text>
-                      </View>
-                      <StatusBadge text={chat.encryption === 'e2e' ? 'E2E' : 'server'} tone={chat.encryption === 'e2e' ? 'warning' : 'accent'} />
-                    </View>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
-                      <Btn title="Переписка" size="s" variant="ghost" onPress={() => onOpenChat(chat)} />
-                      <Btn title="Удалить чат" size="s" variant="danger" onPress={() => requestDeleteChat(chat)} />
-                    </View>
-                  </View>
-                </GlassCard>
-              ))
-            )}
-
             <View style={{ marginTop: 12 }}>
               <SettingsInput
                 label="Комментарий модератора"
@@ -1133,208 +1058,6 @@ function ReportModal({
         title={confirm?.title ?? ''}
         message={confirm?.message ?? ''}
         confirmLabel={confirm?.label ?? 'Подтвердить'}
-        danger={confirm?.danger}
-        loading={busy}
-        onClose={() => {
-          if (!busy) setConfirm(null);
-        }}
-        onConfirm={() => void runConfirm()}
-      />
-    </>
-  );
-}
-
-function AdminChatViewModal({
-  chat,
-  onClose,
-  onToast,
-}: {
-  chat: AdminChatRef | null;
-  onClose: () => void;
-  onToast: (text: string) => void;
-}) {
-  const theme = useTheme();
-  const view = useAdminChatView(chat?.id ?? null);
-  const deleteMessage = useAdminDeleteMessage();
-  const [texts, setTexts] = useState<Record<string, string>>({});
-  const [decrypting, setDecrypting] = useState(false);
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<ConfirmAction | null>(null);
-
-  useEffect(() => {
-    setTexts({});
-    setErr('');
-    setConfirm(null);
-    const data = view.data;
-    if (!chat || !data) {
-      setDecrypting(false);
-      return;
-    }
-    if (data.chat.encryption !== 'server' || !data.key) {
-      setDecrypting(false);
-      return;
-    }
-
-    let cancelled = false;
-    const key = fromB64(data.key.key);
-    setDecrypting(true);
-    void (async () => {
-      const map: Record<string, string> = {};
-      for (const message of data.messages) {
-        if (!message.objectId) {
-          map[message.id] = '';
-          continue;
-        }
-        try {
-          const bytes = await downloadObject(message.objectId);
-          if (!bytes) {
-            map[message.id] = '';
-            continue;
-          }
-          const payload = await decryptPayload(key, toB64(bytes), message.nonce);
-          map[message.id] = payload
-            ? (payload.text ?? (payload.file ? `📎 ${payload.file.name}` : ''))
-            : '';
-        } catch {
-          map[message.id] = '';
-        }
-      }
-      if (!cancelled) {
-        setTexts(map);
-        setDecrypting(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [chat?.id, view.data]);
-
-  const runConfirm = async () => {
-    if (!confirm) return;
-    setBusy(true);
-    setErr('');
-    try {
-      await confirm.run();
-    } catch (error) {
-      setErr(humanError(error));
-    } finally {
-      setBusy(false);
-      setConfirm(null);
-    }
-  };
-
-  const requestDelete = (message: { id: string; seq: number }) => {
-    if (!chat) return;
-    setConfirm({
-      title: 'Удалить сообщение?',
-      message: `Сообщение #${message.seq} будет удалено из чата у всех участников.`,
-      label: 'Удалить',
-      danger: true,
-      run: async () => {
-        await deleteMessage.mutateAsync({ chatId: chat.id, messageId: message.id });
-        onToast('Сообщение удалено');
-      },
-    });
-  };
-
-  const data = view.data;
-  const isE2e = data?.chat.encryption === 'e2e';
-  const messages = data?.messages ?? [];
-
-  return (
-    <>
-      <SettingsModal
-        visible={Boolean(chat)}
-        title={chat?.title || 'Переписка'}
-        subtitle={chat ? (chat.encryption === 'e2e' ? 'Секретный чат · только метаданные' : 'Серверный чат · расшифровка на клиенте') : undefined}
-        onClose={onClose}
-        maxWidth={600}
-      >
-        <ScrollView style={{ maxHeight: 560 }} showsVerticalScrollIndicator={false}>
-          <ErrorBanner text={err} />
-          <ErrorBanner text={view.error ? humanError(view.error) : ''} />
-
-          {view.isLoading ? (
-            <Text style={{ color: theme.textSecondary, fontSize: 13, paddingVertical: 10 }}>Загрузка переписки…</Text>
-          ) : null}
-
-          {isE2e ? (
-            <View
-              style={{
-                padding: 11,
-                marginBottom: 10,
-                borderRadius: 12,
-                borderWidth: 1,
-                borderColor: theme.warning,
-                backgroundColor: theme.warningSoft,
-              }}
-            >
-              <Text style={{ color: theme.warning, fontSize: 12.5, lineHeight: 18, fontWeight: '600' }}>
-                Секретный чат — содержимое зашифровано на устройствах. Доступны только метаданные.
-              </Text>
-            </View>
-          ) : null}
-
-          {data && data.chat.encryption === 'server' && !data.key ? (
-            <Text style={{ color: theme.textDisabled, fontSize: 12, marginBottom: 8 }}>
-              Ключ серверного чата ещё не создан — текст сообщений недоступен.
-            </Text>
-          ) : null}
-
-          {data && data.chat.encryption === 'server' && data.key ? (
-            <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginBottom: 8 }}>
-              Ключ сервера v{data.key.version} · расшифровка выполняется на этом устройстве
-              {decrypting ? ' · идёт расшифровка…' : ''}
-            </Text>
-          ) : null}
-
-          {messages.length === 0 && !view.isLoading ? (
-            <Text style={{ color: theme.textSecondary, fontSize: 13, paddingVertical: 8 }}>Сообщений нет.</Text>
-          ) : null}
-
-          {messages.map((message) => {
-            const text = texts[message.id];
-            return (
-              <View
-                key={message.id}
-                style={{
-                  paddingVertical: 9,
-                  borderBottomWidth: 1,
-                  borderBottomColor: theme.line,
-                  gap: 4,
-                }}
-              >
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
-                    @{message.senderUsername}
-                  </Text>
-                  <Text style={{ color: theme.textDisabled, fontSize: 11, fontVariant: ['tabular-nums'] as never }}>
-                    #{message.seq} · {formatDateTime(message.createdAt)}
-                  </Text>
-                </View>
-                {isE2e ? (
-                  <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>Тип: {message.kind} · зашифровано</Text>
-                ) : (
-                  <Text style={{ color: text ? theme.textPrimary : theme.textDisabled, fontSize: 13, lineHeight: 19 }}>
-                    {decrypting && text === undefined ? 'Расшифровка…' : text || (message.objectId ? 'Не удалось расшифровать' : 'Без текста')}
-                  </Text>
-                )}
-                <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-                  <Btn title="Удалить сообщение" size="s" variant="danger" onPress={() => requestDelete(message)} />
-                </View>
-              </View>
-            );
-          })}
-        </ScrollView>
-      </SettingsModal>
-
-      <SettingsConfirm
-        visible={confirm !== null}
-        title={confirm?.title ?? ''}
-        message={confirm?.message ?? ''}
-        confirmLabel={confirm?.label ?? 'Удалить'}
         danger={confirm?.danger}
         loading={busy}
         onClose={() => {

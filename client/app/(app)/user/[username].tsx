@@ -872,29 +872,6 @@ function MobileProfile({
           </>
         ) : null}
 
-        {nodesTotal > 0 || nodesOnline > 0 ? (
-          <View style={{ gap: 8, marginTop: modulesTotal > 0 ? 8 : 12 }}>
-            <View style={styles.mStatRow}>
-              <View style={[styles.mStatIcon, { backgroundColor: theme.successSoft }]}>
-                <Ionicons name="server-outline" size={16} color={theme.success} />
-              </View>
-              <Text style={{ color: theme.textPrimary, fontSize: 13.5, flex: 1 }}>Узлы сети</Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-                {nodesOnline} из {nodesTotal} онлайн
-              </Text>
-            </View>
-            {contribution > 0 ? (
-              <View style={styles.mStatRow}>
-                <View style={[styles.mStatIcon, { backgroundColor: theme.warningSoft }]}>
-                  <Ionicons name="cloud-upload-outline" size={16} color={theme.warning} />
-                </View>
-                <Text style={{ color: theme.textPrimary, fontSize: 13.5, flex: 1 }}>Вклад в сеть</Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 13 }}>{formatBytes(contribution)}</Text>
-              </View>
-            ) : null}
-          </View>
-        ) : null}
-
         {badges.length ? (
           <>
             <View style={styles.mDivider}>
@@ -1074,7 +1051,7 @@ function BrightProfile({
   const nodesTotal = Number(profile.nodesTotal ?? 0);
   const nodesOnline = Number(profile.nodesOnline ?? 0);
   const contribution = Number(profile.nodeCapacityBytes ?? 0);
-  const hasActivity = modulesTotal > 0 || nodesTotal > 0 || nodesOnline > 0 || contribution > 0;
+  const hasActivity = modulesTotal > 0;
 
   const [tab, setTab] = React.useState<'gifts' | 'stories' | 'modules'>('modules');
   const glassFill = 'rgba(255,255,255,0.08)';
@@ -1238,11 +1215,6 @@ function BrightProfile({
           Примерная площадь покрытия:{' '}
           <Text style={{ color: theme.accent, fontWeight: '800', textDecorationLine: 'underline' }}>{coverage}км²</Text>
         </Text>
-        {nodesTotal > 0 || contribution > 0 ? (
-          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-            Узлы: {nodesOnline} из {nodesTotal} онлайн{contribution > 0 ? ` · вклад ${formatBytes(contribution)}` : ''}
-          </Text>
-        ) : null}
       </Glass>
     </View>
   );

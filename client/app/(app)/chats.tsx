@@ -80,7 +80,6 @@ import { requestKmeshFeed, requestKmeshHistory, requestKmeshSearch } from '../..
 import { crc16 } from '../../src/kmesh/v1/protocol';
 import { cachePeerAccountKeys } from '../../src/kmesh/v1/pairKey';
 import { setChatSearchActive } from '../../src/state/chatSearchState';
-import { hasNetworkAccess } from '../../src/data/access';
 import { onReadAllRequest } from '../../src/state/chatEvents';
 import { dbGet, dbSet } from '../../src/data/db';
 import { useSearchGroupsSafe, type GroupSearchItem } from '../../src/components/chatinfo/ManageData';
@@ -1172,15 +1171,16 @@ export default function ChatsScreen() {
   );
 
   const removeChats = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], scope: 'all' | 'me' = 'all') => {
       setError('');
       try {
         const byId = new Map(everyChat.map((c) => [c.id, c]));
         await Promise.all(
           ids.map((id) => {
             const chat = byId.get(id);
+            if (scope === 'me') return api.api.deleteChat(id, 'me');
             const leave = chat && (chat.type === 'group' || chat.type === 'channel') && chat.myRole !== 'owner';
-            return leave ? api.api.leaveChat(id) : api.api.deleteChat(id);
+            return leave ? api.api.leaveChat(id) : api.api.deleteChat(id, 'all');
           }),
         );
         setPinned((prev) => {
@@ -1217,7 +1217,9 @@ export default function ChatsScreen() {
           : `Удалить ${chats.length} чатов? Несколько чатов могут быть покинуты.`
         : mode === 'leave'
           ? `Выйти из чата «${title}»? Вы перестанете получать сообщения.`
-          : `Удалить чат «${title}»? История переписки будет удалена.`;
+          : `Удалить чат «${title}»?
+«Удалить у всех» — чат и сообщения удалятся на серверах (хранятся ещё 7 дней на случай обращения в поддержку).
+«Удалить только у себя» — чат и сообщения исчезнут только у вас, на сервере они сохранятся.`;
     setConfirm({ ids, title, message, mode });
   }, [myUsername]);
 
@@ -2126,7 +2128,19 @@ export default function ChatsScreen() {
             : ''
         }
         message={confirm?.message ?? ''}
-        confirmLabel={confirm?.mode === 'leave' ? 'Выйти' : confirm?.mode === 'mixed' ? 'Продолжить' : 'Удалить'}
+        confirmLabel={confirm?.mode === 'leave' ? 'Выйти' : 'Удалить у всех'}
+        secondaryLabel="Удалить только у себя"
+        onSecondary={() => {
+          if (!confirm) return;
+          const ids = confirm.ids;
+          setDeleting(true);
+          void (async () => {
+            await removeChats(ids, 'me');
+            setDeleting(false);
+            setConfirm(null);
+            if (selecting) leaveSelection();
+          })();
+        }}
         busy={deleting}
         onCancel={() => setConfirm(null)}
         onConfirm={() => {
@@ -3097,13 +3111,11 @@ function ArchiveSection({
 function OnboardingCard() {
   const theme = useTheme();
   const reduced = useReducedMotion();
-  const networkAccess = useStore((s) => hasNetworkAccess(s.me));
   const allItems = [
     { key: 'chat', icon: 'chatbubbles-outline' as const, title: 'Чат', text: 'Начните переписку', href: '/compose?mode=direct' },
-    { key: 'node', icon: 'server-outline' as const, title: 'Узел', text: 'Своё хранилище', href: '/nodes' },
     { key: 'module', icon: 'hardware-chip-outline' as const, title: 'Модуль', text: 'ESP32 по BLE', href: '/modules' },
   ];
-  const items = allItems.filter((item) => item.key !== 'node' || networkAccess);
+  const items = allItems;
   return (
     <MotiView
       from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 12 }}

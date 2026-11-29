@@ -1902,6 +1902,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                     <MessageBubble
                       item={row.m}
                       group={row.group}
+                      plate={chat?.type === 'direct'}
                       post={isChannel}
                       onCopy={(t) => void copyMessageText(t)}
                       onReply={() => startReply(row.m)}
@@ -2008,7 +2009,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onLayout={(e) => setTopH(Math.round(e.nativeEvent.layout.height))}
           style={{ position: 'absolute', top: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-          <ProgressiveBlur edge="top" height={topH + 26} />
+          <ProgressiveBlur edge="top" height={topH} />
         <View style={{ paddingTop: shell.wide ? 0 : shell.insets.top }} pointerEvents="box-none">
         <ChatHeader
           title={title || 'Диалог'}
@@ -2231,7 +2232,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onLayout={(e) => setBottomH(Math.round(e.nativeEvent.layout.height))}
           style={{ position: 'absolute', bottom: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-        <ProgressiveBlur edge="bottom" height={bottomH + 26} />
+        <ProgressiveBlur edge="bottom" height={bottomH} />
         {/* «печатает» показываем только в шапке чата — дубль над композером убран. */}
 
         {dropBusy ? (
@@ -2458,6 +2459,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               (reactionTarget ?? sheetMessage) ? (
                 <MessageBubble
                   overlay
+                  plate={chat?.type === 'direct'}
                   item={(reactionTarget ?? sheetMessage) as ViewMessage}
                   group="single"
                   post={isChannel}

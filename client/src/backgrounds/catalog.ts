@@ -15,6 +15,8 @@ export type ProceduralSettings = {
   color: string | null;
   /** Анимация (по умолчанию выключена: статичный кадр экономит батарею). */
   animated: boolean;
+  /** Скорость анимации: 1 — обычная (0.25–3). */
+  speed?: number;
 };
 
 export const PROCEDURAL_LIBRARY: { id: ProceduralId; title: string; hint: string }[] = [
@@ -32,15 +34,16 @@ export function parseProcedural(info?: AvatarInfo | null): ProceduralSettings | 
   const id = info.objectId.slice(5) as ProceduralId;
   if (!PROCEDURAL_LIBRARY.some((p) => p.id === id)) return null;
   try {
-    const raw = JSON.parse(info.key) as { c?: string | null; a?: boolean };
-    return { id, color: typeof raw.c === 'string' && /^#[0-9a-f]{6}$/i.test(raw.c) ? raw.c : null, animated: Boolean(raw.a) };
+    const raw = JSON.parse(info.key) as { c?: string | null; a?: boolean; s?: number };
+    const speed = typeof raw.s === 'number' && Number.isFinite(raw.s) ? Math.min(3, Math.max(0.25, raw.s)) : 1;
+    return { id, color: typeof raw.c === 'string' && /^#[0-9a-f]{6}$/i.test(raw.c) ? raw.c : null, animated: Boolean(raw.a), speed };
   } catch {
     return { id, color: null, animated: false };
   }
 }
 
 export function makeProcedural(s: ProceduralSettings): { objectId: string; key: string; mime: string } {
-  return { objectId: `proc:${s.id}`, key: JSON.stringify({ c: s.color, a: s.animated }), mime: PROCEDURAL_MIME };
+  return { objectId: `proc:${s.id}`, key: JSON.stringify({ c: s.color, a: s.animated, s: s.speed ?? 1 }), mime: PROCEDURAL_MIME };
 }
 
 export function hexToRgb(hex: string): [number, number, number] {

@@ -28,6 +28,7 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
     let raf = 0;
     let last = 0;
     let clock = 0;
+    const speedMul = Math.min(3, Math.max(0.25, settings.speed ?? 1));
     let view = { canvasW: 1, canvasH: 1, logicalW: 1, logicalH: 1, dpr: 1, cellIsPixel: false };
 
     const size = () => {
@@ -49,7 +50,7 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
       if (now - last >= 33) {
         const dt = last ? Math.min(0.1, (now - last) / 1000) : 0;
         last = now;
-        clock += dt;
+        clock += dt * speedMul;
         pointer.s += ((pointer.inside ? 1 : 0) - pointer.s) * 0.12;
         draw();
       }
@@ -79,7 +80,7 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
       runner.dispose();
       gl.getExtension('WEBGL_lose_context')?.loseContext();
     };
-  }, [settings.id, settings.color, settings.animated, dark]);
+  }, [settings.id, settings.color, settings.animated, settings.speed, dark]);
 
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: baseCss(dark) }]}>

@@ -1352,8 +1352,9 @@ export const api = {
     req<{ status: 'joined' | 'requested'; chatId: string }>(`/v1/chats/${id}/join`, { method: 'POST' }),
   leaveChat: (id: string) =>
     req<{ ok: true }>(`/v1/chats/${id}/leave`, { method: 'POST' }),
-  deleteChat: (id: string) =>
-    req<{ ok: true }>(`/v1/chats/${id}`, { method: 'DELETE' }),
+  /** scope: 'all' — удалить у всех (хранится на сервере 7 дней), 'me' — только у себя (на сервере сохраняется). */
+  deleteChat: (id: string, scope: 'all' | 'me' = 'all') =>
+    req<{ ok: true }>(`/v1/chats/${id}?scope=${scope}`, { method: 'DELETE' }),
 
   /* ---- группы/каналы: настройки, права, роли ---- */
   patchChat: (id: string, input: { title?: string; description?: string; visibility?: ChatVisibility }) =>
@@ -1734,10 +1735,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ status, note }),
     }),
-  adminUserChats: (id: string) =>
-    req<AdminChatRef[]>(`/v1/admin/users/${encodeURIComponent(id)}/chats`),
-  adminChatView: (id: string) =>
-    req<AdminChatView>(`/v1/admin/chats/${encodeURIComponent(id)}/view`),
   adminDeleteMessage: (id: string) =>
     req<{ ok: true }>(`/v1/admin/messages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   adminWarnUser: (id: string, note: string) =>

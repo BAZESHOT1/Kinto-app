@@ -51,7 +51,7 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
       const tick = (now: number) => {
         if (!alive) return;
         if (now - last >= 33) {
-          clock += last ? Math.min(0.1, (now - last) / 1000) : 0;
+          clock += last ? Math.min(0.1, (now - last) / 1000) * Math.min(3, Math.max(0.25, settings.speed ?? 1)) : 0;
           last = now;
           render();
         }
@@ -69,7 +69,7 @@ export function ProceduralBackground({ settings, dark = true, dim = 0 }: { setti
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: baseCss(dark) }]}>
       <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, width: win.width, height: win.height }}>
-        <GLView key={`${settings.id}:${settings.color}:${settings.animated}:${dark}`} style={StyleSheet.absoluteFill} onContextCreate={onContext} />
+        <GLView key={`${settings.id}:${settings.color}:${settings.animated}:${settings.speed ?? 1}:${dark}`} style={StyleSheet.absoluteFill} onContextCreate={onContext} />
       </View>
       {dim > 0 ? <View style={[StyleSheet.absoluteFill, { backgroundColor: `rgba(0,0,0,${dim})` }]} /> : null}
     </View>

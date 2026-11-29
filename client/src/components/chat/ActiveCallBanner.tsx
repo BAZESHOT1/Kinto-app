@@ -35,7 +35,7 @@ export function ActiveCallBanner({
   }, []);
   return (
     <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={inCall ? 'Вернуться к звонку' : 'Присоединиться к звонку'} style={{ marginHorizontal: 12, marginTop: 6 }}>
-      <Glass radius={20} fill="rgba(34,197,94,0.14)" borderColor="rgba(34,197,94,0.45)" style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 10, paddingHorizontal: 12, gap: 12 }}>
+      <Glass radius={20} fill={theme.dark ? 'rgba(6,6,8,0.66)' : 'rgba(255,255,255,0.78)'} intensity={95} borderColor="rgba(34,197,94,0.45)" style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 10, paddingHorizontal: 12, gap: 12 }}>
         <View style={{ width: 38, height: 38, alignItems: 'center', justifyContent: 'center' }}>
           <MotiView
             from={{ scale: 0.7, opacity: 0.55 }}

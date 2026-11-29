@@ -755,7 +755,8 @@ export function useLeaveChat() {
 export function useDeleteChat() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => api.api.deleteChat(id),
+    mutationFn: (input: string | { id: string; scope: 'all' | 'me' }) =>
+      typeof input === 'string' ? api.api.deleteChat(input) : api.api.deleteChat(input.id, input.scope),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: [CHATS_KEY] });
       void qc.invalidateQueries({ queryKey: ['profile'] });
@@ -866,24 +867,6 @@ export function useResolveReport() {
     mutationFn: (input: { id: number; status: 'open' | 'resolved' | 'dismissed'; note?: string }) =>
       api.api.adminResolveReport(input.id, input.status, input.note),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['admin', 'reports'] }),
-  });
-}
-
-export function useAdminUserChats(userId: string | null) {
-  return useQuery({
-    queryKey: ['admin', 'userChats', userId],
-    queryFn: () => api.api.adminUserChats(userId as string),
-    enabled: Boolean(userId),
-    staleTime: 10_000,
-  });
-}
-
-export function useAdminChatView(chatId: string | null) {
-  return useQuery({
-    queryKey: ['admin', 'chatView', chatId],
-    queryFn: () => api.api.adminChatView(chatId as string),
-    enabled: Boolean(chatId),
-    staleTime: 0,
   });
 }
 

@@ -15,6 +15,8 @@ export function ConfirmDialog({
   title,
   message,
   confirmLabel = 'Удалить',
+  secondaryLabel,
+  onSecondary,
   busy = false,
   onCancel,
   onConfirm,
@@ -23,6 +25,9 @@ export function ConfirmDialog({
   title: string;
   message: string;
   confirmLabel?: string;
+  /** Вторая опасная кнопка (например «Удалить только у себя»): кнопки выстраиваются столбцом. */
+  secondaryLabel?: string;
+  onSecondary?: () => void;
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -51,7 +56,21 @@ export function ConfirmDialog({
           </View>
           <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 16, textAlign: 'center' }}>{title}</Text>
           <Text style={{ color: theme.textSecondary, fontSize: 13.5, lineHeight: 19, textAlign: 'center' }}>{message}</Text>
-          <View style={styles.row}>
+          <View style={[styles.row, secondaryLabel ? { flexDirection: 'column' } : null]}>
+            {secondaryLabel ? (
+              <Pressable
+                onPress={onSecondary}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel={secondaryLabel}
+                style={({ pressed }) => [
+                  styles.btn,
+                  { backgroundColor: pressed ? theme.dangerSoft : 'transparent', borderColor: theme.danger, opacity: busy ? 0.5 : 1 },
+                ]}
+              >
+                <Text style={{ color: theme.danger, fontWeight: '800', fontSize: 14 }}>{secondaryLabel}</Text>
+              </Pressable>
+            ) : null}
             <Pressable
               onPress={onCancel}
               disabled={busy}
