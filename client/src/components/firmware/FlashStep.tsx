@@ -92,6 +92,9 @@ export function FlashStep({
   const [log, setLog] = React.useState<string[]>([]);
   const [done, setDone] = React.useState(false);
   const [portName, setPortName] = React.useState('');
+  /** Свой .bin: адрес записи (0x0 — полный образ, 0x10000 — только приложение). */
+  const [customAddr, setCustomAddr] = React.useState(0);
+  const [customName, setCustomName] = React.useState('');
 
   const portRef = React.useRef<SerialPortLike | null>(null);
   const transportRef = React.useRef<{ disconnect: () => Promise<void> } | null>(null);
@@ -166,6 +169,26 @@ export function FlashStep({
     return loader;
   };
 
+  /** Прошивка собственного .bin с компьютера: выбор файла и адреса записи. */
+  const pickAndFlashCustom = () => {
+    if (typeof document === 'undefined') return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.bin,application/octet-stream';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      if (file.size > 16 * 1024 * 1024) {
+        setError('Файл больше 16 МБ — это не образ прошивки ESP32.');
+        return;
+      }
+      setCustomName(file.name);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await flash({ bytes, address: customAddr, name: file.name });
+    };
+    input.click();
+  };
+
   const connect = async () => {
     setError('');
     setHint('');
@@ -188,12 +211,12 @@ export function FlashStep({
     }
   };
 
-  const flash = async () => {
-    if (!build) {
+  const flash = async (custom?: { bytes: Uint8Array; address: number; name: string }) => {
+    if (!custom && !build) {
       setError('Сборка ещё не готова: прошивать нечего.');
       return;
     }
-    if (build.merged !== true) {
+    if (!custom && build && build.merged !== true) {
       setError('Старая сборка app-only: пересоберите прошивку, чтобы прошить из браузера.');
       return;
     }
@@ -204,13 +227,19 @@ export function FlashStep({
     setFlashing(true);
     try {
       const port = await ensurePort();
-      append(`Скачивание .bin со сборки ${build.id.slice(0, 8)}…`);
-      const path = await downloadFirmware(build.id);
-      const url = resolveDownloadUrl(path);
-      const response = await fetch(url, { credentials: 'include' });
-      if (!response.ok) throw new Error(`Hub вернул ${response.status} при скачивании прошивки.`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength < 1024) throw new Error('Файл прошивки подозрительно мал — возможно, Hub вернул ошибку.');
+      let bytes: Uint8Array;
+      if (custom) {
+        bytes = custom.bytes;
+        append(`Свой файл ${custom.name}, адрес записи 0x${custom.address.toString(16)}.`);
+      } else {
+        append(`Скачивание .bin со сборки ${build!.id.slice(0, 8)}…`);
+        const path = await downloadFirmware(build!.id);
+        const url = resolveDownloadUrl(path);
+        const response = await fetch(url, { credentials: 'include' });
+        if (!response.ok) throw new Error(`Hub вернул ${response.status} при скачивании прошивки.`);
+        bytes = new Uint8Array(await response.arrayBuffer());
+      }
+      if (bytes.byteLength < 1024) throw new Error('Файл прошивки подозрительно мал — возможно, это не .bin или Hub вернул ошибку.');
       append(`Получено ${(bytes.byteLength / 1024 / 1024).toFixed(2)} МБ. Подключение…`);
 
       const loader = await makeLoader(port);
@@ -218,7 +247,7 @@ export function FlashStep({
       append('Запись во flash…');
 
       await (loader.writeFlash as (opts: unknown) => Promise<void>)({
-        fileArray: [{ data: bytes, address: 0 }],
+        fileArray: [{ data: bytes, address: custom ? custom.address : 0 }],
         flashSize: 'keep',
         flashMode: 'keep',
         flashFreq: 'keep',
@@ -385,6 +414,31 @@ export function FlashStep({
             <Btn title="Прошить" size="s" loading={flashing} disabled={!flashable || connecting} onPress={() => void flash()} />
           </View>
         </View>
+
+        {Platform.OS === 'web' && supported ? (
+          <View style={{ marginTop: 12, gap: 8 }}>
+            <PillGroup
+              label="Свой .bin: адрес записи"
+              value={customAddr}
+              options={[
+                { value: 0, label: '0x0 — полный образ (merged)' },
+                { value: 0x10000, label: '0x10000 — только приложение' },
+              ]}
+              onChange={(value) => setCustomAddr(value)}
+            />
+            <Btn
+              title={customName ? `Выбрать другой .bin (${customName})` : 'Выбрать .bin и прошить'}
+              size="s"
+              variant="ghost"
+              loading={flashing}
+              disabled={connecting}
+              onPress={pickAndFlashCustom}
+            />
+            <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>
+              Подойдёт любой .bin для вашей платы: merged-образ пишется с 0x0, app-only — с 0x10000 (раздел app0). Образ не проверяется — выбирайте файл под свой чип.
+            </Text>
+          </View>
+        ) : null}
 
         {!ready ? (
           <Text style={{ color: theme.warning, fontSize: 11.5, marginTop: 8 }}>

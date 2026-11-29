@@ -245,7 +245,7 @@ export function SimpleFirmwareWizard({
         // лидера БД. Не помечаем сборку проваленной: продолжаем опрос.
         const message = error instanceof Error ? error.message : String(error);
         const status = (error as { status?: number }).status ?? 0;
-        const transient = [500, 502, 503, 504].includes(status) || /500|502|503|504|temporarily|временно|network|offline/i.test(message);
+        const transient = [500, 502, 503, 504].includes(status) || /500|502|503|504|temporarily|временно|network|offline|abort|timeout|timed out|failed to fetch|load failed|fetch/i.test(message) || (error as { name?: string }).name === 'AbortError';
         console.warn('[fw] status poll error', { status, message, count: buildErrorCountRef.current });
         if (!transient && buildErrorCountRef.current >= 5) {
           setBuildError(`Не удаётся получить статус сборки: ${message}. Нажмите «Повторить».`);
