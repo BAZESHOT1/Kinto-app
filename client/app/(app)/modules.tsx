@@ -64,7 +64,8 @@ import {
 } from '../../src/components/modules/moduleUi';
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { ModuleConfigSheet } from '../../src/components/modules/ModuleConfigSheet';
-import { ClusterMap, nodeIdFromMac, type MapLink, type MapNode } from '../../src/components/modules/ClusterMap';
+import { nodeIdFromMac, type MapLink, type MapNode } from '../../src/components/modules/ClusterMap';
+import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
 import { kv } from '../../src/crypto/storage';
 import { router } from 'expo-router';
 
@@ -1046,47 +1047,11 @@ export default function ModulesScreen() {
         </SettingsSection>
       )}
 
-      {/* 2. КАРТА КЛАСТЕРА — от последнего подключённого носимого, данные модуля + Hub. */}
-      <SettingsSection
-        title="Карта кластера"
-        delay={motion.staggerStepMs}
-        right={
-          <Text style={{ color: theme.textDisabled, fontSize: 11.5, fontWeight: '600' }}>
-            {map.nodes.length ? `${map.nodes.length} узлов` : ''}
-          </Text>
-        }
-      >
+      {/* 2. КАРТА МОДУЛЕЙ — географическая (OpenStreetMap), по добровольным измерениям. */}
+      <SettingsSection title="Карта модулей" delay={motion.staggerStepMs}>
         <GlassCard>
-          {map.nodes.length ? (
-            <ClusterMap nodes={map.nodes} links={map.links} />
-          ) : (
-            <View style={{ padding: 18, alignItems: 'center', gap: 8 }}>
-              <Ionicons name="git-network-outline" size={26} color={theme.textDisabled} />
-              <Text style={{ color: theme.textSecondary, fontSize: 12, textAlign: 'center', lineHeight: 18 }}>
-                Подключите носимый модуль — карта строится от него и обновляется по данным модуля и Hub.
-              </Text>
-            </View>
-          )}
+          <GeoMapPanel />
         </GlassCard>
-        {map.nodes.length ? (
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 2, marginTop: 8 }}>
-            {[
-              { c: theme.accent, t: 'мой модуль' },
-              { c: theme.success, t: 'онлайн' },
-              { c: theme.textDisabled, t: 'офлайн' },
-            ].map((x) => (
-              <View key={x.t} style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                <View style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: x.c }} />
-                <Text style={{ color: theme.textDisabled, fontSize: 10.5 }}>{x.t}</Text>
-              </View>
-            ))}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-              <Ionicons name="globe-outline" size={11} color={theme.warning} />
-              <Text style={{ color: theme.textDisabled, fontSize: 10.5 }}>шлюз с Hub</Text>
-            </View>
-            <Text style={{ color: theme.textDisabled, fontSize: 10.5 }}>нижний ряд — соседние кластеры</Text>
-          </View>
-        ) : null}
       </SettingsSection>
 
       {/* 3. КОМПАКТНЫЙ СПИСОК — онлайн сначала. */}

@@ -2,6 +2,7 @@
  * Приватность: кто может приглашать в группы/каналы и список заблокированных.
  * Данные — GET /v1/me и GET /v1/me/blocked, без локальных заглушек.
  */
+import { isGeoEnabled, setGeoEnabled } from '../../../src/geo/geoCollector';
 import React from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -44,6 +45,52 @@ const CALL_OPTIONS: { value: CallPrivacy; title: string; subtitle: string }[] = 
   { value: 'chats', title: 'С кем есть чат', subtitle: 'Только те, с кем у вас есть личный чат' },
   { value: 'nobody', title: 'Никто', subtitle: 'Звонки в личных чатах отключены: вам предложат написать сообщение' },
 ];
+
+function GeoConsentSection() {
+  const theme = useTheme();
+  const [on, setOn] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [note, setNote] = React.useState('');
+  React.useEffect(() => {
+    let alive = true;
+    void isGeoEnabled().then((v) => { if (alive) setOn(v); });
+    return () => { alive = false; };
+  }, []);
+  const toggle = async () => {
+    setBusy(true);
+    setNote('');
+    const res = await setGeoEnabled(!on);
+    if (res.ok) setOn(!on);
+    else setNote(res.reason ?? 'Не удалось изменить настройку');
+    setBusy(false);
+  };
+  return (
+    <SettingsSection title="Коллективная карта модулей" delay={160}>
+      <GlassCard>
+        <SettingsRow
+          icon="map-outline"
+          title="Участвовать в коллективной карте"
+          subtitle={on ? 'Включено: пока приложение открыто' : 'Выключено'}
+          disabled={busy}
+          onPress={() => void toggle()}
+          right={<Ionicons name={on ? 'toggle' : 'toggle-outline'} size={26} color={on ? theme.accent : theme.textDisabled} />}
+        />
+        <View style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 6 }}>
+          <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+            Если включено, приложение иногда (не чаще раза в 20 секунд, только пока оно открыто и подключён ваш модуль) берёт
+            примерную геопозицию телефона и сопоставляет её с уровнем сигнала (RSSI) услышанных модулей. Эти измерения хранятся
+            на сервере до 14 дней и нужны только для оценки положения и зоны покрытия стационарных узлов.
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+            Фоновое отслеживание не включается. Положение носимых модулей другим пользователям не показывается. При
+            выключении ваши измерения удаляются.
+          </Text>
+          {note ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{note}</Text> : null}
+        </View>
+      </GlassCard>
+    </SettingsSection>
+  );
+}
 
 export default function PrivacyScreen() {
   const theme = useTheme();
@@ -275,6 +322,8 @@ export default function PrivacyScreen() {
           </GlassCard>
         )}
       </SettingsSection>
+
+      <GeoConsentSection />
 
       <SettingsSection title="Как это работает" delay={200}>
         <GlassCard>

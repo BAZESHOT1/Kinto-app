@@ -250,6 +250,41 @@ export type ChatTopic = {
   callId: string | null;
   members: TopicMember[];
 };
+export type GeoMeasurement = {
+  /** id услышанного узла */
+  node: number;
+  /** 0 — ESP-NOW, 1 — LoRa */
+  iface: 0 | 1;
+  rssi: number;
+  lat: number;
+  lon: number;
+  /** точность GPS, м */
+  acc: number;
+  /** время измерения (мс), по часам телефона */
+  t: number;
+  /** качество/доверие 0..1 */
+  q: number;
+  /** id модуля-измерителя */
+  own?: number;
+};
+export type GeoNode = {
+  nodeId: number;
+  name: string;
+  type: string;
+  stationary: boolean;
+  mine: boolean;
+  lastHeartbeatAt: string;
+  lastMeasuredAt: string;
+  source: string;
+  lat: number;
+  lon: number;
+  accuracyM: number;
+  confidence: number;
+  measurements: number;
+  observers: number;
+  coverage: Record<'espnow' | 'lora', { polygon: Array<[number, number]>; samples: number } | null>;
+};
+export type GeoMapResponse = { ok: true; consent: boolean; nodes: GeoNode[]; window?: { maxPerNode: number; maxObservers: number; ttlDays: number } };
 export type TopicsState = { ok: true; enabled: boolean; canManage?: boolean; topics: ChatTopic[] };
 
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -1956,6 +1991,14 @@ export const api = {
 
   kmeshV1Links: (nodeId: number, nb: number[][], lora?: [number, number]) =>
     req<{ ok: true }>('/v1/kmesh/v1/links', { method: 'POST', body: JSON.stringify({ node_id: nodeId, nb, ...(lora ? { lora } : {}) }) }),
+
+  /* ---- коллективная карта модулей ---- */
+  geoConsent: () => req<{ ok: true; enabled: boolean; consentedAt: string | null; ttlDays: number }>('/v1/kmesh/v1/geo/consent'),
+  geoSetConsent: (enabled: boolean) =>
+    req<{ ok: true; enabled: boolean }>('/v1/kmesh/v1/geo/consent', { method: 'POST', body: JSON.stringify({ enabled }) }),
+  geoSendMeasurements: (items: GeoMeasurement[]) =>
+    req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', { method: 'POST', body: JSON.stringify({ items }) }),
+  geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
 
   kmeshV1Modules: () =>
     req<{

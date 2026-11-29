@@ -629,6 +629,16 @@ bool KlintoNode::sinkSend(void *ctx, const kl_packet_t *pkt, uint8_t iface, uint
   return false;
 }
 
+/* Не больше 6 строк лога в секунду на источник: UART/USB-CDC при полном буфере блокирует задачу, и радио голодает. */
+static bool kl_log_budget(uint32_t *window_ms, uint8_t *count) {
+  const uint32_t now = millis();
+  if (now - *window_ms >= 1000u) {
+    *window_ms = now;
+    *count = 0;
+  }
+  return (*count)++ < 6;
+}
+
 void KlintoNode::sinkDeliver(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface) {
   KlintoNode *self = (KlintoNode *)ctx;
   if (!pkt) return;
@@ -699,16 +709,6 @@ bool KlintoNode::ramUpPop(RamUp *out) {
   }
   portEXIT_CRITICAL(&ram_up_mux_);
   return ok;
-}
-
-/* Не больше 6 строк лога в секунду на источник: UART/USB-CDC при полном буфере блокирует задачу, и радио голодает. */
-static bool kl_log_budget(uint32_t *window_ms, uint8_t *count) {
-  const uint32_t now = millis();
-  if (now - *window_ms >= 1000u) {
-    *window_ms = now;
-    *count = 0;
-  }
-  return (*count)++ < 6;
 }
 
 void KlintoNode::sinkArchive(void *ctx, const kl_packet_t *pkt) {

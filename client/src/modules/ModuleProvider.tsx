@@ -9,6 +9,7 @@
  *  - при разрыве — detachModule и честный статус;
  *  - не спамить: не чаще одной попытки в 30 секунд и никогда на экране логина.
  */
+import { feedModuleInfo } from '../geo/geoCollector';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
 import { useQueryClient } from '@tanstack/react-query';
@@ -1185,6 +1186,11 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     if (Date.now() - linksSentRef.current < 30_000) return;
     linksSentRef.current = Date.now();
     void api.kmeshV1Links(nodeId, nb, info?.lora).catch(() => undefined);
+  }, [info]);
+
+  // Коллективная карта: измерения RSSI из INFO + геопозиция телефона (только при согласии и открытом приложении).
+  useEffect(() => {
+    feedModuleInfo(info);
   }, [info]);
 
   // Место сообщения в очереди отправки в модуль: «Очередь: N» вместо безымянных часов.

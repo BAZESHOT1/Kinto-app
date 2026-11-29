@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Карта модулей</title>
+<link rel="stylesheet" href="/leaflet/leaflet.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; background: #0f1115; }
+  .legend { background: rgba(15,17,21,.86); color: #e8eaf0; font: 12px/1.45 -apple-system, Segoe UI, Roboto, sans-serif; padding: 8px 10px; border-radius: 10px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }
+  .legend .ln { display: inline-block; width: 18px; height: 0; border-top: 2px solid; margin-right: 6px; vertical-align: 3px; }
+  .legend .ln.d { border-top-style: dashed; }
+  .empty { position: absolute; z-index: 1000; left: 50%; top: 50%; transform: translate(-50%, -50%); background: rgba(15,17,21,.86); color: #e8eaf0; font: 14px sans-serif; padding: 12px 16px; border-radius: 12px; text-align: center; max-width: 80%; display: none; }
+  .leaflet-container { font-family: -apple-system, Segoe UI, Roboto, sans-serif; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="empty" class="empty">Пока нет данных: измерения появятся, когда участники карты пройдут рядом со стационарными узлами.</div>
+<script src="/leaflet/leaflet.js"></script>
+<script>
+(function () {
+  // Тайлы: OpenStreetMap (https://operations.osmfoundation.org/policies/tiles/). Для большой нагрузки замените URL на свой тайл-сервер.
+  var TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  var ATTR = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+  var COLORS = { gateway: '#22c55e', router: '#3b82f6', wearable: '#f59e0b' };
+  var map = L.map('map', { zoomControl: true, attributionControl: true }).setView([55.75, 37.62], 11);
+  var tiles = L.tileLayer(TILE_URL, { maxZoom: 19, attribution: ATTR });
+  var tileErrors = 0;
+  tiles.on('tileerror', function () { tileErrors++; if (tileErrors === 5) post({ type: 'tiles-error' }); });
+  tiles.addTo(map);
+  var markers = {}, circles = {}, polys = {};
+  var me = null, selected = null, fitted = false;
+
+  function post(msg) {
+    var s = JSON.stringify(msg);
+    if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(s);
+    else if (window.parent && window.parent !== window) window.parent.postMessage(s, '*');
+  }
+
+  var legend = L.control({ position: 'bottomleft' });
+  legend.onAdd = function () {
+    var d = L.DomUtil.create('div', 'legend');
+    d.innerHTML =
+      '<div><i style="background:' + COLORS.gateway + '"></i>шлюз</div>' +
+      '<div><i style="background:' + COLORS.router + '"></i>ретранслятор</div>' +
+      '<div><i style="background:' + COLORS.wearable + '"></i>мой носимый модуль</div>' +
+      '<div><span class="ln" style="border-color:#38bdf8"></span>слышимость ESP-NOW</div>' +
+      '<div><span class="ln d" style="border-color:#c084fc"></span>слышимость LoRa</div>' +
+      '<div style="opacity:.7">пунктирный круг — погрешность положения</div>';
+    return d;
+  };
+  legend.addTo(map);
+
+  function colorOf(n) { return n.type === 'шлюз' ? COLORS.gateway : n.type === 'ретранслятор' ? COLORS.router : COLORS.wearable; }
+  function ageH(n) { return (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000; }
+  function tween(marker, to) {
+    var from = marker.getLatLng(), t0 = performance.now(), D = 600;
+    function step(t) {
+      var k = Math.min(1, (t - t0) / D), e = k * (2 - k);
+      marker.setLatLng([from.lat + (to[0] - from.lat) * e, from.lng + (to[1] - from.lng) * e]);
+      if (circles[marker.__id]) circles[marker.__id].setLatLng(marker.getLatLng());
+      if (k < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+
+  function setNodes(nodes) {
+    var alive = {};
+    nodes.forEach(function (n) {
+      var h = ageH(n);
+      if (h > 24 * 7) return; // устаревшие точки скрываем
+      alive[n.nodeId] = true;
+      var stale = h > 6;
+      var color = colorOf(n);
+      var ll = [n.lat, n.lon];
+      var m = markers[n.nodeId];
+      if (!m) {
+        m = L.circleMarker(ll, { radius: 8, color: '#fff', weight: 2, fillColor: color, fillOpacity: 0.95 });
+        m.__id = n.nodeId;
+        m.on('click', function () { selected = n.nodeId; post({ type: 'select', nodeId: n.nodeId }); });
+        m.addTo(map);
+        markers[n.nodeId] = m;
+      } else {
+        tween(m, ll);
+      }
+      m.setStyle({ fillColor: color, fillOpacity: stale ? 0.45 : 0.95, weight: selected === n.nodeId ? 4 : 2 });
+      var c = circles[n.nodeId];
+      var r = Math.max(25, n.accuracyM);
+      if (!c) { c = L.circle(ll, { radius: r, color: color, weight: 1, dashArray: '4 4', fillOpacity: 0.06 }).addTo(map); circles[n.nodeId] = c; }
+      else { c.setRadius(r); c.setStyle({ color: color, opacity: stale ? 0.4 : 0.9 }); }
+      ['espnow', 'lora'].forEach(function (k) {
+        var key = n.nodeId + k, cov = n.coverage && n.coverage[k];
+        if (!cov || !cov.polygon || !cov.polygon.length) { if (polys[key]) { map.removeLayer(polys[key]); delete polys[key]; } return; }
+        var pts = cov.polygon.map(function (p) { return [p[1], p[0]]; });
+        var style = k === 'lora' ? { color: '#c084fc', dashArray: '6 6', fillColor: '#c084fc' } : { color: '#38bdf8', fillColor: '#38bdf8' };
+        style.weight = 1.5; style.fillOpacity = 0.12 + 0.12 * n.confidence; style.opacity = stale ? 0.4 : 0.9;
+        if (polys[key]) { polys[key].setLatLngs(pts); polys[key].setStyle(style); }
+        else polys[key] = L.polygon(pts, style).addTo(map);
+      });
+    });
+    Object.keys(markers).forEach(function (id) {
+      if (!alive[id]) {
+        map.removeLayer(markers[id]); delete markers[id];
+        if (circles[id]) { map.removeLayer(circles[id]); delete circles[id]; }
+        ['espnow', 'lora'].forEach(function (k) { if (polys[id + k]) { map.removeLayer(polys[id + k]); delete polys[id + k]; } });
+      }
+    });
+    document.getElementById('empty').style.display = Object.keys(alive).length ? 'none' : 'block';
+    if (!fitted && Object.keys(alive).length) {
+      var b = L.latLngBounds(nodes.filter(function (n) { return alive[n.nodeId]; }).map(function (n) { return [n.lat, n.lon]; }));
+      map.fitBounds(b.pad(0.4), { maxZoom: 16 }); fitted = true;
+    }
+  }
+
+  function setMe(p) {
+    if (!p) return;
+    if (me) me.setLatLng([p.lat, p.lon]);
+    else me = L.circleMarker([p.lat, p.lon], { radius: 6, color: '#fff', weight: 2, fillColor: '#ef4444', fillOpacity: 1 }).addTo(map);
+  }
+
+  function onMsg(raw) {
+    var m; try { m = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
+    if (!m) return;
+    if (m.type === 'nodes') setNodes(m.nodes || []);
+    else if (m.type === 'me') setMe(m);
+    else if (m.type === 'focus') { var mk = markers[m.nodeId]; if (mk) { selected = m.nodeId; map.setView(mk.getLatLng(), Math.max(map.getZoom(), 15)); } }
+  }
+  window.addEventListener('message', function (e) { onMsg(e.data); });
+  document.addEventListener('message', function (e) { onMsg(e.data); });
+  post({ type: 'ready' });
+})();
+</script>
+</body>
+</html>
