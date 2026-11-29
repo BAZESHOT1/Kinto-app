@@ -38,6 +38,10 @@ class EspNowInterface : public INetInterface {
   uint32_t txOk() const { return tx_ok_; }
   uint32_t txErr() const { return tx_err_; }
   int lastTxErr() const { return last_tx_err_; }
+  uint32_t cbOk() const { return s_cb_ok; }
+  uint32_t cbFail() const { return s_cb_fail; }
+  static volatile uint32_t s_cb_ok;
+  static volatile uint32_t s_cb_fail;
   uint16_t getMTU() const override { return 228; }
   int8_t getLinkQuality() const override;
   uint8_t id() const override { return KL_IFACE_ESPNOW; }

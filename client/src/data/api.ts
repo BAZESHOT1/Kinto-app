@@ -282,7 +282,14 @@ export type GeoNode = {
   confidence: number;
   measurements: number;
   observers: number;
-  coverage: Record<'espnow' | 'lora', { polygon: Array<[number, number]>; samples: number } | null>;
+  /** Зоны слышимости по уровням сигнала (3 зелёный … 0 коричневый), для каждого радио. */
+  coverage: Record<'espnow' | 'lora', Array<{ level: 0 | 1 | 2 | 3; polygon: Array<[number, number]>; samples: number }>>;
+  battery: number | null;
+  externalPower: boolean;
+  hasLora: boolean;
+  hasEspnow: boolean;
+  /** Штатный узел покрытия Kinto. */
+  official: boolean;
 };
 export type GeoMapResponse = { ok: true; consent: boolean; nodes: GeoNode[]; window?: { maxPerNode: number; maxObservers: number; ttlDays: number } };
 export type TopicsState = { ok: true; enabled: boolean; canManage?: boolean; topics: ChatTopic[] };
@@ -1999,6 +2006,7 @@ export const api = {
   geoSendMeasurements: (items: GeoMeasurement[]) =>
     req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', { method: 'POST', body: JSON.stringify({ items }) }),
   geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
+  kmeshBuildConfig: () => req<{ ok: true; tempMeshKey: string; hubUrl: string }>('/v1/kmesh/v1/build-config'),
 
   kmeshV1Modules: () =>
     req<{

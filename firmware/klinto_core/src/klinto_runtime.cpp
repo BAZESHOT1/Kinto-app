@@ -1218,10 +1218,11 @@ void KlintoNode::meshTaskEntry(void *arg) {
         }
       }
       if (self->cfg_.espnow_enabled) {
-        Serial.printf("[radio] espnow rx_raw=%lu bad=%lu not_us=%lu tx_ok=%lu tx_err=%lu last_err=%d\n",
+        Serial.printf("[radio] espnow rx_raw=%lu bad=%lu not_us=%lu tx_ok=%lu tx_err=%lu last_err=%d cb_ok=%lu cb_fail=%lu\n",
                       (unsigned long)self->espnow_.rxRaw(), (unsigned long)self->espnow_.rxMagicBad(),
                       (unsigned long)self->espnow_.rxNotForUs(), (unsigned long)self->espnow_.txOk(),
-                      (unsigned long)self->espnow_.txErr(), self->espnow_.lastTxErr());
+                      (unsigned long)self->espnow_.txErr(), self->espnow_.lastTxErr(),
+                      (unsigned long)self->espnow_.cbOk(), (unsigned long)self->espnow_.cbFail());
       }
     }
     /* 30 секунд стабильной работы: подтверждаем OTA-образ и фиксируем build. */

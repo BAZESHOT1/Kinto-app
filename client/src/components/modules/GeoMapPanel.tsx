@@ -76,15 +76,15 @@ export function GeoMapPanel() {
       {sel ? (
         <View style={{ gap: 3, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: theme.line }}>
           <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 14 }}>{sel.name || `Узел ${sel.nodeId.toString(16)}`} · {sel.type}</Text>
-          <Text style={muted}>ID {sel.nodeId.toString(16)} · последний сигнал узла {ago(sel.lastHeartbeatAt)}</Text>
-          <Text style={muted}>Последнее измерение {ago(sel.lastMeasuredAt)} · {sel.source}</Text>
+          {sel.official ? (
+            <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>Это штатный узел покрытия Kinto и принадлежит команде разработчиков.</Text>
+          ) : null}
+          <Text style={muted}>ID {sel.nodeId.toString(16)} · heartbeat: {ago(sel.lastHeartbeatAt)}</Text>
           <Text style={muted}>
-            Положение приблизительное: ±{sel.accuracyM} м · уверенность {Math.round(sel.confidence * 100)}% · измерений {sel.measurements}, независимых измерителей {sel.observers}
+            Заряд: {sel.externalPower ? 'внешнее питание' : sel.battery != null ? `${sel.battery}%` : 'нет данных'} · радио: {[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' + ') || 'нет данных'}
           </Text>
-          <Text style={muted}>
-            {sel.coverage.espnow ? `ESP-NOW: слышимость по ${sel.coverage.espnow.samples} замерам. ` : ''}
-            {sel.coverage.lora ? `LoRa: слышимость по ${sel.coverage.lora.samples} замерам.` : ''}
-          </Text>
+          <Text style={muted}>Измерений: {sel.measurements} (независимых измерителей {sel.observers}) · последнее {new Date(sel.lastMeasuredAt).toLocaleString('ru-RU')}</Text>
+          <Text style={muted}>Погрешность положения ±{sel.accuracyM} м · уверенность {Math.round(sel.confidence * 100)}%</Text>
           <Btn title="Показать на карте" size="s" variant="ghost" onPress={() => setFocusId(sel.nodeId)} />
         </View>
       ) : (

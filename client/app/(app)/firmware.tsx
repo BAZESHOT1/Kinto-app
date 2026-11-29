@@ -9,9 +9,26 @@ import { SettingsPage } from '../../src/components/settings/SettingsUI';
 import { FirmwareWizard } from '../../src/components/firmware/FirmwareWizard';
 import { FlashStep } from '../../src/components/firmware/FlashStep';
 import { Btn } from '../../src/components/Btn';
+import { Text } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import * as api from '../../src/data/api';
+import { useTheme } from '../../src/theme/useTheme';
 
 export default function FirmwareScreen() {
+  const theme = useTheme();
   const [custom, setCustom] = React.useState(false);
+  const [cfgNote, setCfgNote] = React.useState('');
+  const copyLocalConfig = async () => {
+    setCfgNote('');
+    try {
+      const c = await api.api.kmeshBuildConfig();
+      const text = `#pragma once\n#define KL_TEMP_MESH_KEY "${c.tempMeshKey}"\n#define KL_HUB_URL "${c.hubUrl}"\n// #define KL_WIFI_SSID "..."   // только для шлюза\n// #define KL_WIFI_PASS "..."\n`;
+      await Clipboard.setStringAsync(text);
+      setCfgNote('Скопировано. Вставьте в firmware/klinto_core/pio/local.h (файл в .gitignore, в git не попадёт).');
+    } catch (e) {
+      setCfgNote(e instanceof Error ? e.message : 'Не удалось получить параметры сети');
+    }
+  };
   return (
     <SettingsPage
       title="Прошивка модуля"
@@ -24,6 +41,8 @@ export default function FirmwareScreen() {
           size="s"
           onPress={() => setCustom((v) => !v)}
         />
+        <Btn title="Своя сборка из исходников: скопировать pio/local.h" variant="ghost" size="s" onPress={() => void copyLocalConfig()} />
+        {cfgNote ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>{cfgNote}</Text> : null}
         {custom ? <FlashStep build={null} onDownload={() => undefined} onDone={() => undefined} /> : null}
         <FirmwareWizard />
       </View>

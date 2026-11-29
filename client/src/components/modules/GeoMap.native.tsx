@@ -13,7 +13,7 @@ export type GeoMapProps = {
   height?: number;
 };
 
-const MAP_URL = 'https://kintoapp.xyz/geomap.html';
+const MAP_URL = 'https://kintoapp.xyz/geomap.html?native=1';
 
 export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = 380 }: GeoMapProps) {
   const ref = React.useRef<WebView | null>(null);

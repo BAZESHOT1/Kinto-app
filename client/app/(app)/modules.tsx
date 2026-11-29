@@ -66,6 +66,7 @@ import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { ModuleConfigSheet } from '../../src/components/modules/ModuleConfigSheet';
 import { nodeIdFromMac, type MapLink, type MapNode } from '../../src/components/modules/ClusterMap';
 import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
+import { KmeshModuleCard, ROLE_COLORS } from '../../src/components/modules/KmeshModuleCard';
 import { kv } from '../../src/crypto/storage';
 import { router } from 'expo-router';
 
@@ -441,6 +442,7 @@ export default function ModulesScreen() {
   const [connectOpen, setConnectOpen] = useState(false);
   const [flowMode, setFlowMode] = useState<FlowMode | undefined>(undefined);
   const [mapExpanded, setMapExpanded] = useState(false);
+  const [tab, setTab] = useState<'modules' | 'map'>('modules');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ModuleFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1005,28 +1007,79 @@ export default function ModulesScreen() {
 
   return (
     <SettingsPage
-      title="Модули"
+      title="Модули kMesh"
       subtitle={subtitle}
-      right={<HeaderIconButton icon="add" label="Добавить модуль" onPress={() => router.push('/modules-add')} />}
+      right={
+        <View style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, gap: 2 }}>
+          {([['modules', 'Модули'], ['map', 'Карта']] as const).map(([id, label]) => (
+            <Pressable
+              key={id}
+              onPress={() => setTab(id)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: tab === id }}
+              style={{ paddingHorizontal: 12, paddingVertical: 7, borderRadius: 11, backgroundColor: tab === id ? theme.surface : 'transparent' }}
+            >
+              <Text style={{ color: tab === id ? theme.textPrimary : theme.textSecondary, fontSize: 15, fontWeight: '700' }}>{label}</Text>
+            </Pressable>
+          ))}
+        </View>
+      }
     >
+      {tab === 'map' ? (
+        <SettingsSection title="Карта модулей" delay={0}>
+          <GlassCard>
+            <GeoMapPanel />
+          </GlassCard>
+        </SettingsSection>
+      ) : (
+      <>
+      {/* Добавить модуль — крупная кнопка */}
+      <Pressable
+        onPress={() => router.push('/modules-add')}
+        accessibilityRole="button"
+        accessibilityLabel="Добавить модуль"
+        style={({ pressed }) => ({ borderRadius: 16, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, paddingVertical: 14, alignItems: 'center', marginBottom: 12, opacity: pressed ? 0.7 : 1 })}
+      >
+        <Text style={{ color: '#22C55E', fontSize: 40, fontWeight: '700' }}>Добавить модуль</Text>
+        <Text style={{ color: theme.textPrimary, fontSize: 12.5 }}>Подключить прошитый, прошить новый, запросить перенос</Text>
+      </Pressable>
+      <View style={{ flexDirection: 'row', gap: 14, marginBottom: 12, flexWrap: 'wrap' }}>
+        {([['Ретрансляторы', ROLE_COLORS.relay], ['Носимые модули', ROLE_COLORS.wearable], ['Шлюзы', ROLE_COLORS.gateway]] as const).map(([label, color]) => (
+          <View key={label} style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 2, borderColor: color, alignItems: 'center', justifyContent: 'center' }}>
+              <Ionicons name="bluetooth" size={12} color={color} />
+            </View>
+            <Text style={{ color, fontSize: 15 }}>{label}</Text>
+          </View>
+        ))}
+      </View>
       {/* 1. ПОДКЛЮЧЁННЫЙ МОДУЛЬ — только при активном BLE/USB-подключении. */}
       {directModule ? (
-        <SettingsSection title="Подключённый модуль" delay={0}>
-          <ConnectedModuleCard
-            module={directModule}
-            kind={directKind}
-            battery={Number(directInfo?.battery ?? directModule.battery ?? 0)}
-            rssi={Number(directInfo?.rssi || directModule.rssi || 0)}
-            firmware={directInfo?.firmware || directModule.firmware || ''}
-            radio={summarizeNb(directInfo?.nb, directInfo?.lora, Boolean(directInfo?.hw && (Number(directInfo.hw.i ?? 0) & 2) !== 0), Number(directInfo?.rssi || 0) || null)}
-            onDisconnect={() => void disconnectCurrent()}
-            onBlock={() => {
-              setBlockReason('');
-              setBlockTarget(directModule);
-            }}
-            onUnbind={() => setUnbindTarget(directModule)}
-            onOta={() => setOtaTarget(directModule)}
-          />
+        <SettingsSection title={`Подключен ${directKind === 'usb' ? 'USB' : 'Bluetooth'}`} delay={0}>
+          {(() => {
+            const rad = summarizeNb(directInfo?.nb, directInfo?.lora, Boolean(directInfo?.hw && (Number(directInfo.hw.i ?? 0) & 2) !== 0), Number(directInfo?.rssi || 0) || null);
+            const roleKey = directInfo?.role === 'gateway' ? 'gateway' : directInfo?.role === 'repeater' ? 'relay' : 'wearable';
+            return (
+              <KmeshModuleCard
+                name={directModule.customName || directModule.name || directInfo?.name || 'Модуль'}
+                mac={hardwareIdOf(directModule)}
+                role={roleKey}
+                linkText="подключён"
+                cluster={directInfo?.clusterId ? directInfo.clusterId.replace(/^ch/, '') : ''}
+                firmware={directInfo?.firmware || directModule.firmware || ''}
+                neighbors={directInfo?.nb?.length ?? null}
+                radio={{ espnowRssi: rad.espnowRssi, loraRssi: rad.loraRssi, hasLora: rad.hasLora, loraState: rad.loraState, espnowOn: true }}
+                onManage={() => router.push({ pathname: '/module-manage', params: { mac: hardwareIdOf(directModule), name: directModule.customName || directModule.name || '' } } as never)}
+                onCheck={() => void disconnectCurrent().then(() => undefined)}
+                extra={
+                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                    <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectCurrent()} />
+                    <Btn title="Отвязать" size="s" variant="ghost" onPress={() => setUnbindTarget(directModule)} />
+                  </View>
+                }
+              />
+            );
+          })()}
         </SettingsSection>
       ) : (
         <SettingsSection title="Подключённый модуль" delay={0}>
@@ -1047,12 +1100,7 @@ export default function ModulesScreen() {
         </SettingsSection>
       )}
 
-      {/* 2. КАРТА МОДУЛЕЙ — географическая (OpenStreetMap), по добровольным измерениям. */}
-      <SettingsSection title="Карта модулей" delay={motion.staggerStepMs}>
-        <GlassCard>
-          <GeoMapPanel />
-        </GlassCard>
-      </SettingsSection>
+
 
       {/* 3. КОМПАКТНЫЙ СПИСОК — онлайн сначала. */}
       <SettingsSection
@@ -1070,161 +1118,50 @@ export default function ModulesScreen() {
               {loading ? 'Загружаем модули…' : 'Модулей пока нет. Нажмите «+», чтобы добавить или прошить модуль.'}
             </Text>
           ) : (
-            rows.map((r, i) => {
+            rows.map((r) => {
               const fw = r.legacy?.firmware ?? '';
               const latest = r.legacy ? releases[r.legacy.board || 'esp32'] ?? releases.esp32 : undefined;
               const hasUpdate = firmwareUpdateAvailable(latest, fw);
-              const isGw = (r.legacy?.role ?? '') === 'gateway';
               const lastSeen = r.legacy?.lastSeenAt ?? r.legacy?.last_seen_at;
-              // Свежее из двух: статус kMesh (Hub слышал модуль) и запись сервера.
               const statusAt = [r.mesh?.lastSeenAt, lastSeen]
                 .filter((v): v is string => typeof v === 'string' && !!v)
                 .sort()
                 .pop();
-              const fwText = fw ? firmwareLabel(fw) : r.mesh?.fwBuild ? `сборка ${r.mesh.fwBuild}` : '';
-              const iconBtn = (
-                icon: keyof typeof Ionicons.glyphMap,
-                label: string,
-                onPress: () => void,
-                color: string = theme.textSecondary,
-              ) => (
-                <Pressable
-                  key={label}
-                  onPress={onPress}
-                  accessibilityRole="button"
-                  accessibilityLabel={label}
-                  hitSlop={6}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                    paddingHorizontal: 8,
-                    height: 26,
-                    borderRadius: 8,
-                    backgroundColor: theme.surfacePressed,
-                    opacity: pressed ? 0.6 : 1,
-                  })}
-                >
-                  <Ionicons name={icon} size={13} color={color} />
-                  <Text style={{ color, fontSize: 11, fontWeight: '600' }}>{label}</Text>
-                </Pressable>
-              );
+              const fwText = fw ? firmwareLabel(fw) : r.mesh?.fwVersion || (r.mesh?.fwBuild ? `сборка ${r.mesh.fwBuild}` : '');
+              const live =
+                directInfo && r.mac && directInfo.hardwareId.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '') ===
+                  r.mac.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '')
+                  ? directInfo
+                  : null;
+              const roleKey = (r.legacy?.role ?? r.mesh?.roleName ?? '') === 'gateway' || r.mesh?.roleName === 'gateway'
+                ? 'gateway'
+                : r.mesh?.roleName === 'router' || r.legacy?.role === 'repeater' ? 'relay' : 'wearable';
+              const cluster = live?.clusterId ? live.clusterId.replace(/^ch/, '') : r.mesh?.gatewayId ? String(r.mesh.gatewayId) : r.mesh?.clusterName ?? '';
+              const nbCount = live?.nb ? live.nb.length : r.mesh?.loraNeighbors != null ? r.mesh.loraNeighbors : null;
+              const radio = r.radio;
               return (
-                <View
+                <KmeshModuleCard
                   key={r.key}
-                  style={{
-                    borderTopWidth: i ? 1 : 0,
-                    borderTopColor: theme.line,
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    gap: 5,
+                  name={r.name}
+                  mac={r.mac}
+                  role={roleKey}
+                  linkText={statusAt ? formatRelative(statusAt) : 'нет данных'}
+                  cluster={cluster}
+                  firmware={fwText}
+                  neighbors={nbCount}
+                  radio={{
+                    espnowRssi: radio?.espnowRssi ?? null,
+                    loraRssi: radio?.loraRssi ?? null,
+                    hasLora: Boolean(radio?.hasLora),
+                    loraState: radio?.loraState ?? 0,
+                    espnowOn: radio ? radio.espnowRssi != null || r.online : r.online,
                   }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <View
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 4,
-                        backgroundColor: r.online ? theme.success : theme.textDisabled,
-                      }}
-                    />
-                    <Text
-                      style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flexShrink: 1 }}
-                      numberOfLines={1}
-                    >
-                      {r.name}
-                    </Text>
-                    {r.role ? <StatusBadge text={r.role} tone="neutral" /> : null}
-                    {hasUpdate ? <StatusBadge text="обновление" tone="accent" /> : null}
-                    <View style={{ flex: 1 }} />
-                    <Text
-                      style={{ color: theme.textSecondary, fontSize: 11, fontVariant: ['tabular-nums'] as never }}
-                    >
-                      {r.rssi != null ? `${r.rssi} dBm` : ''}
-                      {r.rssi != null && r.battery != null ? ' · ' : ''}
-                      {r.battery != null ? `${r.battery}%` : ''}
-                    </Text>
-                  </View>
-                  {r.radio ? <RadioBadges r={r.radio} online={r.online} /> : null}
-                  {/* Где модуль и когда о нём было слышно. */}
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                    <Ionicons name="git-network-outline" size={12} color={theme.textSecondary} />
-                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
-                      {(() => {
-                        // Подключённый модуль: кластер видно сразу из его INFO, Hub не нужен.
-                        const live =
-                          directInfo &&
-                          r.mac &&
-                          directInfo.hardwareId.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '') ===
-                            r.mac.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '')
-                            ? directInfo
-                            : null;
-                        if (live) {
-                          const ch = live.clusterId ? ` · канал ${live.clusterId.replace(/^ch/, '')}` : '';
-                          if (live.gateway) return `Кластер: со шлюзом${ch}`;
-                          if (live.mobile) return `Кластер: мобильный шлюз (телефон)${ch}`;
-                          return `Кластер: ищет шлюз${ch}`;
-                        }
-                        return r.mesh?.clusterName ? `Кластер: ${r.mesh.clusterName}` : 'Кластер неизвестен';
-                      })()}
-                      {statusAt ? ` · статус ${formatRelative(statusAt)}` : ' · статуса ещё не было'}
-                    </Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                    <Ionicons name="hardware-chip-outline" size={12} color={theme.textDisabled} />
-                    <Text style={{ color: theme.textDisabled, fontSize: 10.5, flex: 1 }} numberOfLines={1}>
-                      {[
-                        fwText ? `прошивка ${fwText}` : null,
-                        r.mesh?.chip || null,
-                        r.mac || null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {r.mesh ? (
-                      <TextInput
-                        defaultValue={r.mesh.customName}
-                        placeholder="название"
-                        placeholderTextColor={theme.textDisabled}
-                        onEndEditing={(event) => {
-                          const name = event.nativeEvent.text.trim();
-                          if (!r.mesh || name === r.mesh.customName) return;
-                          void api
-                            .kmeshV1RenameModule(r.mesh.moduleMac, name)
-                            .then(() => reloadMeshModules())
-                            .catch(() => undefined);
-                        }}
-                        style={{
-                          color: theme.textPrimary,
-                          fontSize: 11.5,
-                          minWidth: 90,
-                          flexGrow: 1,
-                          flexBasis: 90,
-                          height: 26,
-                          paddingVertical: 0,
-                          paddingHorizontal: 8,
-                          borderRadius: 8,
-                          borderWidth: 1,
-                          borderColor: theme.line,
-                        }}
-                      />
-                    ) : null}
-                    {r.legacy && !String(r.legacy.id).startsWith('local:')
-                      ? iconBtn(
-                          'cloud-download-outline',
-                          hasUpdate ? 'Обновить' : 'Прошивка',
-                          () => setOtaTarget(r.legacy!),
-                          hasUpdate ? theme.accent : theme.textSecondary,
-                        )
-                      : null}
-                    {r.legacy && isGw ? iconBtn('wifi-outline', 'Wi-Fi', () => setGatewayTarget(r.legacy!)) : null}
-                    {r.mac ? iconBtn('settings-outline', 'Настроить', () => setConfigTarget({ name: r.name, mac: r.mac })) : null}
-                    {iconBtn('trash-outline', 'Удалить', () => setDeleteTarget(r), theme.danger)}
-                  </View>
-                </View>
+                  hasUpdate={hasUpdate}
+                  onManage={() => router.push({ pathname: '/module-manage', params: { mac: r.mac, name: r.name } } as never)}
+                  onCheck={() => { void reloadMeshModules(); }}
+                  onUpdate={r.legacy && !String(r.legacy.id).startsWith('local:') ? () => setOtaTarget(r.legacy!) : undefined}
+                  onDelete={() => setDeleteTarget(r)}
+                />
               );
             })
           )}
@@ -1486,6 +1423,9 @@ export default function ModulesScreen() {
       <ModuleOtaSheet module={otaTarget} onClose={() => setOtaTarget(null)} />
 
       {/* Wi-Fi шлюза через активное USB/BLE-соединение. */}
+      </>
+      )}
+
       <GatewayWifiModal
         visible={gatewayTarget !== null}
         module={gatewayTarget}

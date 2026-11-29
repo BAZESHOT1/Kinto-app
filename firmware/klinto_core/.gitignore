@@ -4,3 +4,8 @@
 *.pdb
 test_core
 vector
+
+# локальные секреты для PlatformIO-сборок
+pio/local.h
+
+.pio/

@@ -4,132 +4,196 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Карта модулей</title>
-<link rel="stylesheet" href="/leaflet/leaflet.css">
+<link rel="stylesheet" href="/maplibre/maplibre-gl.css">
 <style>
-  html, body, #map { height: 100%; margin: 0; background: #0f1115; }
-  .legend { background: rgba(15,17,21,.86); color: #e8eaf0; font: 12px/1.45 -apple-system, Segoe UI, Roboto, sans-serif; padding: 8px 10px; border-radius: 10px; }
-  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }
-  .legend .ln { display: inline-block; width: 18px; height: 0; border-top: 2px solid; margin-right: 6px; vertical-align: 3px; }
-  .legend .ln.d { border-top-style: dashed; }
-  .empty { position: absolute; z-index: 1000; left: 50%; top: 50%; transform: translate(-50%, -50%); background: rgba(15,17,21,.86); color: #e8eaf0; font: 14px sans-serif; padding: 12px 16px; border-radius: 12px; text-align: center; max-width: 80%; display: none; }
-  .leaflet-container { font-family: -apple-system, Segoe UI, Roboto, sans-serif; }
+  html, body, #map { height: 100%; margin: 0; background: #f3f4f6; }
+  .legend { position: absolute; left: 8px; bottom: 22px; z-index: 5; background: rgba(255,255,255,.92); color: #111827; font: 11.5px/1.45 -apple-system, Segoe UI, Roboto, sans-serif; padding: 7px 9px; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.18); max-width: 220px; }
+  .legend .row { display: flex; align-items: center; gap: 6px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+  .legend i.dot { border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
+  .legend .hatch { background-image: repeating-linear-gradient(45deg, #6b7280 0 2px, transparent 2px 5px); }
+  .empty { position: absolute; z-index: 6; left: 50%; top: 45%; transform: translate(-50%, -50%); background: rgba(255,255,255,.94); color: #111827; font: 13px sans-serif; padding: 10px 14px; border-radius: 12px; text-align: center; max-width: 80%; display: none; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+  .dl { position: absolute; right: 8px; top: 8px; z-index: 5; background: rgba(255,255,255,.92); font: 11px sans-serif; padding: 4px 8px; border-radius: 8px; display: none; }
 </style>
 </head>
 <body>
 <div id="map"></div>
 <div id="empty" class="empty">Пока нет данных: измерения появятся, когда участники карты пройдут рядом со стационарными узлами.</div>
-<script src="/leaflet/leaflet.js"></script>
+<div id="dl" class="dl"></div>
+<div class="legend" id="legend">
+  <div class="row"><i style="background:#43A047"></i>сильный<span style="flex:1"></span><i style="background:#FDD835"></i>средний<span style="flex:1"></span><i style="background:#E53935"></i>слабый<span style="flex:1"></span><i style="background:#8B5A2B"></i>на пределе</div>
+  <div class="row" style="margin-top:4px"><i style="background:rgba(67,160,71,.55)"></i>ESP-NOW — сплошная заливка</div>
+  <div class="row"><i class="hatch"></i>LoRa — сетка</div>
+  <div class="row" style="margin-top:4px"><i class="dot" style="background:#22c55e"></i>шлюз <i class="dot" style="background:#3b82f6"></i>ретранслятор <i class="dot" style="background:#f59e0b"></i>мой</div>
+</div>
+<script src="/maplibre/maplibre-gl.js"></script>
 <script>
 (function () {
-  // Тайлы: OpenStreetMap (https://operations.osmfoundation.org/policies/tiles/). Для большой нагрузки замените URL на свой тайл-сервер.
-  var TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-  var ATTR = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
-  var COLORS = { gateway: '#22c55e', router: '#3b82f6', wearable: '#f59e0b' };
-  var map = L.map('map', { zoomControl: true, attributionControl: true }).setView([55.75, 37.62], 11);
-  var tiles = L.tileLayer(TILE_URL, { maxZoom: 19, attribution: ATTR });
-  var tileErrors = 0;
-  tiles.on('tileerror', function () { tileErrors++; if (tileErrors === 5) post({ type: 'tiles-error' }); });
-  tiles.addTo(map);
-  var markers = {}, circles = {}, polys = {};
-  var me = null, selected = null, fitted = false;
-
+  var STYLE_URL = 'https://tiles.openfreemap.org/styles/positron'; // OpenFreeMap (https://openfreemap.org), Positron
+  var CACHE = 'kinto-map-v1', MAX_TILES = 14000;
+  var NATIVE = /[?&]native=1/.test(location.search);
+  var COLORS = { 0: '#8B5A2B', 1: '#E53935', 2: '#FDD835', 3: '#43A047' };
+  var TYPE_COLOR = { 'шлюз': '#22c55e', 'ретранслятор': '#3b82f6' };
   function post(msg) {
     var s = JSON.stringify(msg);
     if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(s);
     else if (window.parent && window.parent !== window) window.parent.postMessage(s, '*');
   }
 
-  var legend = L.control({ position: 'bottomleft' });
-  legend.onAdd = function () {
-    var d = L.DomUtil.create('div', 'legend');
-    d.innerHTML =
-      '<div><i style="background:' + COLORS.gateway + '"></i>шлюз</div>' +
-      '<div><i style="background:' + COLORS.router + '"></i>ретранслятор</div>' +
-      '<div><i style="background:' + COLORS.wearable + '"></i>мой носимый модуль</div>' +
-      '<div><span class="ln" style="border-color:#38bdf8"></span>слышимость ESP-NOW</div>' +
-      '<div><span class="ln d" style="border-color:#c084fc"></span>слышимость LoRa</div>' +
-      '<div style="opacity:.7">пунктирный круг — погрешность положения</div>';
-    return d;
-  };
-  legend.addTo(map);
-
-  function colorOf(n) { return n.type === 'шлюз' ? COLORS.gateway : n.type === 'ретранслятор' ? COLORS.router : COLORS.wearable; }
-  function ageH(n) { return (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000; }
-  function tween(marker, to) {
-    var from = marker.getLatLng(), t0 = performance.now(), D = 600;
-    function step(t) {
-      var k = Math.min(1, (t - t0) / D), e = k * (2 - k);
-      marker.setLatLng([from.lat + (to[0] - from.lat) * e, from.lng + (to[1] - from.lng) * e]);
-      if (circles[marker.__id]) circles[marker.__id].setLatLng(marker.getLatLng());
-      if (k < 1) requestAnimationFrame(step);
-    }
-    requestAnimationFrame(step);
-  }
-
-  function setNodes(nodes) {
-    var alive = {};
-    nodes.forEach(function (n) {
-      var h = ageH(n);
-      if (h > 24 * 7) return; // устаревшие точки скрываем
-      alive[n.nodeId] = true;
-      var stale = h > 6;
-      var color = colorOf(n);
-      var ll = [n.lat, n.lon];
-      var m = markers[n.nodeId];
-      if (!m) {
-        m = L.circleMarker(ll, { radius: 8, color: '#fff', weight: 2, fillColor: color, fillOpacity: 0.95 });
-        m.__id = n.nodeId;
-        m.on('click', function () { selected = n.nodeId; post({ type: 'select', nodeId: n.nodeId }); });
-        m.addTo(map);
-        markers[n.nodeId] = m;
-      } else {
-        tween(m, ll);
-      }
-      m.setStyle({ fillColor: color, fillOpacity: stale ? 0.45 : 0.95, weight: selected === n.nodeId ? 4 : 2 });
-      var c = circles[n.nodeId];
-      var r = Math.max(25, n.accuracyM);
-      if (!c) { c = L.circle(ll, { radius: r, color: color, weight: 1, dashArray: '4 4', fillOpacity: 0.06 }).addTo(map); circles[n.nodeId] = c; }
-      else { c.setRadius(r); c.setStyle({ color: color, opacity: stale ? 0.4 : 0.9 }); }
-      ['espnow', 'lora'].forEach(function (k) {
-        var key = n.nodeId + k, cov = n.coverage && n.coverage[k];
-        if (!cov || !cov.polygon || !cov.polygon.length) { if (polys[key]) { map.removeLayer(polys[key]); delete polys[key]; } return; }
-        var pts = cov.polygon.map(function (p) { return [p[1], p[0]]; });
-        var style = k === 'lora' ? { color: '#c084fc', dashArray: '6 6', fillColor: '#c084fc' } : { color: '#38bdf8', fillColor: '#38bdf8' };
-        style.weight = 1.5; style.fillOpacity = 0.12 + 0.12 * n.confidence; style.opacity = stale ? 0.4 : 0.9;
-        if (polys[key]) { polys[key].setLatLngs(pts); polys[key].setStyle(style); }
-        else polys[key] = L.polygon(pts, style).addTo(map);
+  /* ---------- кэш карты: сеть, при отказе — сохранённые ответы (стиль, шрифты, спрайты, тайлы) ---------- */
+  var cachePromise = (window.caches ? caches.open(CACHE) : Promise.resolve(null)).catch(function () { return null; });
+  function timeout(ms) { return new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timeout')); }, ms); }); }
+  function cachedFetch(url) {
+    return cachePromise.then(function (cache) {
+      var net = Promise.race([fetch(url), timeout(7000)]).then(function (r) {
+        if (!r.ok) throw new Error('http ' + r.status);
+        if (cache) cache.put(url, r.clone()).catch(function () {});
+        return r;
+      });
+      if (!cache) return net;
+      return net.catch(function () {
+        return cache.match(url).then(function (hit) { if (hit) return hit; throw new Error('offline, нет в кэше'); });
       });
     });
-    Object.keys(markers).forEach(function (id) {
-      if (!alive[id]) {
-        map.removeLayer(markers[id]); delete markers[id];
-        if (circles[id]) { map.removeLayer(circles[id]); delete circles[id]; }
-        ['espnow', 'lora'].forEach(function (k) { if (polys[id + k]) { map.removeLayer(polys[id + k]); delete polys[id + k]; } });
-      }
+  }
+  maplibregl.addProtocol('kc', function (params) {
+    var url = decodeURIComponent(params.url.slice(3));
+    return cachedFetch(url).then(function (r) { return r.arrayBuffer().then(function (data) { return { data: data }; }); });
+  });
+  function viaCache(url) { return url.indexOf('https://tiles.openfreemap.org/') === 0 ? 'kc://' + encodeURIComponent(url) : url; }
+
+  var map = null, styleJson = null, nodesData = [], pending = null, ready = false;
+
+  function hatch(color) {
+    var c = document.createElement('canvas'); c.width = c.height = 12;
+    var x = c.getContext('2d');
+    x.strokeStyle = color; x.globalAlpha = 0.85; x.lineWidth = 1.6;
+    x.beginPath(); x.moveTo(0, 12); x.lineTo(12, 0); x.moveTo(-3, 3); x.lineTo(3, -3); x.moveTo(9, 15); x.lineTo(15, 9); x.stroke();
+    x.beginPath(); x.moveTo(0, 0); x.lineTo(12, 12); x.moveTo(-3, 9); x.lineTo(3, 15); x.moveTo(9, -3); x.lineTo(15, 3); x.stroke();
+    return x.getImageData(0, 0, 12, 12);
+  }
+
+  function init(style) {
+    // каждый запрос к OpenFreeMap идёт через кэш
+    map = new maplibregl.Map({
+      container: 'map', style: style, center: [37.62, 55.75], zoom: 9, maxZoom: 18, attributionControl: { compact: true },
+      transformRequest: function (url) { return { url: viaCache(url) }; }
     });
-    document.getElementById('empty').style.display = Object.keys(alive).length ? 'none' : 'block';
-    if (!fitted && Object.keys(alive).length) {
-      var b = L.latLngBounds(nodes.filter(function (n) { return alive[n.nodeId]; }).map(function (n) { return [n.lat, n.lon]; }));
-      map.fitBounds(b.pad(0.4), { maxZoom: 16 }); fitted = true;
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    map.on('load', function () {
+      [0, 1, 2, 3].forEach(function (l) { map.addImage('hatch-' + l, hatch(COLORS[l]), { pixelRatio: 2 }); });
+      var fc = { type: 'FeatureCollection', features: [] };
+      map.addSource('cov-espnow', { type: 'geojson', data: fc });
+      map.addSource('cov-lora', { type: 'geojson', data: fc });
+      map.addSource('pts', { type: 'geojson', data: fc });
+      var colorExpr = ['match', ['get', 'level'], 0, COLORS[0], 1, COLORS[1], 2, COLORS[2], COLORS[3]];
+      // ESP-NOW — сплошная полупрозрачная заливка; слабые уровни рисуются раньше сильных (fill-sort-key)
+      map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': 0.36, 'fill-outline-color': 'rgba(0,0,0,0)' } });
+      // LoRa — сетчатая (штриховая) заливка тех же цветов
+      map.addLayer({ id: 'cov-lora', type: 'fill', source: 'cov-lora', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-pattern': ['match', ['get', 'level'], 0, 'hatch-0', 1, 'hatch-1', 2, 'hatch-2', 'hatch-3'], 'fill-opacity': 0.9 } });
+      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', paint: { 'circle-radius': 12, 'circle-color': '#ffffff', 'circle-opacity': 0.9 } });
+      map.addLayer({ id: 'pts', type: 'circle', source: 'pts', paint: { 'circle-radius': 8, 'circle-color': ['get', 'color'], 'circle-stroke-width': ['case', ['boolean', ['get', 'sel'], false], 4, 1.5], 'circle-stroke-color': '#111827', 'circle-opacity': ['get', 'opacity'] } });
+      ['pts', 'pts-halo'].forEach(function (id) {
+        map.on('click', id, function (e) { var f = e.features && e.features[0]; if (f) post({ type: 'select', nodeId: Number(f.properties.nodeId) }); });
+        map.on('mouseenter', id, function () { map.getCanvas().style.cursor = 'pointer'; });
+        map.on('mouseleave', id, function () { map.getCanvas().style.cursor = ''; });
+      });
+      ready = true;
+      post({ type: 'ready' });
+      if (pending) { setNodes(pending); pending = null; }
+    });
+    map.on('error', function (e) { if (e && e.error && /offline|http|timeout/.test(String(e.error.message || ''))) post({ type: 'tiles-error' }); });
+  }
+
+  var selected = null, fitted = false;
+  function setNodes(nodes) {
+    nodesData = nodes;
+    if (!ready) { pending = nodes; return; }
+    var feat = { espnow: [], lora: [] }, pts = [];
+    nodes.forEach(function (n) {
+      var ageH = (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000;
+      if (ageH > 24 * 7) return;
+      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, color: n.mine ? '#f59e0b' : (TYPE_COLOR[n.type] || '#6b7280'), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId } });
+      ['espnow', 'lora'].forEach(function (k) {
+        ((n.coverage && n.coverage[k]) || []).forEach(function (lv) {
+          if (!lv.polygon || lv.polygon.length < 3) return;
+          var ring = lv.polygon.slice(); ring.push(ring[0]);
+          feat[k].push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: { level: lv.level, nodeId: n.nodeId } });
+        });
+      });
+    });
+    map.getSource('cov-espnow').setData({ type: 'FeatureCollection', features: feat.espnow });
+    map.getSource('cov-lora').setData({ type: 'FeatureCollection', features: feat.lora });
+    map.getSource('pts').setData({ type: 'FeatureCollection', features: pts });
+    document.getElementById('empty').style.display = pts.length ? 'none' : 'block';
+    if (!fitted && pts.length) {
+      var b = new maplibregl.LngLatBounds();
+      pts.forEach(function (p) { b.extend(p.geometry.coordinates); });
+      map.fitBounds(b, { padding: 60, maxZoom: 15, duration: 0 }); fitted = true;
+      if (NATIVE) setTimeout(function () { prefetch(map.getCenter().lat, map.getCenter().lng, 60); }, 4000);
     }
   }
 
-  function setMe(p) {
-    if (!p) return;
-    if (me) me.setLatLng([p.lat, p.lon]);
-    else me = L.circleMarker([p.lat, p.lon], { radius: 6, color: '#fff', weight: 2, fillColor: '#ef4444', fillOpacity: 1 }).addTo(map);
+  /* ---------- офлайн-кэш: z0–14 (максимальная детализация векторных тайлов OpenFreeMap — до домов), радиус 60 км ---------- */
+  var prefetching = false;
+  function tileXY(lat, lon, z) {
+    var n = Math.pow(2, z), x = Math.floor((lon + 180) / 360 * n);
+    var s = Math.sin(lat * Math.PI / 180), y = Math.floor((0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n);
+    return [Math.max(0, Math.min(n - 1, x)), Math.max(0, Math.min(n - 1, y))];
+  }
+  function prefetch(lat, lon, radiusKm) {
+    if (prefetching || !styleJson || navigator.onLine === false) return;
+    var src = styleJson.sources && styleJson.sources.openmaptiles;
+    if (!src || !src.url) return;
+    prefetching = true;
+    cachedFetch(src.url).then(function (r) { return r.json(); }).then(function (tj) {
+      var tpl = tj.tiles && tj.tiles[0]; if (!tpl) throw new Error('no tiles');
+      var dLat = radiusKm / 111.32, dLon = radiusKm / (111.32 * Math.cos(lat * Math.PI / 180));
+      var urls = [];
+      for (var z = 0; z <= 14; z++) {
+        var a = tileXY(lat + dLat, lon - dLon, z), b = tileXY(lat - dLat, lon + dLon, z);
+        for (var x = a[0]; x <= b[0]; x++) for (var y = a[1]; y <= b[1]; y++) urls.push(tpl.replace('{z}', z).replace('{x}', x).replace('{y}', y));
+        if (urls.length > MAX_TILES) break;
+      }
+      urls = urls.slice(0, MAX_TILES);
+      return cachePromise.then(function (cache) {
+        if (!cache) throw new Error('no cache');
+        var done = 0, i = 0, total = urls.length, el = document.getElementById('dl');
+        el.style.display = 'block';
+        function upd() { el.textContent = 'Карта офлайн: ' + Math.round(done / total * 100) + '%'; if (done % 200 === 0) post({ type: 'prefetch', done: done, total: total }); }
+        function worker() {
+          if (i >= urls.length) return Promise.resolve();
+          var u = urls[i++];
+          return cache.match(u).then(function (hit) {
+            if (hit) return;
+            return fetch(u).then(function (r) { if (r.ok) return cache.put(u, r); }).catch(function () {});
+          }).then(function () { done++; upd(); return worker(); });
+        }
+        return Promise.all([worker(), worker(), worker()]).then(function () { el.textContent = 'Карта сохранена для офлайна'; setTimeout(function () { el.style.display = 'none'; }, 4000); post({ type: 'prefetch', done: total, total: total }); });
+      });
+    }).catch(function () {}).then(function () { prefetching = false; });
   }
 
+  // стиль: из сети либо из кэша (офлайн)
+  cachedFetch(STYLE_URL).then(function (r) { return r.json(); }).then(function (s) { styleJson = s; init(s); })
+    .catch(function () { post({ type: 'tiles-error' }); document.getElementById('empty').textContent = 'Карта недоступна без интернета: подложка ещё не сохранена.'; document.getElementById('empty').style.display = 'block'; });
+
+  var me = null;
+  function setMe(p) {
+    if (!ready || !p) return;
+    if (!me) me = new maplibregl.Marker({ color: '#ef4444', scale: 0.6 }).setLngLat([p.lon, p.lat]).addTo(map); else me.setLngLat([p.lon, p.lat]);
+  }
   function onMsg(raw) {
     var m; try { m = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
     if (!m) return;
     if (m.type === 'nodes') setNodes(m.nodes || []);
     else if (m.type === 'me') setMe(m);
-    else if (m.type === 'focus') { var mk = markers[m.nodeId]; if (mk) { selected = m.nodeId; map.setView(mk.getLatLng(), Math.max(map.getZoom(), 15)); } }
+    else if (m.type === 'select') { selected = m.nodeId; setNodes(nodesData); }
+    else if (m.type === 'focus') { var n = nodesData.filter(function (x) { return x.nodeId === m.nodeId; })[0]; if (n && map) { selected = n.nodeId; map.easeTo({ center: [n.lon, n.lat], zoom: Math.max(map.getZoom(), 15) }); setNodes(nodesData); } }
   }
   window.addEventListener('message', function (e) { onMsg(e.data); });
   document.addEventListener('message', function (e) { onMsg(e.data); });
-  post({ type: 'ready' });
+  window.addEventListener('online', function () { if (map && NATIVE) prefetch(map.getCenter().lat, map.getCenter().lng, 60); });
 })();
 </script>
 </body>

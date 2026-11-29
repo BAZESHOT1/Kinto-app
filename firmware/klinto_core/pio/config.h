@@ -2,6 +2,19 @@
 // он кладёт свой сгенерированный config.h в src/ рядом с исходниками — тот файл имеет приоритет над этим.
 // Ключ mesh здесь нулевой: прошивка с ним НЕ входит ни в одну рабочую сеть.
 #pragma once
+/* Локальные секреты (Wi-Fi шлюза, ключ mesh): pio/local.h в .gitignore, в репозиторий не попадает. */
+#if __has_include("local.h")
+#include "local.h"
+#endif
+/* Классический ESP32: DRAM впритык (Wi-Fi + NimBLE) — урезанные таблицы, как в конфиге сборщика. */
+#ifdef KL_BOARD_ESP32
+#define KL_DEDUP_SIZE 192
+#define KL_ROUTE_TABLE_SIZE 96
+#define KL_NEIGHBOR_TABLE 24
+#define KL_PENDING_QUEUE 6
+#define KL_ACK_TABLE 8
+#define KL_BCAST_QUEUE 4
+#endif
 #ifndef KL_ROLE
 #define KL_ROLE "wearable"
 #endif
@@ -30,8 +43,12 @@
 #define KL_MODULE_NAME ""
 #define KL_USE_WIFI_MESH 1
 #define KL_USE_ESP_MESH 0
+#ifndef KL_WIFI_SSID
 #define KL_WIFI_SSID ""
+#endif
+#ifndef KL_WIFI_PASS
 #define KL_WIFI_PASS ""
+#endif
 #define KL_MESH_SSID "SG-MESH"
 #define KL_MESH_PASS ""
 #define KL_MESH_ID "SG-MESH"
@@ -41,11 +58,17 @@
 #define KL_LORA_MAX_HOPS 12
 #define KL_MESH_V2 0
 #define KL_KMESH_V1 1
+#ifndef KL_HUB_URL
 #define KL_HUB_URL "https://hub.kintoapp.xyz"
+#endif
 #define KL_MODULE_TOKEN ""
+#ifndef KL_TEMP_MESH_KEY
 #define KL_TEMP_MESH_KEY "0000000000000000000000000000000000000000000000000000000000000000"
+#endif
 #define KL_USE_LORA 1
+#ifndef KL_OTA
 #define KL_OTA 0
+#endif
 #define KL_DEEP_SLEEP 0
 #define KL_LORA_CHIP "sx1262"
 #define KL_LORA_CHIP_SX1262 1

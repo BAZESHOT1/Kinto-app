@@ -9,6 +9,8 @@
 #include <string.h>
 
 EspNowInterface *EspNowInterface::s_instance = nullptr;
+volatile uint32_t EspNowInterface::s_cb_ok = 0;
+volatile uint32_t EspNowInterface::s_cb_fail = 0;
 static const uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 EspNowInterface::EspNowInterface()
@@ -89,6 +91,18 @@ bool EspNowInterface::init(const kl_config_t &cfg) {
     Serial.printf("[radio] espnow LR rate cfg=%s\n", rc == ESP_OK ? "OK" : "FAIL");
   }
 #endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0) && !KL_ESPNOW_LR_RATE
+  {
+    /* Явная скорость broadcast: 6 Мбит/с OFDM (802.11g) — её одинаково принимают и C3, и классический ESP32.
+     * Скорость по умолчанию зависит от режима STA и платы, и пара C3-шлюз → ESP32-носимый её не слышала. */
+    esp_now_rate_config_t rate;
+    memset(&rate, 0, sizeof(rate));
+    rate.phymode = WIFI_PHY_MODE_11G;
+    rate.rate = WIFI_PHY_RATE_6M;
+    const esp_err_t rc = esp_now_set_peer_rate_config(kBroadcastMac, &rate);
+    Serial.printf("[radio] espnow rate 6M cfg=%s\n", rc == ESP_OK ? "OK" : "FAIL");
+  }
+#endif
   inited_ = true;
   return true;
 }
@@ -127,7 +141,8 @@ void EspNowInterface::on_recv(const esp_now_recv_info_t *info, const uint8_t *da
 
 void EspNowInterface::on_sent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
   (void)info;
-  (void)status;
+  if (status == ESP_NOW_SEND_SUCCESS) s_cb_ok++;
+  else s_cb_fail++;
 }
 
 bool EspNowInterface::enqueue_tx(const uint8_t *data, size_t len, uint32_t next_hop) {
