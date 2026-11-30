@@ -51,6 +51,14 @@ class HttpGatewayTransport : public IGatewayTransport {
   /* Один HTTPClient на всё время: keep-alive, без нового TLS-рукопожатия на каждый пакет (куча и задержка). */
   HTTPClient http_;
   bool open_request(const String &url);
+  /* Восстановление Wi-Fi без потери mesh: редкие попытки на прежнем канале вместо непрерывных скачков по каналам. */
+  void wifi_tick(uint32_t now_ms);
+  uint8_t wifi_channel_ = 0;
+  uint8_t wifi_attempts_ = 0;
+  bool wifi_attempting_ = false;
+  bool wifi_was_up_ = false;
+  uint32_t wifi_attempt_ms_ = 0;
+  uint32_t wifi_down_since_ = 0;
   void add_auth_headers();
   /* Тело ответа с жёстким пределом времени. HTTPClient::getString() читает без таймаута: на испорченном
    * keep-alive соединении он крутился бесконечно и останавливал весь шлюз. out==nullptr — только дочитать. */

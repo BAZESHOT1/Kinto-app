@@ -396,6 +396,8 @@ bool KlintoNode::begin() {
                         (int)info.wifi_sta_disconnected.reason);
         }
       });
+      /* Переподключением управляет шлюзовой транспорт (wifi_tick), иначе непрерывный поиск уводит радио с канала. */
+      WiFi.setAutoReconnect(false);
       WiFi.begin(ssid, pass);
       const uint32_t start = millis();
       while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(200);

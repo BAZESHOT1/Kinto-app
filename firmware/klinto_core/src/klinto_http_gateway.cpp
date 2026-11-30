@@ -6,6 +6,7 @@ extern volatile uint32_t g_kl_hub_ok_ms;
 #if defined(ESP32)
 
 #include <HTTPClient.h>
+#include <esp_wifi.h>
 #include <WiFi.h>
 #include <string.h>
 
@@ -83,10 +84,52 @@ void HttpGatewayTransport::init(const kl_config_t *cfg) {
 bool HttpGatewayTransport::connect() {
   if (!enabled_) return false;
   if (WiFi.status() == WL_CONNECTED) return true;
-  // Сеть могла отвалиться после старта: переподключаемся, иначе шлюз
-  // навсегда остаётся «офлайн» для Hub.
-  WiFi.reconnect();
+  /* Переподключением занимается wifi_tick(): вызывать reconnect отсюда нельзя — радио уходит с канала сети mesh. */
   return false;
+}
+
+void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
+  if (!enabled_) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    wifi_channel_ = (uint8_t)WiFi.channel();
+    wifi_was_up_ = true;
+    wifi_attempting_ = false;
+    wifi_attempts_ = 0;
+    wifi_down_since_ = 0;
+    return;
+  }
+  if (!wifi_down_since_) {
+    wifi_down_since_ = now_ms ? now_ms : 1;
+    wifi_attempt_ms_ = now_ms - 15000u; /* первая попытка через 5 с */
+    release();
+    Serial.println("[gw] wifi lost: mesh stays on the channel");
+  }
+  /* Драйвер иногда «застревает» в отказах (reason=15) до перезагрузки, хотя роутер исправен. */
+  if (wifi_was_up_ && now_ms - wifi_down_since_ >= 300000u) {
+    Serial.println("[gw] wifi down 5 min: restart");
+    Serial.flush();
+    ESP.restart();
+  }
+  if (wifi_attempting_) {
+    if (now_ms - wifi_attempt_ms_ < 8000u) return;
+    wifi_attempting_ = false;
+    esp_wifi_disconnect(); /* прекращаем поиск и возвращаем радио на канал сети */
+    if (wifi_channel_) esp_wifi_set_channel(wifi_channel_, WIFI_SECOND_CHAN_NONE);
+    return;
+  }
+  if (now_ms - wifi_attempt_ms_ < 20000u) return;
+  wifi_attempt_ms_ = now_ms;
+  wifi_attempting_ = true;
+  wifi_attempts_++;
+  wifi_config_t sta;
+  if (esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK) {
+    /* Каждая третья попытка — по всем каналам (роутер мог сменить канал), остальные только на прежнем. */
+    sta.sta.channel = (wifi_attempts_ % 3 == 0) ? 0 : wifi_channel_;
+    sta.sta.bssid_set = false;
+    esp_wifi_disconnect();
+    esp_wifi_set_config(WIFI_IF_STA, &sta);
+  }
+  esp_wifi_connect();
 }
 
 void HttpGatewayTransport::disconnect() { release(); }
@@ -339,6 +382,7 @@ int HttpGatewayTransport::read(char *topic, size_t topic_cap, uint8_t *data, siz
 }
 
 void HttpGatewayTransport::loop() {
+  wifi_tick(millis());
   /* Сетевые операции выполняются в publish/read, чтобы не блокировать
    * mesh-задачу: gateway_.loop() крутится в отдельной FreeRTOS-задаче. */
 }
