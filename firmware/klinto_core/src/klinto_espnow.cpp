@@ -46,7 +46,8 @@ bool EspNowInterface::init(const kl_config_t &cfg) {
      * наш выбор канала соты — ESP-NOW остаётся «глухим». Гасим реконнект и
      * стираем сохранённый AP. */
     WiFi.setAutoReconnect(false);
-    WiFi.disconnect(false, true);
+    /* Шлюзу сеть роутера стирать нельзя: после неудачного подключения при старте он бы не подключился никогда. */
+    WiFi.disconnect(false, cfg.role != KL_ROLE_GATEWAY);
     delay(50);
     esp_wifi_set_channel(cfg.wifi_channel, WIFI_SECOND_CHAN_NONE);
   }

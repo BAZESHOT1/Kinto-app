@@ -12,6 +12,7 @@ extern volatile uint32_t g_kl_hub_ok_ms;
 
 #include "klinto_packet.h"
 #include "klinto_util.h"
+#include "klinto_platform_esp32.h"
 
 #ifndef KL_GATEWAY_POLL_MS
 #define KL_GATEWAY_POLL_MS 1800u
@@ -105,7 +106,7 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
     Serial.println("[gw] wifi lost: mesh stays on the channel");
   }
   /* Драйвер иногда «застревает» в отказах (reason=15) до перезагрузки, хотя роутер исправен. */
-  if (wifi_was_up_ && now_ms - wifi_down_since_ >= 300000u) {
+  if (now_ms - wifi_down_since_ >= 300000u) {
     Serial.println("[gw] wifi down 5 min: restart");
     Serial.flush();
     ESP.restart();
@@ -123,13 +124,31 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
   wifi_attempts_++;
   wifi_config_t sta;
   if (esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK) {
-    /* Каждая третья попытка — по всем каналам (роутер мог сменить канал), остальные только на прежнем. */
+    /* Имя и пароль задаём на каждой попытке из своих настроек: конфигурация драйвера могла быть сброшена. */
+    char ssid[64] = {0};
+    char pass[64] = {0};
+    kl_nvs_get_str("wifi", "ssid", ssid, sizeof(ssid));
+    kl_nvs_get_str("wifi", "pass", pass, sizeof(pass));
+#ifdef KL_WIFI_SSID
+    if (!ssid[0]) {
+      strncpy(ssid, KL_WIFI_SSID, sizeof(ssid) - 1);
+      strncpy(pass, KL_WIFI_PASS, sizeof(pass) - 1);
+    }
+#endif
+    if (ssid[0]) {
+      memset(sta.sta.ssid, 0, sizeof(sta.sta.ssid));
+      memset(sta.sta.password, 0, sizeof(sta.sta.password));
+      memcpy(sta.sta.ssid, ssid, strnlen(ssid, sizeof(sta.sta.ssid)));
+      memcpy(sta.sta.password, pass, strnlen(pass, sizeof(sta.sta.password)));
+    }
+    /* Каждая третья попытка (и все, пока канал неизвестен) — по всем каналам: роутер мог сменить канал. */
     sta.sta.channel = (wifi_attempts_ % 3 == 0) ? 0 : wifi_channel_;
     sta.sta.bssid_set = false;
     esp_wifi_disconnect();
     esp_wifi_set_config(WIFI_IF_STA, &sta);
   }
-  esp_wifi_connect();
+  const esp_err_t rc = esp_wifi_connect();
+  Serial.printf("[gw] wifi attempt %u rc=%d\n", (unsigned)wifi_attempts_, (int)rc);
 }
 
 void HttpGatewayTransport::disconnect() { release(); }
