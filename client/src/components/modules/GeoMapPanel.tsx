@@ -11,6 +11,7 @@ import * as api from '../../data/api';
 import type { GeoNode } from '../../data/api';
 import { isGeoEnabled } from '../../geo/geoCollector';
 import { GeoMap } from './GeoMap';
+import { kv } from '../../crypto/storage';
 
 function ago(iso: string): string {
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
@@ -19,6 +20,8 @@ function ago(iso: string): string {
   if (s < 129600) return `${Math.round(s / 3600)} ч назад`;
   return `${Math.round(s / 86400)} дн назад`;
 }
+
+const CACHE_KEY = 'sg:geo-map-nodes';
 
 export function GeoMapPanel() {
   const theme = useTheme();
@@ -34,6 +37,8 @@ export function GeoMapPanel() {
     try {
       const res = await api.api.geoMap();
       setNodes(res.nodes);
+      // Последний удачный ответ кэшируем: без связи карта открывается сразу из памяти устройства.
+      void kv.set(CACHE_KEY, JSON.stringify(res.nodes)).catch(() => undefined);
       setSharing(await isGeoEnabled());
       setState('ready');
     } catch {
@@ -42,6 +47,14 @@ export function GeoMapPanel() {
   }, []);
 
   React.useEffect(() => {
+    void kv.get(CACHE_KEY).then((raw) => {
+      if (!raw) return;
+      try {
+        const cached = JSON.parse(raw) as GeoNode[];
+        setNodes((cur) => (cur.length ? cur : cached));
+        setState((s) => (s === 'ready' ? s : 'ready'));
+      } catch { /* повреждённый кэш не критичен */ }
+    }).catch(() => undefined);
     void load();
     const t = setInterval(() => void load(), 60_000); // обновление раз в минуту, без постоянной нагрузки
     return () => clearInterval(t);

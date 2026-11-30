@@ -23,7 +23,7 @@ export default function FirmwareScreen() {
     try {
       const c = await api.api.kmeshBuildConfig();
       const text = `#pragma once
-#define KL_TEMP_MESH_KEY "${c.bootKey}"  // личный ключ одной прошивки, не публикуйте
+#define KL_BOOT_NODE_KEY "${c.bootKey}"  // личный ключ одной прошивки, не публикуйте
 #define KL_HUB_URL "${c.hubUrl}"
 // #define KL_WIFI_SSID "..."   // только для шлюза
 // #define KL_WIFI_PASS "..."

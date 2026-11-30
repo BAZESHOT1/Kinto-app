@@ -75,8 +75,8 @@ import { motion } from '../../src/theme/motion';
 import { useHaptics } from '../../src/components/useHaptics';
 import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { useStore } from '../../src/state/useStore';
-import { onKmeshFeed, onKmeshHistory, onKmeshSearch } from '../../src/kmesh/v1/events';
-import { requestKmeshFeed, requestKmeshHistory, requestKmeshSearch } from '../../src/kmesh/v1/runtime';
+import { onKmeshFeed, onKmeshHistory } from '../../src/kmesh/v1/events';
+import { requestKmeshFeed, requestKmeshHistory } from '../../src/kmesh/v1/runtime';
 import { crc16 } from '../../src/kmesh/v1/protocol';
 import { cachePeerAccountKeys } from '../../src/kmesh/v1/pairKey';
 import { setChatSearchActive } from '../../src/state/chatSearchState';
@@ -602,7 +602,6 @@ export default function ChatsScreen() {
   const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   /** Идёт поиск или обновление через kMesh (ответ Hub приходит через шлюз за несколько секунд). */
-  const [meshSearching, setMeshSearching] = useState(false);
   const [meshRefreshing, setMeshRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [busyUser, setBusyUser] = useState('');
@@ -883,6 +882,8 @@ export default function ChatsScreen() {
   const usersQ = useSearchUsers(needle);
   const groupsSafe = useSearchGroupsSafe(needle);
   const channelsQ = useChannels(needle);
+  // Без интернета те же запросы поиска идут туннелем через kMesh (несколько секунд) — показываем это.
+  const meshSearching = !transportOnline && Boolean(activeQuery) && (usersQ.isFetching || channelsQ.isFetching);
   const messageSearch = useMessageSearch(searchableChats, needle, myUsername, filter === 'messages');
 
   const localIds = useMemo(() => new Set(searchableChats.map((c) => c.id)), [searchableChats]);
@@ -1524,27 +1525,6 @@ export default function ChatsScreen() {
     [allChats, isPinned],
   );
 
-  // События KMesh_v1: поиск/лента/история приходят по BLE downlink.
-  useEffect(() => {
-    if (!activeQuery || transportOnline) {
-      setMeshHits([]);
-      return undefined;
-    }
-    setMeshSearching(true);
-    const stop = setTimeout(() => setMeshSearching(false), 25_000);
-    const un = onKmeshSearch((event) => {
-      setMeshHits(event.results);
-      setMeshSearching(false);
-    });
-    void requestKmeshSearch(activeQuery, 0).then((ok) => {
-      if (!ok) setMeshSearching(false);
-    });
-    return () => {
-      clearTimeout(stop);
-      un();
-      setMeshSearching(false);
-    };
-  }, [activeQuery, transportOnline]);
 
   // Ремонт превью: прежняя версия перетирала текст последнего сообщения пустым превью из ленты
   // kMesh («Сообщение»). Восстанавливаем текст из кэша сообщений чата.

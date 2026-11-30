@@ -140,7 +140,9 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   const session = getSession();
   if (!session?.meshRelayKey) return null;
   // Эти разделы через mesh не проксируются (Hub ответил бы 403): не тратим время.
-  if (/^\/v1\/(admin|auth|objects|uploads|firmware|kmesh)\b/.test(path)) return null;
+  if (/^\/v1\/(admin|auth|objects|uploads|firmware|api-keys)\b/.test(path)) return null;
+  // Из раздела kMesh через туннель ходят только «Модули» и «Карта».
+  if (/^\/v1\/kmesh\//.test(path) && !/^\/v1\/kmesh\/v1\/(modules(\?|$|\/[^/?]+(\/key-status)?(\?|$))|geo\/(map|consent)(\?|$))/.test(path)) return null;
   wire();
 
   const method = String(init.method || 'GET').toUpperCase();

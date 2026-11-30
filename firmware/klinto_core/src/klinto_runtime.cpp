@@ -262,30 +262,21 @@ bool KlintoNode::loadConfig() {
   strncpy(cfg_.hub_url, KL_HUB_URL, sizeof(cfg_.hub_url) - 1);
   strncpy(cfg_.module_token, KL_MODULE_TOKEN, sizeof(cfg_.module_token) - 1);
 
-#ifdef KL_TEMP_MESH_KEY
-  kl_config_set_temp_key_hex(&cfg_, KL_TEMP_MESH_KEY);
-#endif
   /* NVS wins over compile-time defaults (hardware is user-assembled). */
   kl_config_load_nvs(&cfg_);
-#ifdef KL_TEMP_MESH_KEY
-  /* Исключение — транспортный KMesh-ключ: его задаёт сервер при сборке.
-   * Сохранённая в NVS копия от старой прошивки не должна перекрывать новый
-   * ключ, иначе шлюз не сможет расшифровать пакеты кластера. */
-  kl_config_set_temp_key_hex(&cfg_, KL_TEMP_MESH_KEY);
-#endif
-  /* Личный ключ, выданный Hub, главнее вшитого (вшитый нужен только стенду разработчика). */
+  /* Личный ключ модуля: стартовый из этой прошивки (KL_BOOT_NODE_KEY) или обновлённый Hub; хранится в NVS. */
   {
-#ifdef KL_TEMP_MESH_KEY
+#ifdef KL_BOOT_NODE_KEY
     /* Личный ключ, вшитый при этой прошивке, сохраняем в NVS: он переживает OTA (образы OTA общие и без ключа).
      * «mkb» — отпечаток вшитого ключа: после новой прошивки берётся новый, а после ротации старый не возвращается. */
-    if (kl_config_set_temp_key_hex(&cfg_, KL_TEMP_MESH_KEY)) {
+    if (kl_config_set_temp_key_hex(&cfg_, KL_BOOT_NODE_KEY)) {
       uint8_t d[32];
-      kl_sha256(KL_TEMP_MESH_KEY, strlen(KL_TEMP_MESH_KEY), d);
+      kl_sha256(KL_BOOT_NODE_KEY, strlen(KL_BOOT_NODE_KEY), d);
       char fp[17] = {0};
       for (int i = 0; i < 8; ++i) snprintf(fp + i * 2, 3, "%02x", d[i]);
       char seen[24] = {0};
       if (!kl_nvs_get_str("hw", "mkb", seen, sizeof(seen)) || strcmp(seen, fp) != 0) {
-        kl_nvs_set_str("hw", "mk", KL_TEMP_MESH_KEY);
+        kl_nvs_set_str("hw", "mk", KL_BOOT_NODE_KEY);
         kl_nvs_set_str("hw", "mkb", fp);
       }
     }

@@ -284,9 +284,6 @@ bool kl_config_from_json(kl_config_t *cfg, const char *json) {
     strncpy(cfg->module_token, text, sizeof(cfg->module_token) - 1);
     cfg->module_token[sizeof(cfg->module_token) - 1] = '\0';
   }
-  if (kl_json_get_string(json, "temp_mesh_key", text, sizeof(text))) {
-    kl_config_set_temp_key_hex(cfg, text);
-  }
 
   const char *lora = kl_json_value(json, "lora");
   if (lora && *lora == '{') {
@@ -319,8 +316,6 @@ bool kl_config_from_json(kl_config_t *cfg, const char *json) {
 
 size_t kl_config_to_json(const kl_config_t *cfg, char *out, size_t cap) {
   if (!cfg || !out || cap < 64) return 0;
-  char keyhex[65] = "";
-  if (cfg->has_temp_key) kl_hex_encode(cfg->temp_mesh_key, 32, keyhex, sizeof(keyhex), false);
   const char *role = cfg->role == KL_ROLE_GATEWAY ? "gateway"
                      : cfg->role == KL_ROLE_ROUTER ? "router"
                                                     : "client";
@@ -339,7 +334,7 @@ size_t kl_config_to_json(const kl_config_t *cfg, char *out, size_t cap) {
       "\"presence_interval_ms\":%lu,\"station_presence_ms\":%lu,"
       "\"gw_beacon_interval_ms\":%lu,\"route_expiry_ms\":%lu,"
       "\"ack_timeout_ms\":%lu,\"ack_retries\":%u,\"lora_low_watermark\":%u,"
-      "\"temp_mesh_key\":\"%s\",\"hub_url\":\"%s\",\"module_token\":\"%s\","
+      "\"hub_url\":\"%s\",\"module_token\":\"%s\","
       "\"owner_net_id\":%lu,\"owner_epoch\":%lu,\"owner_ble_prefix\":\"%s\","
       "\"lora\":{\"present\":%s,\"chip\":\"%s\",\"sck\":%d,\"miso\":%d,\"mosi\":%d,"
       "\"cs\":%d,\"rst\":%d,\"dio0\":%d,\"dio1\":%d,\"busy\":%d,\"freq\":%.3f,"
@@ -355,7 +350,7 @@ size_t kl_config_to_json(const kl_config_t *cfg, char *out, size_t cap) {
       (unsigned long)cfg->station_presence_ms,
       (unsigned long)cfg->gw_beacon_interval_ms, (unsigned long)cfg->route_expiry_ms,
       (unsigned long)cfg->ack_timeout_ms, (unsigned)cfg->ack_retries,
-      (unsigned)cfg->lora_low_watermark, keyhex, cfg->hub_url, cfg->module_token,
+      (unsigned)cfg->lora_low_watermark, cfg->hub_url, cfg->module_token,
       (unsigned long)cfg->owner_net_id, (unsigned long)cfg->owner_epoch, cfg->owner_ble_prefix,
       cfg->lora.present ? "true" : "false", chip, cfg->lora.sck, cfg->lora.miso, cfg->lora.mosi,
       cfg->lora.cs, cfg->lora.rst, cfg->lora.dio0, cfg->lora.dio1, cfg->lora.busy,

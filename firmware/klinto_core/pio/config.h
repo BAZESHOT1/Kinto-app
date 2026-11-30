@@ -62,9 +62,6 @@
 #define KL_HUB_URL "https://hub.kintoapp.xyz"
 #endif
 #define KL_MODULE_TOKEN ""
-#ifndef KL_TEMP_MESH_KEY
-#define KL_TEMP_MESH_KEY "0000000000000000000000000000000000000000000000000000000000000000"
-#endif
 #define KL_USE_LORA 1
 #ifndef KL_OTA
 #define KL_OTA 0
