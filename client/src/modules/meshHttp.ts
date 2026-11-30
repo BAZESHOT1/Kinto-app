@@ -184,6 +184,9 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   const method = String(init.method || 'GET').toUpperCase();
   // Фоновые опросы ждут, действия пользователя (в том числе «можно ли позвонить») идут вперёд.
   const urgent = !/^\/v1\/(calls\/active|chats(\?|$))/.test(path);
+  // Звонки не ждут очереди: за большим ответом команда звонка могла стоять десятки секунд.
+  const bypass = /^\/v1\/calls\/(?!active)/.test(path);
+  if (bypass) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
   if (method !== 'GET') {
     // Запись идёт один раз (без повтора, чтобы не выполнить дважды) и сбрасывает кэш чтения.
     await acquire(!/\/(view|receipt|typing)$/.test(path));

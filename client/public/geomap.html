@@ -8,8 +8,8 @@
 <style>
   html, body, #map { height: 100%; margin: 0; background: #f3f4f6; }
   .legend { position: absolute; left: 8px; bottom: 22px; z-index: 5; background: rgba(255,255,255,.92); color: #111827; font: 11.5px/1.45 -apple-system, Segoe UI, Roboto, sans-serif; padding: 7px 9px; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.18); max-width: 220px; }
-  .legend .row { display: flex; align-items: center; gap: 6px; }
-  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+  .legend .row { flex-wrap: wrap; display: flex; align-items: center; gap: 6px; }
+  .legend i { flex: 0 0 12px; display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
   .legend i.dot { border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
   .legend .hatch { background-image: repeating-linear-gradient(45deg, #6b7280 0 2px, transparent 2px 5px); }
   .empty { position: absolute; z-index: 6; left: 50%; top: 45%; transform: translate(-50%, -50%); background: rgba(255,255,255,.94); color: #111827; font: 13px sans-serif; padding: 10px 14px; border-radius: 12px; text-align: center; max-width: 80%; display: none; box-shadow: 0 1px 6px rgba(0,0,0,.2); }

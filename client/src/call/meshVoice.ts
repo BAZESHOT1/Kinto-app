@@ -24,10 +24,16 @@ export type MeshParams = {
 
 export type MeshVoiceHandle = { setMuted: (muted: boolean) => void; stop: () => void };
 
-const SILENCE_RMS = 180;
+/* Порог тишины подстраивается под микрофон: у части телефонов уровень речи в разы ниже, и фиксированный порог 180
+ * отсекал голос целиком. Речь — то, что заметно громче текущего шумового фона. */
+const SILENCE_MIN = 45;
+const SILENCE_MAX = 180;
+/** Целевая громкость речи перед кодированием (Codec2 плохо разбирает тихий сигнал) и предел усиления. */
+const TARGET_RMS = 1600;
+const MAX_GAIN = 8;
 const HANGOVER_MS = 300;
 
-export async function startMeshVoice(params: MeshParams): Promise<MeshVoiceHandle> {
+export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => void): Promise<MeshVoiceHandle> {
   const key = fromB64(params.key);
   const [enc, dec] = await Promise.all([createCodec2(params.bitrate), createCodec2(params.bitrate)]);
   const io = createMeshAudioIO();
@@ -39,8 +45,17 @@ export async function startMeshVoice(params: MeshParams): Promise<MeshVoiceHandl
   let hang = 0;
   let pending: Uint8Array[] = [];
   let pendingIdx = 0;
+  let floor = SILENCE_MAX / 3;
+  let gain = 1;
+  // Диагностика раз в 5 с (только счётчики и уровни, без звука).
+  const stat = { chunks: 0, voiced: 0, peak: 0, tx: 0, rx: 0 };
+  const statTimer = setInterval(() => {
+    console.log('[meshVoice]', JSON.stringify({ ...stat, floor: Math.round(floor), gain: Math.round(gain * 10) / 10 }));
+    stat.chunks = 0; stat.voiced = 0; stat.peak = 0; stat.tx = 0; stat.rx = 0;
+  }, 5000);
   const flush = () => {
     if (!pending.length) return;
+    stat.tx += 1;
     const payload = packAudio(params.bitrate, pendingIdx, pending);
     pending = [];
     sendKmeshDataPayload(sealCallAudio(key, params.keyId, payload), true, params.channel === 'l-kmesh' ? 'lora' : 'espnow');
@@ -56,8 +71,21 @@ export async function startMeshVoice(params: MeshParams): Promise<MeshVoiceHandl
       let sum = 0;
       for (let i = 0; i < pcm.length; i += 1) sum += pcm[i] * pcm[i];
       const idx = frameIdx++;
-      if (Math.sqrt(sum / pcm.length) >= SILENCE_RMS) hang = HANGOVER_MS;
-      else hang -= params.frameMs;
+      const rms = Math.sqrt(sum / pcm.length);
+      // Фон: быстро опускается к тихим участкам, медленно поднимается.
+      floor = rms < floor ? floor * 0.8 + rms * 0.2 : Math.min(SILENCE_MAX, floor * 1.003 + 0.02);
+      const threshold = Math.max(SILENCE_MIN, Math.min(SILENCE_MAX, floor * 2.5));
+      stat.chunks += 1;
+      stat.peak = Math.max(stat.peak, Math.round(rms));
+      if (rms >= threshold) {
+        hang = HANGOVER_MS;
+        stat.voiced += 1;
+        const want = Math.max(1, Math.min(MAX_GAIN, TARGET_RMS / rms));
+        gain = gain * 0.85 + want * 0.15;
+      } else hang -= params.frameMs;
+      if (gain > 1.05) {
+        for (let i = 0; i < pcm.length; i += 1) pcm[i] = Math.max(-32768, Math.min(32767, Math.round(pcm[i] * gain)));
+      }
       if (hang <= 0) { flush(); continue; } // тишина: в эфир кадры не отправляем
       if (!pending.length) pendingIdx = idx;
       pending.push(enc.encode(pcm));
@@ -73,6 +101,8 @@ export async function startMeshVoice(params: MeshParams): Promise<MeshVoiceHandl
     if (!plain) return;
     const pkt = unpackAudio(plain, (br) => (br === params.bitrate ? dec.bytesPerFrame : 0));
     if (!pkt) return;
+    stat.rx += 1;
+    onRemoteAudio?.();
     const gapFrames = lastEnd >= 0 ? Math.max(0, pkt.frameIdx - lastEnd) : 0;
     pkt.frames.forEach((bits, i) => io.play(dec.decode(bits), i === 0 ? gapFrames * params.frameMs : 0));
     lastEnd = pkt.frameIdx + pkt.frames.length;
@@ -81,6 +111,7 @@ export async function startMeshVoice(params: MeshParams): Promise<MeshVoiceHandl
   return {
     setMuted: (m) => io.setMuted(m),
     stop: () => {
+      clearInterval(statTimer);
       un();
       flush();
       io.stop();

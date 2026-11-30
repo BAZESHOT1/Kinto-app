@@ -266,7 +266,13 @@ function ActiveCall({ session }: { session: CallSession }) {
         if (meshMode && Platform.OS !== 'web') {
           // E-kMesh: голос идёт Codec2 через модуль, комната LiveKit подключается шлюзом на сервере.
           const m = await api.callMeshJoin(res.callId, 700, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
-          meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' });
+          let remoteShown = false;
+          meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' }, () => {
+            // Через kMesh нет списка комнаты: услышали голос — значит собеседник в звонке.
+            if (remoteShown) return;
+            remoteShown = true;
+            setParticipants((cur) => [...cur.filter((x) => x.id !== 'remote'), { id: 'remote', name: 'Собеседник', local: false, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]);
+          });
           connectedAtRef.current = Date.now();
           useCallStore.getState().setConnectedAt(connectedAtRef.current);
           playCallConnect();
