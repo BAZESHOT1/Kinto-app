@@ -2,8 +2,11 @@
  * Версия приложения Kinto.
  *
  * История: 1.4.31 → 1.5.0 (ребрендинг и KMesh_v1).
- * Дублируется в app.json: version, iOS buildNumber, Android versionCode.
+ * Берётся из package.json, чтобы подпись в приложении не расходилась с релизом.
+ * В app.json дублируются version, iOS buildNumber и Android versionCode.
  */
-export const APP_VERSION = '1.10.141';
+import pkg from '../package.json';
+
+export const APP_VERSION: string = pkg.version;
 export const APP_CHANNEL = 'Release';
 export const APP_VERSION_LABEL = `${APP_CHANNEL} ${APP_VERSION}`;

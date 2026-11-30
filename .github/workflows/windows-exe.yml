@@ -51,6 +51,8 @@ jobs:
             mv web/assets/node_modules web/assets/_nm
             grep -rl "assets/node_modules" web --include=*.js --include=*.html --include=*.css --include=*.json | xargs -r sed -i 's#assets/node_modules#assets/_nm#g'
           fi
+          # Версия установщика всегда равна версии клиента.
+          npm pkg set version="$(node -p "require('../package.json').version")"
           npm install --no-audit --no-fund
           npm run dist
 
