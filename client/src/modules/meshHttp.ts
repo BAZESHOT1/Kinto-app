@@ -35,6 +35,48 @@ let segSeq = Math.floor(Math.random() * 60000);
 
 const SEGMENT_MAX = 192;
 const REQUEST_TIMEOUT_MS = 45_000;
+/** Чтение повторяется один раз: потеря любого пакета ответа губит ответ целиком. */
+const GET_ATTEMPT_MS = 25_000;
+/** Канал узкий (несколько пакетов в секунду): одновременно в эфире не больше двух запросов. */
+const MAX_IN_FLIGHT = 2;
+/** Сколько ответ чтения считается свежим: фоновые опросы приложения не должны забивать эфир. */
+const FRESH_MS: Array<[RegExp, number]> = [
+  [/^\/v1\/calls\/(active|can-start)/, 60_000],
+  [/^\/v1\/chats(\?|$)/, 60_000],
+  [/^\/v1\/(me|users\/[^/]+\/profile|kmesh\/v1\/(modules|geo\/map))(\?|$)/, 60_000],
+  [/^\/v1\/chats\/[^/?]+(\?|$)/, 30_000],
+  [/.*/, 6_000],
+];
+const freshFor = (path: string): number => FRESH_MS.find(([re]) => re.test(path))?.[1] ?? 0;
+
+const cache = new Map<string, { at: number; res: MeshHttpResponse }>();
+const sharing = new Map<string, Promise<MeshHttpResponse | null>>();
+let active = 0;
+const waiting: Array<{ urgent: boolean; run: () => void }> = [];
+
+/** Опросы (звонки, список чатов) ждут, пока идут действия пользователя. */
+function acquire(urgent: boolean): Promise<void> {
+  if (active < MAX_IN_FLIGHT) {
+    active += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const item = { urgent, run: () => { active += 1; resolve(); } };
+    const at = urgent ? waiting.findIndex((w) => !w.urgent) : -1;
+    if (at >= 0) waiting.splice(at, 0, item);
+    else waiting.push(item);
+  });
+}
+
+function release(): void {
+  active -= 1;
+  waiting.shift()?.run();
+}
+
+/** Пришло событие (новое сообщение и т.п.): следующие чтения должны идти за свежими данными. */
+export function invalidateMeshCache(): void {
+  cache.clear();
+}
 
 function keyIdFor(deviceId: string): number {
   const h = sha256(utf8Encode(deviceId));
@@ -68,6 +110,7 @@ function handleEnvelope(bytes: Uint8Array): void {
     // Событие от Hub без запроса (например входящий звонок по kMesh).
     if (res.e) {
       if (res.e === 'msg') {
+        invalidateMeshCache();
         // Новое сообщение от Hub по DATA: тот же формат, что раньше приходил через модуль.
         emitMeshEnvelope(res as never);
         return;
@@ -137,6 +180,41 @@ export function meshHttpAvailable(): boolean {
  * или истёк таймаут — вызывающий покажет обычную сетевую ошибку.
  */
 export async function meshHttpFetch(path: string, init: RequestInit = {}): Promise<MeshHttpResponse | null> {
+  const method = String(init.method || 'GET').toUpperCase();
+  const urgent = !/^\/v1\/(calls\/|chats(\?|$))/.test(path);
+  if (method !== 'GET') {
+    // Запись идёт один раз (без повтора, чтобы не выполнить дважды) и сбрасывает кэш чтения.
+    await acquire(true);
+    try {
+      return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
+    } finally {
+      if (!/\/(read|typing)$/.test(path)) invalidateMeshCache();
+      release();
+    }
+  }
+  const key = `${getSession()?.deviceId ?? ''} ${path}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < freshFor(path)) return hit.res;
+  const pendingSame = sharing.get(key);
+  if (pendingSame) return pendingSame;
+  const job = (async () => {
+    await acquire(urgent);
+    try {
+      let res = await sendOnce(path, init, GET_ATTEMPT_MS);
+      if (!res && urgent) res = await sendOnce(path, init, GET_ATTEMPT_MS);
+      if (res && res.status >= 200 && res.status < 300) cache.set(key, { at: Date.now(), res });
+      // Опрос не удался — лучше прежние данные, чем пустой экран.
+      return res ?? hit?.res ?? null;
+    } finally {
+      release();
+      sharing.delete(key);
+    }
+  })();
+  sharing.set(key, job);
+  return job;
+}
+
+async function sendOnce(path: string, init: RequestInit, timeoutMs: number): Promise<MeshHttpResponse | null> {
   const session = getSession();
   if (!session?.meshRelayKey) return null;
   // Эти разделы через mesh не проксируются (Hub ответил бы 403): не тратим время.
@@ -171,7 +249,7 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
     const timer = setTimeout(() => {
       pending.delete(reqId);
       resolve(null);
-    }, REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
     pending.set(reqId, { resolve, timer });
     // Сегменты уходят подряд; BLE-канал модуля сам ставит их в очередь.
     let ok = true;
