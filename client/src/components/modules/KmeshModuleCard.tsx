@@ -3,7 +3,7 @@
  * справа сигналы и состояние радио. Цвет рамки иконки: зелёный — ретранслятор, оранжевый — носимый, синий — шлюз.
  */
 import React from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 
@@ -76,6 +76,44 @@ export function KmeshModuleCard({
   const loraText = !radio.hasLora ? 'нет' : radio.loraState === 2 ? 'выкл' : 'вкл';
   const loraErr = radio.hasLora && radio.loraState === 2;
   const line = { color: theme.textPrimary, fontSize: 12.5, lineHeight: 18 } as const;
+  const { width } = useWindowDimensions();
+  if (width < 600) {
+    // Телефон: шапка, две колонки сведений и ряд кнопок во всю ширину.
+    return (
+      <View style={{ borderRadius: 14, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, marginBottom: 10, padding: 10, gap: 8 }}>
+        <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}>
+          <View style={{ width: 40, height: 40, borderRadius: 11, borderWidth: 2, borderColor: roleColor, alignItems: 'center', justifyContent: 'center' }}>
+            <Ionicons name="bluetooth" size={22} color={roleColor} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '700' }} numberOfLines={1}>{name}</Text>
+            <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>Mac: {mac || '—'}</Text>
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <View style={{ flex: 1 }}>
+            <Text style={line}>Связь: {linkText}</Text>
+            <Text style={line}>Кластер: {cluster || '—'}</Text>
+            <Text style={line}>Прошивка: {firmware || '—'}</Text>
+            <Text style={line}>Соседей: {neighbors ?? '—'}</Text>
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={line}>ESP-NOW: <Text style={{ color: radio.espnowOn ? green : red }}>{radio.espnowOn ? 'вкл' : 'выкл'}</Text></Text>
+            <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.espnowRssi)}</Text></Text>
+            <Text style={line}>LoRa: <Text style={{ color: loraText === 'вкл' ? green : red }}>{loraText}</Text>{loraErr ? ' (ошибка)' : ''}</Text>
+            {radio.hasLora ? <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.loraRssi)}</Text></Text> : null}
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          <Pill label="Управление" onPress={onManage} strong />
+          <Pill label="Проверить связь" onPress={onCheck} strong />
+          {hasUpdate && onUpdate ? <Pill label="Обновить" onPress={onUpdate} color="#E5E7EB" bg="#5B5B1E" strong /> : null}
+          {onDelete ? <Pill label="Удалить" onPress={onDelete} color="#fff" bg="#B91C1C" strong /> : null}
+        </View>
+        {extra}
+      </View>
+    );
+  }
   return (
     <View
       style={{

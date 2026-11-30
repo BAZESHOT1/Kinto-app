@@ -1007,7 +1007,7 @@ export default function ModulesScreen() {
 
   return (
     <SettingsPage
-      title="Модули kMesh"
+      title="Модули"
       fullBleed={tab === 'map'}
       subtitle={subtitle}
       right={
@@ -1018,7 +1018,7 @@ export default function ModulesScreen() {
               onPress={() => setTab(id)}
               accessibilityRole="button"
               accessibilityState={{ selected: tab === id }}
-              style={{ paddingHorizontal: 12, paddingVertical: 7, borderRadius: 11, backgroundColor: tab === id ? theme.surface : 'transparent' }}
+              style={{ paddingHorizontal: 9, paddingVertical: 7, borderRadius: 11, backgroundColor: tab === id ? theme.surface : 'transparent' }}
             >
               <Text style={{ color: tab === id ? theme.textPrimary : theme.textSecondary, fontSize: 15, fontWeight: '700' }}>{label}</Text>
             </Pressable>
@@ -1037,7 +1037,7 @@ export default function ModulesScreen() {
         accessibilityLabel="Добавить модуль"
         style={({ pressed }) => ({ borderRadius: 16, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, paddingVertical: 14, alignItems: 'center', marginBottom: 12, opacity: pressed ? 0.7 : 1 })}
       >
-        <Text style={{ color: '#22C55E', fontSize: 40, fontWeight: '700' }}>Добавить модуль</Text>
+        <Text style={{ color: '#22C55E', fontSize: 22, fontWeight: '700' }}>Добавить модуль</Text>
         <Text style={{ color: theme.textPrimary, fontSize: 12.5 }}>Подключить прошитый, прошить новый, запросить перенос</Text>
       </Pressable>
       <View style={{ flexDirection: 'row', gap: 14, marginBottom: 12, flexWrap: 'wrap' }}>

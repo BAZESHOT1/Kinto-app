@@ -179,9 +179,10 @@
     }).catch(function () {}).then(function () { prefetching = false; });
   }
 
-  // стиль: из сети либо из кэша (офлайн)
+  // стиль: из сети либо из кэша; без них — пустой фон, чтобы точки и зоны покрытия были видны и без интернета
+  var BLANK = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#e8eaed' } }] };
   cachedFetch(STYLE_URL).then(function (r) { return r.json(); }).then(function (s) { styleJson = s; init(s); })
-    .catch(function () { post({ type: 'tiles-error' }); document.getElementById('empty').textContent = 'Карта недоступна без интернета: подложка ещё не сохранена.'; document.getElementById('empty').style.display = 'block'; });
+    .catch(function () { var d = document.getElementById('dl'); d.textContent = 'Без интернета: подложка не сохранена'; d.style.display = 'block'; init(BLANK); });
 
   var me = null;
   function setMe(p) {

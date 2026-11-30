@@ -3,7 +3,7 @@ import React from 'react';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { View } from 'react-native';
 import type { GeoNode } from '../../data/api';
-import { useStore } from '../../state/useStore';
+import { GEOMAP_HTML } from './geomapNativeHtml';
 
 export type GeoMapProps = {
   nodes: GeoNode[];
@@ -19,7 +19,6 @@ const MAP_URL = 'https://kintoapp.xyz/geomap.html?native=1';
 export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
   const ref = React.useRef<WebView | null>(null);
   const [ready, setReady] = React.useState(false);
-  const online = useStore((s) => s.transportOnline);
   const send = React.useCallback((msg: unknown) => {
     ref.current?.injectJavaScript(`window.postMessage(${JSON.stringify(JSON.stringify(msg))}, '*'); true;`);
   }, []);
@@ -36,9 +35,9 @@ export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '1
   };
   return (
     <View style={{ height: height as never, width: '100%', overflow: 'hidden', backgroundColor: '#0f1115' }}>
-      <WebView ref={ref} source={{ uri: MAP_URL }} onMessage={onMessage} originWhitelist={['https://*']} javaScriptEnabled domStorageEnabled
-        // без интернета страница карты и библиотека берутся из кэша WebView, тайлы — из кэша самой страницы
-        cacheEnabled cacheMode={online ? 'LOAD_DEFAULT' : 'LOAD_CACHE_ELSE_NETWORK'}
+      <WebView ref={ref} source={{ html: GEOMAP_HTML, baseUrl: MAP_URL }} onMessage={onMessage} originWhitelist={['https://*']} javaScriptEnabled domStorageEnabled
+        // страница и библиотека встроены в приложение (работают без интернета); тайлы — из кэша самой страницы
+        cacheEnabled
         setSupportMultipleWindows={false} style={{ backgroundColor: '#0f1115' }} />
     </View>
   );
