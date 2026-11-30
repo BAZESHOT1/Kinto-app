@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["KlintoCodec2Module"]
+  },
+  "android": {
+    "modules": ["expo.modules.klintocodec2.KlintoCodec2Module"]
+  }
+}

@@ -48,10 +48,10 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
   let floor = SILENCE_MAX / 3;
   let gain = 1;
   // Диагностика раз в 5 с (только счётчики и уровни, без звука).
-  const stat = { chunks: 0, voiced: 0, peak: 0, tx: 0, rx: 0 };
+  const stat = { chunks: 0, voiced: 0, peak: 0, tx: 0, rx: 0, encMs: 0, decMs: 0 };
   const statTimer = setInterval(() => {
     console.log('[meshVoice]', JSON.stringify({ ...stat, floor: Math.round(floor), gain: Math.round(gain * 10) / 10 }));
-    stat.chunks = 0; stat.voiced = 0; stat.peak = 0; stat.tx = 0; stat.rx = 0;
+    stat.chunks = 0; stat.voiced = 0; stat.peak = 0; stat.tx = 0; stat.rx = 0; stat.encMs = 0; stat.decMs = 0;
   }, 5000);
   const flush = () => {
     if (!pending.length) return;
@@ -88,7 +88,9 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
       }
       if (hang <= 0) { flush(); continue; } // тишина: в эфир кадры не отправляем
       if (!pending.length) pendingIdx = idx;
+      const t0 = Date.now();
       pending.push(enc.encode(pcm));
+      stat.encMs += Date.now() - t0;
       if (pending.length >= params.batch) flush();
     }
     acc = merged.slice(off);
@@ -104,7 +106,13 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     stat.rx += 1;
     onRemoteAudio?.();
     const gapFrames = lastEnd >= 0 ? Math.max(0, pkt.frameIdx - lastEnd) : 0;
-    pkt.frames.forEach((bits, i) => io.play(dec.decode(bits), i === 0 ? gapFrames * params.frameMs : 0));
+    const t0 = Date.now();
+    const decoded = pkt.frames.map((bits) => dec.decode(bits));
+    stat.decMs += Date.now() - t0;
+    // Один буфер воспроизведения на пакет, а не на каждый кадр 40 мс.
+    const pcm = new Int16Array(decoded.reduce((n, d) => n + d.length, 0));
+    decoded.reduce((off, d) => { pcm.set(d, off); return off + d.length; }, 0);
+    io.play(pcm, gapFrames * params.frameMs);
     lastEnd = pkt.frameIdx + pkt.frames.length;
   });
 
