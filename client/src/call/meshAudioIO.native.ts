@@ -14,7 +14,8 @@ const CHUNK = 160; // 20 мс
 export function createMeshAudioIO(): MeshAudioIO {
   let recorder: any = null;
   let ctx: any = null;
-  let queue: any = null;
+  let nextAt = 0;
+  const stats = { played: 0, errors: 0 };
   let muted = false;
   let acc = new Int16Array(0);
 
@@ -34,10 +35,9 @@ export function createMeshAudioIO(): MeshAudioIO {
       } catch {
         /* продолжаем: часть версий настраивает сеанс сама */
       }
-      ctx = new AudioContext({ sampleRate: RATE });
-      queue = ctx.createBufferQueueSource();
-      queue.connect(ctx.destination);
-      queue.start();
+      // Воспроизведение на родной частоте устройства: поток 8 кГц и «очередь буферов» на части Android молчат.
+      ctx = new AudioContext();
+      nextAt = 0;
 
       const onReady = (event: any) => {
         const input: Float32Array = event.buffer.getChannelData(0);
@@ -70,24 +70,46 @@ export function createMeshAudioIO(): MeshAudioIO {
       if (res && res.status === 'error') throw new Error(`mesh_audio_native_failed:${res.message ?? 'record'}`);
     },
     play(pcm, gapMs = 0) {
-      if (!ctx || !queue) return;
+      if (!ctx) return;
       // Пауза перед фразой (тишина говорящего) — буфер нулей нужной длины, чтобы сохранить ритм речи.
       const gapSamples = Math.min(RATE, Math.round((gapMs / 1000) * RATE));
       const total = gapSamples + pcm.length;
-      const buf = ctx.createBuffer(1, total, RATE);
-      const f = new Float32Array(total);
-      for (let i = 0; i < pcm.length; i += 1) f[gapSamples + i] = pcm[i] / 32768;
-      buf.copyToChannel(f, 0);
-      queue.enqueueBuffer(buf);
+      try {
+        const rate = Number(ctx.sampleRate) || 48000;
+        const outLen = Math.max(1, Math.round((total * rate) / RATE));
+        const f = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i += 1) {
+          // линейная передискретизация 8 кГц -> частота устройства; пауза перед фразой — нули
+          const pos = (i * RATE) / rate - gapSamples;
+          if (pos < 0) continue;
+          const k = Math.floor(pos);
+          const a = k < pcm.length ? pcm[k] : 0;
+          const b = k + 1 < pcm.length ? pcm[k + 1] : a;
+          f[i] = (a + (b - a) * (pos - k)) / 32768;
+        }
+        const buf = ctx.createBuffer(1, outLen, rate);
+        buf.copyToChannel(f, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        // Фразы идут друг за другом; после паузы — небольшой запас от рывков доставки.
+        nextAt = Math.max(nextAt, ctx.currentTime + 0.12);
+        src.start(nextAt);
+        nextAt += outLen / rate;
+        stats.played += 1;
+        if (stats.played % 10 === 1) console.log('[meshAudio] play', JSON.stringify({ ...stats, rate, t: Math.round(ctx.currentTime), state: ctx.state }));
+      } catch (e) {
+        stats.errors += 1;
+        console.warn('[meshAudio] play failed', e instanceof Error ? e.message : String(e));
+      }
     },
     setMuted(m) {
       muted = m;
     },
     stop() {
       try { recorder?.clearOnAudioReady?.(); void recorder?.stop?.(); } catch { /* уже остановлен */ }
-      try { queue?.stop?.(); } catch { /* уже остановлен */ }
       try { void ctx?.close?.(); } catch { /* уже закрыт */ }
-      recorder = null; queue = null; ctx = null; acc = new Int16Array(0);
+      recorder = null; ctx = null; nextAt = 0; acc = new Int16Array(0);
     },
   };
 }
