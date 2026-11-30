@@ -45,6 +45,7 @@ const FRESH_MS: Array<[RegExp, number]> = [
   [/^\/v1\/chats(\?|$)/, 60_000],
   [/^\/v1\/(me|users\/[^/]+\/profile|kmesh\/v1\/(modules|geo\/map))(\?|$)/, 60_000],
   [/^\/v1\/chats\/[^/?]+(\?|$)/, 30_000],
+  [/^\/v1\/chats\/[^/?]+\/messages/, 15_000],
   [/.*/, 6_000],
 ];
 const freshFor = (path: string): number => FRESH_MS.find(([re]) => re.test(path))?.[1] ?? 0;
@@ -181,14 +182,16 @@ export function meshHttpAvailable(): boolean {
  */
 export async function meshHttpFetch(path: string, init: RequestInit = {}): Promise<MeshHttpResponse | null> {
   const method = String(init.method || 'GET').toUpperCase();
-  const urgent = !/^\/v1\/(calls\/|chats(\?|$))/.test(path);
+  // Фоновые опросы ждут, действия пользователя (в том числе «можно ли позвонить») идут вперёд.
+  const urgent = !/^\/v1\/(calls\/active|chats(\?|$))/.test(path);
   if (method !== 'GET') {
     // Запись идёт один раз (без повтора, чтобы не выполнить дважды) и сбрасывает кэш чтения.
-    await acquire(true);
+    await acquire(!/\/(view|receipt|typing)$/.test(path));
     try {
       return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
     } finally {
-      if (!/\/(read|typing)$/.test(path)) invalidateMeshCache();
+      // Служебные отметки (прочитано/просмотрено/печатает) данные не меняют и кэш не сбрасывают.
+      if (!/\/(read|typing|view|receipt)$/.test(path)) invalidateMeshCache();
       release();
     }
   }

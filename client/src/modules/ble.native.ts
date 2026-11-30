@@ -4,6 +4,7 @@
  * Этот файл попадает только в native-бандл: web-сборка использует ble.web.ts,
  * поэтому react-native-ble-plx никогда не тянется в браузер.
  */
+import { setMeshLinkState } from '../call/meshLinkState';
 import { BleManager, State, type BleRestoredState, type Device, type Subscription } from 'react-native-ble-plx';
 import { PermissionsAndroid, Platform } from 'react-native';
 import {
@@ -759,6 +760,17 @@ export class NativeBleTransport implements ModuleConnection {
       const raw = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
       const nodeId = Number(raw.nodeId ?? 0) >>> 0;
       if (!nodeId) return null;
+      // Путь до шлюза для выбора канала звонка: приходит только в v1 INFO (каждые 15 с).
+      if (raw.gi != null || Array.isArray(raw.ld)) {
+        const ld = Array.isArray(raw.ld) ? (raw.ld as unknown[]) : [];
+        const pct = (v: unknown): number => Math.max(0, Math.min(100, Number(v) || 0));
+        setMeshLinkState({
+          gateway: raw.gateway === true,
+          gwIface: Number.isFinite(Number(raw.gi)) ? Number(raw.gi) : 255,
+          loraLoad: pct(ld[0]),
+          espnowLoad: pct(ld[1]),
+        });
+      }
       const roleNum = Number(raw.role ?? 0);
       const role = roleNum === 2 ? 'gateway' : roleNum === 1 ? 'repeater' : 'wearable';
       const hardwareId =
