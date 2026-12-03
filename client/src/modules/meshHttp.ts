@@ -116,6 +116,11 @@ function handleEnvelope(bytes: Uint8Array): void {
         emitMeshEnvelope(res as never);
         return;
       }
+      if (res.e === 'access') {
+        invalidateMeshCache();
+        void import('./meshPool').then((p) => p.onAccessEvent(String((res as { event?: string }).event ?? '')));
+        return;
+      }
       if (res.e === 'call_in') {
         const ev = res as unknown as Record<string, unknown>;
         void import('../call/callStore').then((m) => m.handleCallIncomingEvent({ ...ev, type: 'call_incoming' }, session.userId));
@@ -220,13 +225,20 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   return job;
 }
 
-async function sendOnce(path: string, init: RequestInit, timeoutMs: number): Promise<MeshHttpResponse | null> {
+/** Запрос через указанное соединение, а не через рабочий модуль: пока владелец не разрешил доступ, рабочего модуля нет. */
+export function meshFetchVia(send: (part: Uint8Array) => boolean, path: string, init: RequestInit = {}): Promise<MeshHttpResponse | null> {
+  return sendOnce(path, init, REQUEST_TIMEOUT_MS, send);
+}
+
+async function sendOnce(
+  path: string, init: RequestInit, timeoutMs: number, send: (part: Uint8Array) => boolean = (part) => sendKmeshDataPayload(part, false),
+): Promise<MeshHttpResponse | null> {
   const session = getSession();
   if (!session?.meshRelayKey) return null;
   // Эти разделы через mesh не проксируются (Hub ответил бы 403): не тратим время.
   if (/^\/v1\/(admin|auth|objects|uploads|firmware|api-keys)\b/.test(path)) return null;
   // Из раздела kMesh через туннель ходят только «Модули» и «Карта».
-  if (/^\/v1\/kmesh\//.test(path) && !/^\/v1\/kmesh\/v1\/(modules(\?|$|\/[^/?]+(\/key-status)?(\?|$))|geo\/(map|consent)(\?|$))/.test(path)) return null;
+  if (/^\/v1\/kmesh\//.test(path) && !/^\/v1\/kmesh\/v1\/(access(\/|\?|$)|modules(\?|$|\/[^/?]+(\/key-status|\/access)?(\?|$))|geo\/(map|consent)(\?|$))/.test(path)) return null;
   wire();
 
   const method = String(init.method || 'GET').toUpperCase();
@@ -259,7 +271,7 @@ async function sendOnce(path: string, init: RequestInit, timeoutMs: number): Pro
     pending.set(reqId, { resolve, timer });
     // Сегменты уходят подряд; BLE-канал модуля сам ставит их в очередь.
     let ok = true;
-    for (const part of parts) ok = sendKmeshDataPayload(part, false) && ok;
+    for (const part of parts) ok = send(part) && ok;
     if (!ok) {
       clearTimeout(timer);
       pending.delete(reqId);

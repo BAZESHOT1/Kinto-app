@@ -447,7 +447,7 @@ bool KlintoNode::begin() {
             kl_ota_esp32_stored_build());
   ota_.set_send(&KlintoNode::otaSend, this);
   /* Шлюз и узел — разные сборки (Wi-Fi/HTTP против BLE): образ одного другому не подходит. */
-  ota_.set_variant((uint8_t)(KL_HAS_MQTT ? 1 : 0));
+  ota_.set_variant((uint8_t)(KL_CUSTOM_BUILD ? 2 : KL_HAS_MQTT ? 1 : 0));
   ota_.set_bad_build(kl_ota_esp32_bad_build());
   ota_pending_ = kl_ota_esp32_pending();
   ota_need_ifc_ = kl_ota_esp32_need_ifc();
@@ -479,10 +479,6 @@ bool KlintoNode::begin() {
   kl_cell_host_t cell_host = {this, &KlintoNode::cellApplyChannel, &KlintoNode::cellLocked,
                               &KlintoNode::cellOffline, &KlintoNode::cellProbe};
   cell_.init(&cfg_, &cell_host);
-  /* Mesh-задача (маяки/маршрутизация) — ДО инициализации моста/шлюза: даже если
-   * что-то ниже заблокируется, кластер с маяками уже живёт. */
-  Serial.println("[klinto] stage: mesh task");
-  startMeshTask();
   if (cfg_.role == KL_ROLE_GATEWAY) {
     uint8_t channel = cfg_.wifi_channel;
     if (WiFi.status() == WL_CONNECTED) {
@@ -496,6 +492,11 @@ bool KlintoNode::begin() {
     cell_.set_preferred_channel((uint8_t)kl_nvs_get_uint("klinto3", "last_ch", 0));
     cell_.start_scan(millis(), KL_SCAN_BOOT);
   }
+
+  /* Mesh-задача (маяки/маршрутизация) — ДО инициализации моста/шлюза: даже если
+   * что-то ниже заблокируется, кластер с маяками уже живёт. */
+  Serial.println("[klinto] stage: mesh task");
+  startMeshTask();
 
   /* Client bridge: BLE by default, USB serial for headless/dev boards. */
   Serial.println("[klinto] stage: link");
@@ -542,9 +543,23 @@ bool KlintoNode::begin() {
 
   kl_bridge_sink_t bridge_sink = {this, &KlintoNode::onConfig, &KlintoNode::onLog,
                                   &KlintoNode::onInetStatus, &KlintoNode::onVerifyOwnerClaim,
-                                  &KlintoNode::onOwnerChanged, &KlintoNode::onRemoteConfig};
+                                  &KlintoNode::onOwnerChanged, &KlintoNode::onRemoteConfig,
+                                  &KlintoNode::onVerifyProof, &KlintoNode::onSignModule, &KlintoNode::onRadioReady,
+                                  &KlintoNode::onOtaFrame, &KlintoNode::onApiPacket};
   Serial.println("[klinto] stage: bridge");
   bridge_.init(&router_, &cfg_, client_link_, &down_queue_, &bridge_sink);
+  {
+    char text[KL_REVOKED_SLOTS * 18 + 1] = {0};
+    kl_revoked_t items[KL_REVOKED_SLOTS];
+    memset(items, 0, sizeof(items));
+    if (kl_nvs_get_str("hw", "rv", text, sizeof(text))) kl_hex_decode(text, strlen(text), (uint8_t *)items, sizeof(items));
+    bridge_.revocations().restore(items, KL_REVOKED_SLOTS, kl_nvs_get_uint("hw", "rm", 0));
+    bridge_.clock().note(cfg_.hw_epoch, kl_uptime_ms());
+    loadAccess();
+    char key[80] = {0};
+    kl_nvs_get_str("hw", "ak", key, sizeof(key));
+    api_.begin(&router_, key);
+  }
   startClientTask();
 
   if (cfg_.role == KL_ROLE_GATEWAY) {
@@ -779,6 +794,10 @@ void KlintoNode::sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uin
     Serial.printf("[kmesh] beacon gw=%lu rssi=%d ch=%u\n", (unsigned long)gateway_id, (int)rssi,
                   (unsigned)advertised_channel);
   }
+  /* Время от шлюза: [11..14], длина 15 без подписи или 15+97 с подписью. */
+  if (pkt->payload_len == 15 || pkt->payload_len == 15 + 97) {
+    self->bridge_.clock().note(kl_read_le32(pkt->payload + 11), kl_uptime_ms());
+  }
   self->cell_.on_beacon(gateway_id, pkt->hop_count, rssi, kl_uptime_ms(),
                         advertised_channel);
 }
@@ -822,9 +841,9 @@ void KlintoNode::cellLocked(void *ctx, uint8_t channel, uint32_t gateway_id, int
   }
 }
 
-void KlintoNode::onBleHook(void *ctx, bool connected) {
+void KlintoNode::onBleHook(void *ctx, bool connected, uint8_t client) {
   KlintoNode *self = (KlintoNode *)ctx;
-  if (connected) self->bridge_.push_info_burst();
+  if (connected) self->bridge_.push_info_burst(client);
 }
 
 void KlintoNode::cellProbe(void *ctx) {
@@ -861,14 +880,99 @@ void KlintoNode::sinkGatewayStatus(void *ctx, uint64_t msg_uuid, uint32_t packet
 void KlintoNode::onClientLink(void *ctx, const uint8_t *data, size_t len, int16_t rssi,
                              uint8_t iface) {
   (void)rssi;
-  (void)iface;
   KlintoNode *self = (KlintoNode *)ctx;
-  self->bridge_.on_link_data(data, len);
+  self->bridge_.on_link_data(data, len, iface); /* iface здесь — номер клиента */
 }
 
-void KlintoNode::onConfig(void *ctx, const char *json, size_t len) {
+void KlintoNode::onConfig(void *ctx, const char *json, size_t len, bool owner) {
   KlintoNode *self = (KlintoNode *)ctx;
-  self->onConfigJson(json, len);
+  self->onConfigJson(json, len, owner);
+}
+
+bool KlintoNode::onVerifyProof(void *, const uint8_t digest[32], const uint8_t desc[97]) {
+  return kl_ctrl_verify_descriptor(digest, desc, 97);
+}
+
+bool KlintoNode::onSignModule(void *, const uint8_t digest[32], uint8_t desc[97]) {
+  size_t len = 97;
+  return kl_ctrl_descriptor(digest, desc, &len) && len == 97;
+}
+
+/* Пока радио не разгрузилось, пакеты клиентов ждут в общей очереди: там у владельца приоритет. */
+bool KlintoNode::onRadioReady(void *ctx) {
+  KlintoNode *self = (KlintoNode *)ctx;
+  if (self->cfg_.espnow_enabled) return self->espnow_.txDepth() < 6;
+  return !self->cfg_.lora_present || self->lora_.queueDepth() < 4;
+}
+
+void KlintoNode::onOtaFrame(void *ctx, const uint8_t *data, size_t len) {
+  KlintoNode *self = (KlintoNode *)ctx;
+  if (!data || !len || len - 1 > sizeof(OtaFrame::data)) return;
+  if (!self->ota_frames_) self->ota_frames_ = (OtaFrame *)malloc(sizeof(OtaFrame) * kOtaFrames);
+  const uint8_t next = (uint8_t)((self->ota_head_ + 1) % kOtaFrames);
+  if (!self->ota_frames_ || next == self->ota_tail_) return; /* приложение досылает потерянное по состоянию */
+  OtaFrame &f = self->ota_frames_[self->ota_head_];
+  f.type = data[0];
+  f.len = (uint8_t)(len - 1);
+  memcpy(f.data, data + 1, len - 1);
+  self->ota_head_ = next;
+}
+
+void KlintoNode::otaFrames(uint32_t now) {
+  while (ota_tail_ != ota_head_) {
+    const OtaFrame &f = ota_frames_[ota_tail_];
+    if (f.type == 3) {
+      ota_state_due_ = true;
+    } else {
+      kl_packet_t pkt;
+      kl_packet_init(&pkt, f.type == 1 ? KL_TYPE_OTA_ANNOUNCE : KL_TYPE_OTA_CHUNK, 0, cfg_.node_id, cfg_.node_id, 0);
+      if (kl_packet_set_payload(&pkt, f.data, f.len)) ota_.handle_packet(&pkt, now);
+    }
+    ota_tail_ = (uint8_t)((ota_tail_ + 1) % kOtaFrames);
+  }
+}
+
+void KlintoNode::loadAccess() {
+  kl_access_cfg_t a;
+#ifdef KL_ACCESS_PUBLIC
+  a.is_public = KL_ACCESS_PUBLIC != 0;
+#else
+  /* Прежние типы: ретранслятор становится публичным модулем, носимый — личным. */
+  a.is_public = cfg_.role == KL_ROLE_ROUTER;
+#endif
+  const uint32_t profile = kl_nvs_get_uint("hw", "ap", 0);
+  if (profile) a.is_public = profile == 2;
+  const uint32_t flags = kl_nvs_get_uint("hw", "ag", 7);
+  a.guests_enabled = (flags & 1u) != 0;
+  a.requests_enabled = (flags & 2u) != 0;
+  a.relay_enabled = (flags & 4u) != 0;
+  const uint32_t limit = kl_nvs_get_uint("hw", "am", KL_MAX_CLIENTS);
+  a.max_clients = (uint8_t)(limit >= 1 && limit <= KL_MAX_CLIENTS ? limit : KL_MAX_CLIENTS);
+#if KL_HAS_BLE
+  /* Последнее соединение оставляем владельцу. */
+  if (ble_.slots() > 1 && a.max_clients > ble_.slots() - 1) a.max_clients = (uint8_t)(ble_.slots() - 1);
+#endif
+  bridge_.set_access(a);
+  router_.set_relay_allowed(a.relay_enabled);
+  updateAdv();
+}
+
+void KlintoNode::updateAdv() {
+#if KL_HAS_BLE
+  const kl_access_cfg_t &a = bridge_.access();
+  const uint8_t busy = bridge_.clients_count();
+  const uint8_t left = busy < a.max_clients ? (uint8_t)(a.max_clients - busy) : 0;
+  ble_.setAdvFlags((uint8_t)((a.is_public ? KL_ADV_PUBLIC : 0) | (a.guests_enabled ? KL_ADV_GUESTS : 0) |
+                             (a.requests_enabled ? KL_ADV_REQUESTS : 0) | (left << KL_ADV_FREE_SHIFT)));
+#endif
+}
+
+void KlintoNode::saveRevocations() {
+  char text[KL_REVOKED_SLOTS * 18 + 1];
+  const kl_revoked_t *it = bridge_.revocations().items();
+  kl_hex_encode((const uint8_t *)it, sizeof(kl_revoked_t) * KL_REVOKED_SLOTS, text, sizeof(text), false);
+  kl_nvs_set_str("hw", "rv", text);
+  kl_nvs_set_uint("hw", "rm", bridge_.revocations().min_iat());
 }
 
 void KlintoNode::onLog(void *ctx, const char *text) {
@@ -878,7 +982,7 @@ void KlintoNode::onLog(void *ctx, const char *text) {
 
 void KlintoNode::onInetStatus(void *ctx, bool has_internet, uint16_t rtt_ms, bool allow_relay) {
   KlintoNode *self = (KlintoNode *)ctx;
-  self->router_.set_internet_status(has_internet, rtt_ms, allow_relay);
+  self->router_.set_internet_status(has_internet, rtt_ms, allow_relay && self->bridge_.access().relay_enabled);
   Serial.printf("[klinto] inet=%d rtt=%ums relay=%d mobile_gw=%d\n", has_internet ? 1 : 0,
                 (unsigned)rtt_ms, allow_relay ? 1 : 0,
                 self->router_.mobile_gateway_active() ? 1 : 0);
@@ -919,6 +1023,15 @@ void KlintoNode::onOwnerChanged(void *ctx, const char *prefix, uint32_t net_id, 
   char norm[KL_OWNER_PREFIX_LEN + 1];
   if (!kl_owner_prefix_normalize(prefix, norm)) return;
   memcpy(self->cfg_.owner_ble_prefix, norm, sizeof(self->cfg_.owner_ble_prefix));
+  if (self->cfg_.owner_net_id && self->cfg_.owner_net_id != net_id) {
+    /* Новый владелец: разрешения прежнего больше не действуют, модуль снова личный. */
+    self->bridge_.revocations().restore(nullptr, 0, epoch);
+    self->saveRevocations();
+    kl_nvs_set_uint("hw", "ap", 1);
+    kl_nvs_set_str("hw", "ak", "");
+    self->api_.begin(&self->router_, "");
+    self->loadAccess();
+  }
   self->cfg_.owner_net_id = net_id;
   self->cfg_.owner_epoch = epoch;
   kl_nvs_set_str("klinto3", "owner_prefix", norm);
@@ -945,6 +1058,10 @@ void KlintoNode::onOwnerChanged(void *ctx, const char *prefix, uint32_t net_id, 
 struct HwParsed {
   bool has_b = false, has_c = false, has_l = false, has_e = false, has_w = false, has_r = false;
   bool has_i = false, has_d = false, has_k = false;
+  bool has_a = false, has_g = false, has_m = false;
+  int a = 0, g = 7, m = KL_MAX_CLIENTS;
+  uint32_t revoke = 0;
+  char api_key[72] = {0};
   char key_hex[65] = {0};
   int ifc = 3;
   int led = -1;
@@ -1014,6 +1131,26 @@ static bool hw_parse(const char *p, HwParsed *o) {
       case 'd':
         if (!hw_parse_ints(val, v, 1) || v[0] < -1 || v[0] > 48) return false;
         o->has_d = true; o->led = v[0];
+        break;
+      case 'a': /* профиль: 1 — публичный, 0 — личный */
+        if (!hw_parse_ints(val, v, 1) || v[0] < 0 || v[0] > 1) return false;
+        o->has_a = true; o->a = v[0];
+        break;
+      case 'g': /* бит 0 — гости, 1 — запросы доступа, 2 — ретрансляция */
+        if (!hw_parse_ints(val, v, 1) || v[0] < 0 || v[0] > 7) return false;
+        o->has_g = true; o->g = v[0];
+        break;
+      case 'm':
+        if (!hw_parse_ints(val, v, 1) || v[0] < 1 || v[0] > KL_MAX_CLIENTS) return false;
+        o->has_m = true; o->m = v[0];
+        break;
+      case 'x': /* отозвать доступ гостя (net_id) */
+        o->revoke = (uint32_t)strtoul(val, nullptr, 10);
+        if (!o->revoke) return false;
+        break;
+      case 'y': /* API-ключ модуля; «-» — удалить */
+        if (strlen(val) >= sizeof(o->api_key) || (strcmp(val, "-") != 0 && strncmp(val, "kpk_", 4) != 0)) return false;
+        strcpy(o->api_key, val);
         break;
       case 'k': {
         /* Личный транспортный ключ модуля (64 hex), выданный Hub. */
@@ -1150,6 +1287,24 @@ bool KlintoNode::applySignedHw(const char *p, uint32_t epoch, const uint8_t *sig
   if (hp.has_k && kl_config_set_temp_key_hex(&cfg_, hp.key_hex)) kl_nvs_set_str("hw", "mk", hp.key_hex);
   kl_nvs_set_uint("hw", "ev", epoch);
   cfg_.hw_epoch = epoch;
+  bridge_.clock().note(epoch, kl_uptime_ms());
+  if (hp.has_a) kl_nvs_set_uint("hw", "ap", hp.a ? 2u : 1u);
+  if (hp.has_g) kl_nvs_set_uint("hw", "ag", (uint32_t)hp.g);
+  if (hp.has_m) kl_nvs_set_uint("hw", "am", (uint32_t)hp.m);
+  if (hp.revoke) {
+    bridge_.revocations().revoke(hp.revoke, epoch);
+    saveRevocations();
+  }
+  if (hp.api_key[0]) {
+    const char *key = hp.api_key[0] == '-' ? "" : hp.api_key;
+    kl_nvs_set_str("hw", "ak", key);
+    api_.begin(&router_, key);
+  }
+  if (hp.has_a || hp.has_g || hp.has_m) loadAccess();
+  if (!(hp.has_b || hp.has_c || hp.has_l || hp.has_e || hp.has_w || hp.has_r || hp.has_i || hp.has_d || hp.has_k)) {
+    Serial.printf("[access] settings applied (epoch %lu): %s\n", (unsigned long)epoch, hp.api_key[0] ? "api key" : p);
+    return true; /* доступ меняется на ходу, перезапуск не нужен */
+  }
   /* Ключ в журнал не пишем. */
   Serial.printf("[klinto] hw config applied (epoch %lu): %s — restart\n", (unsigned long)epoch, hp.has_k ? "node key updated" : p);
   restart_at_ms_ = millis() + 1500;
@@ -1172,7 +1327,7 @@ void KlintoNode::onRemoteConfig(void *ctx, const uint8_t *body, size_t len) {
   self->applySignedHw(p, epoch, body + 5, sl);
 }
 
-void KlintoNode::onConfigJson(const char *json, size_t len) {
+void KlintoNode::onConfigJson(const char *json, size_t len, bool owner) {
   (void)len;
   {
     char p[128] = {0};
@@ -1185,6 +1340,10 @@ void KlintoNode::onConfigJson(const char *json, size_t len) {
       if (sl) applySignedHw(p, epoch, sig, sl);
       return;
     }
+  }
+  if (!owner) {
+    Serial.println("[access] unsigned settings rejected: not the owner");
+    return;
   }
   char ssid[64] = {0};
   char pass[64] = {0};
@@ -1308,6 +1467,7 @@ void KlintoNode::meshTaskEntry(void *arg) {
       self->router_.tick(now);
       last_tick = now;
     }
+    self->otaFrames(now);
     if (now - last_ota_tick >= 100) {
       self->ota_.tick(now);
       last_ota_tick = now;
@@ -1398,7 +1558,7 @@ void KlintoNode::otaValidateTick(uint32_t now) {
     /* Каскад: обновившийся узел сам раздаёт свой образ соседям того же чипа и варианта. */
     kl_ota_manifest_t m;
     if (cfg_.role != KL_ROLE_GATEWAY && kl_ota_esp32_load_manifest(&m) && kl_ota_manifest_is_full(&m) &&
-        m.target_build == (uint16_t)KL_FIRMWARE_BUILD && ota_.start_source(m, KL_OTA_SRC_RUNNING)) {
+        m.target_build == (uint16_t)KL_FIRMWARE_BUILD && (m.ifc_mask & 3) && ota_.start_source(m, KL_OTA_SRC_RUNNING)) {
       ota_relay_until_ = now + 2400000u; /* полный образ раздаётся долго */
       Serial.printf("[ota] relaying build %u to neighbours (ifc mask=0x%02x)\n", (unsigned)m.target_build,
                     (unsigned)m.ifc_mask);
@@ -1416,10 +1576,16 @@ void KlintoNode::otaValidateTick(uint32_t now) {
 void KlintoNode::clientTaskEntry(void *arg) {
   KlintoNode *self = (KlintoNode *)arg;
   for (;;) {
-#if KL_HAS_BLE
-    if (self->ble_.renamePending()) self->ble_.applyPendingRename();
-#endif
     self->bridge_.loop(kl_uptime_ms());
+    self->updateAdv();
+    self->api_.loop(kl_uptime_ms());
+    if (self->ota_state_due_) {
+      self->ota_state_due_ = false;
+      uint8_t st[6] = {self->ota_.state(), self->ota_.last_reject(), 0, 0, 0, 0};
+      kl_write_le16(st + 2, self->ota_.next_missing());
+      kl_write_le16(st + 4, self->ota_.total());
+      self->bridge_.send_ota_state(st);
+    }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }

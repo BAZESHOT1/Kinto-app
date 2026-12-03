@@ -20,6 +20,7 @@
 #include "klinto_gateway.h"
 #include "klinto_http_gateway.h"
 #include "klinto_lora.h"
+#include "klinto_mesh_api.h"
 #include "klinto_ota.h"
 #include "klinto_router.h"
 
@@ -34,6 +35,8 @@ class KlintoNode {
   KlintoClientBridge &bridge() { return bridge_; }
   KlintoGateway &gateway() { return gateway_; }
   KlintoOta &ota() { return ota_; }
+  /** API Kinto от имени модуля (ключ выдаёт владелец). */
+  KlintoMeshApi &api() { return api_; }
   const kl_config_t &config() const { return cfg_; }
 
   void setBattery(uint8_t percent, bool charging = false) {
@@ -47,7 +50,7 @@ class KlintoNode {
 
   bool loadConfig();
   void startTasks();
-  void onConfigJson(const char *json, size_t len);
+  void onConfigJson(const char *json, size_t len, bool owner);
 
   static void meshTaskEntry(void *arg);
   static void clientTaskEntry(void *arg);
@@ -63,7 +66,24 @@ class KlintoNode {
   static void sinkGatewayStatus(void *ctx, uint64_t msg_uuid, uint32_t packet_id, uint8_t status);
   static void onClientLink(void *ctx, const uint8_t *data, size_t len, int16_t rssi,
                            uint8_t iface);
-  static void onConfig(void *ctx, const char *json, size_t len);
+  static void onConfig(void *ctx, const char *json, size_t len, bool owner);
+  static bool onVerifyProof(void *ctx, const uint8_t digest[32], const uint8_t desc[97]);
+  static bool onSignModule(void *ctx, const uint8_t digest[32], uint8_t desc[97]);
+  static bool onRadioReady(void *ctx);
+  static void onOtaFrame(void *ctx, const uint8_t *data, size_t len);
+  static bool onApiPacket(void *ctx, const kl_packet_t *pkt) { return ((KlintoNode *)ctx)->api_.on_packet(pkt); }
+  void otaFrames(uint32_t now);
+  KlintoMeshApi api_;
+  /* Кадры обновления по Bluetooth: приём — задача клиента, запись — mesh-задача (там же живёт вся OTA). */
+  struct OtaFrame { uint8_t type, len; uint8_t data[190]; };
+  static constexpr uint8_t kOtaFrames = 18;
+  OtaFrame *ota_frames_ = nullptr;
+  volatile uint8_t ota_head_ = 0, ota_tail_ = 0;
+  volatile bool ota_state_due_ = false;
+  /** Профиль доступа и список отозванных гостей (NVS «hw»). */
+  void loadAccess();
+  void saveRevocations();
+  void updateAdv();
   static void onLog(void *ctx, const char *text);
   static void onInetStatus(void *ctx, bool has_internet, uint16_t rtt_ms, bool allow_relay);
   /** Подписанная настройка железа (BLE/USB JSON и mesh RPC 0x30). */
@@ -85,7 +105,7 @@ class KlintoNode {
                          uint8_t hops, uint8_t reason);
   static void cellOffline(void *ctx, uint8_t channel);
   static void cellProbe(void *ctx);
-  static void onBleHook(void *ctx, bool connected);
+  static void onBleHook(void *ctx, bool connected, uint8_t client);
   static void sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
 
   kl_config_t cfg_;

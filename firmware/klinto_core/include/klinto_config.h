@@ -94,6 +94,10 @@ enum kl_ota_state_t : uint8_t {
 #ifndef KL_FIRMWARE_BUILD
 #define KL_FIRMWARE_BUILD 1
 #endif
+/* Своя прошивка на базе Kinto (пейджер и т.п.): штатные обновления её не заменяют. */
+#ifndef KL_CUSTOM_BUILD
+#define KL_CUSTOM_BUILD 0
+#endif
 #ifndef KL_CHIP_ARCH
 #define KL_CHIP_ARCH KL_CHIP_ESP32
 #endif

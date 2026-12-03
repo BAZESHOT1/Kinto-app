@@ -17,65 +17,82 @@ class NimBLEServer;
 class NimBLECharacteristic;
 #endif
 
+/* Байт признаков в manufacturer data рекламы: FF FF 'K' <признаки>. Приложение видит профиль модуля до подключения. */
+#define KL_ADV_PUBLIC 0x01
+#define KL_ADV_GUESTS 0x02
+#define KL_ADV_REQUESTS 0x04
+#define KL_ADV_FREE_SHIFT 4
+
 class BleClientLink : public IClientLink {
  public:
   BleClientLink();
   bool begin(const char *deviceName);
   void end();
-  /** Перезапустить advertising с новым именем KL-<USER8>-<MOD6>. */
+  /** Новое имя KL-<USER8>-<MOD6>: применяется в clientTask, соединения не рвутся. */
   void rename(const char *deviceName);
-  /** Отложенное переименование: применяем, когда нет активного подключения. */
-  bool renamePending() const { return pending_rename_; }
-  void applyPendingRename();
-  bool send(const uint8_t *data, size_t len) override;
-  bool connected() const override { return connected_; }
-  uint16_t mtu() const override;
+  /** Признаки в рекламе: профиль, гости, запросы, свободные места (KL_ADV_*). */
+  void setAdvFlags(uint8_t flags);
+  bool send(const uint8_t *data, size_t len) override { return send_to(0, data, len); }
+  bool connected() const override { return count_ > 0; }
+  uint16_t mtu() const override { return client_mtu(0); }
   void poll(uint32_t now_ms) override;
   void setReceiveCallback(kl_rx_callback_t cb, void *ctx) override { cb_ = cb; cb_ctx_ = ctx; }
   const char *name() const override { return "BLE"; }
 
-  void notifyStatus(const char *text);
-  void setConnectedHook(void (*hook)(void *ctx, bool connected), void *ctx) {
+  uint8_t slots() const override;
+  bool client_connected(uint8_t client) const override { return client < KL_CLIENT_SLOTS && peers_[client].on; }
+  uint16_t client_mtu(uint8_t client) const override;
+  bool send_to(uint8_t client, const uint8_t *data, size_t len) override;
+  uint8_t generation(uint8_t client) const override { return client < KL_CLIENT_SLOTS ? peers_[client].gen : 0; }
+  bool trusted() const override { return false; }
+  void kick(uint8_t client) override;
+
+  void setConnectedHook(void (*hook)(void *ctx, bool connected, uint8_t client), void *ctx) {
     hook_ = hook;
     hook_ctx_ = ctx;
   }
   /** Called by the GATT callbacks. */
-  void onConnected(uint16_t conn_id, uint16_t mtu);
-  void onDisconnected();
-  void onWrite(const uint8_t *data, size_t len);
-  void onMtu(uint16_t mtu) { mtu_ = mtu; }
+  bool onConnected(uint16_t conn_id);
+  void onDisconnected(uint16_t conn_id);
+  void onWrite(uint16_t conn_id, const uint8_t *data, size_t len);
   /** Подписка клиента на notify (CCCD) a5c1/a5c2. */
-  void onSubscribe(bool is_tx, uint16_t sub_value);
+  void onSubscribe(uint16_t conn_id, bool is_tx, uint16_t sub_value);
 #if defined(ESP32)
   NimBLECharacteristic *txCharacteristic() const { return tx_; }
 #endif
 
  private:
-  kl_rx_callback_t cb_;
-  void *cb_ctx_;
-  bool connected_;
-  uint16_t mtu_;
-  uint16_t conn_id_;
-  void (*hook_)(void *ctx, bool connected);
-  void *hook_ctx_;
-  /** Отложенное переименование (нельзя делать deinit при активном клиенте). */
-  bool pending_rename_ = false;
-  char pending_name_[32] = {0};
-  bool tx_subscribed_ = false;
-  bool rx_subscribed_ = false;
-  /* Кольцо приёма (один писатель — NimBLE host, один читатель — задача клиента):
-   * разбор кадров в колбэке GATT брал замки роутера и вешал host-задачу. */
+  struct Peer {
+    volatile bool on;
+    uint8_t gen;
+    bool tx_sub;
+    bool rx_sub;
+    uint16_t conn;
+  };
+  int find(uint16_t conn_id) const;
+  void refreshAdv();
+  Peer peers_[KL_CLIENT_SLOTS] = {};
+  volatile uint8_t count_ = 0;
+  kl_rx_callback_t cb_ = nullptr;
+  void *cb_ctx_ = nullptr;
+  void (*hook_)(void *ctx, bool connected, uint8_t client) = nullptr;
+  void *hook_ctx_ = nullptr;
+  char name_[32] = {0};
+  uint8_t adv_flags_ = 0;
+  volatile bool adv_dirty_ = false;
+  /* Кольцо приёма (один писатель — NimBLE host, один читатель — задача клиента): [слот][поколение][длина u16][байты].
+   * Разбор кадров в колбэке GATT брал замки роутера и вешал host-задачу. */
   static const size_t kRxRing = 4096;
-  uint8_t rx_ring_[kRxRing];
+  uint8_t *rx_ring_ = nullptr;
   std::atomic<size_t> rx_head_{0};
   std::atomic<size_t> rx_tail_{0};
   uint32_t rx_dropped_ = 0;
 
 #if defined(ESP32)
-  NimBLEServer *server_;
-  NimBLECharacteristic *tx_;
-  NimBLECharacteristic *rx_;
-  NimBLECharacteristic *status_;
+  NimBLEServer *server_ = nullptr;
+  NimBLECharacteristic *tx_ = nullptr;
+  NimBLECharacteristic *rx_ = nullptr;
+  NimBLECharacteristic *status_ = nullptr;
 #endif
 };
 

@@ -172,6 +172,14 @@ export const ClientFrameType = {
   SET_OWNER_LOCAL: 15,
   /** Микшированный Opus-кадр по E-kMesh звонку. */
   AUDIO_DOWN: 16,
+  /** Вход на модуль, см. modules/access.ts. */
+  AUTH_BEGIN: 17,
+  AUTH_CHALLENGE: 18,
+  AUTH: 19,
+  AUTH_RESULT: 20,
+  /** Обновление прошивки владельцем, см. modules/moduleOta.ts. */
+  OTA: 21,
+  OTA_STATE: 22,
 } as const;
 
 export const CLIENT_MAGIC = [0x53, 0x47] as const;

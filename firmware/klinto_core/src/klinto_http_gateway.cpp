@@ -9,6 +9,7 @@ extern volatile uint32_t g_kl_hub_ok_ms;
 #include <esp_wifi.h>
 #include <WiFi.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "klinto_packet.h"
 #include "klinto_util.h"
@@ -317,6 +318,11 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   parse_pos_ = 0;
   uint32_t next_cursor = cursor_;
   if (json_uint(body_, body_ + body_len_, "cursor", &next_cursor)) cursor_ = next_cursor;
+  uint32_t unix_s = 0;
+  if (json_uint(body_, body_ + body_len_, "time", &unix_s) && unix_s > 1700000000u) {
+    const struct timeval tv = {(time_t)unix_s, 0};
+    settimeofday(&tv, nullptr);
+  }
   /* Hub просит опрашивать чаще (голос звонка): 250..5000 мс; без поля — стандартные 1.8 с. */
   uint32_t poll_ms = 0;
   if (json_uint(body_, body_ + body_len_, "poll_ms", &poll_ms) && poll_ms >= 250 && poll_ms <= 5000) {

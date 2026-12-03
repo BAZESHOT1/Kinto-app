@@ -18,15 +18,19 @@ KlintoClientBridge::KlintoClientBridge()
       link_(nullptr),
       outbox_(nullptr),
       seq_(0),
-      rx_len_(0),
       last_flush_ms_(0),
       status_head_(0),
       status_tail_(0) {
   memset(&cfg_, 0, sizeof(cfg_));
   memset(&sink_, 0, sizeof(sink_));
-  memset(frags_, 0, sizeof(frags_));
-  memset(rx_buf_, 0, sizeof(rx_buf_));
+  memset(clients_, 0, sizeof(clients_));
+  memset(sent_, 0, sizeof(sent_));
   memset(statuses_, 0, sizeof(statuses_));
+  access_.is_public = false;
+  access_.guests_enabled = true;
+  access_.requests_enabled = true;
+  access_.max_clients = KL_MAX_CLIENTS;
+  access_.relay_enabled = true;
 }
 
 void KlintoClientBridge::init(KlintoRouter *router, const kl_config_t *cfg, IClientLink *link,
@@ -36,12 +40,11 @@ void KlintoClientBridge::init(KlintoRouter *router, const kl_config_t *cfg, ICli
   link_ = link;
   outbox_ = outbox;
   if (sink) sink_ = *sink;
-  memset(frags_, 0, sizeof(frags_));
-  memset(rx_buf_, 0, sizeof(rx_buf_));
+  memset(clients_, 0, sizeof(clients_));
+  memset(sent_, 0, sizeof(sent_));
   memset(statuses_, 0, sizeof(statuses_));
   status_head_ = 0;
   status_tail_ = 0;
-  rx_len_ = 0;
   seq_ = 0;
 }
 
@@ -75,60 +78,10 @@ void KlintoClientBridge::dbg_line(const char *fmt, ...) {
   dbg_pending_ = true;
 }
 
-bool KlintoClientBridge::send_frame(uint8_t type, const uint8_t *payload, size_t len, uint8_t flags) {
-  if (!link_ || !link_->connected()) return false;
+bool KlintoClientBridge::send_legacy_frame(uint8_t client, uint8_t type, const char *json, size_t len) {
+  uint8_t frame[560];
+  if (!link_ || !link_->client_connected(client) || !json || len == 0 || len + 8 > sizeof(frame)) return false;
   KlintoGuard guard(tx_lock_);
-  const uint16_t mtu = link_->mtu();
-  if (mtu <= 10) return false;
-  const size_t frame_room = (size_t)mtu - 3;      /* ATT payload */
-  const size_t chunk_room = frame_room - KL_CLIENT_HEADER_SIZE - 2; /* frame overhead */
-  if (chunk_room < 12) return false;
-
-  if (len <= chunk_room) {
-    uint8_t frame[KL_CLIENT_MAX_FRAME + 16];
-    if (len + KL_CLIENT_HEADER_SIZE + 2 > sizeof(frame)) return false;
-    frame[0] = KL_CLIENT_MAGIC0;
-    frame[1] = KL_CLIENT_MAGIC1;
-    frame[2] = KL_CLIENT_VERSION;
-    frame[3] = type;
-    frame[4] = flags;
-    kl_write_le16(frame + 5, seq_++);
-    kl_write_le16(frame + 7, (uint16_t)len);
-    if (len) memcpy(frame + KL_CLIENT_HEADER_SIZE, payload, len);
-    const uint16_t crc = crc16(frame + 2, KL_CLIENT_HEADER_SIZE - 2 + len);
-    kl_write_le16(frame + KL_CLIENT_HEADER_SIZE + len, crc);
-    return link_->send(frame, KL_CLIENT_HEADER_SIZE + len + 2);
-  }
-
-  const uint16_t msg_id = seq_;
-  const size_t frag_header = 6;
-  const size_t chunk = chunk_room - frag_header;
-  if (chunk < 8) return false;
-  for (size_t offset = 0; offset < len; offset += chunk) {
-    const size_t take = (len - offset) > chunk ? chunk : (len - offset);
-    uint8_t frame[KL_CLIENT_MAX_FRAME + 16];
-    frame[0] = KL_CLIENT_MAGIC0;
-    frame[1] = KL_CLIENT_MAGIC1;
-    frame[2] = KL_CLIENT_VERSION;
-    frame[3] = type;
-    frame[4] = (uint8_t)(flags | KL_CF_FLAG_FRAGMENT);
-    kl_write_le16(frame + 5, seq_++);
-    kl_write_le16(frame + 7, (uint16_t)(frag_header + take));
-    kl_write_le16(frame + KL_CLIENT_HEADER_SIZE, msg_id);
-    kl_write_le16(frame + KL_CLIENT_HEADER_SIZE + 2, (uint16_t)offset);
-    kl_write_le16(frame + KL_CLIENT_HEADER_SIZE + 4, (uint16_t)len);
-    memcpy(frame + KL_CLIENT_HEADER_SIZE + frag_header, payload + offset, take);
-    const uint16_t crc =
-        crc16(frame + 2, KL_CLIENT_HEADER_SIZE - 2 + frag_header + take);
-    kl_write_le16(frame + KL_CLIENT_HEADER_SIZE + frag_header + take, crc);
-    if (!link_->send(frame, KL_CLIENT_HEADER_SIZE + frag_header + take + 2)) return false;
-  }
-  return true;
-}
-
-bool KlintoClientBridge::send_legacy_frame(uint8_t type, const char *json, size_t len) {
-  if (!link_ || !link_->connected() || !json || len == 0 || len > 1024) return false;
-  uint8_t frame[1100];
   frame[0] = 0xA5;
   frame[1] = 0x5A;
   frame[2] = 1;
@@ -136,29 +89,14 @@ bool KlintoClientBridge::send_legacy_frame(uint8_t type, const char *json, size_
   kl_write_le16(frame + 4, (uint16_t)len);
   memcpy(frame + 6, json, len);
   kl_write_le16(frame + 6 + len, crc16(frame + 2, 4u + len));
-  return link_->send(frame, 6u + len + 2u);
+  return link_->send_to(client, frame, 6u + len + 2u);
 }
 
-void KlintoClientBridge::handle_legacy_frame(uint8_t type, const uint8_t *payload, size_t len) {
-  (void)payload;
-  (void)len;
-  if (type != 1 && type != 6) return; /* HELLO или PING */
-  /* Ответ нельзя отправлять из GATT-колбэка: NimBLE может зависнуть.
-   * Запоминаем тип и отдаём INFO/PONG из clientTask (трижды, чтобы
-   * пережить задержку подписки на notify в Android). */
-  legacy_reply_type_ = type;
-  legacy_reply_left_ = 1;
-  legacy_reply_next_ms_ = 0;
-}
-
-void KlintoClientBridge::flush_legacy_reply() {
-  if (!legacy_reply_left_ || !legacy_reply_type_) return;
-  uint32_t now = kl_uptime_ms();
-  if (legacy_reply_next_ms_ && now < legacy_reply_next_ms_) return;
-  const uint8_t type = legacy_reply_type_;
-  legacy_reply_left_ = (uint8_t)(legacy_reply_left_ - 1);
-  legacy_reply_next_ms_ = now + 350;
-  if (!legacy_reply_left_) legacy_reply_type_ = 0;
+/* Ответ на старый HELLO/PING. Из GATT-колбэка его слать нельзя (NimBLE может зависнуть) — уходит из clientTask. */
+void KlintoClientBridge::flush_legacy_reply(uint8_t client) {
+  const uint8_t type = clients_[client].legacy_type;
+  if (!type) return;
+  clients_[client].legacy_type = 0;
   const char *role = cfg_.role == KL_ROLE_GATEWAY
                          ? "gateway"
                          : (cfg_.role == KL_ROLE_ROUTER ? "repeater" : "wearable");
@@ -180,169 +118,9 @@ void KlintoClientBridge::flush_legacy_reply() {
       (unsigned long)(router_ ? router_->beacons_rx() : 0),
       (long)(router_ ? router_->gateway_age_ms(kl_uptime_ms()) : -1));
   if (n > 0 && (size_t)n < sizeof(json)) {
-    const bool sent = send_legacy_frame(type == 6 ? 7 : 2, json, (size_t)n);
+    const bool sent = send_legacy_frame(client, type == 6 ? 7 : 2, json, (size_t)n);
     log_line("[ble] legacy reply type=%u len=%d sent=%u", (unsigned)type, n, sent ? 1u : 0u);
   }
-}
-
-void KlintoClientBridge::on_link_data(const uint8_t *data, size_t len) {  if (!data || !len) return;
-  if (rx_len_ + len > sizeof(rx_buf_)) {
-    /* Resync: drop up to the next magic pair. */
-    rx_len_ = 0;
-    return;
-  }
-  memcpy(rx_buf_ + rx_len_, data, len);
-  rx_len_ += len;
-
-  size_t consumed = 0;
-  while (rx_len_ - consumed >= KL_CLIENT_HEADER_SIZE + 2) {
-    const uint8_t *p = rx_buf_ + consumed;
-    /* Совместимость: текущая мобильная сборка ещё шлёт кадры A5 5A. */
-    const bool v1_magic = p[0] == KL_CLIENT_MAGIC0 && p[1] == KL_CLIENT_MAGIC1 &&
-                          p[2] == KL_CLIENT_VERSION;
-    uint16_t plen = 0;
-    size_t total = 0;
-    bool v1_ok = false;
-    if (v1_magic) {
-      plen = (uint16_t)(p[7] | ((uint16_t)p[8] << 8));
-      if (plen <= KL_CLIENT_MAX_FRAME) {
-        total = KL_CLIENT_HEADER_SIZE + plen + 2;
-        if (rx_len_ - consumed < total) break;
-        const uint16_t expected = (uint16_t)(p[KL_CLIENT_HEADER_SIZE + plen] |
-                                             ((uint16_t)p[KL_CLIENT_HEADER_SIZE + plen + 1] << 8));
-        v1_ok = crc16(p + 2, KL_CLIENT_HEADER_SIZE - 2 + plen) == expected;
-      }
-    }
-    if (!v1_ok) {
-      /* Совместимость: старые мобильные сборки шлют кадры A5 5A с другой
-       * раскладкой заголовка. Пробуем legacy только если v1 не сошёлся. */
-      if (rx_len_ - consumed >= 8 && p[0] == 0xA5 && p[1] == 0x5A) {
-        const uint16_t legacy_len = (uint16_t)(p[4] | ((uint16_t)p[5] << 8));
-        if (legacy_len <= 1024) {
-          const size_t legacy_total = 6u + legacy_len + 2u;
-          if (rx_len_ - consumed < legacy_total) break;
-          const uint16_t legacy_crc =
-              (uint16_t)(p[6 + legacy_len] | ((uint16_t)p[6 + legacy_len + 1] << 8));
-          if (crc16(p + 2, 4u + legacy_len) == legacy_crc) {
-            handle_legacy_frame(p[3], p + 6, legacy_len);
-            consumed += legacy_total;
-            continue;
-          }
-        }
-      }
-      consumed++;
-      continue;
-    }
-    const uint8_t type = p[3];
-    const uint8_t flags = p[4];
-    const uint8_t *payload = p + KL_CLIENT_HEADER_SIZE;
-    if (flags & KL_CF_FLAG_FRAGMENT) {
-      if (plen < 6) {
-        consumed += total;
-        continue;
-      }
-      const uint16_t msg_id = (uint16_t)(payload[0] | ((uint16_t)payload[1] << 8));
-      const uint16_t offset = (uint16_t)(payload[2] | ((uint16_t)payload[3] << 8));
-      const uint16_t frag_total = (uint16_t)(payload[4] | ((uint16_t)payload[5] << 8));
-      const uint8_t *chunk = payload + 6;
-      const size_t chunk_len = plen - 6;
-      if (frag_total == 0 || frag_total > KL_CLIENT_MAX_FRAME ||
-          (size_t)offset + chunk_len > frag_total) {
-        consumed += total;
-        continue;
-      }
-      FragSlot *slot = nullptr;
-      for (int i = 0; i < 2; ++i) {
-        if (frags_[i].used && frags_[i].type == type && frags_[i].total == frag_total) {
-          slot = &frags_[i];
-          break;
-        }
-      }
-      if (!slot) {
-        for (int i = 0; i < 2; ++i) {
-          if (!frags_[i].used) {
-            slot = &frags_[i];
-            break;
-          }
-        }
-      }
-      if (!slot) {
-        /* Replace the oldest reassembly. */
-        slot = frags_[0].started_ms < frags_[1].started_ms ? &frags_[0] : &frags_[1];
-      }
-      if (offset == 0 || slot->type != type || slot->total != frag_total) {
-        memset(slot, 0, sizeof(*slot));
-        slot->used = true;
-        slot->type = type;
-        slot->total = frag_total;
-        slot->started_ms = kl_uptime_ms();
-      }
-      (void)msg_id;
-      memcpy(slot->data + offset, chunk, chunk_len);
-      slot->covered = (uint16_t)(slot->covered + chunk_len);
-      if (slot->covered >= slot->total) {
-        handle_frame(type, flags & (uint8_t)~KL_CF_FLAG_FRAGMENT, slot->data, slot->total);
-        slot->used = false;
-      }
-    } else {
-      handle_frame(type, flags, payload, plen);
-    }
-    consumed += total;
-  }
-  if (consumed > 0) {
-    memmove(rx_buf_, rx_buf_ + consumed, rx_len_ - consumed);
-    rx_len_ -= consumed;
-  }
-  if (rx_len_ > sizeof(rx_buf_) - 64) rx_len_ = 0;
-}
-
-void KlintoClientBridge::handle_frame(uint8_t type, uint8_t flags, const uint8_t *payload,
-                                  size_t len) {
-  (void)flags;
-  switch (type) {
-    case KL_CF_HELLO:
-      /* INFO отправляем из clientTask: из GATT-колбэка NimBLE может зависнуть.
-       * Повторяем 3 раза — Android иногда подтверждает подписку на notify
-       * уже после первого HELLO, и первый INFO теряется. */
-      info_reply_left_ = 1;
-      info_reply_next_ms_ = 0;
-      break;
-    case KL_CF_RPC_UP:
-      handle_rpc_up(payload, len);
-      break;
-    case KL_CF_CONFIG:
-      handle_config(payload, len);
-      break;
-    case KL_CF_PROXY_DOWN:
-      handle_proxy_down(payload, len);
-      break;
-    case KL_CF_INET_STATUS:
-      handle_inet_status(payload, len);
-      break;
-    case KL_CF_SET_OWNER:
-      handle_set_owner(payload, len);
-      break;
-    case KL_CF_SET_OWNER_LOCAL:
-      handle_local_owner(payload, len);
-      break;
-    case KL_CF_PING: {
-      uint8_t pong[8];
-      kl_write_le32(pong, kl_uptime_ms());
-      send_frame(KL_CF_PONG, pong, 4);
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-void KlintoClientBridge::handle_config(const uint8_t *payload, size_t len) {
-  if (!payload || !len) return;
-  char json[704];
-  const size_t copy = len < sizeof(json) - 1 ? len : sizeof(json) - 1;
-  memcpy(json, payload, copy);
-  json[copy] = '\0';
-  if (sink_.config) sink_.config(sink_.ctx, json, copy);
 }
 
 void KlintoClientBridge::handle_proxy_down(const uint8_t *payload, size_t len) {
@@ -358,11 +136,14 @@ void KlintoClientBridge::handle_proxy_down(const uint8_t *payload, size_t len) {
   router_->forward_downlink(&pkt, kl_uptime_ms());
 }
 
-void KlintoClientBridge::handle_inet_status(const uint8_t *payload, size_t len) {
+void KlintoClientBridge::handle_inet_status(uint8_t client, const uint8_t *payload, size_t len) {
   if (!payload || len < 4) return;
   const bool has_internet = payload[0] != 0;
   const uint16_t rtt = (uint16_t)(payload[1] | ((uint16_t)payload[2] << 8));
   const bool allow_relay = payload[3] != 0;
+  if (has_internet) inet_client_ = (int8_t)client;
+  else if (inet_client_ >= 0 && inet_client_ != (int8_t)client) return; /* интернет даёт другой телефон владельца */
+  else inet_client_ = -1;
   if (sink_.inet_status) sink_.inet_status(sink_.ctx, has_internet, rtt, allow_relay);
 }
 
@@ -390,7 +171,7 @@ void KlintoClientBridge::handle_set_owner(const uint8_t *payload, size_t len) {
   log_line("[klinto] owner changed: %s net=%lu", claim.prefix, (unsigned long)claim.net_id);
 }
 
-void KlintoClientBridge::handle_local_owner(const uint8_t *payload, size_t len) {
+void KlintoClientBridge::handle_local_owner(uint8_t client, const uint8_t *payload, size_t len) {
   /* Первичная локальная привязка по BLE, без интернета и без подписи.
    * Разрешена только для ещё не привязанного модуля (prefix 00000000). */
   if (!payload || len < 16) return;
@@ -405,6 +186,15 @@ void KlintoClientBridge::handle_local_owner(const uint8_t *payload, size_t len) 
   if (!kl_owner_prefix_normalize(prefix, normalized)) return;
   const uint32_t net_id = kl_read_le32(payload + 8);
   const uint32_t epoch = kl_read_le32(payload + 12);
+  /* По Bluetooth привязать модуль можно только к своему аккаунту — тому, что в проверенном пропуске. */
+  const Client &c = clients_[client];
+  if (!link_->trusted() && !(c.authed && c.net_id == net_id && strncmp(c.prefix, normalized, 8) == 0)) {
+    log_line("[klinto] local owner rejected: pass required");
+    return;
+  }
+  cfg_.owner_net_id = net_id;
+  cfg_.owner_epoch = epoch ? epoch : 1;
+  memcpy(cfg_.owner_ble_prefix, normalized, sizeof(cfg_.owner_ble_prefix));
   if (sink_.owner_changed) {
     sink_.owner_changed(sink_.ctx, normalized, net_id, epoch ? epoch : 1);
   }
@@ -416,11 +206,11 @@ bool KlintoClientBridge::proxy_uplink(const kl_packet_t *pkt) {
   uint8_t wire[KL_MAX_PACKET_SIZE];
   const size_t len = kl_packet_serialize(pkt, wire, sizeof(wire));
   if (!len) return false;
-  if (send_frame(KL_CF_PROXY_UP, wire, len, KL_CF_FLAG_URGENT)) return true;
-  return false;
+  const uint8_t mask = inet_client_ >= 0 ? (uint8_t)(1u << inet_client_) : mask_level(KL_ACCESS_OWNER);
+  return send_mask(mask, KL_CF_PROXY_UP, wire, len, KL_CF_FLAG_URGENT);
 }
 
-void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
+void KlintoClientBridge::handle_rpc_up(uint8_t client, const uint8_t *payload, size_t len) {
   if (!payload || len < KL_CLIENT_UP_HEADER || !router_) return;
   const uint32_t dst = kl_read_le32(payload);
   const uint8_t app_flags = payload[4];
@@ -431,7 +221,7 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
    * отбрасывал все сегменты 169..200 байт — запросы к Hub через шлюз (список чатов, профили) не уходили. */
   if (!rpc_len || rpc_len > KL_MAX_PAYLOAD) {
     dbg_line("[rpc] reject len=%u", (unsigned)rpc_len);
-    status(uuid, 0, KL_STATUS_FAILED);
+    client_status(client, uuid, KL_STATUS_FAILED);
     return;
   }
   dbg_line("[rpc] rx len=%u op=%u", (unsigned)rpc_len, (unsigned)rpc[0]);
@@ -443,7 +233,7 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
   uint16_t chat_ref = KL_CODEC_NO_CHAT;
   if (!kl_codec_peek(rpc, rpc_len, &op, &rflags, &chat_ref)) {
     dbg_line("[rpc] peek fail");
-    status(uuid, 0, KL_STATUS_FAILED);
+    client_status(client, uuid, KL_STATUS_FAILED);
     return;
   }
   log_line("[TRACE 1/4] BLE->NODE: recv RPC cmd=%u len=%u msg_uuid=%08lx%08lx dst=%lu",
@@ -455,7 +245,8 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
    * Шлюз и ретрансляторы видят только непрозрачные байты. */
   if (op == KL_RPC_DATA_PAYLOAD) {
     kl_packet_t pkt;
-    kl_packet_init(&pkt, KL_TYPE_DATA_PAYLOAD, cfg_.node_id, dst, KL_BROADCAST_ID, 0);
+    const bool owner = client_level(client) == KL_ACCESS_OWNER; /* гость пишет только в сторону Hub */
+    kl_packet_init(&pkt, KL_TYPE_DATA_PAYLOAD, cfg_.node_id, owner ? dst : KL_ANY_GATEWAY_ID, KL_BROADCAST_ID, 0);
     pkt.qos = KL_QOS_NORMAL;
     if (rpc_len > 1 && (rpc[1] & KL_RPC_DP_FLAG_VOICE)) {
       pkt.qos = (rpc[1] & KL_RPC_DP_FLAG_LORA) ? KL_QOS_VOICE_LORA
@@ -463,11 +254,19 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
     }
     pkt.msg_uuid = uuid ? uuid : kl_snowflake_next(cfg_.node_id, kl_uptime_ms());
     if (!kl_packet_set_payload(&pkt, rpc, rpc_len)) {
-      status(uuid, 0, KL_STATUS_FAILED);
+      client_status(client, uuid, KL_STATUS_FAILED);
       return;
     }
-    const bool sent = router_->send(&pkt, kl_uptime_ms(), 0xFF, true);
-    status(pkt.msg_uuid, pkt.packet_id, sent ? KL_STATUS_QUEUED : KL_STATUS_FAILED);
+    Sent &mark = sent_[sent_next_];
+    sent_next_ = (uint8_t)((sent_next_ + 1) % 24);
+    mark.uuid = pkt.msg_uuid;
+    mark.client = client;
+    mark.gen = clients_[client].gen;
+    if (!sched_.push(client, owner, &pkt, kl_uptime_ms())) {
+      client_status(client, pkt.msg_uuid, KL_STATUS_FAILED);
+      return;
+    }
+    pump_clients(kl_uptime_ms());
     return;
   }
 
@@ -479,7 +278,7 @@ void KlintoClientBridge::handle_rpc_up(const uint8_t *payload, size_t len) {
   (void)plain;
   (void)plain_len;
   dbg_line("[rpc] unsupported op=%u (only DATA_PAYLOAD)", (unsigned)op);
-  status(uuid, 0, KL_STATUS_FAILED);
+  client_status(client, uuid, KL_STATUS_FAILED);
 }
 
 void KlintoClientBridge::deliver_mesh(const kl_packet_t *pkt) {
@@ -564,6 +363,7 @@ KlintoClientBridge::Reasm *KlintoClientBridge::reasm_add(const kl_packet_t *pkt)
 
 void KlintoClientBridge::deliver_mesh_reassembled(const kl_packet_t *pkt) {
   if (!pkt) return;
+  if (sink_.api_packet && sink_.api_packet(sink_.ctx, pkt)) return;
   kl_packet_t out = *pkt;
 
   /* Decrypt and decompress into a transparent RPC for the app. */
@@ -603,13 +403,17 @@ void KlintoClientBridge::deliver_mesh_reassembled(const kl_packet_t *pkt) {
   const size_t wire_len = kl_packet_serialize(&out, wire, sizeof(wire));
   if (!wire_len) return;
 
-  if (link_ && link_->connected() && send_frame(KL_CF_RPC_DOWN, wire, wire_len)) {
+  const uint8_t mask = mask_for(out.msg_uuid);
+  if (mask && send_mask(mask, KL_CF_RPC_DOWN, wire, wire_len)) {
+    down_++;
     log_line("[TRACE 4/4] HUB->GW->NODE->BLE: delivered msg_uuid=%08lx%08lx src=%lu",
              (unsigned long)(out.msg_uuid >> 32), (unsigned long)(out.msg_uuid & 0xFFFFFFFFu),
              (unsigned long)out.src_id);
     return;
   }
-  if (outbox_) outbox_->push(&out);
+  /* Адресата сейчас нет. Во флеш кладём, только если к модулю никто не подключён (пакет ждёт владельца):
+   * ответы гостям не храним, приложение запросит их снова. */
+  if (outbox_ && !clients_count()) outbox_->push(&out);
 }
 
 void KlintoClientBridge::status(uint64_t msg_uuid, uint32_t packet_id, uint8_t status_code) {
@@ -636,7 +440,9 @@ void KlintoClientBridge::status(uint64_t msg_uuid, uint32_t packet_id, uint8_t s
     kl_write_le64(payload, msg_uuid);
     kl_write_le32(payload + 8, packet_id);
     payload[12] = status_code;
-    if (send_frame(KL_CF_STATUS, payload, sizeof(payload), KL_CF_FLAG_URGENT)) return;
+    const int8_t who = sender_of(msg_uuid);
+    const uint8_t mask = who >= 0 ? (uint8_t)(1u << who) : mask_level(KL_ACCESS_OWNER);
+    if (send_mask(mask, KL_CF_STATUS, payload, sizeof(payload), KL_CF_FLAG_URGENT)) return;
   }
   queue_status(evt);
 }
@@ -653,7 +459,9 @@ void KlintoClientBridge::synced(uint64_t msg_uuid, uint32_t server_seq) {
     kl_write_le64(payload, msg_uuid);
     kl_write_le32(payload + 8, server_seq);
     payload[12] = KL_STATUS_SYNCED_PERMANENT;
-    if (send_frame(KL_CF_SYNC_ACK, payload, sizeof(payload), KL_CF_FLAG_URGENT)) return;
+    const int8_t who = sender_of(msg_uuid);
+    const uint8_t mask = who >= 0 ? (uint8_t)(1u << who) : mask_level(KL_ACCESS_OWNER);
+    if (send_mask(mask, KL_CF_SYNC_ACK, payload, sizeof(payload), KL_CF_FLAG_URGENT)) return;
   }
   queue_status(evt);
 }
@@ -671,6 +479,8 @@ void KlintoClientBridge::queue_status(const StatusEvt &evt) {
 
 void KlintoClientBridge::flush_statuses() {
   if (!link_ || !link_->connected()) return;
+  const uint8_t owners = mask_level(KL_ACCESS_OWNER);
+  if (!owners) return;
   KlintoGuard guard(status_lock_);
   while (status_tail_ != status_head_) {
     const StatusEvt &evt = statuses_[status_tail_];
@@ -680,21 +490,22 @@ void KlintoClientBridge::flush_statuses() {
       kl_write_le64(payload, evt.msg_uuid);
       kl_write_le32(payload + 8, evt.server_seq);
       payload[12] = evt.status;
-      ok = send_frame(KL_CF_SYNC_ACK, payload, sizeof(payload), KL_CF_FLAG_URGENT);
+      ok = send_mask(owners, KL_CF_SYNC_ACK, payload, sizeof(payload), KL_CF_FLAG_URGENT);
     } else {
       uint8_t payload[13];
       kl_write_le64(payload, evt.msg_uuid);
       kl_write_le32(payload + 8, evt.packet_id);
       payload[12] = evt.status;
-      ok = send_frame(KL_CF_STATUS, payload, sizeof(payload), KL_CF_FLAG_URGENT);
+      ok = send_mask(owners, KL_CF_STATUS, payload, sizeof(payload), KL_CF_FLAG_URGENT);
     }
     if (!ok) return;
     status_tail_ = (uint8_t)((status_tail_ + 1) % 16);
   }
 }
 
-bool KlintoClientBridge::send_info() {
-  char info[1500];
+bool KlintoClientBridge::send_info(uint8_t client) {
+  const uint8_t level = client_level(client);
+  char info[1800];
   const bool gateway = cfg_.role == KL_ROLE_GATEWAY ||
                        (router_ && router_->gateway_route()->valid) ||
                        (router_ && router_->mobile_gateway_active());
@@ -705,7 +516,7 @@ bool KlintoClientBridge::send_info() {
       "\"hardwareId\":\"%s\",\"firmware\":\"" KL_FIRMWARE_VERSION "\",\"build\":%u,\"battery\":%u,\"attached\":true,"
       "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d]}",
       (unsigned long)cfg_.node_id, (unsigned)cfg_.role,
-      (unsigned)(link_ ? link_->mtu() : 0), (unsigned)(outbox_ ? outbox_->count() : 0),
+      (unsigned)(link_ ? link_->client_mtu(client) : 0), (unsigned)(outbox_ ? outbox_->count() : 0),
       gateway ? "true" : "false",
       (unsigned long)cfg_.owner_net_id, cfg_.owner_ble_prefix, cfg_.ble_mod6,
       cfg_.hardware_id, (unsigned)KL_FIRMWARE_BUILD,
@@ -724,6 +535,38 @@ bool KlintoClientBridge::send_info() {
   /* Карта кластера: имя модуля и соседи, которых он слышит напрямую за последние 60 с.
    * nb: [[nodeId, rssi, flags]], flags: 1 — шлюз, 2 — по LoRa. */
   size_t used = (size_t)n - 1; /* затираем закрывающую '}' */
+  /* Доступ: ap — публичный, acc — права этого клиента, cn/cx — занято/всего мест, ge/rq — гости и запросы, rl — ретрансляция. */
+  int w = snprintf(info + used, sizeof(info) - used,
+                   ",\"ca\":%u,\"cu\":%u,\"ap\":%u,\"acc\":%u,\"cn\":%u,\"cx\":%u,\"ge\":%u,\"rq\":%u,\"rl\":%u,\"cq\":%u",
+                   (unsigned)KL_CHIP_ARCH, (unsigned)KL_CUSTOM_BUILD, access_.is_public ? 1u : 0u, (unsigned)level, (unsigned)clients_count(), (unsigned)access_.max_clients,
+                   access_.guests_enabled ? 1u : 0u, access_.requests_enabled ? 1u : 0u, access_.relay_enabled ? 1u : 0u,
+                   (unsigned)sched_.depth());
+  if (w <= 0) return false;
+  used += (size_t)w;
+  if (level != KL_ACCESS_OWNER) {
+    /* Гостю — только то, что нужно для связи: распиновка, соседи и список клиентов его не касаются. */
+    info[used++] = '}';
+    return send_frame(client, KL_CF_INFO, (const uint8_t *)info, used);
+  }
+  /* Статистика с запуска: [секунд работы, принято, отправлено, ретранслировано, повторов, потеряно, от владельца, от гостей, клиентам]. */
+  if (router_) {
+    const kl_router_stats_t *st = router_->stats();
+    used += (size_t)snprintf(info + used, sizeof(info) - used, ",\"st\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu]",
+                             (unsigned long)(kl_uptime_ms() / 1000u), (unsigned long)st->rx_packets, (unsigned long)st->tx_packets,
+                             (unsigned long)st->relayed, (unsigned long)st->retries, (unsigned long)st->failures,
+                             (unsigned long)up_owner_, (unsigned long)up_guest_, (unsigned long)down_);
+  }
+  /* Подключённые сейчас: [net_id, права, осталось секунд разрешения]. */
+  used += (size_t)snprintf(info + used, sizeof(info) - used, ",\"cl\":[");
+  for (uint8_t i = 0, n = 0; i < KL_CLIENT_SLOTS; ++i) {
+    const Client &k = clients_[i];
+    if (!k.active || link_->trusted() || !link_->client_connected(i)) continue;
+    const uint32_t spent = kl_uptime_ms() - k.grant_at_ms;
+    const uint32_t left = k.has_grant && k.grant_left_ms > spent ? (k.grant_left_ms - spent) / 1000u : 0;
+    used += (size_t)snprintf(info + used, sizeof(info) - used, "%s[%lu,%u,%lu]", n++ ? "," : "",
+                             (unsigned long)(k.authed ? k.net_id : 0), (unsigned)client_level(i), (unsigned long)left);
+  }
+  info[used++] = ']';
   char esc[40];
   size_t e = 0;
   for (const char *p = cfg_.display_name; *p && e + 2 < sizeof(esc); ++p) {
@@ -731,7 +574,7 @@ bool KlintoClientBridge::send_info() {
     esc[e++] = *p;
   }
   esc[e] = '\0';
-  int w = snprintf(info + used, sizeof(info) - used,
+  w = snprintf(info + used, sizeof(info) - used,
                    ",\"name\":\"%s\",\"hw\":{\"b\":%d,\"r\":%u,\"c\":%u,\"l\":[%d,%d,%d,%d,%d,%d,%d],"
                    "\"e\":%d,\"w\":%d,\"lb\":%u,\"i\":%u,\"he\":%lu},\"nb\":[",
                    esc, (int)cfg_.batt_pin, (unsigned)cfg_.batt_ratio_x100, (unsigned)cfg_.lora.chip,
@@ -763,11 +606,13 @@ bool KlintoClientBridge::send_info() {
   w = snprintf(info + used, sizeof(info) - used, "]}");
   if (w <= 0) return false;
   used += (size_t)w;
-  return send_frame(KL_CF_INFO, (const uint8_t *)info, used);
+  return send_frame(client, KL_CF_INFO, (const uint8_t *)info, used);
 }
 
 void KlintoClientBridge::flush_outbox() {
   if (!outbox_ || !link_ || !link_->connected()) return;
+  const uint8_t owners = mask_level(KL_ACCESS_OWNER);
+  if (!owners) return;
   kl_packet_t pkt;
   int budget = 4;
   while (budget-- > 0 && !outbox_->empty()) {
@@ -777,36 +622,7 @@ void KlintoClientBridge::flush_outbox() {
     }
     uint8_t wire[KL_MAX_PACKET_SIZE];
     const size_t wire_len = kl_packet_serialize(&pkt, wire, sizeof(wire));
-    if (!wire_len || !send_frame(KL_CF_RPC_DOWN, wire, wire_len)) return;
+    if (!wire_len || !send_mask(owners, KL_CF_RPC_DOWN, wire, wire_len)) return;
     outbox_->pop(nullptr);
-  }
-}
-
-void KlintoClientBridge::loop(uint32_t now_ms) {
-  if (link_) link_->poll(now_ms);
-  if (link_ && link_->connected()) {
-    flush_legacy_reply();
-    if (info_reply_left_ && (!info_reply_next_ms_ || now_ms >= info_reply_next_ms_)) {
-      send_info();
-      info_reply_left_ = (uint8_t)(info_reply_left_ - 1);
-      info_reply_next_ms_ = now_ms + 350;
-    }
-    if (!info_reply_left_ && now_ms - last_info_ms_ > 15000) {
-      last_info_ms_ = now_ms;
-      send_info();
-    }
-  }
-  if (link_ && link_->connected() && now_ms - last_flush_ms_ > 250) {
-    last_flush_ms_ = now_ms;
-    flush_statuses();
-    flush_outbox();
-    if (dbg_pending_) {
-      if (send_frame(KL_CF_LOG, (const uint8_t *)dbg_text_, strlen(dbg_text_))) {
-        dbg_pending_ = false;
-      }
-    }
-  }
-  for (int i = 0; i < 2; ++i) {
-    if (frags_[i].used && now_ms - frags_[i].started_ms > 15000) frags_[i].used = false;
   }
 }

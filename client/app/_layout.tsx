@@ -599,6 +599,9 @@ function RealtimeBridge() {
               void qc.invalidateQueries({ queryKey: ['chats'] });
             }
             void qc.invalidateQueries({ queryKey: ['channels'] });
+          } else if (event.type === 'module_access') {
+            void qc.invalidateQueries({ queryKey: ['kmesh-access'] });
+            void import('../src/modules/meshPool').then((m) => m.onAccessEvent(String(event.event)));
           } else if (event.type === 'call_incoming') {
             handleCallIncomingEvent(event, getSession()?.userId);
           } else if (event.type === 'topics_updated' && typeof event.chatId === 'string') {

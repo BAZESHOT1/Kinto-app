@@ -41,7 +41,7 @@ uint32_t kl_fnv1a32(const char *text);
  */
 class KlintoLock {
  public:
-  KlintoLock() {
+  KlintoLock() : flag_(false) {
 #if defined(ESP_PLATFORM)
     /* Рекурсивные мьютексы и встроенный priority inheritance в FreeRTOS помогают
      * на одноядерном C3: пока мьютекс скачан, ожидающий поднимается, держатель

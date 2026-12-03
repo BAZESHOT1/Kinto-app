@@ -51,6 +51,7 @@ export function ConnectModuleFlow({
   onClose,
   onComplete,
   initialMode,
+  flashRole,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -60,7 +61,9 @@ export function ConnectModuleFlow({
    * С какого шага открыть мастер: сразу к прошивке, к добавлению прошитого
    * или к поиску по 8-значному ID. Без значения — экран выбора сценария.
    */
-  initialMode?: 'prepared' | 'flash' | 'claim';
+  initialMode?: 'prepared' | 'module' | 'flash' | 'claim';
+  /** Тип устройства для прошивки, если он уже выбран. */
+  flashRole?: 'wearable' | 'gateway';
 }) {
   const theme = useTheme();
   const qc = useQueryClient();
@@ -110,6 +113,7 @@ export function ConnectModuleFlow({
     reset();
     if (initialMode === 'flash') setStage('flash');
     else if (initialMode === 'prepared') setStage('role');
+    else if (initialMode === 'module') setStage('wearable');
     else if (initialMode === 'claim') setStage('claim');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, initialMode]);
@@ -402,14 +406,14 @@ export function ConnectModuleFlow({
                   icon="checkmark-done-outline"
                   title="Добавить прошитый"
                   subtitle="модуль уже включается"
-                  description="Носимый — по USB (компьютер) или BLE (телефон). Шлюз и ретранслятор — по 8-значному ID."
+                  description="Модуль — по USB (компьютер) или BLE (телефон). Шлюз — по 8-значному ID."
                   selected={false}
                   onPress={() => setStage('role')}
                 />
                 <ChoiceCard
                   icon="keypad-outline"
                   title="Найти по ID"
-                  subtitle="автономные шлюзы и ретрансляторы"
+                  subtitle="для шлюзов"
                   description="Модуль уже в сети: опросим его 8-значный ID и привяжем к аккаунту."
                   selected={false}
                   onPress={() => setStage('claim')}
@@ -424,19 +428,11 @@ export function ConnectModuleFlow({
               <View>
                 <ChoiceCard
                   icon="watch-outline"
-                  title="Носимый"
+                  title="Модуль сети"
                   subtitle="подключён к этому устройству"
                   description="Свяжем по USB (ПК) или Bluetooth (ПК/телефон) и автоматически привяжем к аккаунту."
                   selected={role === 'wearable'}
                   onPress={() => setRole('wearable')}
-                />
-                <ChoiceCard
-                  icon="radio-outline"
-                  title="Ретранслятор"
-                  subtitle="работает автономно"
-                  description="Добавим по 8-значному ID, когда модуль появится в mesh-сети."
-                  selected={role === 'repeater'}
-                  onPress={() => setRole('repeater')}
                 />
                 <ChoiceCard
                   icon="git-network-outline"
@@ -448,8 +444,8 @@ export function ConnectModuleFlow({
                 />
                 <Note icon={role === 'wearable' ? 'watch-outline' : 'globe-outline'} tone="accent">
                   {role === 'wearable'
-                    ? 'Носимый модуль — адаптер в радио-сеть для этого клиента. Добавить его можно только физическим подключением: USB на компьютере или BLE на телефоне.'
-                    : 'Ретранслятор и шлюз работают автономно. После включения они сами выходят в mesh-сеть, поэтому добавляются по 8-значному ID.'}
+                    ? 'Модуль сети подключает телефон к kMesh для этого клиента. Добавить его можно только физическим подключением: USB на компьютере или BLE на телефоне.'
+                    : 'Шлюз работает автономно: после включения он сам выходит в сеть и добавляется по 8-значному ID.'}
                 </Note>
                 <Btn
                   title={
@@ -467,7 +463,7 @@ export function ConnectModuleFlow({
             {stage === 'wearable' ? (
               <View>
                 <Note icon="watch-outline" tone="accent">
-                  Носимый модуль — адаптер в радио-сеть. Его нельзя добавить по ID: подключите плату физически
+                  Модуль сети подключает телефон к kMesh. Его нельзя добавить по ID: подключите плату физически
                   {Platform.OS === 'web' ? ' — по USB или BLE.' : ' по BLE.'}
                 </Note>
                 {Platform.OS === 'web' ? (
@@ -625,6 +621,7 @@ export function ConnectModuleFlow({
 
             {stage === 'flash' ? (
               <SimpleFirmwareWizard
+                initialRole={flashRole}
                 onStepChange={setWizardStep}
                 onCancel={close}
                 onComplete={(flashed: SimpleFirmwareResult) => {

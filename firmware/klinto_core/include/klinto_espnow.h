@@ -36,6 +36,7 @@ class EspNowInterface : public INetInterface {
   uint32_t rxMagicBad() const { return rx_bad_; }
   uint32_t rxNotForUs() const { return rx_not_us_; }
   uint32_t txOk() const { return tx_ok_; }
+  uint8_t txDepth() const { return (uint8_t)((tx_head_ + KL_ESPNOW_TX_QUEUE - tx_tail_) % KL_ESPNOW_TX_QUEUE); }
   uint32_t txErr() const { return tx_err_; }
   int lastTxErr() const { return last_tx_err_; }
   uint32_t cbOk() const { return s_cb_ok; }

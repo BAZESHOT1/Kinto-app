@@ -53,6 +53,27 @@ export interface ModuleInfo {
   nb?: number[][];
   /** Состояние LoRa: [state (0 нет, 1 работает, 2 ошибка), код ошибки RadioLib]. */
   lora?: [number, number];
+  /** Права этого телефона на модуле (прошивка 1.6+). */
+  access?: 'none' | 'guest' | 'owner';
+  /** Публичный модуль: другие участники подключаются без разрешения. */
+  isPublic?: boolean;
+  /** Подключено клиентов сейчас / сколько модуль обслуживает. */
+  clients?: number;
+  maxClients?: number;
+  guests?: boolean;
+  requests?: boolean;
+  relay?: boolean;
+  /** Пакетов клиентов в общей очереди модуля. */
+  clientQueue?: number;
+  /** Видит только владелец: [net_id, права 0..2, осталось секунд]. */
+  clientList?: number[][];
+  /** Номер сборки и чип (KL_CHIP_ARCH) — для обновления из приложения. */
+  build?: number;
+  chip?: number;
+  /** Своя прошивка на базе Kinto (пейджер и т.п.). */
+  custom?: boolean;
+  /** С запуска: [секунд, принято, отправлено, ретранслировано, повторов, потеряно, от владельца, от гостей, клиентам]. */
+  stats?: number[];
 }
 
 /** Входящий конверт из mesh-сети. */
@@ -170,7 +191,7 @@ export function normalizeInfo(raw: {
   nb?: number[][];
   /** Состояние LoRa: [state (0 нет, 1 работает, 2 ошибка), код ошибки RadioLib]. */
   lora?: [number, number];
-}): ModuleInfo {
+} & Pick<ModuleInfo, 'access' | 'isPublic' | 'clients' | 'maxClients' | 'guests' | 'requests' | 'relay' | 'clientQueue' | 'clientList' | 'build' | 'chip' | 'custom' | 'stats'>): ModuleInfo {
   const role = raw.role === 'wearable' || raw.role === 'repeater' || raw.role === 'gateway' ? raw.role : 'gateway';
   // Прошивка отдаёт gateway/border как 0/1, старые версии — как boolean.
   const truthy = (value: unknown): boolean => value === true || value === 1 || value === '1' || value === 'true';
@@ -200,6 +221,19 @@ export function normalizeInfo(raw: {
     hw: raw.hw,
     nb: raw.nb,
     lora: raw.lora,
+    access: raw.access,
+    isPublic: raw.isPublic,
+    clients: raw.clients,
+    maxClients: raw.maxClients,
+    guests: raw.guests,
+    requests: raw.requests,
+    relay: raw.relay,
+    clientQueue: raw.clientQueue,
+    clientList: raw.clientList,
+    build: raw.build,
+    chip: raw.chip,
+    custom: raw.custom,
+    stats: raw.stats,
   };
 }
 

@@ -19,17 +19,18 @@ export type { MeshLocalNotification } from './localTypes';
 export async function showMeshLocalNotification(
   options: MeshLocalNotification,
 ): Promise<boolean> {
-  if (!options.chatId) return false;
+  const system = options.kind === 'module'; // событие модуля: личных данных нет, открывать чат не нужно
+  if (!options.chatId && !system) return false;
   try {
     const hidden = await isPushContentHidden();
     const kind = options.kind ?? 'text';
     const fallbackBody = kind === 'media' ? 'Медиа' : 'Новое сообщение';
     await displayPushNotification({
       id: options.messageId ? `mesh-${options.messageId}` : `mesh-${options.chatId}-${Date.now()}`,
-      title: hidden ? 'Kinto' : options.title || 'Kinto',
-      body: hidden ? fallbackBody : options.body || fallbackBody,
+      title: hidden && !system ? 'Kinto' : options.title || 'Kinto',
+      body: hidden && !system ? fallbackBody : options.body || fallbackBody,
       data: {
-        chatId: options.chatId,
+        ...(options.chatId ? { chatId: options.chatId } : {}),
         ...(options.messageId ? { messageId: options.messageId } : {}),
         kind,
         source: 'mesh',

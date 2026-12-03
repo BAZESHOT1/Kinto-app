@@ -9,9 +9,9 @@ export const MESH_ALWAYS = {
 export function moduleRoleLabel(role: string | undefined | null): string {
   switch (role) {
     case 'repeater':
-      return 'Ретранслятор';
+      return 'Модуль сети';
     case 'wearable':
-      return 'Носимый';
+      return 'Модуль сети';
     case 'gateway':
       return 'Шлюз';
     default:

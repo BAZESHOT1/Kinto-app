@@ -1080,14 +1080,17 @@ void KlintoRouter::emit_gateway_beacon_locked(uint32_t now_ms, bool allow_cached
   kl_packet_t beacon;
   kl_packet_init(&beacon, KL_TYPE_GW_BEACON, cfg_.node_id, KL_BROADCAST_ID, KL_BROADCAST_ID, 0);
   beacon.ttl = cfg_.gw_max_hops;
-  uint8_t payload[11];
+  uint8_t payload[15];
   kl_write_le32(payload, cfg_.node_id);
   kl_write_le32(payload + 4, cfg_.node_id);
   payload[8] = 0;
   payload[9] = capabilities_;
   /* 1..13: носимый модуль фиксируется ровно на канале шлюза. */
   payload[10] = cfg_.wifi_channel;
-  kl_packet_set_payload(&beacon, payload, sizeof(payload));
+  /* Время Unix: у модулей нет часов, а сроки гостевого доступа считать нужно. */
+  const uint32_t unix_s = (uint32_t)(kl_epoch_ms() / 1000u);
+  kl_write_le32(payload + 11, unix_s);
+  kl_packet_set_payload(&beacon, payload, unix_s ? 15 : 11);
   kmesh_sign_control(&beacon);
   cached_beacon_ = beacon;
   cached_beacon_valid_ = true;
@@ -1235,7 +1238,8 @@ void KlintoRouter::set_internet_status(bool has_internet, uint16_t rtt_ms, bool 
 }
 
 bool KlintoRouter::relay_enabled() const {
-  if (cfg_.role != KL_ROLE_CLIENT) return true;
+  if (cfg_.role == KL_ROLE_GATEWAY) return true;
+  if (cfg_.role == KL_ROLE_ROUTER) return relay_allowed_;
   return cfg_.hybrid_portable && relay_allowed_ && !battery_low_;
 }
 

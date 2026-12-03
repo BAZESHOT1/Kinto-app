@@ -59,6 +59,7 @@ struct OtaProgress {
 };
 /* Один буфер на всю прошивку: 1.5 КБ на стеке mesh-задачи приводили к переполнению. */
 OtaProgress g_progress;
+const esp_partition_t *g_target = nullptr;
 
 bool load_progress(void *, uint16_t patch_id, uint16_t target_build, uint8_t *bits,
                    uint16_t *window_start, uint32_t *received_count) {
@@ -76,6 +77,7 @@ bool load_progress(void *, uint16_t patch_id, uint16_t target_build, uint8_t *bi
   memcpy(bits, g_progress.bits, sizeof(g_progress.bits));
   *window_start = g_progress.window_start;
   *received_count = g_progress.received_count;
+  g_target = target; /* slot_begin при продолжении не вызывается: без этого запись кусков не шла */
   return true;
 }
 
@@ -120,7 +122,6 @@ void remember_pending(const esp_partition_t *target, uint16_t target_build);
 File g_patch;
 bool g_patch_open = false;
 esp_ota_handle_t g_ota = 0;
-const esp_partition_t *g_target = nullptr;
 
 void close_patch() {
   if (g_patch_open) {

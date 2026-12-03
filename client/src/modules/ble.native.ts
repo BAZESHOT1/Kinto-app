@@ -32,6 +32,7 @@ import {
 } from './types';
 import { updateClusterFromModule } from '../mesh/ClusterAwarenessService';
 import { parseModuleBleName } from './identity';
+import { authAnswer, authBegin, parseAuthResult, type AccessResult } from './access';
 import { ClientFrameDecoder, ClientFrameType, encodeClientFrame } from '../kmesh/v1/protocol';
 
 let sharedManager: BleManager | null = null;
@@ -226,7 +227,19 @@ export interface ScannedModule {
   rssi: number;
   ownerPrefix?: string;
   mod6?: string;
+  /** Что модуль сообщает о себе в рекламе (прошивка 1.6+). */
+  adv?: { isPublic: boolean; guests: boolean; requests: boolean; free: number };
 }
+
+/** Признаки из рекламы: FF FF 'K' <байт>, см. KL_ADV_* в прошивке. */
+function parseAdv(device: Device): ScannedModule['adv'] {
+  const m = device.manufacturerData ? base64ToBytes(device.manufacturerData) : null;
+  if (!m || m.length < 4 || m[0] !== 0xff || m[1] !== 0xff || m[2] !== 0x4b) return undefined;
+  return { isPublic: (m[3] & 1) !== 0, guests: (m[3] & 2) !== 0, requests: (m[3] & 4) !== 0, free: m[3] >> 4 };
+}
+
+/** Уже подключённые телефоном модули: они продолжают рекламироваться, второй раз подключаться к ним нельзя. */
+const openDevices = new Set<string>();
 
 /**
  * BLE-подключение к модулю. Сканирует по сервису a5c0 (при неудаче — без
@@ -253,6 +266,9 @@ export class NativeBleTransport implements ModuleConnection {
   private v1HelloSeq = 0;
   private closing = false;
   private disconnected = false;
+  private access: AccessResult | null = null;
+  private onChallenge: ((payload: Uint8Array) => void) | null = null;
+  private onAccess: ((result: AccessResult) => void) | null = null;
   private rxSub: Subscription | null = null;
   private statusSub: Subscription | null = null;
   private disconnectSub: Subscription | null = null;
@@ -298,6 +314,48 @@ export class NativeBleTransport implements ModuleConnection {
     const known = await this.knownDevices();
     dbg(`scan known: ${known.length} (${known.map((d) => d.name).join(', ') || '-'})`);
     return known;
+  }
+
+  /** Все модули рядом: полный интервал, без остановки на первом найденном. */
+  async scanAll(durationMs = 3000): Promise<ScannedModule[]> {
+    await this.waitForPoweredOn();
+    const found = await this.scanPhase([BLE_UUIDS.service], durationMs, () => true, true);
+    return found.filter((d) => !openDevices.has(d.id));
+  }
+
+  /** Вход на модуль по пропуску Hub. Прежние прошивки о нём не знают — с ними всё как раньше. */
+  private async authenticate(info: ModuleInfo): Promise<void> {
+    const [major, minor] = info.firmware.split('.').map(Number);
+    if (!(major > 1 || (major === 1 && minor >= 6))) return;
+    const mod6 = (info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
+    const begin = await authBegin();
+    if (!begin) return;
+    const wait = <T,>(set: (fn: ((v: T) => void) | null) => void, ms: number): Promise<T | null> =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => { set(null); resolve(null); }, ms);
+        set((v) => { clearTimeout(timer); set(null); resolve(v); });
+      });
+    const frame = (type: number, payload: Uint8Array) => this.writeBytes(encodeClientFrame(type, payload, this.v1HelloSeq++ & 0xffff));
+    const challenge = wait<Uint8Array>((fn) => { this.onChallenge = fn; }, 5000);
+    await frame(ClientFrameType.AUTH_BEGIN, begin.payload);
+    const c = await challenge;
+    if (!c || c.length < 18) return;
+    const answer = await authAnswer(mod6, c.slice(2, 18), begin.nonce);
+    if (!answer) return;
+    const result = wait<AccessResult>((fn) => { this.onAccess = fn; }, 6000);
+    await frame(ClientFrameType.AUTH, answer);
+    const r = await result;
+    dbg(`access ${mod6}: ${r ? `${r.level} reason=${r.reason}` : 'no answer'}`);
+  }
+
+  /** Войти ещё раз: появилось новое разрешение владельца. */
+  async reauthenticate(): Promise<ModuleInfo | null> {
+    if (this.info) await this.authenticate(this.info).catch(() => undefined);
+    return this.info;
+  }
+
+  get accessReason(): number {
+    return this.access?.reason ?? 0;
   }
 
   /** Уже подключённые и известные системе устройства с сервисом модуля. */
@@ -441,9 +499,10 @@ export class NativeBleTransport implements ModuleConnection {
     serviceUuids: string[] | null,
     durationMs: number,
     accept: (device: Device, name: string) => boolean,
+    full = false,
   ): Promise<ScannedModule[]> {
     const ble = manager();
-    const found = new Map<string, { device: Device; name: string }>();
+    const found = new Map<string, { device: Device; name: string; adv?: ScannedModule['adv'] }>();
     // Предыдущий скан не должен оставаться активным: iOS молча игнорирует новый.
     await ble.stopDeviceScan().catch(() => undefined);
     try {
@@ -454,9 +513,10 @@ export class NativeBleTransport implements ModuleConnection {
         const name = device.localName || device.name || '';
         const prev = found.get(device.id);
         if (!prev) {
-          found.set(device.id, { device, name });
+          found.set(device.id, { device, name, adv: parseAdv(device) });
           return;
         }
+        prev.adv = parseAdv(device) ?? prev.adv;
         if (name && !prev.name) prev.name = name;
         prev.device = device;
       });
@@ -475,7 +535,7 @@ export class NativeBleTransport implements ModuleConnection {
       while (Date.now() - startedAt < durationMs) {
         await delay(100);
         const elapsed = Date.now() - startedAt;
-        if (elapsed < SCAN_EARLY_MIN_MS) continue;
+        if (full || elapsed < SCAN_EARLY_MIN_MS) continue;
         const ready = [...found.values()].some(
           (entry) => accept(entry.device, entry.name) && (entry.name || elapsed >= SCAN_EARLY_NAMELESS_MS),
         );
@@ -490,13 +550,14 @@ export class NativeBleTransport implements ModuleConnection {
         id: entry.device.id,
         name: entry.name || 'KL-модуль',
         rssi: Number(entry.device.rssi ?? 0),
+        adv: entry.adv,
         ...(parseModuleBleName(entry.name) ?? {}),
       }))
       .sort((a, b) => b.rssi - a.rssi);
   }
 
   async open(): Promise<ModuleInfo> {
-    const devices = await this.scan(4000);
+    const devices = (await this.scan(4000)).filter((d) => !openDevices.has(d.id));
     if (!devices.length) {
       throw new ModuleTransportError(
         'Модули не найдены по Bluetooth. Убедитесь, что модуль включён и находится рядом.',
@@ -571,6 +632,7 @@ export class NativeBleTransport implements ModuleConnection {
     this.decoder = new FrameDecoder();
     this.v1Decoder = new ClientFrameDecoder();
     this.info = null;
+    this.access = null;
     dbg(`connect ${deviceId}`);
 
     let device: Device | null = null;
@@ -595,6 +657,7 @@ export class NativeBleTransport implements ModuleConnection {
     }
     try {
       this.deviceId = device.id;
+      openDevices.add(device.id);
       await device.discoverAllServicesAndCharacteristics();
       this.mtu = Math.max(23, Number(device.mtu || 185));
       try {
@@ -716,7 +779,8 @@ export class NativeBleTransport implements ModuleConnection {
       throw error;
     });
     this.info = info;
-    return info;
+    await this.authenticate(info).catch((error: unknown) => dbg(`auth failed: ${errorMessage(error)}`));
+    return this.info ?? info;
   }
 
   private handleChunk(chunk: Uint8Array): void {
@@ -733,9 +797,20 @@ export class NativeBleTransport implements ModuleConnection {
     }
     for (const frame of this.decoder.push(chunk)) this.handleFrame(frame);
     for (const frame of this.v1Decoder.push(chunk)) {
+      if (frame.type === ClientFrameType.AUTH_CHALLENGE) this.onChallenge?.(frame.payload);
+      if (frame.type === ClientFrameType.AUTH_RESULT) {
+        const result = parseAuthResult(frame.payload);
+        if (result) {
+          this.access = result;
+          if (this.info) this.applyInfo(this.info);
+          this.onAccess?.(result);
+        }
+      }
       if (frame.type !== ClientFrameType.INFO) continue;
       const info = this.infoFromV1(frame.payload);
       if (!info) continue;
+      // Права могли измениться после входа (модуль привязали, сменили профиль): верим последнему INFO.
+      if (this.access && info.access) this.access = { ...this.access, level: info.access, isPublic: Boolean(info.isPublic) };
       let diag = '';
       try {
         const raw = JSON.parse(new TextDecoder().decode(frame.payload)) as Record<string, unknown>;
@@ -798,6 +873,23 @@ export class NativeBleTransport implements ModuleConnection {
         nb: Array.isArray(raw.nb) ? (raw.nb as number[][]).slice(0, 16) : undefined,
         lora: Array.isArray(raw.lo) && raw.lo.length >= 1 ? [Number(raw.lo[0]), Number(raw.lo[1] ?? 0)] : undefined,
         hw: raw.hw && typeof raw.hw === 'object' ? (raw.hw as ModuleHw) : undefined,
+        ...(raw.acc != null
+          ? {
+              access: raw.acc === 2 ? 'owner' as const : raw.acc === 1 ? 'guest' as const : 'none' as const,
+              isPublic: raw.ap === 1,
+              clients: Number(raw.cn ?? 0),
+              maxClients: Number(raw.cx ?? 0),
+              guests: raw.ge === 1,
+              requests: raw.rq === 1,
+              relay: raw.rl === 1,
+              clientQueue: Number(raw.cq ?? 0),
+              build: Number(raw.build ?? 0),
+              chip: Number(raw.ca ?? 0),
+              custom: raw.cu === 1,
+              stats: Array.isArray(raw.st) ? (raw.st as number[]) : undefined,
+              clientList: Array.isArray(raw.cl) ? (raw.cl as number[][]) : undefined,
+            }
+          : {}),
       });
     } catch {
       return null;
@@ -805,7 +897,23 @@ export class NativeBleTransport implements ModuleConnection {
   }
 
   /** Обновляет info и рассылает его подписчикам (шапка чатов, транспорт). */
-  private applyInfo(info: ModuleInfo): void {
+  private applyInfo(next: ModuleInfo): void {
+    // Старый короткий INFO прав не содержит: сохраняем то, что модуль уже сообщил.
+    const info: ModuleInfo = {
+      ...next,
+      access: this.access?.level ?? next.access ?? this.info?.access,
+      isPublic: next.isPublic ?? this.access?.isPublic ?? this.info?.isPublic,
+      clients: next.clients ?? this.info?.clients,
+      maxClients: next.maxClients ?? this.info?.maxClients,
+      guests: next.guests ?? this.info?.guests,
+      requests: next.requests ?? this.info?.requests,
+      relay: next.relay ?? this.info?.relay,
+      clientList: next.clientList ?? this.info?.clientList,
+      build: next.build ?? this.info?.build,
+      chip: next.chip ?? this.info?.chip,
+      custom: next.custom ?? this.info?.custom,
+      stats: next.stats ?? this.info?.stats,
+    };
     this.info = info;
     dbg(
       `info ${info.hardwareId} role=${info.role} gw=${info.gateway ? 1 : 0} ` +
@@ -1112,6 +1220,7 @@ export class NativeBleTransport implements ModuleConnection {
     // перестаёт рекламироваться, и приложение больше не может его найти.
     const deviceId = this.deviceId;
     if (deviceId) {
+      openDevices.delete(deviceId);
       void manager()
         .cancelDeviceConnection(deviceId)
         .catch(() => undefined);
@@ -1154,6 +1263,7 @@ export class NativeBleTransport implements ModuleConnection {
     const deviceId = this.deviceId;
     this.deviceId = null;
     if (deviceId) {
+      openDevices.delete(deviceId);
       await manager().cancelDeviceConnection(deviceId).catch(() => undefined);
     }
   }

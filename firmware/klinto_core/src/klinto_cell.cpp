@@ -33,7 +33,9 @@ void KlintoCellManager::init(const kl_config_t *cfg, const kl_cell_host_t *host)
 
   cell_.role = cfg_.role;
   cell_.fallback_channel = KL_FALLBACK_OFFLINE_CHANNEL;
-  cell_.scan_dwell_ms = 320;       /* шлюз отвечает маяком на пробу; 160 мс не хватало при загруженном шлюзе/BLE-коэкзистенции */
+  /* Ответ шлюза после смены канала приходит через 0.4-0.5 с (Wi-Fi делит антенну с BLE). При 320 мс узел
+   * уходил раньше и не слышал ничего за весь поиск; 900 мс дают найти шлюз с первого обхода. */
+  cell_.scan_dwell_ms = 900;
   cell_.rescan_interval_ms = 0;      /* здоровую соту не трогаем */
   cell_.offline_rescan_ms = 6000;    /* быстрый возврат к поиску шлюза */
   cell_.handover_rssi = -85;
@@ -100,14 +102,15 @@ void KlintoCellManager::start_scan(uint32_t now_ms, uint8_t reason) {
   scan_deadline_ms_ = now_ms;
   last_scan_ms_ = now_ms;
   reset_candidate();
-  /* Первый канал применяем сразу; tick() удержит его dwell_ms. */
   lock_now_ = false;
   pending_channel_ = 0;
-  apply(channel_at(0));
-  /* Любой поиск начинается с долгой проверки прежнего канала: чаще всего кластер всё ещё там. */
+  /* Любой поиск начинается с долгой проверки прежнего канала: чаще всего кластер всё ещё там.
+   * Срок задаём ДО apply(): иначе tick() из другой задачи успевал сразу перескочить на следующий канал. */
   long_first_ = (pref_channel_ >= 1 && pref_channel_ <= KL_CHANNEL_COUNT);
   scan_deadline_ms_ = now_ms + (long_first_ ? 1800u : (uint32_t)cell_.scan_dwell_ms);
   arm_probes(now_ms);
+  /* Первый канал применяем сразу; tick() удержит его до срока. */
+  apply(channel_at(0));
 }
 
 void KlintoCellManager::arm_probes(uint32_t now_ms) {

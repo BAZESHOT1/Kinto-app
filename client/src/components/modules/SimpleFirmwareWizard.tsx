@@ -112,16 +112,9 @@ const ROLE_OPTIONS: Array<{
   {
     id: 'wearable',
     icon: 'watch-outline',
-    title: 'Носимый',
-    subtitle: 'подключается к клиенту по BLE/USB',
-    description: 'Связывает клиента с mesh-сетью напрямую. Носите с собой или закрепите рядом.',
-  },
-  {
-    id: 'repeater',
-    icon: 'radio-outline',
-    title: 'Ретранслятор',
-    subtitle: 'расширяет покрытие',
-    description: 'Повторяет сигнал между модулями. Достаточно питания, интернет не обязателен.',
+    title: 'Модуль сети',
+    subtitle: 'покрытие и вход в kMesh',
+    description: 'Ретранслирует пакеты и подключает телефоны по Bluetooth. Публичный или личный — выберете потом.',
   },
   {
     id: 'gateway',

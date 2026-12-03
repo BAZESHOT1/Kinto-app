@@ -20,7 +20,9 @@ import { bumpChatInList } from '../data/chatListPatch';
 import { api, isPendingTransfer } from '../data/api';
 import { kv } from '../crypto/storage';
 import { useStore } from '../state/useStore';
-import { getModuleTransport, webBluetoothSupported, webSerialSupported } from './transport';
+import { getModuleTransport, releaseBleTransport, webBluetoothSupported, webSerialSupported } from './transport';
+import { accessReasonText, refreshAccess } from './access';
+import { addLink, askOwner, autoCandidates, setGrantedHandler, takeLink, classifyNearby, closePool, fillPool, getPool, poolReady, takeBest, type ModuleKind } from './meshPool';
 import { prepareBle } from './ble';
 import { rememberIdentity } from '../mesh/MeshIdentityService';
 import { flushRelayQueue, queueRelay } from '../kmesh/v1/relay';
@@ -65,13 +67,15 @@ function macVariants(value: string): string[] {
   return [hex, reversed, `esp32-${hex}`, `esp32-${reversed}`];
 }
 
-export type AutoModulePhase = 'found' | 'connecting' | 'connected' | 'failed';
+export type AutoModulePhase = 'found' | 'connecting' | 'connected' | 'failed' | 'request' | 'asked';
 export interface AutoModuleState {
   key: string;
   name: string;
   isMine: boolean;
   phase: AutoModulePhase;
   error?: string;
+  /** BLE-имя чужого личного модуля, к которому можно попросить доступ. */
+  ask?: string;
 }
 
 /** Этап применения настроек модуля: 1..3 из 3, текст для UI. */
@@ -107,6 +111,10 @@ interface ModuleContextValue {
     p: string,
     onProgress?: (progress: HardwareConfigProgress) => void,
   ) => Promise<boolean>;
+  /** Передать подключённому модулю команду, подписанную Hub (доступ, профиль). */
+  sendSigned: (config: { p: string; epoch: number; sig: string }, mod6: string) => Promise<boolean>;
+  /** Прямое соединение с модулем по Bluetooth, рабочее или запасное. */
+  linkFor: (mod6: string) => ModuleConnection | null;
   clearError: () => void;
   /** Последняя ошибка подключения синхронно (контекст может быть ещё не обновлён). */
   getLastError: () => string | null;
@@ -130,6 +138,14 @@ export function useModuleConnection(): ModuleContextValue {
 function moduleIdOf(row: { id?: string } | null | undefined): string | undefined {
   return row && typeof row.id === 'string' ? row.id : undefined;
 }
+
+/** Чужой модуль, на который этот телефон пустили: только связь, без привязки и управления. */
+function isGuest(info: ModuleInfo): boolean {
+  const bound = Boolean(info.ownerPrefix && info.ownerPrefix !== '00000000');
+  return bound && (info.access === 'guest' || info.access === 'none');
+}
+
+const kindOf = (info: ModuleInfo): ModuleKind => (!isGuest(info) ? 'own' : info.isPublic ? 'public' : 'granted');
 
 /** Сетевой вызов с жёстким пределом: без интернета HTTP висит десятки секунд и держит inFlight («Bluetooth занят»). */
 function bounded<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -208,6 +224,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   const unsubDisconnectRef = useRef<(() => void) | null>(null);
   const lastAttemptRef = useRef(0);
   const inFlightRef = useRef(false);
+  const ownedRef = useRef<{ prefix: string | null; mod6: Set<string> }>({ prefix: null, mod6: new Set() });
+  const noGatewaySince = useRef(0);
   const mountedRef = useRef(true);
   /** adopt объявлен раньше restore: через ref планируем переподключение после разрыва. */
   const restoreRef = useRef<(() => Promise<void>) | null>(null);
@@ -255,6 +273,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       console.log('[module]', 'adopt start', kind, nextInfo.hardwareId);
       // Старое соединение закрываем только после успешного нового handshake.
       const previous = connectionRef.current;
+      const previousInfo = infoRef.current;
+      const guest = isGuest(nextInfo);
       connectionRef.current = transport;
       infoRef.current = nextInfo;
       // Транспорт уже открыт — сразу разрешаем отправку, не дожидаясь
@@ -271,7 +291,21 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         setInfo(nextInfo);
         setError(null);
       }
-      if (previous && previous !== transport) await previous.close().catch(() => undefined);
+      if (previous && previous !== transport) {
+        mobileGatewayRef.current?.stop();
+        mobileGatewayRef.current = null;
+        v1UnsubRef.current?.();
+        v1UnsubRef.current = null;
+        unsubDisconnectRef.current?.();
+        unsubDisconnectRef.current = null;
+        // Прежний рабочий модуль не отключаем: он остаётся запасным.
+        if (Platform.OS !== 'web' && previous.isOpen && previousInfo && getPool().settings.mode !== 'manual') {
+          addLink(previous, previousInfo, kindOf(previousInfo));
+        } else {
+          await previous.close().catch(() => undefined);
+        }
+      }
+      releaseBleTransport(transport);
 
       // Android: пока модуль подключён, mesh живёт в foreground service.
       // Запускаем сразу после установления связи, пока приложение активно
@@ -335,6 +369,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           void api.detachModule(last.moduleId).catch(() => undefined);
         }
         refreshLists();
+        // Есть запасной модуль — продолжаем через него без паузы.
+        const spare = takeBest(false);
+        if (spare) {
+          void adopt(spare.transport, spare.info).catch(() => undefined);
+          return;
+        }
+        if (!getPool().settings.reconnect) return;
         // Разрыв (в т.ч. из-за сбоя записи) — сразу пробуем поднять связь
         // заново, не дожидаясь 30-секундного опроса.
         lastAttemptRef.current = 0; // без 30-секундной паузы автоповтора
@@ -436,7 +477,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
               setTimeout(() => void v1ClientRef.current?.resendPairViaGateway().catch(() => 0), 3000);
             }
             setTransportGateway(info.gateway);
-            if (info.nodeId) void api.kmeshV1NodeBind(info.nodeId).catch(() => undefined);
+            if (info.nodeId && !guest) void api.kmeshV1NodeBind(info.nodeId).catch(() => undefined);
           },
           onSearch: (reqId, results, more) => emitKmeshSearch({ reqId, results, more }),
           onLocalSearchRequest: (q) => {
@@ -741,7 +782,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           v1.setNodeId(nextInfo.nodeId);
           // Биндим в фоне: adopt не должен ждать HTTP, иначе мастер
           // подключения «висит» на медленной сети.
-          void api.kmeshV1NodeBind(nextInfo.nodeId).catch(() => undefined);
+          if (!guest) void api.kmeshV1NodeBind(nextInfo.nodeId).catch(() => undefined);
         }
         // Без интернета заранее просим у Hub (через шлюз kMesh) серверные ключи последних чатов, которых
         // нет на устройстве: иначе первая отправка ждёт ключ, а входящие нечем расшифровать.
@@ -761,7 +802,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         }
         // Мобильный шлюз: модуль → приложение → Hub и обратно.
         mobileGatewayRef.current?.stop();
-        mobileGatewayRef.current = startMobileGateway(v1);
+        // Раздавать интернет кластеру через чужой модуль нельзя: модуль принимает это только от владельца.
+        mobileGatewayRef.current = guest ? null : startMobileGateway(v1);
         setMeshV1Sender(async (chatId, text, clientId) => {
           const m = await import('./meshHttp');
           return m.sendTextViaData(chatId, text, clientId);
@@ -823,6 +865,18 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         presenceTimerRef.current = setInterval(presence, 60_000);
       }
 
+      // Без интернета сразу сообщаем Hub, через какой модуль теперь отвечать этому телефону.
+      if (!useStore.getState().transportOnline) {
+        setTimeout(() => void import('./meshHttp').then((h) => h.meshHttpFetch('/v1/kmesh/v1/access/here')).catch(() => undefined), 1500);
+      }
+
+      if (guest) {
+        setTransportModule({ gateway: Boolean(nextInfo.gateway), model: nextInfo.role });
+        setTransportGateway(Boolean(nextInfo.gateway));
+        setMeshCapabilities({ connected: true, gateway: Boolean(nextInfo.gateway), queue: 0, neighbors: 0 });
+        return;
+      }
+
       let moduleId: string | undefined;
       let publicId = /^\d{8}$/.test(String(nextInfo.publicId ?? '')) ? nextInfo.publicId : undefined;
       try {
@@ -876,22 +930,17 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Чужой модуль: ручное подключение создаёт контракт передачи.
-      if (nextInfo.ownerPrefix && nextInfo.ownerPrefix !== '00000000') {
-        const my = await loadCachedIdentity();
-        if (my && nextInfo.ownerPrefix !== my.blePrefix) {
-          try {
-            const req = await bounded(api.kmeshV1RequestModuleTransfer(nextInfo.hardwareId), 4000);
-            useStore.getState().pushToast({
-              kind: 'info',
-              message: req.deduped
-                ? 'Запрос на передачу уже отправлен прежнему владельцу.'
-                : 'Запрос на передачу модуля отправлен прежнему владельцу.',
-            });
-          } catch {
-            /* оффлайн: заявка уйдёт после восстановления сети */
-          }
-        }
+      // После полной перепрошивки модуль забывает профиль доступа: возвращаем ему настройки из аккаунта.
+      if (nextInfo.access === 'owner') {
+        void (async () => {
+          const state = await bounded(api.kmeshAccess(), 8000);
+          const mine = state.modules.find((x) => x.mod6 === nextInfo.bleMod6);
+          const cur = connectionRef.current?.info;
+          if (!mine || !cur || cur.bleMod6 !== mine.mod6 || cur.isPublic === undefined) return;
+          if (cur.isPublic === mine.public && cur.guests === mine.guests && cur.requests === mine.requests && cur.relay === mine.relay) return;
+          const { config } = await api.kmeshModuleAccess(mine.moduleMac, {});
+          await v1ClientRef.current?.sendHwConfig(config.p, config.epoch, config.sig);
+        })().catch(() => undefined);
       }
 
       const record: LastModuleRecord = {
@@ -967,6 +1016,16 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           );
         }
         const nextInfo = await transport.open();
+        if (nextInfo.access === 'none') {
+          // Личный модуль другого человека: просим у владельца доступ.
+          const reason = (transport as { accessReason?: number }).accessReason ?? 0;
+          let message = accessReasonText(reason);
+          if ((reason === 2 || reason === 3 || reason === 4) && nextInfo.ownerPrefix && nextInfo.bleMod6 && useStore.getState().transportOnline) {
+            const sent = await api.kmeshAccessRequest(nextInfo.ownerPrefix, nextInfo.bleMod6).then(() => true).catch(() => false);
+            message += sent ? ' Запрос отправлен: подключимся, когда владелец разрешит.' : ' Запрос не отправился: владелец не принимает запросы или нет связи.';
+          }
+          throw new ModuleTransportError(message, 'handshake');
+        }
         await adopt(transport, nextInfo);
         return nextInfo;
       } catch (connectError) {
@@ -992,6 +1051,18 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   const acceptAutoModule = useCallback(async () => {
     const item = autoRef.current;
     if (!item || item.phase === 'connected') return;
+    if (item.phase === 'request' || (item.phase === 'failed' && item.ask)) {
+      ignoredModulesRef.current.add(item.key);
+      setAutoModule({ ...item, phase: 'connecting', error: undefined });
+      try {
+        await askOwner({ id: item.key, name: item.ask ?? '' });
+        setAutoModule({ ...item, phase: 'asked' });
+        autoTimerRef.current = setTimeout(() => setAutoModule(null), 4000);
+      } catch (e) {
+        setAutoModule({ ...item, phase: 'failed', error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
     setAutoModule({ ...item, phase: 'connecting', error: undefined });
     const info = await connectBle();
     if (!mountedRef.current) return;
@@ -1109,6 +1180,9 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         onProgress?.({ step: Math.max(1, stage), total: 3, text: message });
         return false;
       };
+      // Модуль подключён по Bluetooth как запасной — настраиваем его напрямую, без радиосети.
+      const spare = takeLink(target.mac.toLowerCase().replace(/[^0-9a-f]/g, '').slice(-6));
+      if (spare) await adopt(spare.transport, spare.info).catch(() => undefined);
       const v1 = v1ClientRef.current;
       const current = infoRef.current;
       const mac12 = (value: string) => value.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '');
@@ -1175,8 +1249,25 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       onProgress?.({ step: 3, total: 3, text: 'Команда отправлена по mesh, но подтверждение не пришло — модуль применит её при следующей связи.' });
       return succeed('Настройки отправлены по mesh. Подтверждение не пришло — модуль применит их при следующей связи.');
     },
+    [adopt],
+  );
+
+  const sendSigned = useCallback(
+    async (config: { p: string; epoch: number; sig: string }, mod6: string): Promise<boolean> => {
+      // Команду принимает и запасной модуль: подпись Hub проверяет он сам.
+      const spare = getPool().links.find((l) => l.mod6 === mod6)?.transport.rawLink;
+      const own = infoRef.current && String(infoRef.current.bleMod6 ?? infoRef.current.hardwareId.slice(-6)).toLowerCase() === mod6;
+      const client = spare ? new KMeshV1Client({ link: { send: (frame) => spare.send(frame) } }) : own ? v1ClientRef.current : null;
+      return (await client?.sendHwConfig(config.p, config.epoch, config.sig).catch(() => false)) ?? false;
+    },
     [],
   );
+
+  const linkFor = useCallback((mod6: string): ModuleConnection | null => {
+    const i = infoRef.current;
+    if (i && String(i.bleMod6 ?? i.hardwareId.slice(-6)).toLowerCase() === mod6) return connectionRef.current;
+    return getPool().links.find((l) => l.mod6 === mod6)?.transport ?? null;
+  }, []);
 
   // Соседи подключённого модуля → Hub (карта кластера), не чаще раза в 30 с.
   const linksSentRef = useRef(0);
@@ -1259,6 +1350,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     const now = Date.now();
     if (now - lastAttemptRef.current < AUTO_RETRY_MS) return;
     lastAttemptRef.current = now;
+    await poolReady;
+    const spare = takeBest(false);
+    if (spare) {
+      await adopt(spare.transport, spare.info).catch(() => undefined);
+      return;
+    }
+    if (Platform.OS !== 'web' && getPool().settings.mode === 'manual') return;
     inFlightRef.current = true;
 
     const last = await readLastModule(kv);
@@ -1300,8 +1398,9 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           }
         }
         const myPrefix = identity?.blePrefix ?? null;
-        const scanTransport = getModuleTransport('ble');
-        const nearby = scanTransport.scan ? await scanTransport.scan(2500).catch(() => []) : [];
+        const scanTransport = getModuleTransport('ble') as ModuleConnection & { scanAll?: (ms: number) => Promise<{ id: string; name: string; rssi: number }[]> };
+        const nearby = scanTransport.scanAll ? await scanTransport.scanAll(2500).catch(() => []) : [];
+        ownedRef.current = { prefix: myPrefix, mod6: ownedMod6 };
         setNearbyModules(nearby);
         console.log(
           '[ble] restore scan:',
@@ -1360,7 +1459,12 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         }
 
         // Жёсткие правила: свой — автоподключение; свободный и чужой — только вручную.
+        const around = await classifyNearby(available, myPrefix, ownedMod6);
+        const allowed = autoCandidates(around);
+        const selected = getPool().settings;
         const ownDevices = available.filter((device) => {
+          const id6 = parseModuleBleName(device.name)?.mod6 ?? '';
+          if (selected.mode === 'selected' && !selected.selected.includes(id6)) return false;
           if (classifyModuleName(device.name, myPrefix) === 'own') return true;
           const mod6 = parseModuleBleName(device.name)?.mod6;
           return Boolean(mod6 && ownedMod6.has(mod6));
@@ -1369,14 +1473,17 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           ?? String(last?.hardwareId ?? '').replace(/[^0-9a-f]/gi, '').slice(-6).toLowerCase();
         const mine = (lastMod6
           ? ownDevices.find((device) => parseModuleBleName(device.name)?.mod6 === lastMod6)
-          : undefined) ?? ownDevices[0] ?? null;
+          : undefined) ?? ownDevices[0] ?? available.find((d) => d.id === allowed[0]?.id) ?? null;
         const candidate = available[0] ?? null;
 
-        // Чужие и свободные модули не подключаем и не показываем уведомлений: только свои
-        // (префикс владельца в BLE-имени или MAC из списка модулей аккаунта).
+        // Порядок: свои модули, затем личные с разрешением владельца, затем публичные. Свободные и закрытые — только вручную.
         void candidate;
         if (!mine) {
-          setAutoModule((prev) => (prev && prev.isMine ? null : prev));
+          // Подключиться не к чему. Предлагаем запросить доступ, только если рядом нет публичных модулей.
+          const closed = around.some((d) => d.kind !== 'private' && d.kind !== 'free')
+            ? undefined
+            : around.find((d) => d.kind === 'private' && d.adv?.guests && d.adv.requests && d.adv.free > 0);
+          setAutoModule((prev) => (closed ? { key: closed.id, name: `Модуль ${closed.mod6.toUpperCase()}`, isMine: false, phase: 'request', ask: closed.name } : prev && prev.isMine ? null : prev));
           return;
         }
         if (!last?.hardwareId) {
@@ -1392,6 +1499,11 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        // Чужие модули подключаются тихо: окно показываем только для своих.
+        const showAuto: typeof setAutoModule = (next) => {
+          if (ownDevices.includes(mine)) setAutoModule(next);
+          else setAutoModule((prev) => (prev?.phase === 'request' ? null : prev));
+        };
         const key = mine.id;
         const displayName = mine?.name ?? `Модуль ${last?.publicId ?? ''}`.trim();
         cancelAutoKeyRef.current = null;
@@ -1401,13 +1513,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         if (transport.isOpen && transport.info) {
           console.log('[module]', 'already connected, adopt instead of reconnect');
           await adopt(transport, transport.info);
-          setAutoModule(null);
+          showAuto(null);
           return;
         }
-        setAutoModule({ key, name: displayName, isMine: true, phase: 'connecting' });
+        showAuto({ key, name: displayName, isMine: true, phase: 'connecting' });
 
         if (!transport.openKnown) {
-          setAutoModule(null);
+          showAuto(null);
           return;
         }
         try {
@@ -1425,19 +1537,20 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           console.log('[ble]', 'restore open', Boolean(nextInfo));
           if (cancelAutoKeyRef.current === key) {
             await transport.close().catch(() => undefined);
-            setAutoModule(null);
+            showAuto(null);
             return;
           }
+          if (nextInfo?.access === 'none') throw new Error(accessReasonText((transport as { accessReason?: number }).accessReason ?? 0));
           if (nextInfo) {
             await adopt(transport, nextInfo);
-            setAutoModule((prev) => (prev && prev.key === key ? { ...prev, phase: 'connected' } : prev));
+            showAuto((prev) => (prev && prev.key === key ? { ...prev, phase: 'connected' } : prev));
             if (autoTimerRef.current) clearTimeout(autoTimerRef.current);
-            autoTimerRef.current = setTimeout(() => setAutoModule(null), 2600);
+            autoTimerRef.current = setTimeout(() => showAuto(null), 2600);
             return;
           }
           await transport.close().catch(() => undefined);
           if (cancelAutoKeyRef.current !== key) {
-            setAutoModule((prev) =>
+            showAuto((prev) =>
               prev && prev.key === key
                 ? { ...prev, phase: 'failed', error: lastErrorRef.current ?? 'Модуль не отвечает' }
                 : prev,
@@ -1454,7 +1567,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           }
           await transport.close().catch(() => undefined);
           if (cancelAutoKeyRef.current !== key) {
-            setAutoModule((prev) =>
+            showAuto((prev) =>
               prev && prev.key === key
                 ? { ...prev, phase: 'failed', error: e instanceof Error ? e.message : String(e) }
                 : prev,
@@ -1616,6 +1729,28 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [session, restore]);
 
+  // Владелец разрешил доступ: модуль становится рабочим, а если рабочий уже есть — запасным.
+  useEffect(() => {
+    setGrantedHandler((transport, next) => {
+      if (connectionRef.current?.isOpen) addLink(transport, next, kindOf(next));
+      else void adopt(transport, next).catch(() => undefined);
+    });
+    return () => setGrantedHandler(null);
+  }, [adopt]);
+
+  // Запасные модули: держим до выбранного лимита соединений и обновляем пропуск, пока есть интернет.
+  useEffect(() => {
+    if (!session || Platform.OS === 'web') return undefined;
+    void refreshAccess();
+    const timer = setInterval(() => {
+      if (AppState.currentState !== 'active' || inFlightRef.current) return;
+      if (useStore.getState().transportOnline) void refreshAccess();
+      const current = connectionRef.current?.isOpen ? connectionRef.current.info : null;
+      if (current) void fillPool(String(current.bleMod6 ?? ''), ownedRef.current.prefix, ownedRef.current.mod6);
+    }, 25_000);
+    return () => clearInterval(timer);
+  }, [session?.userId, session]);
+
   // Периодически обновляем нагрузку mesh для политики трафика.
   useEffect(() => {
     let tick = 0;
@@ -1623,6 +1758,17 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       const current = connectionRef.current;
       const currentInfo = current?.info;
       if (!current || !currentInfo) return;
+      // Рабочий модуль потерял шлюз, а запасной его видит — переключаемся.
+      if (currentInfo.gateway) noGatewaySince.current = 0;
+      else if (!noGatewaySince.current) noGatewaySince.current = Date.now();
+      else if (Date.now() - noGatewaySince.current > 12_000) {
+        const better = takeBest(true);
+        noGatewaySince.current = Date.now();
+        if (better) {
+          void adopt(better.transport, better.info).catch(() => undefined);
+          return;
+        }
+      }
       // HELLO раз в 15 секунд: модуль отвечает INFO, и gateway/queue остаются
       // свежими даже если периодический notify потерялся.
       tick += 1;
@@ -1643,12 +1789,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       }));
     }, 5_000);
     return () => clearInterval(timer);
-  }, [setTransportGateway, setTransportModule]);
+  }, [adopt, setTransportGateway, setTransportModule]);
 
   // При выходе из аккаунта закрываем модуль, чтобы не висеть с чужой привязкой.
   useEffect(() => {
     if (session) return;
     const last = lastRecordRef.current;
+    void closePool();
     void detachCurrent();
     void stopMeshForegroundService();
     setTransportModule(null);
@@ -1683,6 +1830,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       disconnect,
       configureGateway,
       applyHardware,
+      sendSigned,
+      linkFor,
       clearError,
       getLastError: () => lastErrorRef.current,
       autoModule,
@@ -1690,7 +1839,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       dismissAutoModule,
       restore,
     }),
-    [connection, info, busy, configuring, error, connectUsb, connectBle, disconnect, configureGateway, applyHardware, clearError, autoModule, acceptAutoModule, dismissAutoModule, restore],
+    [connection, info, busy, configuring, error, connectUsb, connectBle, disconnect, configureGateway, applyHardware, sendSigned, linkFor, clearError, autoModule, acceptAutoModule, dismissAutoModule, restore],
   );
 
   return <ModuleContext.Provider value={value}>{children}</ModuleContext.Provider>;

@@ -130,6 +130,13 @@ class KlintoOta {
   uint16_t last_reject_target() const { return last_reject_target_; }
   uint8_t send_mask() const { return has_manifest_ && manifest_.ifc_mask ? manifest_.ifc_mask : 0xFF; }
   uint16_t current_build() const { return current_build_; }
+  /** Первый недостающий кусок: отсюда продолжать загрузку. */
+  uint16_t next_missing() const {
+    for (uint16_t i = 0; has_manifest_ && i < manifest_.total_chunks; ++i) {
+      if (!chunk_received(i)) return i;
+    }
+    return total();
+  }
   uint16_t target_build() const { return manifest_.target_build; }
   uint8_t state() const { return state_; }
   bool busy() const { return state_ != KL_OTA_IDLE; }

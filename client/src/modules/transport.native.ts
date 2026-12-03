@@ -7,7 +7,7 @@
  * Подключается только на native-платформах (Metro выбирает этот файл
  * вместо transport.ts/transport.web.ts).
  */
-import { NativeBleTransport } from './ble.native';
+import { NativeBleTransport, type ScannedModule } from './ble.native';
 import {
   ModuleTransportError,
   type ConnectionKind,
@@ -64,6 +64,18 @@ export { NativeBleTransport } from './ble.native';
  * Android/iOS не умеют два централа, соединение рвалось по таймауту.
  */
 let bleSingleton: NativeBleTransport | null = null;
+
+export type ScannedModuleInfo = ScannedModule;
+
+/** Отдельное соединение: телефон держит несколько модулей сразу (meshPool.ts). */
+export function createBleTransport(): NativeBleTransport | null {
+  return new NativeBleTransport();
+}
+
+/** Основной транспорт ушёл в запас: следующему подключению нужен новый. */
+export function releaseBleTransport(transport: ModuleConnection): void {
+  if (bleSingleton === transport) bleSingleton = null;
+}
 
 /** Выбирает нативный транспорт: BLE есть, USB — заглушка с понятной ошибкой. */
 export function getModuleTransport(kind: ConnectionKind = 'ble'): ModuleConnection {

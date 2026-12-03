@@ -35,7 +35,9 @@ export function ModuleAutoBanner() {
   const connected = data.phase === 'connected';
   const connecting = data.phase === 'connecting';
   const failed = data.phase === 'failed';
-  const title = connected ? 'Модуль подключён' : failed ? 'Не удалось подключить' : connecting ? 'Подключение модуля' : 'Найден модуль Kinto';
+  const asked = data.phase === 'asked';
+  const request = data.phase === 'request';
+  const title = asked ? 'Запрос отправлен' : request ? 'Рядом личный модуль kMesh' : connected ? 'Модуль подключён' : failed ? 'Не удалось подключить' : connecting ? 'Подключение модуля' : 'Найден модуль Kinto';
 
   return (
     <MotiView
@@ -95,7 +97,7 @@ export function ModuleAutoBanner() {
             </Text>
             <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
               {data.name}
-              {data.isMine ? ' · ваш модуль' : ' · не привязан к аккаунту'}
+              {asked ? ' · подключим, когда владелец разрешит' : data.isMine ? ' · ваш модуль' : data.ask ? ' · нужно разрешение владельца' : ' · не привязан к аккаунту'}
             </Text>
           </View>
         </View>
@@ -121,13 +123,13 @@ export function ModuleAutoBanner() {
           </Text>
         ) : null}
 
-        {connected ? null : (
+        {connected || asked ? null : (
           <View style={{ flexDirection: 'row', gap: 8 }}>
             {!connecting ? (
               <Pressable
                 onPress={() => void connection.acceptAutoModule()}
                 accessibilityRole="button"
-                accessibilityLabel={failed ? 'Повторить подключение' : 'Подключить модуль'}
+                accessibilityLabel={failed ? 'Повторить' : request ? 'Запросить доступ' : 'Подключить модуль'}
                 style={({ pressed }) => ({
                   flex: 1,
                   minHeight: 38,
@@ -139,7 +141,7 @@ export function ModuleAutoBanner() {
                 })}
               >
                 <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '800' }}>
-                  {failed ? 'Повторить' : 'Подключить'}
+                  {failed ? 'Повторить' : request ? 'Запросить' : 'Подключить'}
                 </Text>
               </Pressable>
             ) : null}

@@ -844,3 +844,17 @@ export function getModuleTransport(kind: ConnectionKind = 'usb'): ModuleConnecti
   if (kind === 'ble') return new WebBluetoothModuleTransport();
   return new WebSerialModuleTransport();
 }
+
+/** Несколько модулей одновременно держит только приложение для телефона: браузер показывает выбор устройства на каждое. */
+export interface ScannedModuleInfo {
+  id: string;
+  name: string;
+  rssi: number;
+  adv?: { isPublic: boolean; guests: boolean; requests: boolean; free: number };
+}
+export function createBleTransport(): (ModuleConnection & { scanAll?(ms?: number): Promise<ScannedModuleInfo[]>; reauthenticate?(): Promise<ModuleInfo | null> }) | null {
+  return null;
+}
+export function releaseBleTransport(_transport: ModuleConnection): void {
+  /* в браузере одно подключение */
+}

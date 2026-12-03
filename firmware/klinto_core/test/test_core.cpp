@@ -723,6 +723,8 @@ static void test_bridge_e2e(void) {
   CHECK(memcmp(down.payload, rpc, rpc_len) == 0);
 }
 
+#include "test_access.inc"
+
 /* ---------------------------------------------------------- gateway ----- */
 
 struct FakeTransport : public IGatewayTransport {
@@ -946,7 +948,7 @@ static void test_cell_manager(void) {
 
   t = 6001 + 15000 + 14000 + 12500;
   for (int step = 0; step < 60 && cell.scanning(); ++step) {
-    t += 90;
+    t += 150;
     cell.tick(t);
     if (cell.scan_channel() == 7) cell.on_beacon(3007u, 1, -60, t);
   }
@@ -964,7 +966,7 @@ static void test_cell_manager(void) {
   offline.start_scan(0, KL_SCAN_BOOT);
   uint32_t now = 0;
   for (int i = 0; i < 3 * KL_CHANNEL_COUNT + 6; ++i) {
-    now += 450;
+    now += 1000;
     offline.tick(now);
   }
   CHECK(offline.state() == KL_CELL_OFFLINE);
@@ -1673,6 +1675,7 @@ int main(void) {
   test_gateway_gradient();
   test_flash_queue();
   test_bridge_e2e();
+  test_access();
   test_gateway();
   test_channel_plan();
   test_cell_manager();

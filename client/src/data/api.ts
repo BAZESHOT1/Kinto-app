@@ -2122,6 +2122,38 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ p, deliver: 'hub' }) },
     ),
 
+  /** Пропуск телефона на модули сети и действующие разрешения владельцев. */
+  kmeshAccessPass: (pub: string) =>
+    req<{
+      ok: true;
+      pass: { prefix: string; netId: number; keyId: number; pub: string; iat: number; exp: number; sig: string };
+      grants: Array<{ id: string; mod6: string; netId: number; iat: number; exp: number; sig: string | null }>;
+    }>('/v1/kmesh/v1/access/pass', { method: 'POST', body: JSON.stringify({ pub }) }),
+  kmeshAccess: () => req<KmeshAccessState>('/v1/kmesh/v1/access'),
+  kmeshAccessRequest: (ownerPrefix: string, mod6: string) =>
+    req<{ ok: true; status: string; deduped: boolean }>('/v1/kmesh/v1/access/request', { method: 'POST', body: JSON.stringify({ ownerPrefix, mod6 }) }),
+  /** minutes: 10, 30, 120 или 0 — до отключения вручную. */
+  kmeshAccessResolve: (id: string, allow: boolean, minutes = 30) =>
+    req<{ ok: true; status: string }>(`/v1/kmesh/v1/access/${id}/resolve`, { method: 'POST', body: JSON.stringify({ allow, minutes }) }),
+  kmeshAccessRevoke: (id: string) =>
+    req<{ ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/access/${id}/revoke`, { method: 'POST', body: '{}' }),
+  kmeshModuleAccess: (moduleMac: string, patch: Partial<KmeshModuleAccess>) =>
+    req<KmeshModuleAccess & { ok: true; config: KmeshSignedConfig }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/access`, {
+      method: 'PATCH', body: JSON.stringify(patch),
+    }),
+
+  /** Прошивка для обновления модуля из приложения. */
+  kmeshModuleFirmware: (mac: string, chip: number, build: number) =>
+    req<{ ok: true; upToDate: true } | { ok: true; upToDate: false; id: number; chip: string; build: number; version: string; size: number; chunks: number; announce: string }>(
+      `/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware?chip=${chip}&build=${build}`),
+  kmeshModuleFirmwarePart: (mac: string, chip: string, build: number, offset: number) =>
+    req<{ ok: true; data: string }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware/${chip}/${build}/${offset}`),
+  /** API-ключ модуля: секрет получает только сам модуль. */
+  kmeshModuleApiKey: (mac: string, scopes: string[]) =>
+    req<{ ok: true }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, { method: 'POST', body: JSON.stringify({ scopes }) }),
+  kmeshModuleApiKeyDelete: (mac: string) =>
+    req<{ ok: true; config: KmeshSignedConfig }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, { method: 'DELETE' }),
+
   /** Удалить модуль из аккаунта по MAC (работает и для модулей без данных на сервере). */
   kmeshV1DeleteModule: (moduleMac: string) =>
     req<{ ok: true; deleted: boolean }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}`, { method: 'DELETE' }),
@@ -2334,3 +2366,17 @@ export const api = {
 };
 
 export { toB64u };
+
+export interface KmeshModuleAccess { public: boolean; guests: boolean; requests: boolean; relay: boolean; maxClients: number }
+/** Подписанная Hub команда: queued — уже ушла модулю через шлюз. */
+export interface KmeshSignedConfig { epoch: number; p: string; sig: string; queued: boolean }
+export interface KmeshAccessItem {
+  id: string; status: 'pending' | 'granted'; moduleMac: string; mod6: string; moduleName: string;
+  username: string; displayName: string; netId: number; createdAt: string; expiresAt: string | null;
+}
+export interface KmeshAccessState {
+  ok: true;
+  incoming: KmeshAccessItem[];
+  outgoing: KmeshAccessItem[];
+  modules: Array<KmeshModuleAccess & { moduleMac: string; mod6: string; nodeId: number; apiKey?: { scopes: string[]; lastUsedAt: string | null } | null }>;
+}
