@@ -52,7 +52,8 @@ export class BleKMeshV1Link implements KMeshV1Link {
           void m.stopDeviceScan().catch(() => undefined);
           reject(new Error('ble_scan_timeout'));
         }, timeoutMs);
-        m.startDeviceScan([BLE_UUIDS.service], { allowDuplicates: false }, (error, device) => {
+        // Без фильтра контроллера и в LowLatency (2): иначе часть Android-телефонов модуль не слышит; отбор ниже.
+        m.startDeviceScan(null, { allowDuplicates: false, scanMode: 2 }, (error, device) => {
           if (error) {
             clearTimeout(timer);
             void m.stopDeviceScan().catch(() => undefined);

@@ -84,6 +84,31 @@ export async function classifyNearby(found: ScannedModuleInfo[], myPrefix: strin
   return nearby;
 }
 
+/** Осмотреться: все модули рядом (для страницы подключения). Уже подключённые в результат не входят. */
+export async function refreshNearby(myPrefix: string | null, owned: Set<string>): Promise<void> {
+  const scanner = createBleTransport();
+  if (!scanner?.scanAll) return;
+  await classifyNearby(await scanner.scanAll(3000), myPrefix, owned);
+}
+
+/** Подключить выбранный модуль: рабочим, если рабочего нет, иначе запасным. */
+export async function connectNearby(device: { id: string; mod6: string }): Promise<void> {
+  const transport = createBleTransport();
+  if (!transport?.openDevice) throw new Error('Подключение по Bluetooth недоступно.');
+  retryAt.delete(device.mod6);
+  try {
+    const info = await transport.openDevice(device.id);
+    if (info.access === 'none') {
+      throw new Error((transport as { loginProblem?: string }).loginProblem || 'Модуль не дал доступ.');
+    }
+    if (!onGranted) throw new Error('Приложение ещё запускается, повторите.');
+    onGranted(transport, info);
+  } catch (error) {
+    await transport.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 /** Модули, к которым можно подключиться автоматически, лучшие первыми: свои, с разрешением, публичные; затем по сигналу. */
 export function autoCandidates(list: NearbyModule[], exclude: Set<string> = new Set()): Array<NearbyModule & { kind: ModuleKind }> {
   return list

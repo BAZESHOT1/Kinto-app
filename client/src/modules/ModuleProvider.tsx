@@ -22,7 +22,7 @@ import { kv } from '../crypto/storage';
 import { useStore } from '../state/useStore';
 import { getModuleTransport, releaseBleTransport, webBluetoothSupported, webSerialSupported } from './transport';
 import { accessReasonText, refreshAccess } from './access';
-import { addLink, askOwner, autoCandidates, setGrantedHandler, takeLink, classifyNearby, closePool, fillPool, getPool, poolReady, takeBest, type ModuleKind } from './meshPool';
+import { addLink, askOwner, autoCandidates, noteFailure, setGrantedHandler, takeLink, classifyNearby, closePool, fillPool, getPool, poolReady, takeBest, type ModuleKind } from './meshPool';
 import { prepareBle } from './ble';
 import { rememberIdentity } from '../mesh/MeshIdentityService';
 import { flushRelayQueue, queueRelay } from '../kmesh/v1/relay';
@@ -1471,9 +1471,9 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         });
         const lastMod6 = parseModuleBleName(String(last?.hardwareId ?? ''))?.mod6
           ?? String(last?.hardwareId ?? '').replace(/[^0-9a-f]/gi, '').slice(-6).toLowerCase();
-        const mine = (lastMod6
-          ? ownDevices.find((device) => parseModuleBleName(device.name)?.mod6 === lastMod6)
-          : undefined) ?? ownDevices[0] ?? available.find((d) => d.id === allowed[0]?.id) ?? null;
+        /* Очередь кандидатов уже учитывает неудачи: если один модуль не отвечает, пробуем следующий, а не его же. */
+        const best = allowed.find((d) => d.mod6 === lastMod6) ?? allowed[0];
+        const mine = (best ? available.find((d) => d.id === best.id) : undefined) ?? null;
         const candidate = available[0] ?? null;
 
         // Порядок: свои модули, затем личные с разрешением владельца, затем публичные. Свободные и закрытые — только вручную.
@@ -1540,7 +1540,10 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
             showAuto(null);
             return;
           }
-          if (nextInfo?.access === 'none') throw new Error(accessReasonText((transport as { accessReason?: number }).accessReason ?? 0));
+          if (nextInfo?.access === 'none') {
+            const login = transport as { accessReason?: number; loginProblem?: string };
+            throw new Error(login.loginProblem || accessReasonText(login.accessReason ?? 0));
+          }
           if (nextInfo) {
             await adopt(transport, nextInfo);
             showAuto((prev) => (prev && prev.key === key ? { ...prev, phase: 'connected' } : prev));
@@ -1566,6 +1569,10 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
             return;
           }
           await transport.close().catch(() => undefined);
+          /* Следующий проход возьмёт другой модуль. */
+          noteFailure(parseModuleBleName(mine.name)?.mod6 ?? '');
+          lastAttemptRef.current = 0;
+          setTimeout(() => void restoreRef.current?.(), 2500);
           if (cancelAutoKeyRef.current !== key) {
             showAuto((prev) =>
               prev && prev.key === key

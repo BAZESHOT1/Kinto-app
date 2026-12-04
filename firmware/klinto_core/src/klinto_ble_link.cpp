@@ -92,7 +92,6 @@ bool BleClientLink::begin(const char *deviceName) {
   service->start();
 
   NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
-  advertising->addServiceUUID(KL_BLE_SERVICE);
   advertising->enableScanResponse(true);
   strncpy(name_, name, sizeof(name_) - 1);
   refreshAdv();
@@ -106,15 +105,22 @@ void BleClientLink::refreshAdv() {
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->stop();
   if (count_ >= slots()) return;
+  /* Пакет рекламы собирается целиком: телефоны ищут модули по идентификатору сервиса, и он обязан быть в самой
+   * рекламе. Имя (KL-<префикс>-<mod6>) — в ответе на запрос сканера. */
   const uint8_t mfg[4] = {0xFF, 0xFF, 'K', adv_flags_};
-  adv->setManufacturerData(mfg, sizeof(mfg));
+  NimBLEAdvertisementData data;
+  data.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  data.setCompleteServices(NimBLEUUID(KL_BLE_SERVICE));
+  data.setManufacturerData(mfg, sizeof(mfg));
   NimBLEAdvertisementData scan_response;
   scan_response.setName(name_);
-  adv->setScanResponseData(scan_response);
+  adv->enableScanResponse(true);
+  const bool set = adv->setAdvertisementData(data) && adv->setScanResponseData(scan_response);
   /* С подключёнными клиентами рекламируемся реже: эфир нужен им и ESP-NOW. */
   adv->setMinInterval(count_ ? 640 : 160);
   adv->setMaxInterval(count_ ? 800 : 240);
-  adv->start();
+  const bool started = adv->start();
+  if (!set || !started) Serial.printf("[ble] advertising failed set=%d start=%d\n", set ? 1 : 0, started ? 1 : 0);
 }
 
 void BleClientLink::end() { NimBLEDevice::getAdvertising()->stop(); }

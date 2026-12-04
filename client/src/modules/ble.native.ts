@@ -5,8 +5,8 @@
  * поэтому react-native-ble-plx никогда не тянется в браузер.
  */
 import { setMeshLinkState } from '../call/meshLinkState';
-import { BleManager, State, type BleRestoredState, type Device, type Subscription } from 'react-native-ble-plx';
-import { PermissionsAndroid, Platform } from 'react-native';
+import { BleManager, ScanMode, State, type BleRestoredState, type Device, type Subscription } from 'react-native-ble-plx';
+import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import {
   BLE_SHORT_UUIDS,
   BLE_UUIDS,
@@ -239,6 +239,30 @@ function parseAdv(device: Device): ScannedModule['adv'] {
   return { isPublic: (m[3] & 1) !== 0, guests: (m[3] & 2) !== 0, requests: (m[3] & 4) !== 0, free: m[3] >> 4 };
 }
 
+/** Хвост очереди сканирования. */
+let scanTail: Promise<unknown> = Promise.resolve();
+
+/** Android 7+ молча не отдаёт результатов, если приложение запускает больше пяти сканов за 30 с. */
+const SCAN_WINDOW_MS = 30_000;
+const SCAN_STARTS_PER_WINDOW = 4;
+const scanStarts: number[] = [];
+
+async function waitForScanSlot(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  while (scanStarts.length >= SCAN_STARTS_PER_WINDOW) {
+    const wait = scanStarts[0] + SCAN_WINDOW_MS - Date.now();
+    if (wait > 0) await delay(wait);
+    scanStarts.shift();
+  }
+  scanStarts.push(Date.now());
+}
+
+/** На открытом Android-приложении фильтр по сервису в контроллере у части телефонов ничего не пропускает:
+ * сканируем всё и отбираем модули сами. С погашенным экраном Android без фильтра не сканирует. */
+function scansUnfiltered(): boolean {
+  return Platform.OS === 'android' && AppState.currentState === 'active';
+}
+
 /** Уже подключённые телефоном модули: они продолжают рекламироваться, второй раз подключаться к ним нельзя. */
 const openDevices = new Set<string>();
 
@@ -299,9 +323,15 @@ export class NativeBleTransport implements ModuleConnection {
   async scan(durationMs = 4000): Promise<ScannedModule[]> {
     await this.waitForPoweredOn();
     const filteredMs = Math.max(2500, Math.min(durationMs, 4000));
-    const filtered = await this.scanPhase([BLE_UUIDS.service], filteredMs, () => true);
+    const unfiltered = scansUnfiltered();
+    const filtered = await this.scanPhase(
+      unfiltered ? null : [BLE_UUIDS.service],
+      filteredMs,
+      unfiltered ? looksLikeModuleNamed : () => true,
+    );
     dbg(`scan filtered: ${filtered.length} (${filtered.map((d) => d.name).join(', ') || '-'})`);
     if (filtered.length) return filtered;
+    if (unfiltered) return this.knownDevices();
     // iOS/Edge иногда не отдают сервис в рекламе — повторяем без фильтра.
     const fallbackMs = Math.max(3000, Math.min(durationMs, 4000));
     const fallback = await this.scanPhase(null, fallbackMs, (device, name) =>
@@ -319,16 +349,35 @@ export class NativeBleTransport implements ModuleConnection {
   /** Все модули рядом: полный интервал, без остановки на первом найденном. */
   async scanAll(durationMs = 3000): Promise<ScannedModule[]> {
     await this.waitForPoweredOn();
-    const found = await this.scanPhase([BLE_UUIDS.service], durationMs, () => true, true);
+    const unfiltered = scansUnfiltered();
+    const found = await this.scanPhase(
+      unfiltered ? null : [BLE_UUIDS.service],
+      durationMs,
+      unfiltered ? looksLikeModuleNamed : () => true,
+      true,
+    );
     return found.filter((d) => !openDevices.has(d.id));
   }
 
-  /** Вход на модуль по пропуску Hub. */
+  /** Вход на модуль по пропуску Hub. Неудачный первый обмен (подписка ещё не готова, занятое радио) повторяем. */
   private async authenticate(info: ModuleInfo): Promise<void> {
-    const outcome = await this.access.run(info, (frame) => this.writeBytes(frame));
-    const r = this.access.result;
-    dbg(`access ${info.bleMod6 ?? info.hardwareId}: ${outcome}${r ? ` ${r.level} reason=${r.reason}` : ''}`);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const outcome = await this.access.run(info, (frame) => this.writeBytes(frame)).catch(() => 'no-answer' as const);
+      const r = this.access.result;
+      dbg(`access ${info.bleMod6 ?? info.hardwareId}: ${outcome}${r ? ` ${r.level} reason=${r.reason}` : ''}`);
+      this.loginProblem =
+        outcome === 'no-pass'
+          ? 'Нет пропуска для входа: откройте приложение с интернетом и повторите.'
+          : outcome === 'no-answer'
+            ? 'Модуль не ответил на запрос входа.'
+            : '';
+      if (outcome !== 'no-answer' || !this.isOpen) return;
+      await delay(600);
+    }
   }
+
+  /** Почему вход не состоялся, если модуль не назначил уровень доступа. */
+  loginProblem = '';
 
   /** Войти ещё раз: появилось новое разрешение владельца. */
   async reauthenticate(): Promise<ModuleInfo | null> {
@@ -477,20 +526,38 @@ export class NativeBleTransport implements ModuleConnection {
   }
 
   /** Один скан с гарантированным stopDeviceScan в finally. */
-  private async scanPhase(
+  /** Сканы строго по очереди: в приложении их запускают восстановление связи, запасные модули и страница подключения,
+   * а второй скан молча обрывал первый — и автоподключение «ничего не находило». */
+  private scanPhase(
     serviceUuids: string[] | null,
     durationMs: number,
     accept: (device: Device, name: string) => boolean,
     full = false,
   ): Promise<ScannedModule[]> {
+    const run = () => this.scanOnce(serviceUuids, durationMs, accept, full);
+    const next = scanTail.then(run, run);
+    scanTail = next.catch(() => undefined);
+    return next;
+  }
+
+  private async scanOnce(
+    serviceUuids: string[] | null,
+    durationMs: number,
+    accept: (device: Device, name: string) => boolean,
+    full: boolean,
+  ): Promise<ScannedModule[]> {
     const ble = manager();
     const found = new Map<string, { device: Device; name: string; adv?: ScannedModule['adv'] }>();
     // Предыдущий скан не должен оставаться активным: iOS молча игнорирует новый.
     await ble.stopDeviceScan().catch(() => undefined);
+    await waitForScanSlot();
     try {
       // allowDuplicates нужен, чтобы поймать scan response с именем KL-*:
       // первый пакет Android часто отдаёт без localName.
-      await ble.startDeviceScan(serviceUuids, { allowDuplicates: true }, (error, device) => {
+      // LowLatency: по умолчанию Android слушает эфир лишь десятую часть времени и за 3–4 с модуль не слышит.
+      const options = { allowDuplicates: true, scanMode: ScanMode.LowLatency };
+      await ble.startDeviceScan(serviceUuids, options, (error, device) => {
+        if (error) dbg(`scan error: ${error.message}`);
         if (error || !device) return;
         const name = device.localName || device.name || '';
         const prev = found.get(device.id);
@@ -619,7 +686,8 @@ export class NativeBleTransport implements ModuleConnection {
 
     let device: Device | null = null;
     let lastError: unknown = null;
-    // iOS: перед connectToDevice скан обязательно остановлен + пауза 250 мс.
+    // iOS: перед connectToDevice скан обязательно остановлен + пауза 250 мс. Идущему скану даём закончиться.
+    await scanTail;
     await manager().stopDeviceScan().catch(() => undefined);
     await delay(250);
     for (let attempt = 0; attempt < 2 && !device; attempt += 1) {

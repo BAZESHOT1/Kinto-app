@@ -2,11 +2,13 @@
 import React from 'react';
 import { Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from 'expo-router';
+import { loadCachedIdentity } from '../../src/kmesh/v1/identity';
 import { api } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
 import { toast, useKmesh } from '../../src/components/modules/kmeshHome';
 import { parseModuleBleName } from '../../src/modules/identity';
-import { disconnectLink, setPoolSettings, type NearbyModule, type PoolMode } from '../../src/modules/meshPool';
+import { askOwner, connectNearby, disconnectLink, refreshNearby, setPoolSettings, type NearbyModule, type PoolMode } from '../../src/modules/meshPool';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { StatusBadge } from '../../src/components/settings/SettingsWidgets';
 import { Btn } from '../../src/components/Btn';
@@ -22,7 +24,9 @@ const GROUPS: Array<[string, (d: NearbyModule) => boolean]> = [
   ['Мои устройства', (d) => d.kind === 'own'],
   ['С разрешением владельца', (d) => d.kind === 'granted'],
   ['Публичные', (d) => d.kind === 'public'],
-  ['Личные модули рядом', (d) => d.kind === 'private'],
+  ['Без владельца', (d) => d.kind === 'free'],
+  // Личные показываются, только если владелец допускает гостей.
+  ['Личные модули рядом', (d) => d.kind === 'private' && d.adv?.guests !== false],
 ];
 
 export default function ModulesConnectScreen() {
@@ -30,6 +34,32 @@ export default function ModulesConnectScreen() {
   const k = useKmesh();
   const { settings, nearby, links } = k.pool;
   const [asked, setAsked] = React.useState<string[]>([]);
+  const [connecting, setConnecting] = React.useState('');
+  const [scanNote, setScanNote] = React.useState('');
+  const ownedKey = k.devices.map((d) => d.mod6).join(',');
+  /* Пока страница открыта, сами осматриваемся: список «рядом» не должен зависеть от фонового автоподключения. */
+  useFocusEffect(
+    React.useCallback(() => {
+      if (Platform.OS === 'web') return undefined;
+      let alive = true;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const look = async () => {
+        try {
+          const identity = await loadCachedIdentity().catch(() => null);
+          await refreshNearby(identity?.blePrefix ?? null, new Set(ownedKey.split(',').filter(Boolean)));
+          if (alive) setScanNote('');
+        } catch (e) {
+          if (alive) setScanNote(humanError(e));
+        }
+        if (alive) timer = setTimeout(() => void look(), 7000);
+      };
+      void look();
+      return () => {
+        alive = false;
+        if (timer) clearTimeout(timer);
+      };
+    }, [ownedKey]),
+  );
   // Свои модули видны в списке, даже когда их нет рядом: выбрать их можно заранее.
   const list: NearbyModule[] = [
     ...k.devices.filter((d) => !d.gateway).map((d) => ({ id: d.mac, name: d.name, rssi: 0, mod6: d.mod6, kind: 'own' as const })),
@@ -38,16 +68,28 @@ export default function ModulesConnectScreen() {
   const toggle = (mod6: string) =>
     setPoolSettings({ selected: settings.selected.includes(mod6) ? settings.selected.filter((x) => x !== mod6) : [...settings.selected, mod6] });
   const ask = async (d: NearbyModule) => {
-    const owner = parseModuleBleName(d.name)?.ownerPrefix;
-    if (!owner) return;
+    if (!parseModuleBleName(d.name)) return;
     try {
-      await api.kmeshAccessRequest(owner, d.mod6);
+      /* Без интернета запрос уходит через сам модуль. */
+      await askOwner(d);
       setAsked((v) => [...v, d.mod6]);
       toast('success', 'Запрос отправлен владельцу');
     } catch (e) {
       toast('error', humanError(e));
     }
   };
+  const connect = async (d: NearbyModule) => {
+    setConnecting(d.mod6);
+    try {
+      await connectNearby(d);
+      toast('success', 'Модуль подключён');
+    } catch (e) {
+      toast('error', humanError(e));
+    } finally {
+      setConnecting('');
+    }
+  };
+  const around = (mod6: string) => nearby.find((n) => n.mod6 === mod6);
 
   if (Platform.OS === 'web') {
     return (
@@ -113,15 +155,21 @@ export default function ModulesConnectScreen() {
                 if (settings.mode === 'selected') {
                   return <SettingsToggle key={d.mod6} icon="radio-outline" title={name} subtitle={status ?? 'Не подключён'} value={settings.selected.includes(d.mod6)} onValueChange={() => toggle(d.mod6)} />;
                 }
+                const here = around(d.mod6);
                 return (
-                  <SettingsRow key={d.mod6} icon="radio-outline" title={name} subtitle={status ? undefined : 'Не подключён'}
-                    right={link ? <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectLink(d.mod6)} /> : status ? <StatusBadge text={status} tone="success" /> : undefined} />
+                  <SettingsRow key={d.mod6} icon="radio-outline" title={name}
+                    subtitle={status ? undefined : here ? `Рядом, сигнал ${here.rssi} дБм` : 'Не подключён'}
+                    right={link ? <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectLink(d.mod6)} />
+                      : status ? <StatusBadge text={status} tone="success" />
+                      : here ? <Btn title={connecting === d.mod6 ? 'Подключаем…' : 'Подключить'} size="s" variant="ghost" disabled={Boolean(connecting)} onPress={() => void connect(here)} />
+                      : undefined} />
                 );
               })}
             </GlassCard>
           </SettingsSection>
         );
       })}
+      {scanNote ? <Text style={{ color: theme.danger, fontSize: 13, marginVertical: 8 }}>{scanNote}</Text> : null}
       <Btn title={k.connection.busy ? 'Ищем…' : 'Подключить модуль рядом'} variant="ghost" disabled={Boolean(k.connection.busy)}
         onPress={() => void k.connection.connectBle().then((i) => { if (!i) toast('info', k.connection.getLastError() ?? 'Модуль не найден'); })} />
     </SettingsPage>
