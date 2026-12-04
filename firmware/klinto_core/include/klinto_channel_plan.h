@@ -1,9 +1,7 @@
 /**
  * Klinto KMesh_v1 — единый частотный план ESP-NOW ↔ LoRa.
  *
- * Каждому Wi-Fi каналу 1..13 соответствует LoRa-подканал с неперекрывающейся
- * полосой и уникальным SyncWord. Это позволяет одной и той же паре
- * (Wi-Fi канал + LoRa-подканал) образовывать независимую радиосоту.
+ * Радиосоты различаются Wi-Fi каналом ESP-NOW (1..13). LoRa у всех сот общая: она связывает их между собой.
  */
 #ifndef KLINTO_CHANNEL_PLAN_H
 #define KLINTO_CHANNEL_PLAN_H
@@ -14,15 +12,15 @@
 #define KL_FALLBACK_OFFLINE_CHANNEL 1
 
 enum kl_plan_band_t : uint8_t {
-  KL_BAND_433 = 0, /* зарезервировано, не используется: сеть работает только на 869.525 МГц */
+  KL_BAND_433 = 0, /* зарезервировано, не используется: сеть работает только на 868.95 МГц */
   KL_BAND_868 = 1
 };
 
 struct kl_channel_plan_entry_t {
   uint8_t wifi_channel;    /* 1..13 */
-  uint32_t lora_freq_hz;   /* центр подканала */
+  uint32_t lora_freq_hz;   /* общая частота сети */
   uint16_t lora_bw_khz;    /* 250 */
-  uint8_t lora_sync_word;  /* уникален для соты */
+  uint8_t lora_sync_word;  /* общий для сети */
   uint8_t lora_sf;         /* 7 */
 };
 
@@ -37,8 +35,5 @@ uint8_t kl_channel_plan_band_for_freq(float freq_mhz);
  * Возвращает false для канала вне 1..13.
  */
 bool kl_channel_plan_apply(kl_config_t *cfg, uint8_t wifi_channel);
-
-/** Ближайший Wi-Fi канал для частоты (для миграции старых конфигов). */
-uint8_t kl_channel_plan_nearest(float freq_mhz);
 
 #endif  // KLINTO_CHANNEL_PLAN_H

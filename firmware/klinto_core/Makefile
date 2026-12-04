@@ -11,6 +11,7 @@ CORE_SRC = \
 	src/klinto_crypto.cpp \
 	src/klinto_dedup.cpp \
 	src/klinto_router.cpp \
+	src/klinto_router_paths.cpp \
 	src/klinto_flash_queue.cpp \
 	src/klinto_net.cpp \
 	src/klinto_channel_plan.cpp \

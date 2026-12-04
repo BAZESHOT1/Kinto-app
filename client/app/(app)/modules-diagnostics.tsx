@@ -65,10 +65,9 @@ import {
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { ModuleConfigSheet } from '../../src/components/modules/ModuleConfigSheet';
 import { nodeIdFromMac, type MapLink, type MapNode } from '../../src/components/modules/ClusterMap';
-import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
 import { KmeshModuleCard, ROLE_COLORS } from '../../src/components/modules/KmeshModuleCard';
 import { kv } from '../../src/crypto/storage';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router } from 'expo-router';
 
 const LAST_ROOT_KEY = 'sg:kmesh:map-root';
 
@@ -442,8 +441,6 @@ export default function ModulesScreen() {
   const [connectOpen, setConnectOpen] = useState(false);
   const [flowMode, setFlowMode] = useState<FlowMode | undefined>(undefined);
   const [mapExpanded, setMapExpanded] = useState(false);
-  const params = useLocalSearchParams<{ tab?: string }>();
-  const [tab, setTab] = useState<'modules' | 'map'>(params.tab === 'map' ? 'map' : 'modules');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ModuleFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1009,27 +1006,8 @@ export default function ModulesScreen() {
   return (
     <SettingsPage
       title="Диагностика"
-      fullBleed={tab === 'map'}
       subtitle={subtitle}
-      right={
-        <View style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, gap: 2 }}>
-          {([['modules', 'Модули'], ['map', 'Карта']] as const).map(([id, label]) => (
-            <Pressable
-              key={id}
-              onPress={() => setTab(id)}
-              accessibilityRole="button"
-              accessibilityState={{ selected: tab === id }}
-              style={{ paddingHorizontal: 9, paddingVertical: 7, borderRadius: 11, backgroundColor: tab === id ? theme.surface : 'transparent' }}
-            >
-              <Text style={{ color: tab === id ? theme.textPrimary : theme.textSecondary, fontSize: 15, fontWeight: '700' }}>{label}</Text>
-            </Pressable>
-          ))}
-        </View>
-      }
     >
-      {tab === 'map' ? (
-        <GeoMapPanel />
-      ) : (
       <>
       {/* Добавить модуль — крупная кнопка */}
       <Pressable
@@ -1042,7 +1020,7 @@ export default function ModulesScreen() {
         <Text style={{ color: theme.textPrimary, fontSize: 12.5 }}>Подключить прошитый, прошить новый, запросить перенос</Text>
       </Pressable>
       <View style={{ flexDirection: 'row', gap: 14, marginBottom: 12, flexWrap: 'wrap' }}>
-        {([['Ретрансляторы', ROLE_COLORS.relay], ['Носимые модули', ROLE_COLORS.wearable], ['Шлюзы', ROLE_COLORS.gateway]] as const).map(([label, color]) => (
+        {([['Модули сети', ROLE_COLORS.wearable], ['Шлюзы', ROLE_COLORS.gateway]] as const).map(([label, color]) => (
           <View key={label} style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 2, borderColor: color, alignItems: 'center', justifyContent: 'center' }}>
               <Ionicons name="bluetooth" size={12} color={color} />
@@ -1422,7 +1400,6 @@ export default function ModulesScreen() {
 
       {/* Wi-Fi шлюза через активное USB/BLE-соединение. */}
       </>
-      )}
 
       <GatewayWifiModal
         visible={gatewayTarget !== null}

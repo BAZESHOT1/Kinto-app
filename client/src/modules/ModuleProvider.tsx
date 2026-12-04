@@ -939,7 +939,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           if (!mine || !cur || cur.bleMod6 !== mine.mod6 || cur.isPublic === undefined) return;
           if (cur.isPublic === mine.public && cur.guests === mine.guests && cur.requests === mine.requests && cur.relay === mine.relay) return;
           const { config } = await api.kmeshModuleAccess(mine.moduleMac, {});
-          await v1ClientRef.current?.sendHwConfig(config.p, config.epoch, config.sig);
+          if (config) await v1ClientRef.current?.sendHwConfig(config.p, config.epoch, config.sig);
         })().catch(() => undefined);
       }
 
@@ -1740,11 +1740,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
 
   // Запасные модули: держим до выбранного лимита соединений и обновляем пропуск, пока есть интернет.
   useEffect(() => {
-    if (!session || Platform.OS === 'web') return undefined;
+    /* Пропуск нужен и браузеру: без входа личный модуль отключает клиента. */
+    if (!session) return undefined;
     void refreshAccess();
     const timer = setInterval(() => {
       if (AppState.currentState !== 'active' || inFlightRef.current) return;
       if (useStore.getState().transportOnline) void refreshAccess();
+      if (Platform.OS === 'web') return; /* несколько модулей сразу браузер не держит */
       const current = connectionRef.current?.isOpen ? connectionRef.current.info : null;
       if (current) void fillPool(String(current.bleMod6 ?? ''), ownedRef.current.prefix, ownedRef.current.mod6);
     }, 25_000);

@@ -70,12 +70,12 @@
 #define KL_LORA_CHIP "sx1262"
 #define KL_LORA_CHIP_SX1262 1
 #define KL_LORA_CHIP_ID 1
-#define KL_LORA_FREQ 869.525
-#define KL_LORA_SF 9
-#define KL_LORA_BW 125.0
+#define KL_LORA_FREQ 868.95
+#define KL_LORA_SF 7
+#define KL_LORA_BW 250.0
 #define KL_LORA_CR 5
 #define KL_LORA_SYNC 0x12
-#define KL_LORA_POWER 17
+#define KL_LORA_POWER 14
 #define KL_LORA_SCK 4
 #define KL_LORA_MISO 5
 #define KL_LORA_MOSI 6

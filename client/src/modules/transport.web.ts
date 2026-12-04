@@ -17,6 +17,9 @@ import {
   parseModuleInfo,
   type DecodedFrame,
 } from './protocol';
+import { ClientFrameDecoder, ClientFrameType } from '../kmesh/v1/protocol';
+import { AccessSession } from './accessSession';
+import { moduleInfoFromV1 } from './v1info';
 import {
   ModuleTransportError,
   normalizeInfo,
@@ -577,12 +580,48 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
   private rx: BluetoothCharacteristicLike | null = null;
   private statusChar: BluetoothCharacteristicLike | null = null;
   private decoder = new FrameDecoder();
+  /** KMesh_v1 идёт по тому же GATT: INFO с правами, вход на модуль и весь обмен с сетью. */
+  private v1Decoder = new ClientFrameDecoder();
+  private readonly access = new AccessSession();
+  private readonly rawHandlers = new Set<(chunk: Uint8Array) => void>();
+  private writeChain: Promise<unknown> = Promise.resolve();
+  private chunkSize = 180;
   private closing = false;
   private infoWaiter: {
     resolve: (info: ModuleInfo) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
+
+  readonly rawLink = {
+    send: (bytes: Uint8Array) =>
+      this.writeBytes(bytes).then(
+        () => true,
+        () => false,
+      ),
+    onData: (callback: (chunk: Uint8Array) => void) => {
+      this.rawHandlers.add(callback);
+      return () => {
+        this.rawHandlers.delete(callback);
+      };
+    },
+  };
+
+  get accessReason(): number {
+    return this.access.result?.reason ?? 0;
+  }
+
+  /** Войти ещё раз: появилось новое разрешение владельца. */
+  async reauthenticate(): Promise<ModuleInfo | null> {
+    if (this.info) await this.authenticate(this.info);
+    return this.info;
+  }
+
+  private async authenticate(info: ModuleInfo): Promise<void> {
+    const outcome = await this.access.run(info, (frame) => this.writeBytes(frame)).catch(() => 'no-answer' as const);
+    if (outcome !== 'done' && outcome !== 'unsupported') console.warn('[kmesh]', 'module login', outcome);
+  }
+
   private readonly onGattDisconnected = () => {
     if (!this.closing) this.emitDisconnect();
   };
@@ -631,6 +670,10 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
     this.closing = false;
     this.disconnected = false;
     this.decoder = new FrameDecoder();
+    this.v1Decoder = new ClientFrameDecoder();
+    this.access.reset();
+    this.writeChain = Promise.resolve();
+    this.chunkSize = 180;
     this.info = null;
     this.device = device;
 
@@ -679,16 +722,58 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
         throw error;
       },
     );
-    this.emitInfo(info);
-    return info;
+    this.publishInfo(info);
+    await this.authenticate(info);
+    return this.info ?? info;
+  }
+
+  /** Старый короткий INFO прав не содержит: сохраняем то, что модуль уже сообщил. */
+  private publishInfo(next: ModuleInfo): void {
+    const result = this.access.result;
+    this.emitInfo({
+      ...next,
+      access: result?.level ?? next.access ?? this.info?.access,
+      isPublic: next.isPublic ?? result?.isPublic ?? this.info?.isPublic,
+      clients: next.clients ?? this.info?.clients,
+      maxClients: next.maxClients ?? this.info?.maxClients,
+      guests: next.guests ?? this.info?.guests,
+      requests: next.requests ?? this.info?.requests,
+      relay: next.relay ?? this.info?.relay,
+      build: next.build ?? this.info?.build,
+      chip: next.chip ?? this.info?.chip,
+    });
   }
 
   private readonly onRxValue = (event: { target?: { value?: DataView | null } }) => {
     const view = event.target?.value;
     if (!view) return;
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    for (const handler of this.rawHandlers) {
+      try {
+        handler(bytes.slice());
+      } catch {
+        /* подписчик не должен ломать приём */
+      }
+    }
     for (const frame of this.decoder.push(bytes)) this.handleFrame(frame);
+    for (const frame of this.v1Decoder.push(bytes)) {
+      if (this.access.handle(frame.type, frame.payload) && this.info) this.publishInfo(this.info);
+      if (frame.type !== ClientFrameType.INFO) continue;
+      const info = moduleInfoFromV1(frame.payload, this.info?.battery);
+      if (!info) continue;
+      const granted = this.access.result;
+      if (granted && info.access) this.access.result = { ...granted, level: info.access, isPublic: Boolean(info.isPublic) };
+      this.publishInfo(info);
+      this.resolveInfo(info);
+    }
   };
+
+  private resolveInfo(info: ModuleInfo): void {
+    if (!this.infoWaiter) return;
+    clearTimeout(this.infoWaiter.timer);
+    this.infoWaiter.resolve(info);
+    this.infoWaiter = null;
+  }
 
   private readonly onStatusValue = (event: { target?: { value?: DataView | null } }) => {
     const view = event.target?.value;
@@ -703,12 +788,8 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
         const parsed = parseModuleInfo(frame.payload);
         if (parsed) {
           const info = normalizeInfo(parsed);
-          this.emitInfo(info);
-          if (this.infoWaiter) {
-            clearTimeout(this.infoWaiter.timer);
-            this.infoWaiter.resolve(info);
-            this.infoWaiter = null;
-          }
+          this.publishInfo(info);
+          this.resolveInfo(info);
         }
         break;
       }
@@ -769,16 +850,30 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
     });
   }
 
-  /** BLE-пакет ограничен MTU; надёжный размер по умолчанию — 20 байт. */
-  private async writeFrame(type: number, payload: Uint8Array): Promise<void> {
-    const tx = this.rx;
-    if (!tx) throw new ModuleTransportError('Bluetooth-характеристика записи недоступна.', 'closed');
-    const frame = encodeFrame(type, payload);
-    const chunkSize = 20;
-    for (let offset = 0; offset < frame.length; offset += chunkSize) {
-      const chunk = frame.slice(offset, offset + chunkSize);
-      await tx.writeValue(chunk);
-    }
+  private writeFrame(type: number, payload: Uint8Array): Promise<void> {
+    return this.writeBytes(encodeFrame(type, payload));
+  }
+
+  /** Записи строго по очереди: Web Bluetooth не терпит параллельных GATT-операций, а куски кадров нельзя мешать. */
+  private writeBytes(frame: Uint8Array): Promise<void> {
+    const run = async (): Promise<void> => {
+      const target = this.rx;
+      if (!target) throw new ModuleTransportError('Bluetooth-характеристика записи недоступна.', 'closed');
+      for (let offset = 0; offset < frame.length; ) {
+        const chunk = frame.slice(offset, offset + this.chunkSize);
+        try {
+          await target.writeValue(chunk);
+          offset += chunk.length;
+        } catch (error) {
+          /* Длинную запись принимают не все стеки: дальше шлём по 20 байт. */
+          if (this.chunkSize <= 20) throw error;
+          this.chunkSize = 20;
+        }
+      }
+    };
+    const next = this.writeChain.then(run, run);
+    this.writeChain = next.catch(() => undefined);
+    return next;
   }
 
   async sendEnvelope(chatId: string, envelope: unknown): Promise<void> {
@@ -807,6 +902,8 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
       this.infoWaiter = null;
     }
     this.decoder.dispose();
+    this.v1Decoder.reset();
+    this.access.reset();
     this.info = null;
     this.device?.removeEventListener?.('gattserverdisconnected', this.onGattDisconnected);
     try {

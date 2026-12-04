@@ -6,34 +6,60 @@
 <title>Карта модулей</title>
 <link rel="stylesheet" href="/maplibre/maplibre-gl.css">
 <style>
-  html, body, #map { height: 100%; margin: 0; background: #f3f4f6; }
-  .legend { position: absolute; left: 8px; bottom: 22px; z-index: 5; background: rgba(255,255,255,.92); color: #111827; font: 11.5px/1.45 -apple-system, Segoe UI, Roboto, sans-serif; padding: 7px 9px; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.18); max-width: 220px; }
-  .legend .row { flex-wrap: wrap; display: flex; align-items: center; gap: 6px; }
-  .legend i { flex: 0 0 12px; display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
-  .legend i.dot { border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
-  .legend .hatch { background-image: repeating-linear-gradient(45deg, #6b7280 0 2px, transparent 2px 5px); }
-  .empty { position: absolute; z-index: 6; left: 50%; top: 45%; transform: translate(-50%, -50%); background: rgba(255,255,255,.94); color: #111827; font: 13px sans-serif; padding: 10px 14px; border-radius: 12px; text-align: center; max-width: 80%; display: none; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
-  .dl { position: absolute; right: 8px; top: 8px; z-index: 5; background: rgba(255,255,255,.92); font: 11px sans-serif; padding: 4px 8px; border-radius: 8px; display: none; }
+  html, body, #map { height: 100%; margin: 0; background: #e8eaed; }
+  body.dark, body.dark #map { background: #0f1115; }
+  .empty { position: absolute; z-index: 6; left: 50%; top: 45%; transform: translate(-50%, -50%); background: rgba(255,255,255,.94); color: #111827; font: 13px sans-serif; padding: 10px 14px; border-radius: 12px; text-align: center; max-width: 76%; display: none; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+  .dl { position: absolute; left: 8px; bottom: 8px; z-index: 5; background: rgba(255,255,255,.92); color: #111827; font: 11px sans-serif; padding: 4px 8px; border-radius: 8px; display: none; }
+  body.dark .empty, body.dark .dl { background: rgba(24,27,33,.94); color: #e5e7eb; }
+  .maplibregl-ctrl-top-right { top: 94px; }
+  /* На телефоне нижнюю полосу занимает панель приложения: подпись карты поднимаем над ней. */
+  @media (max-width: 759px) { .maplibregl-ctrl-bottom-right { bottom: 96px; } }
+  body.dark .maplibregl-ctrl-group { background: #181b21; }
+  body.dark .maplibregl-ctrl-group button span { filter: invert(1); }
 </style>
 </head>
 <body>
 <div id="map"></div>
-<div id="empty" class="empty">Пока нет данных: измерения появятся, когда участники карты пройдут рядом со стационарными узлами.</div>
+<div id="empty" class="empty">Здесь пока ничего нет. Точки появляются, когда участники карты проходят рядом с устройствами kMesh.</div>
 <div id="dl" class="dl"></div>
-<div class="legend" id="legend">
-  <div class="row"><i style="background:#43A047"></i>сильный<span style="flex:1"></span><i style="background:#FDD835"></i>средний<span style="flex:1"></span><i style="background:#E53935"></i>слабый<span style="flex:1"></span><i style="background:#8B5A2B"></i>на пределе</div>
-  <div class="row" style="margin-top:4px"><i style="background:rgba(67,160,71,.55)"></i>ESP-NOW — сплошная заливка</div>
-  <div class="row"><i class="hatch"></i>LoRa — сетка</div>
-  <div class="row" style="margin-top:4px"><i class="dot" style="background:#22c55e"></i>шлюз <i class="dot" style="background:#3b82f6"></i>ретранслятор <i class="dot" style="background:#f59e0b"></i>мой</div>
-</div>
 <script src="/maplibre/maplibre-gl.js"></script>
 <script>
 (function () {
-  var STYLE_URL = 'https://tiles.openfreemap.org/styles/positron'; // OpenFreeMap (https://openfreemap.org), Positron
+  var DARK = /[?&]theme=dark/.test(location.search);
+  var ACCENT = '#' + ((/[?&]accent=([0-9a-fA-F]{6})/.exec(location.search) || [])[1] || 'f5a623');
+  if (DARK) document.body.className = 'dark';
+  var STYLE_URL = 'https://tiles.openfreemap.org/styles/' + (DARK ? 'dark' : 'positron'); // OpenFreeMap (https://openfreemap.org)
   var CACHE = 'kinto-map-v1', MAX_TILES = 14000;
   var NATIVE = /[?&]native=1/.test(location.search);
   var COLORS = { 0: '#8B5A2B', 1: '#E53935', 2: '#FDD835', 3: '#43A047' };
-  var TYPE_COLOR = { 'шлюз': '#22c55e', 'ретранслятор': '#3b82f6' };
+  /* Типы устройств: шлюз, публичный модуль сети, личный модуль сети. */
+  var KIND_COLOR = { gateway: '#3B82F6', public: '#22C55E', personal: '#8B5CF6' };
+  var radio = 'all';
+  function kindOf(n) {
+    if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
+    return n.profile === 'public' || (!n.profile && !n.mine) ? 'public' : 'personal';
+  }
+  /* Значок: цветной кружок с рисунком; обводка цвета акцента — своё устройство. */
+  function marker(kind, mine) {
+    var c = document.createElement('canvas'); c.width = c.height = 64;
+    var x = c.getContext('2d');
+    x.beginPath(); x.arc(32, 32, 29, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
+    x.beginPath(); x.arc(32, 32, mine ? 23 : 25, 0, 6.2832); x.fillStyle = KIND_COLOR[kind]; x.fill();
+    x.strokeStyle = x.fillStyle = '#ffffff'; x.lineWidth = 3.5; x.lineCap = 'round';
+    if (kind === 'gateway') {
+      x.beginPath(); x.moveTo(32, 31); x.lineTo(24, 46); x.moveTo(32, 31); x.lineTo(40, 46); x.moveTo(27, 41); x.lineTo(37, 41); x.stroke();
+      x.beginPath(); x.arc(32, 27, 3.5, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(32, 27, 10, 2.5, 3.8); x.stroke();
+      x.beginPath(); x.arc(32, 27, 10, -0.66, 0.66); x.stroke();
+    } else if (kind === 'public') {
+      x.beginPath(); x.arc(32, 32, 4.5, 0, 6.2832); x.fill();
+      [10, 17].forEach(function (r) { x.beginPath(); x.arc(32, 32, r, 2.45, 3.83); x.stroke(); x.beginPath(); x.arc(32, 32, r, -0.69, 0.69); x.stroke(); });
+    } else {
+      x.fillRect(22, 30, 20, 15);
+      x.beginPath(); x.arc(32, 29, 6.5, 3.1416, 6.2832); x.stroke();
+    }
+    return x.getImageData(0, 0, 64, 64);
+  }
   function post(msg) {
     var s = JSON.stringify(msg);
     if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(s);
@@ -84,23 +110,32 @@
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
     map.on('load', function () {
+      var credit = document.querySelector('.maplibregl-ctrl-attrib');
+      if (credit) { credit.classList.remove('maplibregl-compact-show'); credit.removeAttribute('open'); }
       [0, 1, 2, 3].forEach(function (l) { map.addImage('hatch-' + l, hatch(COLORS[l]), { pixelRatio: 2 }); });
+      Object.keys(KIND_COLOR).forEach(function (k) { [false, true].forEach(function (m) { map.addImage('dev-' + k + (m ? '-mine' : ''), marker(k, m), { pixelRatio: 2 }); }); });
       var fc = { type: 'FeatureCollection', features: [] };
       map.addSource('cov-espnow', { type: 'geojson', data: fc });
       map.addSource('cov-lora', { type: 'geojson', data: fc });
       map.addSource('pts', { type: 'geojson', data: fc });
       var colorExpr = ['match', ['get', 'level'], 0, COLORS[0], 1, COLORS[1], 2, COLORS[2], COLORS[3]];
       // ESP-NOW — сплошная полупрозрачная заливка; слабые уровни рисуются раньше сильных (fill-sort-key)
-      map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': 0.36, 'fill-outline-color': 'rgba(0,0,0,0)' } });
+      map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.42, ['boolean', ['get', 'dim'], false], 0.07, 0.22], 'fill-outline-color': 'rgba(0,0,0,0)' } });
       // LoRa — сетчатая (штриховая) заливка тех же цветов
-      map.addLayer({ id: 'cov-lora', type: 'fill', source: 'cov-lora', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-pattern': ['match', ['get', 'level'], 0, 'hatch-0', 1, 'hatch-1', 2, 'hatch-2', 'hatch-3'], 'fill-opacity': 0.9 } });
-      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', paint: { 'circle-radius': 12, 'circle-color': '#ffffff', 'circle-opacity': 0.9 } });
-      map.addLayer({ id: 'pts', type: 'circle', source: 'pts', paint: { 'circle-radius': 8, 'circle-color': ['get', 'color'], 'circle-stroke-width': ['case', ['boolean', ['get', 'sel'], false], 4, 1.5], 'circle-stroke-color': '#111827', 'circle-opacity': ['get', 'opacity'] } });
-      ['pts', 'pts-halo'].forEach(function (id) {
-        map.on('click', id, function (e) { var f = e.features && e.features[0]; if (f) post({ type: 'select', nodeId: Number(f.properties.nodeId) }); });
-        map.on('mouseenter', id, function () { map.getCanvas().style.cursor = 'pointer'; });
-        map.on('mouseleave', id, function () { map.getCanvas().style.cursor = ''; });
+      map.addLayer({ id: 'cov-lora', type: 'fill', source: 'cov-lora', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-pattern': ['match', ['get', 'level'], 0, 'hatch-0', 1, 'hatch-1', 2, 'hatch-2', 'hatch-3'], 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.95, ['boolean', ['get', 'dim'], false], 0.2, 0.65] } });
+      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', filter: ['==', ['get', 'sel'], true], paint: { 'circle-radius': 24, 'circle-color': ACCENT, 'circle-opacity': 0.3, 'circle-stroke-width': 2, 'circle-stroke-color': ACCENT } });
+      map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 9, 0.75, 15, 1.05] }, paint: { 'icon-opacity': ['get', 'opacity'] } });
+      if (styleJson && styleJson.glyphs) {
+        map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 13, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-offset': [0, 1.7], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': DARK ? '#f3f4f6' : '#111827', 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.4 } });
+      }
+      map.on('click', function (e) {
+        var f = map.queryRenderedFeatures([[e.point.x - 14, e.point.y - 14], [e.point.x + 14, e.point.y + 14]], { layers: ['pts'] })[0];
+        selected = f ? Number(f.properties.nodeId) : null;
+        setNodes(nodesData);
+        post({ type: 'select', nodeId: selected === null ? 0 : selected });
       });
+      map.on('mouseenter', 'pts', function () { map.getCanvas().style.cursor = 'pointer'; });
+      map.on('mouseleave', 'pts', function () { map.getCanvas().style.cursor = ''; });
       ready = true;
       post({ type: 'ready' });
       if (pending) { setNodes(pending); pending = null; }
@@ -118,12 +153,12 @@
     nodes.forEach(function (n) {
       var ageH = (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000;
       if (ageH > 24 * 7) return;
-      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, color: n.mine ? '#f59e0b' : (TYPE_COLOR[n.type] || '#6b7280'), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId } });
-      ['espnow', 'lora'].forEach(function (k) {
+      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, name: n.name || '', icon: 'dev-' + kindOf(n) + (n.mine ? '-mine' : ''), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId } });
+      ['espnow', 'lora'].filter(function (k) { return radio === 'all' || radio === k; }).forEach(function (k) {
         ((n.coverage && n.coverage[k]) || []).forEach(function (lv) {
           if (!lv.polygon || lv.polygon.length < 3) return;
           var ring = lv.polygon.slice(); ring.push(ring[0]);
-          feat[k].push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: { level: lv.level, nodeId: n.nodeId } });
+          feat[k].push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: { level: lv.level, nodeId: n.nodeId, sel: selected === n.nodeId, dim: selected !== null && selected !== n.nodeId } });
         });
       });
     });
@@ -180,9 +215,9 @@
   }
 
   // стиль: из сети либо из кэша; без них — пустой фон, чтобы точки и зоны покрытия были видны и без интернета
-  var BLANK = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#e8eaed' } }] };
+  var BLANK = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': DARK ? '#0f1115' : '#e8eaed' } }] };
   cachedFetch(STYLE_URL).then(function (r) { return r.json(); }).then(function (s) { styleJson = s; init(s); })
-    .catch(function () { var d = document.getElementById('dl'); d.textContent = 'Без интернета: подложка не сохранена'; d.style.display = 'block'; init(BLANK); });
+    .catch(function () { var d = document.getElementById('dl'); d.textContent = 'Без интернета: подложка не сохранена'; d.style.display = 'block'; styleJson = null; init(BLANK); });
 
   var me = null;
   function setMe(p) {
@@ -194,7 +229,8 @@
     if (!m) return;
     if (m.type === 'nodes') setNodes(m.nodes || []);
     else if (m.type === 'me') setMe(m);
-    else if (m.type === 'select') { selected = m.nodeId; setNodes(nodesData); }
+    else if (m.type === 'select') { selected = m.nodeId || null; setNodes(nodesData); }
+    else if (m.type === 'radio') { radio = m.radio || 'all'; setNodes(nodesData); }
     else if (m.type === 'focus') { var n = nodesData.filter(function (x) { return x.nodeId === m.nodeId; })[0]; if (n && map) { selected = n.nodeId; map.easeTo({ center: [n.lon, n.lat], zoom: Math.max(map.getZoom(), 15) }); setNodes(nodesData); } }
   }
   window.addEventListener('message', function (e) { onMsg(e.data); });

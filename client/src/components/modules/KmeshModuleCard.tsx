@@ -1,6 +1,6 @@
 /**
  * Карточка модуля kMesh в трёхколоночной раскладке: слева иконка/имя/MAC и кнопки, посередине связь/кластер/прошивка/соседи,
- * справа сигналы и состояние радио. Цвет рамки иконки: зелёный — ретранслятор, оранжевый — носимый, синий — шлюз.
+ * справа сигналы и состояние радио. Цвет рамки иконки: оранжевый — модуль сети, синий — шлюз.
  */
 import React from 'react';
 import { Pressable, Text, useWindowDimensions, View } from 'react-native';
@@ -15,7 +15,8 @@ export type KmeshRadio = {
   espnowOn: boolean;
 };
 
-export const ROLE_COLORS = { relay: '#22C55E', wearable: '#F97316', gateway: '#3B82F6' } as const;
+/** relay — прежний ретранслятор: теперь это тот же модуль сети. */
+export const ROLE_COLORS = { relay: '#F97316', wearable: '#F97316', gateway: '#3B82F6' } as const;
 
 function Pill({ label, onPress, color, bg, strong }: { label: string; onPress: () => void; color?: string; bg?: string; strong?: boolean }) {
   const theme = useTheme();

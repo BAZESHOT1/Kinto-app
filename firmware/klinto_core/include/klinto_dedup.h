@@ -24,7 +24,19 @@ struct kl_dedup_entry_t {
   uint32_t src_id;
   uint32_t packet_id;
   uint32_t seen_ms;
+  uint8_t hops;
+  uint8_t repeats;
   bool used;
+};
+
+/** Повтор отправителя отличается от эха по времени и числу прыжков. */
+#define KL_DEDUP_RETRY_GAP_MS 1500u
+#define KL_DEDUP_MAX_REPEATS 8
+
+enum kl_seen_t : uint8_t {
+  KL_SEEN_NEW = 0,
+  KL_SEEN_DUPLICATE = 1,
+  KL_SEEN_RETRY = 2 /* отправитель не получил подтверждение и прислал пакет ещё раз */
 };
 
 class KlintoDedup {
@@ -32,6 +44,7 @@ class KlintoDedup {
   KlintoDedup();
   /** Returns true if the pair was already seen; otherwise records it. */
   bool seen_or_add(uint32_t src_id, uint32_t packet_id, uint32_t now_ms);
+  kl_seen_t classify(uint32_t src_id, uint32_t packet_id, uint8_t hops, uint32_t now_ms);
   bool seen(uint32_t src_id, uint32_t packet_id, uint32_t now_ms);
   void reset();
   uint16_t used() const;

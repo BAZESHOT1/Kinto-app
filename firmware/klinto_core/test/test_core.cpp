@@ -811,43 +811,28 @@ static void test_gateway(void) {
 /* ------------------------------------------------------ channel plan ----- */
 
 static void test_channel_plan(void) {
-  for (uint8_t band = KL_BAND_433; band <= KL_BAND_868; ++band) {
-    for (uint8_t ch = 1; ch <= KL_CHANNEL_COUNT; ++ch) {
-      const kl_channel_plan_entry_t *e = kl_channel_plan_entry(ch, band);
-      CHECK(e != NULL);
-      if (!e) continue;
-      CHECK(e->wifi_channel == ch);
-      CHECK(e->lora_bw_khz == 250);
-      CHECK(e->lora_sync_word == (uint8_t)(0x10 + ch));
-      CHECK(e->lora_freq_hz >= 869300000u && e->lora_freq_hz <= 869750000u);
-    }
-  }
-  {
-    /* Минимум 6 разных частот; пара (частота, sync word) уникальна для каждой соты. */
-    uint32_t seen[KL_CHANNEL_COUNT];
-    uint8_t distinct = 0;
-    for (uint8_t ch = 1; ch <= KL_CHANNEL_COUNT; ++ch) {
-      const uint32_t f = kl_channel_plan_entry(ch, KL_BAND_868)->lora_freq_hz;
-      bool dup = false;
-      for (uint8_t i = 0; i < distinct; ++i) dup |= seen[i] == f;
-      if (!dup) seen[distinct++] = f;
-    }
-    CHECK(distinct >= 6);
-    CHECK(kl_channel_plan_entry(1, KL_BAND_868)->lora_freq_hz == 869525000u);
-  }
   for (uint8_t ch = 1; ch <= KL_CHANNEL_COUNT; ++ch) {
-    const kl_channel_plan_entry_t *a = kl_channel_plan_entry(ch, KL_BAND_868);
-    for (uint8_t other = (uint8_t)(ch + 1); other <= KL_CHANNEL_COUNT; ++other) {
-      const kl_channel_plan_entry_t *b = kl_channel_plan_entry(other, KL_BAND_868);
-      CHECK(a->lora_sync_word != b->lora_sync_word);
-    }
+    const kl_channel_plan_entry_t *e = kl_channel_plan_entry(ch, KL_BAND_868);
+    CHECK(e != NULL);
+    if (!e) continue;
+    CHECK(e->wifi_channel == ch);
+    CHECK(e->lora_bw_khz == 250 && e->lora_sf == 7);
+    /* Одна частота и sync word на все соты, и весь сигнал внутри 868,7-869,2 МГц. */
+    CHECK(e->lora_freq_hz == 868950000u && e->lora_sync_word == 0x12);
+    CHECK(e->lora_freq_hz - 125000u >= 868700000u && e->lora_freq_hz + 125000u <= 869200000u);
   }
   kl_config_t cfg;
   kl_config_defaults(&cfg);
+  cfg.node_id = 11;
+  /* Старые настройки не выводят модуль за разрешённые частоту, мощность и время в эфире. */
   cfg.lora.freq_mhz = 869.525f;
+  cfg.lora.power_dbm = 22;
+  cfg.lora.max_airtime_ms_per_min = 36000;
+  CHECK(kl_config_validate(&cfg));
+  CHECK(cfg.lora.freq_mhz > 868.9f && cfg.lora.freq_mhz < 869.0f);
+  CHECK(cfg.lora.power_dbm == 14 && cfg.lora.max_airtime_ms_per_min == 6000);
   CHECK(kl_channel_plan_apply(&cfg, 5));
   CHECK(cfg.wifi_channel == 5);
-  CHECK(cfg.lora.freq_mhz > 868.0f);
   CHECK(!kl_channel_plan_apply(&cfg, 0));
   CHECK(!kl_channel_plan_apply(&cfg, 14));
 }
@@ -1661,6 +1646,8 @@ static void test_load_and_voice_iface(void) {
   CHECK(KL_QOS_IS_VOICE(KL_QOS_VOICE_LORA) && KL_QOS_IS_VOICE(KL_QOS_VOICE_ESPNOW) && !KL_QOS_IS_VOICE(0));
 }
 
+#include "test_mesh.inc"
+
 int main(void) {
   setbuf(stdout, NULL);
   printf("Klinto mesh core tests\n");
@@ -1676,6 +1663,7 @@ int main(void) {
   test_flash_queue();
   test_bridge_e2e();
   test_access();
+  test_six_clients();
   test_gateway();
   test_channel_plan();
   test_cell_manager();
@@ -1687,6 +1675,7 @@ int main(void) {
   test_owner_identity();
   test_multi_transport_bridge();
   test_load_and_voice_iface();
+  test_mesh();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

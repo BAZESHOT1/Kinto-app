@@ -118,6 +118,22 @@ void KlintoCellManager::arm_probes(uint32_t now_ms) {
   probe_next_ms_ = now_ms + 8;
 }
 
+void KlintoCellManager::on_radio_beacon(uint8_t iface, uint32_t gateway_id, uint8_t hops, int16_t rssi,
+                                        uint32_t now_ms, uint8_t advertised_channel, uint8_t relay_channel) {
+  if (iface != KL_IFACE_LORA) {
+    espnow_beacon_ms_ = now_ms ? now_ms : 1;
+    /* Чужая сота, переданная мостом: слушать надо там, где работает сам мост. */
+    if (relay_channel >= 1 && relay_channel <= KL_CHANNEL_COUNT) advertised_channel = relay_channel;
+  } else {
+    if (espnow_beacon_ms_ && now_ms - espnow_beacon_ms_ < 20000u) return;
+    /* Без своей соты по ESP-NOW участок собирается на канале одного шлюза, услышанного по LoRa, и не мечется. */
+    if (lora_gateway_ && gateway_id != lora_gateway_ && now_ms - lora_beacon_ms_ < 30000u) return;
+    lora_gateway_ = gateway_id;
+    lora_beacon_ms_ = now_ms;
+  }
+  on_beacon(gateway_id, hops, rssi, now_ms, advertised_channel);
+}
+
 void KlintoCellManager::on_beacon(uint32_t gateway_id, uint8_t hops, int16_t rssi,
                                   uint32_t now_ms, uint8_t advertised_channel) {
   const bool channel_valid = advertised_channel >= 1 && advertised_channel <= KL_CHANNEL_COUNT;

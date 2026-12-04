@@ -32,7 +32,8 @@ import {
 } from './types';
 import { updateClusterFromModule } from '../mesh/ClusterAwarenessService';
 import { parseModuleBleName } from './identity';
-import { authAnswer, authBegin, parseAuthResult, type AccessResult } from './access';
+import { AccessSession } from './accessSession';
+import { moduleInfoFromV1 } from './v1info';
 import { ClientFrameDecoder, ClientFrameType, encodeClientFrame } from '../kmesh/v1/protocol';
 
 let sharedManager: BleManager | null = null;
@@ -266,9 +267,8 @@ export class NativeBleTransport implements ModuleConnection {
   private v1HelloSeq = 0;
   private closing = false;
   private disconnected = false;
-  private access: AccessResult | null = null;
-  private onChallenge: ((payload: Uint8Array) => void) | null = null;
-  private onAccess: ((result: AccessResult) => void) | null = null;
+  /** Вход на модуль: уровень доступа, который он назначил. */
+  private readonly access = new AccessSession();
   private rxSub: Subscription | null = null;
   private statusSub: Subscription | null = null;
   private disconnectSub: Subscription | null = null;
@@ -323,29 +323,11 @@ export class NativeBleTransport implements ModuleConnection {
     return found.filter((d) => !openDevices.has(d.id));
   }
 
-  /** Вход на модуль по пропуску Hub. Прежние прошивки о нём не знают — с ними всё как раньше. */
+  /** Вход на модуль по пропуску Hub. */
   private async authenticate(info: ModuleInfo): Promise<void> {
-    const [major, minor] = info.firmware.split('.').map(Number);
-    if (!(major > 1 || (major === 1 && minor >= 6))) return;
-    const mod6 = (info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
-    const begin = await authBegin();
-    if (!begin) return;
-    const wait = <T,>(set: (fn: ((v: T) => void) | null) => void, ms: number): Promise<T | null> =>
-      new Promise((resolve) => {
-        const timer = setTimeout(() => { set(null); resolve(null); }, ms);
-        set((v) => { clearTimeout(timer); set(null); resolve(v); });
-      });
-    const frame = (type: number, payload: Uint8Array) => this.writeBytes(encodeClientFrame(type, payload, this.v1HelloSeq++ & 0xffff));
-    const challenge = wait<Uint8Array>((fn) => { this.onChallenge = fn; }, 5000);
-    await frame(ClientFrameType.AUTH_BEGIN, begin.payload);
-    const c = await challenge;
-    if (!c || c.length < 18) return;
-    const answer = await authAnswer(mod6, c.slice(2, 18), begin.nonce);
-    if (!answer) return;
-    const result = wait<AccessResult>((fn) => { this.onAccess = fn; }, 6000);
-    await frame(ClientFrameType.AUTH, answer);
-    const r = await result;
-    dbg(`access ${mod6}: ${r ? `${r.level} reason=${r.reason}` : 'no answer'}`);
+    const outcome = await this.access.run(info, (frame) => this.writeBytes(frame));
+    const r = this.access.result;
+    dbg(`access ${info.bleMod6 ?? info.hardwareId}: ${outcome}${r ? ` ${r.level} reason=${r.reason}` : ''}`);
   }
 
   /** Войти ещё раз: появилось новое разрешение владельца. */
@@ -355,7 +337,7 @@ export class NativeBleTransport implements ModuleConnection {
   }
 
   get accessReason(): number {
-    return this.access?.reason ?? 0;
+    return this.access.result?.reason ?? 0;
   }
 
   /** Уже подключённые и известные системе устройства с сервисом модуля. */
@@ -632,7 +614,7 @@ export class NativeBleTransport implements ModuleConnection {
     this.decoder = new FrameDecoder();
     this.v1Decoder = new ClientFrameDecoder();
     this.info = null;
-    this.access = null;
+    this.access.reset();
     dbg(`connect ${deviceId}`);
 
     let device: Device | null = null;
@@ -797,20 +779,13 @@ export class NativeBleTransport implements ModuleConnection {
     }
     for (const frame of this.decoder.push(chunk)) this.handleFrame(frame);
     for (const frame of this.v1Decoder.push(chunk)) {
-      if (frame.type === ClientFrameType.AUTH_CHALLENGE) this.onChallenge?.(frame.payload);
-      if (frame.type === ClientFrameType.AUTH_RESULT) {
-        const result = parseAuthResult(frame.payload);
-        if (result) {
-          this.access = result;
-          if (this.info) this.applyInfo(this.info);
-          this.onAccess?.(result);
-        }
-      }
+      if (this.access.handle(frame.type, frame.payload) && this.info) this.applyInfo(this.info);
       if (frame.type !== ClientFrameType.INFO) continue;
-      const info = this.infoFromV1(frame.payload);
+      const info = moduleInfoFromV1(frame.payload, this.info?.battery);
       if (!info) continue;
       // Права могли измениться после входа (модуль привязали, сменили профиль): верим последнему INFO.
-      if (this.access && info.access) this.access = { ...this.access, level: info.access, isPublic: Boolean(info.isPublic) };
+      const granted = this.access.result;
+      if (granted && info.access) this.access.result = { ...granted, level: info.access, isPublic: Boolean(info.isPublic) };
       let diag = '';
       try {
         const raw = JSON.parse(new TextDecoder().decode(frame.payload)) as Record<string, unknown>;
@@ -829,80 +804,13 @@ export class NativeBleTransport implements ModuleConnection {
     }
   }
 
-  /** ModuleInfo из KMesh_v1 INFO: nodeId/hardwareId выводятся из node_id. */
-  private infoFromV1(payload: Uint8Array): ModuleInfo | null {
-    try {
-      const raw = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
-      const nodeId = Number(raw.nodeId ?? 0) >>> 0;
-      if (!nodeId) return null;
-      // Путь до шлюза для выбора канала звонка: приходит только в v1 INFO (каждые 15 с).
-      if (raw.gi != null || Array.isArray(raw.ld)) {
-        const ld = Array.isArray(raw.ld) ? (raw.ld as unknown[]) : [];
-        const pct = (v: unknown): number => Math.max(0, Math.min(100, Number(v) || 0));
-        setMeshLinkState({
-          gateway: raw.gateway === true,
-          gwIface: Number.isFinite(Number(raw.gi)) ? Number(raw.gi) : 255,
-          loraLoad: pct(ld[0]),
-          espnowLoad: pct(ld[1]),
-        });
-      }
-      const roleNum = Number(raw.role ?? 0);
-      const role = roleNum === 2 ? 'gateway' : roleNum === 1 ? 'repeater' : 'wearable';
-      const hardwareId =
-        typeof raw.hardwareId === 'string' && raw.hardwareId
-          ? raw.hardwareId
-          : `esp32-${nodeId.toString(16).padStart(8, '0')}`;
-      return normalizeInfo({
-        hardwareId,
-        publicId: /^\d{8}$/.test(String(raw.publicId ?? '')) ? String(raw.publicId) : undefined,
-        nodeId,
-        role,
-        firmware: typeof raw.firmware === 'string' ? raw.firmware : '',
-        battery: Number(raw.battery ?? this.info?.battery ?? 0),
-        attached: true,
-        gateway: raw.gateway === true,
-        mobile: raw.mobile === true || Number(raw.mobile) === 1,
-        beacons: Number(raw.bcn ?? 0),
-        queue: Number(raw.queue ?? 0),
-        ownerNetId: Number(raw.ownerNetId ?? 0) >>> 0,
-        ownerPrefix: String(raw.ownerPrefix ?? '00000000').toLowerCase(),
-        bleMod6: typeof raw.bleMod6 === 'string' ? raw.bleMod6.toLowerCase() : undefined,
-        name: typeof raw.name === 'string' ? raw.name : undefined,
-        // Канал соты = кластер, в котором сейчас модуль.
-        cluster_id: raw.ch != null ? `ch${raw.ch}` : undefined,
-        nb: Array.isArray(raw.nb) ? (raw.nb as number[][]).slice(0, 16) : undefined,
-        lora: Array.isArray(raw.lo) && raw.lo.length >= 1 ? [Number(raw.lo[0]), Number(raw.lo[1] ?? 0)] : undefined,
-        hw: raw.hw && typeof raw.hw === 'object' ? (raw.hw as ModuleHw) : undefined,
-        ...(raw.acc != null
-          ? {
-              access: raw.acc === 2 ? 'owner' as const : raw.acc === 1 ? 'guest' as const : 'none' as const,
-              isPublic: raw.ap === 1,
-              clients: Number(raw.cn ?? 0),
-              maxClients: Number(raw.cx ?? 0),
-              guests: raw.ge === 1,
-              requests: raw.rq === 1,
-              relay: raw.rl === 1,
-              clientQueue: Number(raw.cq ?? 0),
-              build: Number(raw.build ?? 0),
-              chip: Number(raw.ca ?? 0),
-              custom: raw.cu === 1,
-              stats: Array.isArray(raw.st) ? (raw.st as number[]) : undefined,
-              clientList: Array.isArray(raw.cl) ? (raw.cl as number[][]) : undefined,
-            }
-          : {}),
-      });
-    } catch {
-      return null;
-    }
-  }
-
   /** Обновляет info и рассылает его подписчикам (шапка чатов, транспорт). */
   private applyInfo(next: ModuleInfo): void {
     // Старый короткий INFO прав не содержит: сохраняем то, что модуль уже сообщил.
     const info: ModuleInfo = {
       ...next,
-      access: this.access?.level ?? next.access ?? this.info?.access,
-      isPublic: next.isPublic ?? this.access?.isPublic ?? this.info?.isPublic,
+      access: this.access.result?.level ?? next.access ?? this.info?.access,
+      isPublic: next.isPublic ?? this.access.result?.isPublic ?? this.info?.isPublic,
       clients: next.clients ?? this.info?.clients,
       maxClients: next.maxClients ?? this.info?.maxClients,
       guests: next.guests ?? this.info?.guests,

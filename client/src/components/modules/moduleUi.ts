@@ -2,7 +2,7 @@
 
 export const MESH_ALWAYS = {
   /** Глобальная сеть едина для всех модулей; UI только показывает параметры. */
-  networkLine: 'Сеть SG-MESH · канал 11 · 869.525 МГц · SF9 / BW125 · hops 14/12',
+  networkLine: 'Сеть SG-MESH · канал 11 · 868.95 МГц · SF7 / BW250 · hops 14/12',
   publicIdLength: 8,
 } as const;
 

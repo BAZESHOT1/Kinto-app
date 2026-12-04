@@ -128,7 +128,13 @@ class KlintoOta {
   uint16_t received() const { return received_count_; }
   uint16_t total() const { return has_manifest_ ? manifest_.total_chunks : 0; }
   uint16_t last_reject_target() const { return last_reject_target_; }
-  uint8_t send_mask() const { return has_manifest_ && manifest_.ifc_mask ? manifest_.ifc_mask : 0xFF; }
+  uint8_t send_mask() const {
+    if (forwarding_) return transit_mask_ ? transit_mask_ : 0xFF;
+    return has_manifest_ && manifest_.ifc_mask ? manifest_.ifc_mask : 0xFF;
+  }
+  /** Ретранслирующий узел пропускает чужую (другой чип или вариант) подписанную раздачу дальше. */
+  void set_transit(bool allowed) { transit_allowed_ = allowed; }
+  uint32_t transit_chunks() const { return transit_chunks_; }
   uint16_t current_build() const { return current_build_; }
   /** Первый недостающий кусок: отсюда продолжать загрузку. */
   uint16_t next_missing() const {
@@ -172,6 +178,35 @@ class KlintoOta {
   void set_chunk(uint16_t index);
   /** Прервать приём/проверку, оставить старую прошивку и вернуться в IDLE. */
   void abort_update(const char *reason);
+
+  void transit_announce(const kl_ota_manifest_t &m, const uint8_t *payload, size_t len, uint32_t now_ms);
+  void transit_forward(uint8_t type, const uint8_t *payload, size_t len);
+  bool transit_live(uint16_t patch_id, uint32_t now_ms) const {
+    return transit_allowed_ && transit_until_ && patch_id == transit_patch_ && (int32_t)(transit_until_ - now_ms) > 0;
+  }
+  void transit_chunk(uint16_t patch_id, uint16_t index, const uint8_t *payload, size_t len, uint32_t now_ms);
+  void transit_nack(uint16_t patch_id, uint16_t window, uint32_t mask, const uint8_t *payload, size_t len,
+                    uint32_t now_ms);
+
+  bool transit_allowed_ = false;
+  bool forwarding_ = false;
+  uint8_t transit_mask_ = 0;
+  uint8_t transit_tokens_ = 8;
+  uint16_t transit_patch_ = 0;
+  uint32_t transit_until_ = 0;
+  uint32_t transit_announce_ms_ = 0;
+  uint32_t transit_refill_ms_ = 0;
+  uint32_t transit_chunks_ = 0;
+  /* Недавно переданные куски и запросы: эхо соседнего ретранслятора не пересылается по кругу. */
+  struct Recent {
+    uint32_t key;
+    uint32_t ms;
+    bool used;
+  };
+  Recent recent_chunks_[32] = {};
+  Recent recent_nacks_[6] = {};
+  uint8_t recent_chunk_at_ = 0;
+  uint8_t recent_nack_at_ = 0;
 
   kl_ota_platform_t platform_;
   bool has_platform_;

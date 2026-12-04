@@ -1,19 +1,25 @@
 /** Географическая карта модулей (web/PWA): iframe с /geomap.html (MapLibre + OpenFreeMap), данные — postMessage. */
 import React from 'react';
+import { useTheme } from '../../theme/useTheme';
 import type { GeoNode } from '../../data/api';
 
 export type GeoMapProps = {
   nodes: GeoNode[];
+  radio?: 'all' | 'espnow' | 'lora';
+  selectedId?: number | null;
   me?: { lat: number; lon: number } | null;
-  focusId?: number | null;
+  /** 0 — выбор снят. */
   onSelect: (nodeId: number) => void;
   onTilesError?: () => void;
   height?: number | string;
 };
 
-export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
+export function GeoMap({ nodes, radio = 'all', selectedId, me, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
+  const theme = useTheme();
   const ref = React.useRef<HTMLIFrameElement | null>(null);
   const [ready, setReady] = React.useState(false);
+  const src = `/geomap.html?theme=${theme.dark ? 'dark' : 'light'}&accent=${theme.accent.replace('#', '').slice(0, 6)}`;
+  React.useEffect(() => setReady(false), [src]);
   React.useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       if (e.source !== ref.current?.contentWindow || typeof e.data !== 'string') return;
@@ -28,13 +34,15 @@ export function GeoMap({ nodes, me, focusId, onSelect, onTilesError, height = '1
     return () => window.removeEventListener('message', onMsg);
   }, [onSelect, onTilesError]);
   const send = React.useCallback((msg: unknown) => ref.current?.contentWindow?.postMessage(JSON.stringify(msg), '*'), []);
+  React.useEffect(() => { if (ready) send({ type: 'radio', radio }); }, [ready, radio, send]);
+  React.useEffect(() => { if (ready) send({ type: 'select', nodeId: selectedId ?? 0 }); }, [ready, selectedId, send]);
   React.useEffect(() => { if (ready) send({ type: 'nodes', nodes }); }, [ready, nodes, send]);
   React.useEffect(() => { if (ready && me) send({ type: 'me', lat: me.lat, lon: me.lon }); }, [ready, me, send]);
-  React.useEffect(() => { if (ready && focusId) send({ type: 'focus', nodeId: focusId }); }, [ready, focusId, send]);
   return React.createElement('iframe', {
     ref,
-    src: '/geomap.html',
-    title: 'Карта модулей',
-    style: { width: '100%', height, border: 0, background: '#0f1115', display: 'block' },
+    key: src,
+    src,
+    title: 'Карта покрытия kMesh',
+    style: { width: '100%', height, border: 0, background: theme.dark ? '#0f1115' : '#e8eaed', display: 'block' },
   });
 }

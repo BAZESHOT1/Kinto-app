@@ -12,7 +12,7 @@ if (-not (Test-Path $zig)) { $zig = $null }
 $core = @(
   'src/klinto_util.cpp', 'src/klinto_config.cpp', 'src/klinto_packet.cpp',
   'src/klinto_codec.cpp', 'src/klinto_crypto.cpp', 'src/klinto_dedup.cpp',
-  'src/klinto_router.cpp', 'src/klinto_flash_queue.cpp', 'src/klinto_net.cpp',
+  'src/klinto_router.cpp', 'src/klinto_router_paths.cpp', 'src/klinto_flash_queue.cpp', 'src/klinto_net.cpp',
   'src/klinto_channel_plan.cpp', 'src/klinto_cell.cpp',
   'src/klinto_gateway.cpp', 'src/klinto_bridge.cpp', 'src/klinto_bridge_access.cpp', 'src/klinto_bridge_frames.cpp', 'src/klinto_access.cpp',
   'src/klinto_ota.cpp', 'src/klinto_ota_patcher.cpp', 'src/klinto_owner.cpp'

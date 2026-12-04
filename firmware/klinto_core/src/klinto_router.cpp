@@ -108,6 +108,15 @@ void KlintoRouter::init(const kl_config_t *cfg, const kl_router_sink_t *sink) {
   memset(acks_, 0, sizeof(acks_));
   memset(bcasts_, 0, sizeof(bcasts_));
   memset(&stats_, 0, sizeof(stats_));
+  memset(gwc_, 0, sizeof(gwc_));
+  memset(verified_, 0, sizeof(verified_));
+  memset(pins_, 0, sizeof(pins_));
+  memset(lora_beacon_ms_, 0, sizeof(lora_beacon_ms_));
+  memset(lora_beacon_gw_, 0, sizeof(lora_beacon_gw_));
+  relay_beacon_ms_ = relay_probe_ms_ = 0;
+  rreq_tokens_ = 8;
+  relay_tokens_ = 40;
+  rreq_refill_ms_ = relay_refill_ms_ = decay_slot_ = 0;
   iface_mask_ = (cfg_.espnow_enabled ? KL_IFACE_MASK_ESPNOW : 0) |
                 (cfg_.lora_present ? KL_IFACE_MASK_LORA : 0);
   if (!iface_mask_) iface_mask_ = KL_IFACE_MASK_ESPNOW;
@@ -150,55 +159,6 @@ const kl_route_entry_t *KlintoRouter::route(uint32_t dst_id) const {
   return r;
 }
 
-bool KlintoRouter::upsert_route(uint32_t dst_id, uint32_t next_hop_id, uint8_t iface, uint8_t hops,
-                                int16_t rssi, uint32_t now_ms, bool is_gateway) {
-  if (dst_id == cfg_.node_id || dst_id == KL_INVALID_ID) return false;
-  kl_route_entry_t *slot = nullptr;
-  for (uint16_t i = 0; i < KL_ROUTE_TABLE_SIZE; ++i) {
-    if (routes_[i].valid && routes_[i].dst_id == dst_id) {
-      slot = &routes_[i];
-      break;
-    }
-  }
-  if (!slot) {
-    for (uint16_t i = 0; i < KL_ROUTE_TABLE_SIZE; ++i) {
-      if (!routes_[i].valid) {
-        slot = &routes_[i];
-        break;
-      }
-    }
-  }
-  if (!slot) {
-    /* Replace the least recently seen entry. */
-    uint32_t oldest = 0xFFFFFFFFu;
-    for (uint16_t i = 0; i < KL_ROUTE_TABLE_SIZE; ++i) {
-      if (routes_[i].last_seen_ms < oldest) {
-        oldest = routes_[i].last_seen_ms;
-        slot = &routes_[i];
-      }
-    }
-  }
-  if (!slot) return false;
-  const bool fresh = !slot->valid || slot->dst_id != dst_id;
-  const bool better = fresh || hops < slot->hops || (hops == slot->hops && rssi > slot->rssi + 4);
-  if (!better && slot->next_hop_id == next_hop_id) {
-    slot->last_seen_ms = now_ms;
-    slot->expires_ms = now_ms + cfg_.route_expiry_ms;
-    return true;
-  }
-  if (!better) return true;
-  slot->dst_id = dst_id;
-  slot->next_hop_id = next_hop_id;
-  slot->iface = iface;
-  slot->hops = hops;
-  slot->rssi = rssi;
-  slot->last_seen_ms = now_ms;
-  slot->expires_ms = now_ms + cfg_.route_expiry_ms;
-  slot->valid = true;
-  slot->is_gateway = is_gateway;
-  return true;
-}
-
 void KlintoRouter::learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi, uint32_t now_ms,
                                   uint8_t hops, bool is_gateway) {
   if (node_id == cfg_.node_id || node_id == KL_INVALID_ID) return;
@@ -214,6 +174,9 @@ void KlintoRouter::learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi,
   }
   if (!slot) slot = oldest;
   if (!slot->used || slot->node_id != node_id) {
+    slot->espnow_fail = slot->lora_fail = 0;
+    slot->espnow_jitter = slot->lora_jitter = 0;
+    slot->portable = slot->low_power = false;
     slot->espnow_ms = 0;
     slot->lora_ms = 0;
     slot->espnow_rssi = -127;
@@ -225,6 +188,15 @@ void KlintoRouter::learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi,
   slot->hops = hops;
   slot->last_seen_ms = now_ms;
   slot->is_gateway = is_gateway;
+  if (iface < KL_IFACE_COUNT) {
+    const uint32_t before = iface == KL_IFACE_LORA ? slot->lora_ms : slot->espnow_ms;
+    if (before) {
+      int delta = rssi - (iface == KL_IFACE_LORA ? slot->lora_rssi : slot->espnow_rssi);
+      if (delta < 0) delta = -delta;
+      uint8_t &jitter = iface == KL_IFACE_LORA ? slot->lora_jitter : slot->espnow_jitter;
+      jitter = (uint8_t)((jitter * 3 + (delta > 60 ? 60 : delta)) / 4);
+    }
+  }
   if (iface == KL_IFACE_LORA) {
     slot->lora_ms = now_ms ? now_ms : 1;
     slot->lora_rssi = rssi;
@@ -252,9 +224,16 @@ void KlintoRouter::expire(uint32_t now_ms) {
       neighbors_[i].used = false;
     }
   }
-  if (gw_.valid && gw_.expires_ms && now_ms > gw_.expires_ms) {
-    gw_.valid = false;
+  /* Давние потери забываются: восстановившийся ESP-NOW снова станет предпочтительным. */
+  if (now_ms / 10000u != decay_slot_) {
+    decay_slot_ = now_ms / 10000u;
+    for (uint16_t i = 0; i < KL_NEIGHBOR_TABLE; ++i) {
+      kl_neighbor_t &n = neighbors_[i];
+      n.espnow_fail = (uint8_t)(n.espnow_fail > 12 ? n.espnow_fail - 12 : 0);
+      n.lora_fail = (uint8_t)(n.lora_fail > 12 ? n.lora_fail - 12 : 0);
+    }
   }
+  select_gateway(now_ms);
 }
 
 /* ------------------------------------------------------------- sending --- */
@@ -341,85 +320,65 @@ bool KlintoRouter::transmit_on_all(const kl_packet_t *pkt, uint32_t now_ms) {
   return any;
 }
 
-void KlintoRouter::queue_pending(const kl_packet_t *pkt, uint8_t iface_hint, uint32_t now_ms) {
+bool KlintoRouter::queue_pending(const kl_packet_t *pkt, uint8_t iface_hint, uint32_t now_ms) {
   kl_pending_t *slot = nullptr;
-  for (uint16_t i = 0; i < KL_PENDING_QUEUE; ++i) {
-    if (!pending_[i].used) {
-      slot = &pending_[i];
-      break;
-    }
+  for (uint16_t i = 0; i < KL_PENDING_QUEUE && !slot; ++i) {
+    if (!pending_[i].used) slot = &pending_[i];
   }
   if (!slot) {
-    /* Drop the oldest pending entry; a newer message is more useful. */
-    uint32_t oldest = 0xFFFFFFFFu;
+    /* Очередь полна: новое вытесняет самое старое, но обычный пакет не вытесняет голос. */
+    const bool voice = KL_QOS_IS_VOICE(pkt->qos);
     for (uint16_t i = 0; i < KL_PENDING_QUEUE; ++i) {
-      if (pending_[i].queued_ms < oldest) {
-        oldest = pending_[i].queued_ms;
-        slot = &pending_[i];
-      }
+      if (!voice && KL_QOS_IS_VOICE(pending_[i].pkt.qos)) continue;
+      if (!slot || pending_[i].queued_ms < slot->queued_ms) slot = &pending_[i];
     }
+    if (!slot) return false;
+    stats_.failures++;
+    if (sink_.status) sink_.status(sink_.ctx, slot->pkt.msg_uuid, slot->pkt.packet_id, KL_STATUS_FAILED);
   }
-  if (!slot) return;
   slot->used = true;
   slot->tries = 0;
   slot->iface_hint = iface_hint;
   slot->queued_ms = now_ms;
   slot->next_try_ms = now_ms + KL_RREQ_RETRY_MS;
   slot->pkt = *pkt;
+  return true;
 }
 
 void KlintoRouter::flush_pending(uint32_t dst_id, uint32_t now_ms) {
-  if (dst_id == KL_ANY_GATEWAY_ID) {
-    if (!gw_.valid) return;
-    for (uint16_t i = 0; i < KL_PENDING_QUEUE; ++i) {
-      if (!pending_[i].used || pending_[i].pkt.dst_id != KL_ANY_GATEWAY_ID) continue;
-      kl_packet_t pkt = pending_[i].pkt;
-      if (transmit(&pkt, gw_.iface, gw_.next_hop_id, now_ms)) {
-        stats_.relayed++;
-        if (pkt.flags & KL_FLAG_NEED_ACK) register_ack(&pkt, true, now_ms);
-        if (sink_.status) sink_.status(sink_.ctx, pkt.msg_uuid, pkt.packet_id, KL_STATUS_SENT_TO_MESH);
-      }
-      pending_[i].used = false;
-    }
-    return;
-  }
-  const kl_route_entry_t *r = find_route(dst_id);
-  if (!r) return;
+  if (dst_id == KL_ANY_GATEWAY_ID ? !gw_.valid : !find_route(dst_id)) return;
   for (uint16_t i = 0; i < KL_PENDING_QUEUE; ++i) {
-    if (!pending_[i].used) continue;
-    if (pending_[i].pkt.dst_id != dst_id) continue;
+    if (!pending_[i].used || pending_[i].pkt.dst_id != dst_id) continue;
     kl_packet_t pkt = pending_[i].pkt;
-    if (transmit(&pkt, r->iface, r->next_hop_id, now_ms)) {
+    uint32_t hop = KL_INVALID_ID;
+    uint8_t iface = KL_IFACE_ESPNOW;
+    pending_[i].used = false;
+    if (dispatch(&pkt, KL_INVALID_ID, now_ms, &hop, &iface)) {
       stats_.relayed++;
-      if (pkt.flags & KL_FLAG_NEED_ACK) register_ack(&pkt, false, now_ms);
+      if (pkt.flags & KL_FLAG_NEED_ACK) register_ack(&pkt, dst_id == KL_ANY_GATEWAY_ID, hop, iface, now_ms);
       if (sink_.status) sink_.status(sink_.ctx, pkt.msg_uuid, pkt.packet_id, KL_STATUS_SENT_TO_MESH);
     }
-    pending_[i].used = false;
   }
 }
 
-void KlintoRouter::register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t now_ms) {
+void KlintoRouter::register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t hop_id, uint8_t hop_iface,
+                                uint32_t now_ms) {
   kl_ack_slot_t *slot = nullptr;
-  for (uint16_t i = 0; i < KL_ACK_TABLE; ++i) {
-    if (!acks_[i].used) {
-      slot = &acks_[i];
-      break;
-    }
+  for (uint16_t i = 0; i < KL_ACK_TABLE && !slot; ++i) {
+    if (!acks_[i].used) slot = &acks_[i];
   }
   if (!slot) {
-    uint32_t oldest = 0xFFFFFFFFu;
-    for (uint16_t i = 0; i < KL_ACK_TABLE; ++i) {
-      if (acks_[i].deadline_ms < oldest) {
-        oldest = acks_[i].deadline_ms;
-        slot = &acks_[i];
-      }
+    slot = &acks_[0];
+    for (uint16_t i = 1; i < KL_ACK_TABLE; ++i) {
+      if (acks_[i].deadline_ms < slot->deadline_ms) slot = &acks_[i];
     }
   }
-  if (!slot) return;
   slot->used = true;
   slot->via_gateway = via_gateway;
   slot->attempts = 0;
-  slot->deadline_ms = now_ms + cfg_.ack_timeout_ms;
+  slot->hop_id = hop_id;
+  slot->hop_iface = hop_iface;
+  slot->deadline_ms = now_ms + cfg_.ack_timeout_ms + (hop_iface == KL_IFACE_LORA ? 2000u : 0u);
   slot->pkt = *pkt;
 }
 
@@ -431,22 +390,25 @@ bool KlintoRouter::send(kl_packet_t *pkt, uint32_t now_ms, uint8_t iface_hint, b
   if (pkt->packet_id == 0) pkt->packet_id = kl_packet_next_id();
   pkt->magic = KL_PACKET_MAGIC;
   pkt->version = KL_PACKET_VERSION;
-  pkt->ttl = cfg_.ttl;
+  const kl_route_entry_t *known = pkt->dst_id == KL_BROADCAST_ID || pkt->dst_id == KL_ANY_GATEWAY_ID
+                                      ? nullptr
+                                      : find_route(pkt->dst_id);
+  pkt->ttl = hop_limit(known ? known->hops : pkt->dst_id == KL_ANY_GATEWAY_ID && gw_.valid ? gw_.hops : 0xFF);
   pkt->hop_count = 0;
   if (need_ack) pkt->flags |= KL_FLAG_NEED_ACK;
+  uint32_t hop = KL_INVALID_ID;
+  uint8_t iface = KL_IFACE_ESPNOW;
 
   if (pkt->dst_id == KL_BROADCAST_ID) {
     return transmit_on_all(pkt, now_ms);
   }
 
   if (pkt->dst_id == KL_ANY_GATEWAY_ID) {
-    if (gw_.valid) {
-      pkt->next_hop_id = gw_.next_hop_id;
-      if (transmit(pkt, gw_.iface, gw_.next_hop_id, now_ms)) {
-        if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, true, now_ms);
-        if (sink_.status) sink_.status(sink_.ctx, pkt->msg_uuid, pkt->packet_id, KL_STATUS_SENT_TO_MESH);
-        return true;
-      }
+    if (dispatch(pkt, KL_INVALID_ID, now_ms, &hop, &iface)) {
+      pkt->next_hop_id = hop;
+      if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, true, hop, iface, now_ms);
+      if (sink_.status) sink_.status(sink_.ctx, pkt->msg_uuid, pkt->packet_id, KL_STATUS_SENT_TO_MESH);
+      return true;
     }
     if (gateway_like()) {
       /* A gateway is itself the destination. */
@@ -458,26 +420,23 @@ bool KlintoRouter::send(kl_packet_t *pkt, uint32_t now_ms, uint8_t iface_hint, b
      * подхватит пакет так же, как presence. Раньше пакет молча лежал в
      * очереди pending и уходил только после RREP, который мог не дойти. */
     if (transmit_on_all(pkt, now_ms)) {
-      if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, true, now_ms);
+      if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, true, KL_INVALID_ID, KL_IFACE_ESPNOW, now_ms);
       if (sink_.status) sink_.status(sink_.ctx, pkt->msg_uuid, pkt->packet_id, KL_STATUS_SENT_TO_MESH);
       return true;
     }
-    queue_pending(pkt, iface_hint, now_ms);
-    send_rreq(KL_ANY_GATEWAY_ID, iface_hint, now_ms);
+    if (!queue_pending(pkt, iface_hint, now_ms)) return false;
+    send_rreq(KL_ANY_GATEWAY_ID, 0, now_ms);
     return true;
   }
 
-  const kl_route_entry_t *r = find_route(pkt->dst_id);
-  if (r) {
-    pkt->next_hop_id = r->next_hop_id;
-    if (transmit(pkt, r->iface, r->next_hop_id, now_ms)) {
-      if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, false, now_ms);
-      if (sink_.status) sink_.status(sink_.ctx, pkt->msg_uuid, pkt->packet_id, KL_STATUS_SENT_TO_MESH);
-      return true;
-    }
+  if (known && dispatch(pkt, KL_INVALID_ID, now_ms, &hop, &iface)) {
+    pkt->next_hop_id = hop;
+    if (pkt->flags & KL_FLAG_NEED_ACK) register_ack(pkt, false, hop, iface, now_ms);
+    if (sink_.status) sink_.status(sink_.ctx, pkt->msg_uuid, pkt->packet_id, KL_STATUS_SENT_TO_MESH);
+    return true;
   }
-  queue_pending(pkt, iface_hint, now_ms);
-  send_rreq(pkt->dst_id, iface_hint, now_ms);
+  if (!queue_pending(pkt, iface_hint, now_ms)) return false;
+  send_rreq(pkt->dst_id, 0, now_ms);
   return true;
 }
 
@@ -511,7 +470,7 @@ bool KlintoRouter::forward_downlink(kl_packet_t *pkt, uint32_t now_ms) {
   pkt->magic = KL_PACKET_MAGIC;
   pkt->version = KL_PACKET_VERSION;
   if (pkt->packet_id == 0) pkt->packet_id = kl_packet_next_id();
-  pkt->ttl = cfg_.ttl;
+  pkt->ttl = hop_limit(0xFF);
   pkt->hop_count = 0;
   if (pkt->dst_id == cfg_.node_id) {
     if (sink_.deliver) sink_.deliver(sink_.ctx, pkt, 0, 0xFF);
@@ -520,12 +479,9 @@ bool KlintoRouter::forward_downlink(kl_packet_t *pkt, uint32_t now_ms) {
   if (pkt->dst_id == KL_BROADCAST_ID) {
     return transmit_on_all(pkt, now_ms);
   }
-  const kl_route_entry_t *r = find_route(pkt->dst_id);
-  if (r) {
-    if (transmit(pkt, r->iface, r->next_hop_id, now_ms)) return true;
-  }
-  queue_pending(pkt, 0xFF, now_ms);
-  send_rreq(pkt->dst_id, 0xFF, now_ms);
+  if (find_route(pkt->dst_id) && dispatch(pkt, KL_INVALID_ID, now_ms, nullptr, nullptr)) return true;
+  if (!queue_pending(pkt, 0xFF, now_ms)) return false;
+  send_rreq(pkt->dst_id, 0, now_ms);
   return true;
 }
 
@@ -559,11 +515,12 @@ bool KlintoRouter::confirm_delivery(uint32_t packet_id, bool hub_confirmed) {
   return false;
 }
 
-bool KlintoRouter::send_rreq(uint32_t target, uint8_t iface_hint, uint32_t now_ms) {
-  (void)iface_hint;
+bool KlintoRouter::send_rreq(uint32_t target, uint8_t attempt, uint32_t now_ms) {
+  if (!take_token(&rreq_tokens_, &rreq_refill_ms_, 8, 500, now_ms)) return false;
   kl_packet_t req;
   kl_packet_init(&req, KL_TYPE_RREQ, cfg_.node_id, target, KL_BROADCAST_ID, 0);
-  req.ttl = cfg_.ttl;
+  /* Расширяющееся кольцо: сначала ближняя окрестность, и только потом вся досягаемая сеть. */
+  req.ttl = attempt == 0 ? 4 : attempt == 1 ? 8 : KL_HOP_LIMIT_MAX;
   uint8_t payload[4];
   kl_write_le32(payload, cfg_.node_id);
   kl_packet_set_payload(&req, payload, sizeof(payload));
@@ -577,49 +534,56 @@ bool KlintoRouter::send_rreq(uint32_t target, uint8_t iface_hint, uint32_t now_m
 void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t rssi,
                                  uint32_t now_ms) {
   if (pkt->payload_len < 10) return;
-  const uint32_t relay_id = kl_read_le32(pkt->payload);
   const uint32_t gateway_id = kl_read_le32(pkt->payload + 4);
-  const uint8_t load = pkt->payload[8];
+  /* Подписанный маяк ретрансляторы не переписывают: прежний передатчик берём из заголовка. */
+  uint32_t relay_id = pkt->last_hop_id;
+  if (relay_id == KL_INVALID_ID || relay_id == cfg_.node_id) relay_id = kl_read_le32(pkt->payload);
+  if (gateway_id != pkt->src_id || relay_id == cfg_.node_id || gateway_id == cfg_.node_id) return;
   const uint8_t caps = pkt->payload[9];
-  (void)load;
   const bool mobile = (caps & KL_CAP_MOBILE_GW) != 0;
   if (pkt->hop_count > cfg_.gw_max_hops) return;
 
-  learn_neighbor(relay_id, iface, rssi, now_ms, pkt->hop_count, true);
-  if (relay_id != gateway_id) learn_neighbor(gateway_id, iface, rssi, now_ms, pkt->hop_count, true);
+  learn_neighbor(relay_id, iface, rssi, now_ms, 0, relay_id == gateway_id);
   /* Возраст кластерного шлюза (для отчёта пользователю). */
   stats_.gw_age_ms = now_ms - last_beacon_ms_;
-
-  const uint8_t hops = pkt->hop_count;
-  const bool better = !gw_.valid || hops < gw_.hops || (hops == gw_.hops && rssi > gw_.rssi + 6);
   beacons_rx_++;
-  /* Тот же шлюз через тот же узел: маяк — это keepalive. Раньше gw_ обновлялся
-   * только при «лучшем» маяке, и маршрут до шлюза протухал через 15 с, хотя
-   * маяки шли каждые 5 с (gateway=false и потеря uplink между маяками). */
-  if (!better && gw_.valid && gw_.gateway_id == gateway_id && gw_.next_hop_id == relay_id &&
-      hops <= gw_.hops) {
-    gw_.last_seen_ms = now_ms;
-    gw_.rssi = (int16_t)((gw_.rssi * 3 + rssi) / 4);
-    gw_.mobile = mobile;
-    gw_.expires_ms = now_ms + (mobile ? cfg_.mobile_gw_ttl_ms
-                                      : (uint32_t)cfg_.gw_beacon_interval_ms * 3);
-    upsert_route(gateway_id, relay_id, iface, hops + 1, rssi, now_ms, true);
-    return;
+  if (is_gateway()) return;
+
+  const uint8_t advertised = pkt->hop_count ? kl_cost_advertised(pkt->qos, pkt->hop_count) : 0;
+  learn_gateway(gateway_id, relay_id, iface, pkt->hop_count, advertised, rssi, mobile, now_ms);
+  if (gw_.valid && gw_.gateway_id == gateway_id && gw_.next_hop_id == relay_id && gw_.iface == iface) {
+    relay_beacon_ = *pkt;
+    relay_beacon_ms_ = now_ms;
+    upsert_route(gateway_id, relay_id, iface, (uint8_t)(pkt->hop_count + 1), rssi, now_ms, true, advertised);
   }
-  if (better) {
-    gw_.valid = true;
-    gw_.gateway_id = gateway_id;
-    gw_.next_hop_id = relay_id;
-    gw_.iface = iface;
-    gw_.hops = hops;
-    gw_.rssi = rssi;
-    gw_.last_seen_ms = now_ms;
-    gw_.mobile = mobile;
-    gw_.expires_ms = now_ms + (mobile ? cfg_.mobile_gw_ttl_ms
-                                      : (uint32_t)cfg_.gw_beacon_interval_ms * 3);
-    upsert_route(gateway_id, relay_id, iface, hops + 1, rssi, now_ms, true);
-    flush_pending(KL_ANY_GATEWAY_ID, now_ms);
+}
+
+bool KlintoRouter::control_authentic(const kl_packet_t *pkt, uint32_t now_ms) {
+#if KL_KMESH_V1
+  if (!kmesh_is_control(pkt->type)) return true;
+  if (pkt->payload_len < KL_CTRL_DESC_LEN) return false;
+  uint8_t mac[32];
+  kl_sha256(pkt->payload, pkt->payload_len, mac);
+  bool known = false;
+  for (const Verified &v : verified_) {
+    known = known || (v.src_id == pkt->src_id && v.packet_id == pkt->packet_id && !memcmp(v.mac, mac, 8));
   }
+  if (!known) {
+    if (!kmesh_verify_control(pkt)) return false;
+    Verified &v = verified_[verified_idx_++ & 7];
+    v.src_id = pkt->src_id;
+    v.packet_id = pkt->packet_id;
+    memcpy(v.mac, mac, 8);
+  }
+  if (pkt->type != KL_TYPE_GW_BEACON) return true;
+  uint8_t key[32];
+  kl_sha256(pkt->payload + pkt->payload_len - KL_CTRL_DESC_LEN, 33, key);
+  return pin_gateway_key(pkt->src_id, key, now_ms);
+#else
+  (void)pkt;
+  (void)now_ms;
+  return true;
+#endif
 }
 
 /** Learn the reverse path carried by RREQ/RREP (relay_id = prior transmitter). */
@@ -630,9 +594,9 @@ void KlintoRouter::learn_reverse_route(const kl_packet_t *pkt, uint8_t iface, in
   if (relay_id == KL_INVALID_ID || relay_id == cfg_.node_id) {
     relay_id = pkt->payload_len >= 4 ? kl_read_le32(pkt->payload) : pkt->src_id;
   }
-  learn_neighbor(relay_id, iface, rssi, now_ms, pkt->hop_count, false);
+  learn_neighbor(relay_id, iface, rssi, now_ms, 0, false);
   upsert_route(pkt->src_id, relay_id, iface, (uint8_t)(pkt->hop_count + 1), rssi, now_ms,
-               pkt->src_id == gw_.gateway_id);
+               pkt->src_id == gw_.gateway_id, pkt->qos);
 }
 
 void KlintoRouter::handle_rreq(kl_packet_t *pkt, uint8_t iface, int16_t rssi, uint32_t now_ms) {
@@ -706,42 +670,79 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     return;
   }
 
-  /* GW_PROBE: шлюз сразу отвечает маяком (не чаще раза в 60 мс), остальные молчат. */
+  /* GW_PROBE: шлюз сразу отвечает маяком (не чаще раза в 60 мс). Ретранслятор с живым путём повторяет
+   * последний маяк после паузы: так соседа находят и в нескольких прыжках от шлюза. */
   if (pkt->type == KL_TYPE_GW_PROBE) {
     stats_.probes_rx++;
     if (is_gateway() && now_ms - last_probe_reply_ms_ >= 60) {
       last_probe_reply_ms_ = now_ms;
       stats_.probes_replied++;
       emit_gateway_beacon_locked(now_ms, true);
+    } else if (!is_gateway() && relay_enabled() && gw_.valid && relay_beacon_ms_ && now_ms - relay_beacon_ms_ < 12000u &&
+               now_ms - relay_probe_ms_ >= 500u && iface < KL_IFACE_COUNT) {
+      relay_probe_ms_ = now_ms;
+      schedule_broadcast(&relay_beacon_, rssi, now_ms, KL_IFACE_COUNT);
+      for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
+        if (bcasts_[i].used && bcasts_[i].packet_id == relay_beacon_.packet_id) bcasts_[i].mask &= (uint8_t)(1u << iface);
+      }
     }
     return;
   }
 
-  learn_neighbor(pkt->src_id, iface, rssi, now_ms, pkt->hop_count, false);
+  /* Неподписанное или подделанное управление не должно ни менять маршруты, ни пересылаться. */
+  if (!control_authentic(pkt, now_ms)) {
+    stats_.dropped_policy++;
+    return;
+  }
+
+  const bool direct = pkt->last_hop_id == KL_INVALID_ID ? pkt->hop_count == 0 : pkt->last_hop_id == pkt->src_id;
+  const bool control = pkt->type == KL_TYPE_RREQ || pkt->type == KL_TYPE_RREP || pkt->type == KL_TYPE_GW_BEACON;
+  if (direct) learn_neighbor(pkt->src_id, iface, rssi, now_ms, 0, false);
   if (pkt->last_hop_id != KL_INVALID_ID && pkt->last_hop_id != cfg_.node_id) {
     /* Каждый передатчик указывает себя, поэтому обратный маршрут корректен
      * даже для ретранслированного DATA в среде без link-layer адресов. */
-    upsert_route(pkt->src_id, pkt->last_hop_id, iface, (uint8_t)(pkt->hop_count + 1), rssi,
-                 now_ms, false);
-    learn_neighbor(pkt->last_hop_id, iface, rssi, now_ms, pkt->hop_count, false);
+    learn_neighbor(pkt->last_hop_id, iface, rssi, now_ms, 0, false);
+    if (pkt->type != KL_TYPE_GW_BEACON) {
+      upsert_route(pkt->src_id, pkt->last_hop_id, iface, (uint8_t)(pkt->hop_count + 1), rssi, now_ms, false,
+                   control ? pkt->qos : 0);
+    }
+  }
+  if (direct && pkt->type == KL_TYPE_NODE_PRESENCE) {
+    kl_presence_telemetry_t telemetry;
+    kl_neighbor_t *n = find_neighbor(pkt->src_id);
+    if (n && kl_codec_decode_presence_telemetry(pkt->payload, pkt->payload_len, &telemetry)) {
+      n->portable = telemetry.node_role == KL_NODE_CLIENT || telemetry.node_role == KL_NODE_HYBRID;
+      n->low_power = telemetry.battery_pct > 0 && telemetry.battery_pct < 30;
+    }
   }
   if (pkt->type == KL_TYPE_GW_BEACON) handle_beacon(pkt, iface, rssi, now_ms);
   if (pkt->type == KL_TYPE_GW_BEACON && sink_.beacon) {
     sink_.beacon(sink_.ctx, pkt, rssi, iface);
   }
 
-  const bool dup = dedup_.seen_or_add(pkt->src_id, pkt->packet_id, now_ms);
-  if (dup) {
-    stats_.dropped_dedup++;
-    cancel_broadcast(pkt->packet_id);
-    return;
-  }
-
-  /* kMesh v2: управление подписано originating-узлом. Ретрансляторы не
-   * проверяют подпись (дешёвая пересылка), проверяет только получатель. */
-  if (!kmesh_verify_control(pkt)) {
-    stats_.dropped_policy++;
-    return;
+  const kl_seen_t seen = dedup_.classify(pkt->src_id, pkt->packet_id, pkt->hop_count, now_ms);
+  if (seen != KL_SEEN_NEW) {
+    const bool unicast = pkt->dst_id != KL_BROADCAST_ID && (pkt->flags & KL_FLAG_NEED_ACK) &&
+                         (pkt->type == KL_TYPE_DATA_PAYLOAD || pkt->type == KL_TYPE_NODE_CONFIG);
+    if (seen != KL_SEEN_RETRY || !unicast) {
+      stats_.dropped_dedup++;
+      cancel_broadcast(pkt->src_id, pkt->packet_id, iface);
+      return;
+    }
+    stats_.resent++;
+    if (kl_packet_is_for(pkt, cfg_.node_id, gateway_like())) {
+      send_ack(pkt, iface, now_ms); /* доставлено раньше, потерялось только подтверждение */
+      return;
+    }
+    /* Отправитель повторяет: путь дальше нас, вероятно, не работает. */
+    if (pkt->dst_id == KL_ANY_GATEWAY_ID) {
+      if (gw_.valid) {
+        note_link(gw_.next_hop_id, gw_.iface, false);
+        select_gateway(now_ms);
+      }
+    } else {
+      route_failover(pkt->dst_id, now_ms);
+    }
   }
 
   /* Шлюз копирует любой услышанный DATA с NEED_CLOUD_ARCHIVE, даже если
@@ -766,6 +767,7 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
             const bool via_gw = acks_[i].via_gateway;
             const uint64_t uuid = acks_[i].pkt.msg_uuid;
             const uint32_t pid = acks_[i].pkt.packet_id;
+            note_link(acks_[i].hop_id, acks_[i].hop_iface, true);
             acks_[i].used = false;
             stats_.acks_received++;
             matched = true;
@@ -827,7 +829,7 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     stats_.dropped_policy++;
     return;
   }
-  if ((uint8_t)(pkt->hop_count + 1) >= pkt->ttl) {
+  if ((uint8_t)(pkt->hop_count + 1) >= (pkt->ttl > KL_HOP_LIMIT_MAX ? KL_HOP_LIMIT_MAX : pkt->ttl)) {
     stats_.dropped_ttl++;
     return;
   }
@@ -845,37 +847,20 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     schedule_broadcast(pkt, rssi, now_ms, iface);
     return;
   }
-  if (pkt->dst_id == KL_ANY_GATEWAY_ID) {
-    if (gw_.valid) {
-      kl_packet_t fwd = *pkt;
-      fwd.hop_count++;
-#if !KL_KMESH_V1
-      // v1: дублируем last_hop в payload. v2: подпись покрывает payload,
-      // перезапись ломала бы её — reverse-route берётся из last_hop_id.
-      if (pkt->type == KL_TYPE_RREP && fwd.payload_len >= 4) {
-        kl_write_le32(fwd.payload, cfg_.node_id);
-      }
-#endif
-      if (transmit(&fwd, gw_.iface, gw_.next_hop_id, now_ms)) stats_.relayed++;
-    }
-    return;
+  kl_packet_t fwd = *pkt;
+  fwd.hop_count++;
+  if (pkt->type == KL_TYPE_RREP) {
+    fwd.qos = kl_cost_clamp((uint32_t)pkt->qos + link_cost(pkt->last_hop_id, iface, rssi, now_ms));
   }
-  const kl_route_entry_t *r = find_route(pkt->dst_id);
-  if (r) {
-    kl_packet_t fwd = *pkt;
-    fwd.hop_count++;
 #if !KL_KMESH_V1
-    if (pkt->type == KL_TYPE_RREP && fwd.payload_len >= 4) {
-      kl_write_le32(fwd.payload, cfg_.node_id);
-    }
+  /* v1: дублируем last_hop в payload. v2: подпись покрывает payload,
+   * перезапись ломала бы её — reverse-route берётся из last_hop_id. */
+  if (pkt->type == KL_TYPE_RREP && fwd.payload_len >= 4) kl_write_le32(fwd.payload, cfg_.node_id);
 #endif
-    if (transmit(&fwd, r->iface, r->next_hop_id, now_ms)) stats_.relayed++;
-    return;
-  }
-  if ((pkt->flags & KL_FLAG_TO_INTERNET) && gw_.valid) {
-    kl_packet_t fwd = *pkt;
-    fwd.hop_count++;
-    if (transmit(&fwd, gw_.iface, gw_.next_hop_id, now_ms)) stats_.relayed++;
+  if (dispatch(&fwd, pkt->last_hop_id, now_ms, nullptr, nullptr)) {
+    stats_.relayed++;
+  } else {
+    stats_.dropped_policy++;
   }
 }
 
@@ -904,33 +889,107 @@ void KlintoRouter::schedule_broadcast(const kl_packet_t *pkt, int16_t rssi, uint
                                       uint8_t iface) {
   kl_bcast_slot_t *slot = nullptr;
   for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
-    if (!bcasts_[i].used) {
-      slot = &bcasts_[i];
-      break;
-    }
+    if (bcasts_[i].used && bcasts_[i].packet_id == pkt->packet_id && bcasts_[i].pkt.src_id == pkt->src_id) return;
+    if (!bcasts_[i].used && !slot) slot = &bcasts_[i];
   }
   if (!slot) {
     /* Full: drop the oldest scheduled relay. */
-    uint32_t oldest = 0xFFFFFFFFu;
-    for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
-      if (bcasts_[i].due_ms < oldest) {
-        oldest = bcasts_[i].due_ms;
-        slot = &bcasts_[i];
-      }
+    slot = &bcasts_[0];
+    for (uint16_t i = 1; i < KL_BCAST_QUEUE; ++i) {
+      if (bcasts_[i].due_ms < slot->due_ms) slot = &bcasts_[i];
     }
+    stats_.rate_limited++;
   }
-  if (!slot) return;
   slot->used = true;
   slot->packet_id = pkt->packet_id;
-  uint32_t penalty = relay_penalty_ms(iface);
-  slot->due_ms = now_ms + backoff_delay_ms(rssi, pkt->packet_id) + penalty;
+  slot->mask = iface_mask_;
+  memset(slot->heard, 0, sizeof(slot->heard));
+  const uint32_t penalty = relay_penalty_ms(iface);
+  slot->due_ms = now_ms + backoff_delay_ms(rssi, pkt->packet_id ^ cfg_.node_id) + penalty;
   slot->pkt = *pkt;
+  if (pkt->type == KL_TYPE_RREQ && iface < KL_IFACE_COUNT) {
+    slot->pkt.qos = kl_cost_clamp((uint32_t)pkt->qos + link_cost(pkt->last_hop_id, iface, rssi, now_ms));
+  }
 }
 
-void KlintoRouter::cancel_broadcast(uint32_t packet_id) {
+/** Пакет услышан от другого ретранслятора: на этом транспорте наш повтор не нужен. Остальные транспорты не
+ * трогаем — через этот узел они могут быть единственным мостом. Маяк подавляется со второго раза, чтобы у
+ * соседей оставался резервный родитель. */
+void KlintoRouter::cancel_broadcast(uint32_t src_id, uint32_t packet_id, uint8_t iface) {
+  if (iface >= KL_IFACE_COUNT) return;
   for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
-    if (bcasts_[i].used && bcasts_[i].packet_id == packet_id) bcasts_[i].used = false;
+    kl_bcast_slot_t &s = bcasts_[i];
+    if (!s.used || s.packet_id != packet_id || s.pkt.src_id != src_id) continue;
+    if (s.heard[iface] < 255) s.heard[iface]++;
+    if (s.heard[iface] >= (s.pkt.type == KL_TYPE_GW_BEACON ? 2 : 1)) s.mask &= (uint8_t)~(1u << iface);
+    if (!s.mask) s.used = false;
   }
+}
+
+void KlintoRouter::run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms) {
+  kl_packet_t pkt = slot.pkt;
+  uint8_t mask = slot.mask;
+  slot.used = false;
+  const uint8_t limit = pkt.ttl > KL_HOP_LIMIT_MAX ? KL_HOP_LIMIT_MAX : pkt.ttl;
+  if (pkt.type == KL_TYPE_GW_BEACON) {
+    if (gw_.valid && gw_.gateway_id == pkt.src_id) {
+      /* Объявляем свой действующий путь, а не тот, которым пришла эта копия. */
+      pkt.hop_count = (uint8_t)(gw_.hops + 1);
+      pkt.qos = gw_.cost;
+    } else {
+      pkt.hop_count++;
+      pkt.qos = kl_cost_clamp((uint32_t)pkt.qos + KL_COST_ESPNOW_HOP);
+    }
+    if (pkt.hop_count >= limit) return;
+    /* Эфир LoRa дорог: маяк одного шлюза уходит в него не чаще раза в 9 с. */
+    if (mask & KL_IFACE_MASK_LORA) {
+      uint8_t k = 0;
+      for (uint8_t i = 0; i < 4; ++i) {
+        if (lora_beacon_gw_[i] == pkt.src_id) {
+          k = i;
+          break;
+        }
+        if (lora_beacon_ms_[i] < lora_beacon_ms_[k]) k = i;
+      }
+      if (lora_beacon_gw_[k] == pkt.src_id && now_ms - lora_beacon_ms_[k] < 9000u) {
+        mask &= (uint8_t)~KL_IFACE_MASK_LORA;
+      } else {
+        lora_beacon_gw_[k] = pkt.src_id;
+        lora_beacon_ms_[k] = now_ms;
+      }
+    }
+  } else {
+    if ((uint8_t)(pkt.hop_count + 1) >= limit) return;
+    pkt.hop_count++;
+  }
+  if (!mask || !take_token(&relay_tokens_, &relay_refill_ms_, 40, 50, now_ms)) return;
+  if (pkt.type == KL_TYPE_GW_BEACON && pkt.payload_len >= 11) {
+    /* Маяк из другой соты (пришёл по общей LoRa): в неподписанном поле frag_index сообщаем соседям свой канал. */
+    pkt.frag_index = pkt.payload[10] != cfg_.wifi_channel ? cfg_.wifi_channel : 0;
+    pkt.frag_total = 0;
+  }
+#if !KL_KMESH_V1
+  // v1 переписывает payload ретранслированного управления. В v2 подпись
+  // покрывает payload — ретранслятор обязан пересылать его как есть.
+  if (pkt.type == KL_TYPE_GW_BEACON) {
+    uint8_t payload[11];
+    const uint8_t advertised = pkt.payload_len >= 11 ? pkt.payload[10] : 0;
+    const uint32_t gateway_id = pkt.payload_len >= 8 ? kl_read_le32(pkt.payload + 4) : pkt.src_id;
+    kl_write_le32(payload, cfg_.node_id);
+    kl_write_le32(payload + 4, gateway_id);
+    payload[8] = 0;
+    payload[9] = capabilities_;
+    payload[10] = advertised;
+    kl_packet_set_payload(&pkt, payload, advertised ? 11 : 10);
+  } else if (pkt.type == KL_TYPE_RREQ && pkt.payload_len >= 4) {
+    kl_write_le32(pkt.payload, cfg_.node_id);
+  }
+#endif
+  bool any = false;
+  for (uint8_t i = 0; i < KL_IFACE_COUNT; ++i) {
+    if (mask & (1u << i)) any |= transmit(&pkt, i, KL_BROADCAST_ID, now_ms);
+  }
+  if (any) stats_.relayed++;
 }
 
 void KlintoRouter::tick(uint32_t now_ms) {
@@ -939,65 +998,51 @@ void KlintoRouter::tick(uint32_t now_ms) {
 
   /* Broadcast suppression queue. */
   for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
-    if (!bcasts_[i].used || now_ms < bcasts_[i].due_ms) continue;
-    kl_packet_t pkt = bcasts_[i].pkt;
-    bcasts_[i].used = false;
-    if ((uint8_t)(pkt.hop_count + 1) >= pkt.ttl) continue;
-    pkt.hop_count++;
-#if !KL_KMESH_V1
-    // v1 переписывает payload ретранслированного управления. В v2 подпись
-    // покрывает payload — ретранслятор обязан пересылать его как есть.
-    if (pkt.type == KL_TYPE_GW_BEACON) {
-      uint8_t payload[10];
-      const uint32_t gateway_id = pkt.payload_len >= 8 ? kl_read_le32(pkt.payload + 4) : pkt.src_id;
-      kl_write_le32(payload, cfg_.node_id);
-      kl_write_le32(payload + 4, gateway_id);
-      payload[8] = 0;
-      payload[9] = capabilities_;
-      kl_packet_set_payload(&pkt, payload, sizeof(payload));
-    } else if (pkt.type == KL_TYPE_RREQ && pkt.payload_len >= 4) {
-      kl_write_le32(pkt.payload, cfg_.node_id);
-    }
-#endif
-    if (transmit_on_all(&pkt, now_ms)) stats_.relayed++;
+    if (bcasts_[i].used && now_ms >= bcasts_[i].due_ms) run_broadcast(bcasts_[i], now_ms);
   }
 
   /* ACK retries. */
   for (uint16_t i = 0; i < KL_ACK_TABLE; ++i) {
     if (!acks_[i].used || now_ms < acks_[i].deadline_ms) continue;
     kl_ack_slot_t &slot = acks_[i];
+    const bool to_gw = slot.pkt.dst_id == KL_ANY_GATEWAY_ID;
     if (slot.attempts >= cfg_.ack_retries) {
       stats_.failures++;
       slot.used = false;
       if (sink_.status) {
         sink_.status(sink_.ctx, slot.pkt.msg_uuid, slot.pkt.packet_id, KL_STATUS_FAILED);
       }
-      if (slot.pkt.dst_id != KL_ANY_GATEWAY_ID) {
-        for (uint16_t r = 0; r < KL_ROUTE_TABLE_SIZE; ++r) {
-          if (routes_[r].valid && routes_[r].dst_id == slot.pkt.dst_id) routes_[r].valid = false;
-        }
-        send_rreq(slot.pkt.dst_id, 0xFF, now_ms);
+      if (!to_gw) {
+        kl_route_entry_t *r = mutable_route(slot.pkt.dst_id);
+        if (r) r->valid = false;
+        send_rreq(slot.pkt.dst_id, 1, now_ms);
       }
       continue;
     }
     slot.attempts++;
     stats_.retries++;
-    if (slot.attempts >= 2 && slot.pkt.dst_id != KL_ANY_GATEWAY_ID) {
-      for (uint16_t r = 0; r < KL_ROUTE_TABLE_SIZE; ++r) {
-        if (routes_[r].valid && routes_[r].dst_id == slot.pkt.dst_id) routes_[r].valid = false;
-      }
-      send_rreq(slot.pkt.dst_id, 0xFF, now_ms);
+    /* Потерю засчитываем соседу, через которого ушло, и пробуем лучший путь из известных. */
+    if (to_gw) {
+      note_link(slot.hop_id, slot.hop_iface, false);
+      select_gateway(now_ms);
+    } else if (!route_failover(slot.pkt.dst_id, now_ms) && slot.attempts >= 2) {
+      kl_route_entry_t *r = mutable_route(slot.pkt.dst_id);
+      if (r) r->valid = false;
+      send_rreq(slot.pkt.dst_id, (uint8_t)(slot.attempts - 1), now_ms);
       slot.deadline_ms = now_ms + cfg_.ack_timeout_ms;
       continue;
     }
-    const kl_route_entry_t *r = find_route(slot.pkt.dst_id);
-    if (r) {
-      transmit(&slot.pkt, r->iface, r->next_hop_id, now_ms);
+    uint32_t hop = KL_INVALID_ID;
+    uint8_t iface = slot.hop_iface;
+    if (dispatch(&slot.pkt, KL_INVALID_ID, now_ms, &hop, &iface)) {
+      slot.hop_id = hop;
+      slot.hop_iface = iface;
     } else if (gw_.valid) {
       transmit(&slot.pkt, gw_.iface, gw_.next_hop_id, now_ms);
+    } else if (to_gw) {
+      transmit_on_all(&slot.pkt, now_ms);
     }
-    const uint32_t backoff = cfg_.ack_timeout_ms * slot.attempts;
-    slot.deadline_ms = now_ms + backoff;
+    slot.deadline_ms = now_ms + cfg_.ack_timeout_ms * slot.attempts + (iface == KL_IFACE_LORA ? 2000u : 0u);
   }
 
   /* Pending queue: retry route discovery. */
@@ -1014,7 +1059,7 @@ void KlintoRouter::tick(uint32_t now_ms) {
     }
     pending_[i].tries++;
     pending_[i].next_try_ms = now_ms + KL_RREQ_RETRY_MS;
-    send_rreq(pending_[i].pkt.dst_id, pending_[i].iface_hint, now_ms);
+    send_rreq(pending_[i].pkt.dst_id, pending_[i].tries, now_ms);
   }
 
   maybe_presence(now_ms);
@@ -1047,6 +1092,8 @@ void KlintoRouter::on_channel_changed(uint8_t wifi_channel) {
   memset(routes_, 0, sizeof(routes_));
   memset(neighbors_, 0, sizeof(neighbors_));
   memset(&gw_, 0, sizeof(gw_));
+  memset(gwc_, 0, sizeof(gwc_));
+  relay_beacon_ms_ = 0;
   memset(pending_, 0, sizeof(pending_));
   memset(acks_, 0, sizeof(acks_));
   memset(bcasts_, 0, sizeof(bcasts_));
@@ -1104,6 +1151,7 @@ void KlintoRouter::emit_mobile_beacon(uint32_t now_ms) {
   kl_packet_init(&beacon, KL_TYPE_GW_BEACON, cfg_.node_id, KL_BROADCAST_ID, KL_BROADCAST_ID, 0);
   beacon.ttl = cfg_.gw_max_hops;
   beacon.hop_count = cfg_.mobile_gw_hops;
+  beacon.qos = kl_cost_clamp((uint32_t)cfg_.mobile_gw_hops * KL_COST_ESPNOW_HOP);
   uint8_t payload[11];
   kl_write_le32(payload, cfg_.node_id);
   kl_write_le32(payload + 4, cfg_.node_id);

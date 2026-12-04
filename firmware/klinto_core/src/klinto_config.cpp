@@ -40,14 +40,14 @@ void kl_config_defaults(kl_config_t *cfg) {
   cfg->lora.dio0 = 2;
   cfg->lora.dio1 = 2;
   cfg->lora.busy = 10;
-  cfg->lora.freq_mhz = 869.525f;
+  cfg->lora.freq_mhz = KL_LORA_NETWORK_FREQ_MHZ;
   cfg->lora.sf = 7; /* сеть: SF7 / BW250 / CR4/5 */
   cfg->lora.bw_khz = 250.0f;
   cfg->lora.cr = 5;
   cfg->lora.preamble = 8;
-  cfg->lora.power_dbm = 17;
+  cfg->lora.power_dbm = KL_LORA_MAX_POWER_DBM;
   cfg->lora.sync_word = 0x12;
-  cfg->lora.max_airtime_ms_per_min = 36000; /* 60% -> 1% regulatory cap */
+  cfg->lora.max_airtime_ms_per_min = KL_LORA_AIRTIME_MS_PER_MIN;
 
   cfg->ttl = KL_DEFAULT_TTL;
   cfg->gw_max_hops = KL_DEFAULT_GW_HOPS;
@@ -102,8 +102,13 @@ bool kl_config_validate(kl_config_t *cfg) {
   cfg->lora.sf = 7;
   cfg->lora.bw_khz = 250.0f;
   cfg->lora.cr = 5;
-  if (cfg->lora.freq_mhz <= 0) cfg->lora.freq_mhz = 869.525f;
-  if (cfg->lora.max_airtime_ms_per_min == 0) cfg->lora.max_airtime_ms_per_min = 36000;
+  /* Частота тоже общая; мощность и время в эфире не выше разрешённых, что бы ни хранилось в старых настройках. */
+  cfg->lora.freq_mhz = KL_LORA_NETWORK_FREQ_MHZ;
+  cfg->lora.sync_word = KL_LORA_NETWORK_SYNC;
+  if (cfg->lora.power_dbm > KL_LORA_MAX_POWER_DBM) cfg->lora.power_dbm = KL_LORA_MAX_POWER_DBM;
+  if (!cfg->lora.max_airtime_ms_per_min || cfg->lora.max_airtime_ms_per_min > KL_LORA_AIRTIME_MS_PER_MIN) {
+    cfg->lora.max_airtime_ms_per_min = KL_LORA_AIRTIME_MS_PER_MIN;
+  }
   if (cfg->lora_low_watermark < 50 || cfg->lora_low_watermark > 95) cfg->lora_low_watermark = 70;
   if (cfg->role == KL_ROLE_GATEWAY && cfg->gateway_id == KL_INVALID_ID) cfg->gateway_id = cfg->node_id;
   /* 0 and 1 are protocol sentinels (KL_INVALID_ID / KL_ANY_GATEWAY_ID). */

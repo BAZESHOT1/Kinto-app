@@ -89,7 +89,7 @@ export default function ModuleViewScreen() {
         </View>
       </View>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
-        {!d.gateway ? <Tile label="Подключено по Bluetooth" value={d.live?.clients !== undefined ? `${d.live.clients} из ${d.live.maxClients || 5}` : 'Нет данных'} /> : null}
+        {!d.gateway ? <Tile label="Подключено по Bluetooth" value={d.live?.clients !== undefined ? `${d.live.clients} из ${d.live.maxClients || 6}` : 'Нет данных'} /> : null}
         {!d.gateway ? <Tile label="Ретрансляция" value={a?.relay === false ? 'Выключена' : 'Включена'} /> : null}
         <Tile label="LoRa" value={d.lora ? 'Работает' : 'Нет сигнала'} />
         {battery ? <Tile label="Заряд" value={battery} /> : <Tile label="Прошивка" value={d.firmware || 'Неизвестна'} />}
@@ -129,7 +129,7 @@ export default function ModuleViewScreen() {
               <SettingsToggle icon="repeat-outline" title="Ретрансляция" subtitle="Модуль передаёт пакеты сети дальше" value={a.relay} onValueChange={(v) => void save({ relay: v })} />
               <SettingsRow icon="phone-portrait-outline" title="Подключений одновременно" subtitle="Ваши пакеты всегда идут первыми"
                 right={<Text style={{ color: theme.accent, fontSize: 16, fontWeight: '700' }}>{a.maxClients}</Text>}
-                onPress={() => void save({ maxClients: (a.maxClients % 5) + 1 })} />
+                onPress={() => void save({ maxClients: (a.maxClients % 6) + 1 })} />
             </GlassCard>
           </SettingsSection>
         </>
@@ -138,6 +138,16 @@ export default function ModuleViewScreen() {
       {!d.gateway ? <ModuleStats device={d} /> : null}
       {!d.gateway ? <ModuleFirmware device={d} /> : null}
       {!d.gateway && a ? <ModuleApiKey device={d} onChange={() => void qc.invalidateQueries({ queryKey: ['kmesh-access'] })} /> : null}
+
+      {a ? (
+        <SettingsSection title="Карта покрытия">
+          <GlassCard>
+            <SettingsToggle icon="map-outline" title="Показывать на карте"
+              subtitle={d.gateway ? 'Шлюзы видны всем участникам' : 'Все увидят примерное место модуля. Не включайте, если носите его с собой.'}
+              value={d.gateway || Boolean(a.mapVisible)} onValueChange={(mapVisible) => { if (!d.gateway) void save({ mapVisible }); }} />
+          </GlassCard>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title="Устройство">
         <GlassCard>

@@ -99,6 +99,16 @@ export function splitSegments(envelope: Uint8Array, msgId: number): Uint8Array[]
   return out;
 }
 
+/** Один конверт приходит по нескольким подключениям сразу: второй раз он не обрабатывается. */
+const seenEnvelopes = new Set<string>();
+function seenBefore(nonce: Uint8Array): boolean {
+  const key = Array.from(nonce).join('.');
+  if (seenEnvelopes.has(key)) return true;
+  seenEnvelopes.add(key);
+  if (seenEnvelopes.size > 256) seenEnvelopes.delete(seenEnvelopes.values().next().value as string);
+  return false;
+}
+
 function handleEnvelope(bytes: Uint8Array): void {
   const session = getSession();
   if (!session?.meshRelayKey) return;
@@ -106,6 +116,7 @@ function handleEnvelope(bytes: Uint8Array): void {
   if (!env || env.scheme !== SCHEME_SESSION) return;
   try {
     const plain = gcm(fromB64(session.meshRelayKey), env.nonce).decrypt(env.ciphertext);
+    if (seenBefore(env.nonce)) return;
     const body = plain[0] & 1 ? inflateSync(plain.subarray(1)) : plain.subarray(1);
     const res = JSON.parse(utf8Decode(body)) as { i?: number; s?: number; b?: unknown; e?: string };
     // Событие от Hub без запроса (например входящий звонок по kMesh).

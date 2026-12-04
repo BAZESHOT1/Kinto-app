@@ -49,6 +49,7 @@ uint8_t KlintoClientBridge::client_level(uint8_t client) const {
   /* Модуль без владельца помогает всем, но настроить его нельзя, пока он не привязан. */
   if (!bound()) return KL_ACCESS_GUEST;
   if (fresh && c.authed && c.net_id == cfg_.owner_net_id) return KL_ACCESS_OWNER;
+  if (fresh && c.over) return KL_ACCESS_NONE;
   if (!access_.guests_enabled) return KL_ACCESS_NONE;
   if (access_.is_public) return KL_ACCESS_GUEST;
   if (!fresh || !c.authed || !c.has_grant) return KL_ACCESS_NONE;
@@ -125,6 +126,7 @@ void KlintoClientBridge::handle_auth_begin(uint8_t client, const uint8_t *payloa
   memcpy(c->peer_nonce, payload + 5, 16);
   kl_random_bytes(c->nonce, sizeof(c->nonce));
   c->challenged = true;
+  log_line("[access] client %u: запрос входа %u/6", (unsigned)client, (unsigned)c->attempts);
   uint8_t out[2 + 16 + 97];
   out[0] = 1;
   out[1] = access_.is_public ? 1 : 0;
@@ -210,6 +212,8 @@ void KlintoClientBridge::tick_clients(uint32_t now_ms) {
       continue;
     }
     if (!touch(i) || link_->trusted()) continue;
+    /* Возраст соединения — по тем же часам, что и этот тик: по нему выбирается «лишний». */
+    if (c.last_level == 0xFF) c.since_ms = now_ms;
     count++;
     const uint8_t level = client_level(i);
     if (c.last_level != 0xFF && c.last_level != level) {
@@ -226,16 +230,37 @@ void KlintoClientBridge::tick_clients(uint32_t now_ms) {
     const bool idler = idle_guest < 0 || (int32_t)(c.active_ms - clients_[idle_guest].active_ms) < 0;
     if (level != KL_ACCESS_OWNER && idler) idle_guest = i;
     /* Без доступа соединение держать незачем: место нужно другим. */
-    if (level == KL_ACCESS_NONE && now_ms - c.since_ms > (waiting(i) ? 1800000u : 25000u)) link_->kick(i);
+    if (level == KL_ACCESS_NONE && now_ms - c.since_ms > (waiting(i) ? 1800000u : 25000u)) {
+      log_line("[access] client %u: отключён без доступа (вход %s, reason=%u)", (unsigned)i,
+               c.authed ? "выполнен" : c.challenged ? "не завершён" : "не начат", (unsigned)c.reason);
+      link_->kick(i);
+    }
   }
-  if (count <= access_.max_clients || newest < 0) return;
-  if (client_level((uint8_t)newest) == KL_ACCESS_OWNER) {
-    /* Владелец подключился к заполненному модулю — уступает самый неактивный гость. */
-    if (idle_guest >= 0) link_->kick((uint8_t)idle_guest);
-  } else if (now_ms - clients_[newest].since_ms > 8000u) {
-    link_->kick((uint8_t)newest);
+  if (count <= access_.max_clients || newest < 0) {
+    for (uint8_t i = 0; i < slots; ++i) {
+      if (!clients_[i].over) continue;
+      /* Место освободилось. */
+      clients_[i].over = false;
+      clients_[i].reason = KL_ACC_OK;
+      clients_[i].since_ms = now_ms;
+    }
+    return;
   }
+  /* Лишний — новый клиент; если подключился владелец, уступает самый неактивный гость. */
+  const bool owner_came = client_level((uint8_t)newest) == KL_ACCESS_OWNER;
+  const int victim = owner_came ? idle_guest : newest;
+  if (victim < 0) return;
+  Client &v = clients_[victim];
+  if (!v.over) {
+    v.over = true;
+    v.reason = KL_ACC_BUSY;
+    sched_.drop_client((uint8_t)victim);
+    send_auth_result((uint8_t)victim);
+  }
+  /* Новому даём время доказать, что он владелец. */
+  if (owner_came || now_ms - v.since_ms > 8000u) link_->kick((uint8_t)victim);
 }
+
 
 /** Передать пакеты клиентов в сеть: общая очередь, владелец вперёд. */
 void KlintoClientBridge::pump_clients(uint32_t now_ms) {

@@ -16,6 +16,10 @@ bool KlintoDedup::seen(uint32_t src_id, uint32_t packet_id, uint32_t now_ms) {
 }
 
 bool KlintoDedup::seen_or_add(uint32_t src_id, uint32_t packet_id, uint32_t now_ms) {
+  return classify(src_id, packet_id, 0xFF, now_ms) != KL_SEEN_NEW;
+}
+
+kl_seen_t KlintoDedup::classify(uint32_t src_id, uint32_t packet_id, uint8_t hops, uint32_t now_ms) {
   KlintoGuard guard(lock_);
   for (uint16_t i = 0; i < KL_DEDUP_SIZE; ++i) {
     kl_dedup_entry_t &e = entries_[i];
@@ -24,15 +28,25 @@ bool KlintoDedup::seen_or_add(uint32_t src_id, uint32_t packet_id, uint32_t now_
       e.used = false;
       continue;
     }
-    if (e.src_id == src_id && e.packet_id == packet_id) return true;
+    if (e.src_id != src_id || e.packet_id != packet_id) continue;
+    /* Эхо и петли приходят сразу или прошли больше прыжков, чем первый раз. */
+    if (hops != 0xFF && hops <= e.hops && now_ms - e.seen_ms >= KL_DEDUP_RETRY_GAP_MS &&
+        e.repeats < KL_DEDUP_MAX_REPEATS) {
+      e.repeats++;
+      e.seen_ms = now_ms;
+      return KL_SEEN_RETRY;
+    }
+    return KL_SEEN_DUPLICATE;
   }
   kl_dedup_entry_t &slot = entries_[cursor_];
   slot.src_id = src_id;
   slot.packet_id = packet_id;
   slot.seen_ms = now_ms;
+  slot.hops = hops;
+  slot.repeats = 0;
   slot.used = true;
   cursor_ = (uint16_t)((cursor_ + 1) % KL_DEDUP_SIZE);
-  return false;
+  return KL_SEEN_NEW;
 }
 
 void KlintoDedup::reset() {

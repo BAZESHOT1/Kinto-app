@@ -151,6 +151,7 @@ class KlintoClientBridge {
   struct Client {
     bool active;
     uint8_t gen;
+    bool over; /* сверх предела модуля: доступа нет, пока не освободится место */
     bool authed;            /* пропуск и владение ключом проверены */
     uint8_t attempts;
     uint8_t reason;         /* kl_access_reason_t последней проверки */

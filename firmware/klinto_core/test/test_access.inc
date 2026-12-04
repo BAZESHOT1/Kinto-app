@@ -257,3 +257,64 @@ static void test_access(void) {
   b.loop(100);
   CHECK(acc_sent(w) == before + 1);
 }
+
+/* Шесть клиентов на модуле; седьмой получает отказ «занято», освободившееся место отдаётся новому. */
+static void test_six_clients(void) {
+  kl_config_t cfg;
+  kl_config_defaults(&cfg);
+  cfg.node_id = 11;
+  cfg.owner_net_id = 0xAABBCCDDu;
+  memcpy(cfg.owner_ble_prefix, "aabbccdd", 9);
+  memcpy(cfg.ble_mod6, "7bd24c", 7);
+  static BridgeWorld w;
+  memset(&w, 0, sizeof(w));
+  kl_router_sink_t rs = {&w, bw_send, bw_deliver, bw_status, bw_archive, NULL, NULL};
+  static KlintoRouter router;
+  router.init(&cfg, &rs);
+  static MultiLink link;
+  static KlintoFlashQueue q;
+  static KlintoClientBridge b;
+  kl_bridge_sink_t sink;
+  memset(&sink, 0, sizeof(sink));
+  sink.verify_owner_claim = acc_verify;
+  sink.verify_proof = acc_proof;
+  b.init(&router, &cfg, &link, &q, &sink);
+  kl_access_cfg_t a = b.access();
+  a.is_public = true;
+  CHECK(a.max_clients == 6);
+  b.set_access(a);
+  uint32_t now = 10000;
+  for (uint8_t i = 0; i < 6; ++i) {
+    link.join(i);
+    now += 1100;
+    b.loop(now);
+  }
+  for (uint8_t i = 0; i < 6; ++i) CHECK(b.client_level(i) == KL_ACCESS_GUEST);
+  link.join(6);
+  now += 1100;
+  b.loop(now);
+  CHECK(b.client_level(6) == KL_ACCESS_NONE);
+  const uint8_t *r = link.last(6, KL_CF_AUTH_RESULT);
+  CHECK(r && r[1] == KL_ACCESS_NONE && r[2] == KL_ACC_BUSY);
+  for (uint8_t i = 0; i < 6; ++i) CHECK(b.client_level(i) == KL_ACCESS_GUEST);
+  /* Кто-то ушёл раньше, чем лишнего отключили: он занимает место. */
+  link.conn[2] = false;
+  now += 1100;
+  b.loop(now);
+  CHECK(b.client_level(6) == KL_ACCESS_GUEST);
+  /* Снова полно; новый лишний отключается через несколько секунд. */
+  link.join(2);
+  for (int i = 0; i < 12; ++i) {
+    now += 1000;
+    b.loop(now);
+  }
+  CHECK(link.kicked[2] && !link.conn[2]);
+  /* Владелец входит в заполненный модуль: уступает гость. */
+  link.kicked[2] = false;
+  link.join(2);
+  CHECK(acc_login(b, link, 2, cfg.owner_net_id, 9, 1800000000u, 0, 0) == (KL_ACCESS_OWNER << 8));
+  now += 1100;
+  b.loop(now);
+  CHECK(b.client_level(2) == KL_ACCESS_OWNER);
+  CHECK(b.clients_count() == 6);
+}

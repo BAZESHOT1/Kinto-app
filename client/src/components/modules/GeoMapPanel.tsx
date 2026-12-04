@@ -1,17 +1,44 @@
 /**
- * Карта модулей: подложка OpenFreeMap (MapLibre), оценённые положения стационарных узлов и своих
- * модулей, области слышимости ESP-NOW/LoRa. Данные — коллективные измерения по согласию пользователей (Hub).
+ * Карта покрытия kMesh: шлюзы и модули сети, примерные зоны слышимости ESP-NOW/LoRa. Подложка — OpenFreeMap (MapLibre),
+ * данные — измерения участников по согласию (Hub). Фильтры, легенда и карточка устройства рисуются здесь, сама карта —
+ * в public/geomap.html.
  */
 import React from 'react';
 import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { router } from 'expo-router';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
+import { StatusBadge } from '../settings/SettingsWidgets';
+import { CONTENT_BOTTOM_PAD } from '../../theme/layout';
 import * as api from '../../data/api';
 import type { GeoNode } from '../../data/api';
 import { isGeoEnabled } from '../../geo/geoCollector';
 import { GeoMap } from './GeoMap';
+import { nodeIdFromMac } from './ClusterMap';
+import { useKmesh } from './kmeshHome';
 import { kv } from '../../crypto/storage';
+
+type Kind = 'gateway' | 'public' | 'personal';
+type Filter = 'all' | 'gateway' | 'module' | 'mine';
+type Radio = 'all' | 'espnow' | 'lora';
+
+/** Цвета совпадают со значками в geomap.html. */
+const KINDS: Record<Kind, { title: string; color: string; icon: keyof typeof Ionicons.glyphMap }> = {
+  gateway: { title: 'Шлюз', color: '#3B82F6', icon: 'git-network-outline' },
+  public: { title: 'Публичный модуль', color: '#22C55E', icon: 'radio-outline' },
+  personal: { title: 'Личный модуль', color: '#8B5CF6', icon: 'lock-closed-outline' },
+};
+const LEVELS: Array<[string, string]> = [['#43A047', 'сильный'], ['#FDD835', 'средний'], ['#E53935', 'слабый'], ['#8B5A2B', 'на пределе']];
+const FILTERS: Array<[Filter, string]> = [['all', 'Все'], ['gateway', 'Шлюзы'], ['module', 'Модули'], ['mine', 'Мои']];
+const RADIOS: Array<[Radio, string]> = [['all', 'Всё радио'], ['espnow', 'ESP-NOW'], ['lora', 'LoRa']];
+const CACHE_KEY = 'sg:geo-map-nodes';
+const ONLINE_MS = 30 * 60_000;
+
+export function kindOf(n: GeoNode): Kind {
+  if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
+  return n.profile === 'public' || (!n.profile && !n.mine) ? 'public' : 'personal';
+}
 
 function ago(iso: string): string {
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
@@ -21,15 +48,37 @@ function ago(iso: string): string {
   return `${Math.round(s / 86400)} дн назад`;
 }
 
-const CACHE_KEY = 'sg:geo-map-nodes';
+function Chip({ label, on, onPress }: { label: string; on: boolean; onPress: () => void }) {
+  const theme = useTheme();
+  return (
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityState={{ selected: on }} hitSlop={4}
+      style={{ minHeight: 34, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 999, borderWidth: 1, borderColor: on ? theme.accent : theme.line, backgroundColor: on ? theme.accent : theme.surfaceElevated }}>
+      <Text style={{ color: on ? theme.onAccent : theme.textPrimary, fontSize: 13, fontWeight: '700' }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  const theme = useTheme();
+  return (
+    <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+      <Text style={{ color: theme.textSecondary, fontSize: 13 }}>{label}</Text>
+      <Text style={{ flexShrink: 1, color: theme.textPrimary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>{value}</Text>
+    </View>
+  );
+}
 
 export function GeoMapPanel() {
   const theme = useTheme();
   const { width } = useWindowDimensions();
+  const k = useKmesh();
   const [state, setState] = React.useState<'loading' | 'ready' | 'error'>('loading');
   const [nodes, setNodes] = React.useState<GeoNode[]>([]);
   const [selected, setSelected] = React.useState<number | null>(null);
-  const [focusId] = React.useState<number | null>(null);
+  const [filter, setFilter] = React.useState<Filter>('all');
+  const [radio, setRadio] = React.useState<Radio>('all');
+  const [legend, setLegend] = React.useState(false);
+  const [details, setDetails] = React.useState(false);
   const [tilesError, setTilesError] = React.useState(false);
   const [sharing, setSharing] = React.useState(true);
 
@@ -52,7 +101,7 @@ export function GeoMapPanel() {
       try {
         const cached = JSON.parse(raw) as GeoNode[];
         setNodes((cur) => (cur.length ? cur : cached));
-        setState((s) => (s === 'ready' ? s : 'ready'));
+        setState('ready');
       } catch { /* повреждённый кэш не критичен */ }
     }).catch(() => undefined);
     void load();
@@ -60,8 +109,15 @@ export function GeoMapPanel() {
     return () => clearInterval(t);
   }, [load]);
 
-  const sel = nodes.find((n) => n.nodeId === selected) ?? null;
-  const muted = { color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 } as const;
+  const shown = React.useMemo(
+    () => nodes.filter((n) => filter === 'all' || (filter === 'mine' ? n.mine : (kindOf(n) === 'gateway') === (filter === 'gateway'))),
+    [nodes, filter],
+  );
+  const select = React.useCallback((id: number) => {
+    setSelected(id || null);
+    setDetails(false);
+    if (id) setLegend(false);
+  }, []);
 
   if (state === 'loading') {
     return <View style={{ padding: 24, alignItems: 'center' }}><ActivityIndicator color={theme.accent} /></View>;
@@ -70,51 +126,113 @@ export function GeoMapPanel() {
     return (
       <View style={{ padding: 18, gap: 10, alignItems: 'center' }}>
         <Ionicons name="cloud-offline-outline" size={26} color={theme.textDisabled} />
-        <Text style={[muted, { textAlign: 'center' }]}>Не удалось загрузить карту: нет связи с сервером.</Text>
+        <Text style={{ color: theme.textSecondary, fontSize: 13, textAlign: 'center' }}>Не удалось загрузить карту: нет связи с сервером.</Text>
         <Btn title="Повторить" size="s" onPress={() => { setState('loading'); void load(); }} />
       </View>
     );
   }
+
   const wide = width >= 760;
-  const cardPos = wide
-    ? ({ position: 'absolute', left: 12, top: 12, width: 340 } as const)
-    : ({ position: 'absolute', left: 8, right: 8, bottom: 8 } as const);
-  const radios = [sel?.hasEspnow ? 'ESP-NOW' : null, sel?.hasLora ? 'LoRa' : null].filter(Boolean).join(' + ') || 'нет данных';
+  const bottom = wide ? 12 : CONTENT_BOTTOM_PAD;
+  const sel = shown.find((n) => n.nodeId === selected) ?? null;
+  const card = {
+    position: 'absolute', left: 10, bottom, ...(wide ? { width: 360 } : { right: 10 }), padding: 14, gap: 10, borderRadius: 18,
+    borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surfaceElevated, shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 16, elevation: 8,
+  } as const;
+  const gateways = shown.filter((n) => kindOf(n) === 'gateway').length;
   const hint = tilesError
-    ? 'Не удаётся загрузить подложку карты (OpenFreeMap).'
-    : nodes.length === 0
-      ? 'Пока нет оценённых положений: они появятся, когда участники пройдут рядом со стационарными узлами.'
-      : !sharing
-        ? 'Геопозиция не разрешена: ваши измерения не отправляются, карта по данным других участников.'
-        : '';
+    ? 'Не удаётся загрузить подложку карты.'
+    : !sharing ? 'Геопозиция выключена: вы видите данные других участников.' : '';
+  const mine = sel ? k.devices.find((d) => nodeIdFromMac(d.mac) === sel.nodeId) : undefined;
+
   return (
     <View style={{ flex: 1, minHeight: 320, position: 'relative' }}>
-      <GeoMap nodes={nodes} focusId={focusId} onSelect={setSelected} onTilesError={() => setTilesError(true)} />
-      {hint ? (
-        <View pointerEvents="none" style={{ position: 'absolute', top: 8, left: wide ? 364 : 8, right: 56, backgroundColor: theme.surface + 'EE', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}>
-          <Text style={{ color: tilesError ? theme.warning : theme.textSecondary, fontSize: 12 }}>{hint}</Text>
-        </View>
-      ) : null}
+      <GeoMap nodes={shown} radio={radio} selectedId={selected} onSelect={select} onTilesError={() => setTilesError(true)} />
+
+      <View pointerEvents="box-none" style={{ position: 'absolute', top: 8, left: 0, right: 0, gap: 6 }}>
+        {[FILTERS.map(([id, label]) => <Chip key={id} label={label} on={filter === id} onPress={() => { setFilter(id); setSelected(null); }} />),
+          RADIOS.map(([id, label]) => <Chip key={id} label={label} on={radio === id} onPress={() => setRadio(id)} />)].map((row, index) => (
+          <View key={index} pointerEvents="box-none" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 10 }}>{row}</View>
+        ))}
+        {hint ? (
+          <View pointerEvents="none" style={{ alignSelf: 'flex-start', marginHorizontal: 10, marginRight: 56, backgroundColor: theme.surfaceElevated, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}>
+            <Text style={{ color: tilesError ? theme.warning : theme.textSecondary, fontSize: 12 }}>{hint}</Text>
+          </View>
+        ) : null}
+      </View>
+
       {sel ? (
-        <View style={[cardPos, { gap: 2, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 10, elevation: 6 }]}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Text style={{ flex: 1, color: theme.textPrimary, fontWeight: '800', fontSize: 14 }} numberOfLines={1}>
-              {sel.name || `Узел ${sel.nodeId.toString(16)}`} · {sel.type}
-            </Text>
-            <Pressable onPress={() => setSelected(null)} hitSlop={10} accessibilityRole="button" accessibilityLabel="Закрыть карточку">
-              <Ionicons name="close" size={20} color={theme.textSecondary} />
+        <View style={card}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <View style={{ width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: KINDS[kindOf(sel)].color }}>
+              <Ionicons name={KINDS[kindOf(sel)].icon} size={22} color="#fff" />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 16 }} numberOfLines={1}>{sel.name || mine?.name || KINDS[kindOf(sel)].title}</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }} numberOfLines={1}>{KINDS[kindOf(sel)].title}{sel.mine ? ' · ваш' : ''}</Text>
+            </View>
+            <Pressable onPress={() => setSelected(null)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Закрыть карточку">
+              <Ionicons name="close" size={22} color={theme.textSecondary} />
             </Pressable>
           </View>
-          {sel.official ? (
-            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>Это штатный узел покрытия Kinto и принадлежит команде разработчиков.</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            {Date.now() - new Date(sel.lastHeartbeatAt).getTime() < ONLINE_MS
+              ? <StatusBadge text="В сети" tone="success" />
+              : <StatusBadge text={`Был в сети ${ago(sel.lastHeartbeatAt)}`} tone="neutral" />}
+            {sel.official ? <StatusBadge text="Узел Kinto" tone="accent" /> : null}
+            {sel.hasLora ? <StatusBadge text="LoRa" tone="neutral" /> : null}
+          </View>
+          <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
+          <Row label="Место на карте" value={`примерное, ±${sel.accuracyM} м`} />
+          {details ? (
+            <>
+              <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' и ') || 'нет данных'} />
+              <Row label="Измерений" value={`${sel.measurements} от ${sel.observers} участников`} />
+              <Row label="Последнее измерение" value={ago(sel.lastMeasuredAt)} />
+              <Row label="Уверенность" value={`${Math.round(sel.confidence * 100)}%`} />
+            </>
           ) : null}
-          <Text style={muted}>
-            Заряд: {sel.externalPower ? 'внешнее питание' : sel.battery != null ? `${sel.battery}%` : 'нет данных'} · Радио: {radios}
-          </Text>
-          <Text style={muted}>Измерений: {sel.measurements} (от {sel.observers} участн.) · последнее {new Date(sel.lastMeasuredAt).toLocaleString('ru-RU')}</Text>
-          <Text style={muted}>Heartbeat: {ago(sel.lastHeartbeatAt)} · точность ±{sel.accuracyM} м · уверенность {Math.round(sel.confidence * 100)}%</Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={{ flex: 1 }}><Btn title={details ? 'Скрыть' : 'Подробнее'} variant="ghost" size="s" onPress={() => setDetails((v) => !v)} /></View>
+            {mine ? <View style={{ flex: 1 }}><Btn title="Открыть" size="s" onPress={() => router.push({ pathname: '/module-view', params: { mac: mine.mac } } as never)} /></View> : null}
+          </View>
         </View>
-      ) : null}
+      ) : legend ? (
+        <View style={card}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Text style={{ flex: 1, color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>Обозначения</Text>
+            <Pressable onPress={() => setLegend(false)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Закрыть обозначения">
+              <Ionicons name="close" size={22} color={theme.textSecondary} />
+            </Pressable>
+          </View>
+          {(Object.keys(KINDS) as Kind[]).map((id) => (
+            <View key={id} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <View style={{ width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: KINDS[id].color }}>
+                <Ionicons name={KINDS[id].icon} size={13} color="#fff" />
+              </View>
+              <Text style={{ color: theme.textPrimary, fontSize: 13.5 }}>{KINDS[id].title}</Text>
+            </View>
+          ))}
+          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Обводка цвета приложения — ваше устройство.</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+            {LEVELS.map(([color, label]) => (
+              <View key={label} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <View style={{ width: 12, height: 12, borderRadius: 3, backgroundColor: color }} />
+                <Text style={{ color: theme.textPrimary, fontSize: 13 }}>{label}</Text>
+              </View>
+            ))}
+          </View>
+          <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+            Цвет зоны — уровень сигнала. Сплошная заливка — ESP-NOW, сетка — LoRa. Зоны и положения приблизительные.
+          </Text>
+        </View>
+      ) : (
+        <Pressable onPress={() => setLegend(true)} accessibilityRole="button" accessibilityLabel="Показать обозначения"
+          style={{ position: 'absolute', alignSelf: 'center', bottom, flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40, paddingHorizontal: 16, borderRadius: 999, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surfaceElevated }}>
+          <Ionicons name="information-circle-outline" size={18} color={theme.accent} />
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>Шлюзов: {gateways} · Модулей: {shown.length - gateways}</Text>
+        </Pressable>
+      )}
     </View>
   );
 }

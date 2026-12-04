@@ -1,10 +1,11 @@
 /** Главная страница kMesh: состояние сети, запросы доступа, свои устройства. Технические данные — в «Диагностике». */
 import React from 'react';
-import { Text, View } from 'react-native';
-import { router } from 'expo-router';
+import { Pressable, Text, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
+import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
 import { AccessRequestCard, IconTile, useKmesh, type KmeshDevice, type Tone } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
-import { HeaderIconButton, StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
+import { StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
 import { Btn } from '../../src/components/Btn';
 import { useTheme } from '../../src/theme/useTheme';
 
@@ -26,7 +27,25 @@ function Count({ value, label }: { value: number; label: string }) {
   );
 }
 
+type Tab = 'modules' | 'map';
+
+function TabSwitch({ value, onChange }: { value: Tab; onChange: (tab: Tab) => void }) {
+  const theme = useTheme();
+  return (
+    <View accessibilityRole="tablist" style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, gap: 2 }}>
+      {([['modules', 'Модули'], ['map', 'Карта']] as const).map(([id, label]) => (
+        <Pressable key={id} onPress={() => onChange(id)} accessibilityRole="tab" accessibilityState={{ selected: value === id }} hitSlop={4}
+          style={{ minHeight: 36, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 11, backgroundColor: value === id ? theme.accent : 'transparent' }}>
+          <Text style={{ color: value === id ? theme.onAccent : theme.textSecondary, fontSize: 14, fontWeight: '700' }}>{label}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
 export default function KmeshHomeScreen() {
+  const params = useLocalSearchParams<{ tab?: string }>();
+  const [tab, setTab] = React.useState<Tab>(params.tab === 'map' ? 'map' : 'modules');
   const theme = useTheme();
   const k = useKmesh();
   const requests = (k.access.data?.incoming ?? []).filter((r) => r.status === 'pending');
@@ -36,7 +55,9 @@ export default function KmeshHomeScreen() {
   const color = { success: theme.success, warning: theme.warning, danger: theme.danger, neutral: theme.textPrimary, accent: theme.accent }[k.state.tone];
 
   return (
-    <SettingsPage title="kMesh" right={<HeaderIconButton icon="refresh" label="Обновить" onPress={k.reload} />}>
+    <SettingsPage title="kMesh" fullBleed={tab === 'map'} right={<TabSwitch value={tab} onChange={setTab} />}>
+      {tab === 'map' ? <GeoMapPanel /> : (
+      <>
       <GlassCard style={{ marginBottom: 14 }}>
         <View style={{ padding: 16, gap: 12 }}>
           <View accessibilityLiveRegion="polite" style={{ gap: 3 }}>
@@ -103,10 +124,11 @@ export default function KmeshHomeScreen() {
       <SettingsSection title="Настройки сети">
         <GlassCard>
           <SettingsRow icon="bluetooth-outline" title="Подключение к модулям" subtitle={MODE_TEXT[k.pool.settings.mode]} onPress={() => router.push('/modules-connect' as never)} />
-          <SettingsRow icon="map-outline" title="Карта покрытия" onPress={() => router.push({ pathname: '/modules-diagnostics', params: { tab: 'map' } } as never)} />
           <SettingsRow icon="pulse-outline" title="Диагностика" subtitle="Сигналы, прошивки, соседи и журнал" onPress={() => router.push('/modules-diagnostics' as never)} />
         </GlassCard>
       </SettingsSection>
+      </>
+      )}
     </SettingsPage>
   );
 }

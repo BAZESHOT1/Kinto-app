@@ -80,7 +80,7 @@
 #define KL_LORA_BUSY 10
 #endif
 #ifndef KL_LORA_FREQ
-#define KL_LORA_FREQ 869.525f
+#define KL_LORA_FREQ KL_LORA_NETWORK_FREQ_MHZ
 #endif
 #ifndef KL_LORA_SF
 #define KL_LORA_SF 7
@@ -314,11 +314,8 @@ bool KlintoNode::loadConfig() {
   cfg_.batt_ratio_x100 = (uint16_t)(KL_BATT_RATIO * 100.0f + 0.5f);
 #endif
   loadHw();
-  /* Все чипы (включая SX1278) работают на общей частоте сети 868/869 МГц: узлы в одном
-   * диапазоне слышат друг друга по LoRa. Частота и sync word — из плана каналов соты. */
+  /* Частота и sync word LoRa общие для всей сети (план каналов): по LoRa слышат друг друга и разные соты. */
   if (cfg_.lora_present) {
-    const bool is433 = cfg_.lora.freq_mhz > 0.0f && cfg_.lora.freq_mhz < 500.0f;
-    if (is433 || cfg_.lora.freq_mhz <= 0.0f) cfg_.lora.freq_mhz = 869.525f;
     const uint8_t ch = cfg_.wifi_channel >= 1 && cfg_.wifi_channel <= KL_CHANNEL_COUNT ? cfg_.wifi_channel : 1;
     kl_channel_plan_apply(&cfg_, ch);
   }
@@ -449,6 +446,7 @@ bool KlintoNode::begin() {
   /* Шлюз и узел — разные сборки (Wi-Fi/HTTP против BLE): образ одного другому не подходит. */
   ota_.set_variant((uint8_t)(KL_CUSTOM_BUILD ? 2 : KL_HAS_MQTT ? 1 : 0));
   ota_.set_bad_build(kl_ota_esp32_bad_build());
+  ota_.set_transit(router_.relay_enabled());
   ota_pending_ = kl_ota_esp32_pending();
   ota_need_ifc_ = kl_ota_esp32_need_ifc();
   if (ota_pending_) {
@@ -782,7 +780,6 @@ void KlintoNode::sinkPresence(void *ctx, const kl_packet_t *pkt, int16_t rssi, u
 }
 
 void KlintoNode::sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface) {
-  (void)iface;
   KlintoNode *self = (KlintoNode *)ctx;
   if (!pkt) return;
   uint32_t gateway_id = pkt->src_id;
@@ -798,8 +795,8 @@ void KlintoNode::sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uin
   if (pkt->payload_len == 15 || pkt->payload_len == 15 + 97) {
     self->bridge_.clock().note(kl_read_le32(pkt->payload + 11), kl_uptime_ms());
   }
-  self->cell_.on_beacon(gateway_id, pkt->hop_count, rssi, kl_uptime_ms(),
-                        advertised_channel);
+  self->cell_.on_radio_beacon(iface, gateway_id, pkt->hop_count, rssi, kl_uptime_ms(), advertised_channel,
+                              pkt->frag_total ? 0 : pkt->frag_index);
 }
 
 bool KlintoNode::cellApplyChannel(void *ctx, uint8_t wifi_channel) {
@@ -954,6 +951,7 @@ void KlintoNode::loadAccess() {
 #endif
   bridge_.set_access(a);
   router_.set_relay_allowed(a.relay_enabled);
+  ota_.set_transit(router_.relay_enabled());
   updateAdv();
 }
 

@@ -278,6 +278,9 @@ export type GeoNode = {
   name: string;
   type: string;
   stationary: boolean;
+  /** gateway — шлюз, module — модуль сети. Старые ответы поля не содержат. */
+  kind?: 'gateway' | 'module';
+  profile?: 'public' | 'personal' | null;
   mine: boolean;
   lastHeartbeatAt: string;
   lastMeasuredAt: string;
@@ -2138,7 +2141,7 @@ export const api = {
   kmeshAccessRevoke: (id: string) =>
     req<{ ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/access/${id}/revoke`, { method: 'POST', body: '{}' }),
   kmeshModuleAccess: (moduleMac: string, patch: Partial<KmeshModuleAccess>) =>
-    req<KmeshModuleAccess & { ok: true; config: KmeshSignedConfig }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/access`, {
+    req<Partial<KmeshModuleAccess> & { ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/access`, {
       method: 'PATCH', body: JSON.stringify(patch),
     }),
 
@@ -2367,7 +2370,7 @@ export const api = {
 
 export { toB64u };
 
-export interface KmeshModuleAccess { public: boolean; guests: boolean; requests: boolean; relay: boolean; maxClients: number }
+export interface KmeshModuleAccess { public: boolean; guests: boolean; requests: boolean; relay: boolean; maxClients: number; mapVisible?: boolean }
 /** Подписанная Hub команда: queued — уже ушла модулю через шлюз. */
 export interface KmeshSignedConfig { epoch: number; p: string; sig: string; queued: boolean }
 export interface KmeshAccessItem {

@@ -21,6 +21,16 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* Общий профиль LoRa сети (РФ, полоса 868,7–869,2 МГц, до 25 мВт). */
+#define KL_LORA_NETWORK_FREQ_HZ 868950000u
+#define KL_LORA_NETWORK_FREQ_MHZ 868.95f
+#define KL_LORA_NETWORK_BW_KHZ 250
+#define KL_LORA_NETWORK_SF 7
+#define KL_LORA_NETWORK_SYNC 0x12
+#define KL_LORA_MAX_POWER_DBM 14
+/* Не больше 10 % времени в эфире: частота общая для всех сот. */
+#define KL_LORA_AIRTIME_MS_PER_MIN 6000u
+
 #define KL_MAX_PAYLOAD 200
 #define KL_MAX_PACKET_SIZE 256
 #define KL_MAX_TEXT 160

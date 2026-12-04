@@ -203,6 +203,7 @@ bool KlintoOta::handle_packet(const kl_packet_t *pkt, uint32_t now_ms) {
     if (!kl_ota_decode_announce(pkt->payload, pkt->payload_len, &m)) return true;
     if (source_) return true; /* источник уже раздаёт свой патч */
     handle_announce(m, now_ms);
+    if (m.chip != chip_arch_ || m.variant != variant_) transit_announce(m, pkt->payload, pkt->payload_len, now_ms);
     return true;
   }
   if (pkt->type == KL_TYPE_OTA_CHUNK) {
@@ -213,7 +214,11 @@ bool KlintoOta::handle_packet(const kl_packet_t *pkt, uint32_t now_ms) {
     if (!kl_ota_decode_chunk(pkt->payload, pkt->payload_len, &patch_id, &index, &data, &len)) {
       return true;
     }
-    if (!source_) handle_chunk(patch_id, index, data, len, now_ms);
+    if (transit_live(patch_id, now_ms)) {
+      transit_chunk(patch_id, index, pkt->payload, pkt->payload_len, now_ms);
+    } else if (!source_) {
+      handle_chunk(patch_id, index, data, len, now_ms);
+    }
     return true;
   }
   if (pkt->type == KL_TYPE_OTA_NACK) {
@@ -221,10 +226,77 @@ bool KlintoOta::handle_packet(const kl_packet_t *pkt, uint32_t now_ms) {
     uint16_t window = 0;
     uint32_t mask = 0;
     if (!kl_ota_decode_nack(pkt->payload, pkt->payload_len, &patch_id, &window, &mask)) return true;
-    if (source_) handle_nack(patch_id, window, mask, now_ms);
+    if (source_ && patch_id == manifest_.patch_id) {
+      handle_nack(patch_id, window, mask, now_ms);
+    } else if (transit_live(patch_id, now_ms)) {
+      transit_nack(patch_id, window, mask, pkt->payload, pkt->payload_len, now_ms);
+    }
     return true;
   }
   return false;
+}
+
+/* --------------------------------------------------------- транзит ----- */
+
+void KlintoOta::transit_forward(uint8_t type, const uint8_t *payload, size_t len) {
+  forwarding_ = true;
+  send_packet(type, payload, len, true);
+  forwarding_ = false;
+}
+
+void KlintoOta::transit_announce(const kl_ota_manifest_t &m, const uint8_t *payload, size_t len, uint32_t now_ms) {
+  if (!transit_allowed_ || !has_platform_ || !platform_.verify_signature) return;
+  if (state_ != KL_OTA_IDLE) return; /* своё обновление важнее чужого */
+  /* Пока идёт одна чужая раздача, другая её не перебивает. */
+  if (transit_until_ && m.patch_id != transit_patch_ && (int32_t)(transit_until_ - now_ms) > 0) return;
+  const bool same = transit_until_ && m.patch_id == transit_patch_;
+  if (same && now_ms - transit_announce_ms_ < 30000u) return;
+  uint8_t digest[32];
+  kl_ota_manifest_digest(&m, digest);
+  /* Дальше уходит только то, что подписал разработчик: эфир чужими «прошивками» не занять. */
+  if (!platform_.verify_signature(platform_.ctx, digest, m.sig, m.sig_len)) return;
+  transit_patch_ = m.patch_id;
+  transit_mask_ = m.ifc_mask;
+  transit_announce_ms_ = now_ms;
+  transit_until_ = now_ms + 600000u;
+  transit_forward(KL_TYPE_OTA_ANNOUNCE, payload, len);
+}
+
+void KlintoOta::transit_chunk(uint16_t patch_id, uint16_t index, const uint8_t *payload, size_t len,
+                              uint32_t now_ms) {
+  const uint32_t key = ((uint32_t)patch_id << 16) | index;
+  for (const Recent &r : recent_chunks_) {
+    if (r.used && r.key == key && now_ms - r.ms < 1500u) return;
+  }
+  const uint32_t add = (now_ms - transit_refill_ms_) / 100u;
+  if (add) {
+    transit_tokens_ = (uint8_t)(transit_tokens_ + add > 8u ? 8u : transit_tokens_ + add);
+    transit_refill_ms_ = now_ms;
+  }
+  if (!transit_tokens_) return; /* пропущенный кусок приёмник запросит повторно */
+  transit_tokens_--;
+  Recent &slot = recent_chunks_[recent_chunk_at_++ % 32];
+  slot.key = key;
+  slot.ms = now_ms;
+  slot.used = true;
+  transit_until_ = now_ms + 600000u;
+  transit_chunks_++;
+  transit_forward(KL_TYPE_OTA_CHUNK, payload, len);
+}
+
+void KlintoOta::transit_nack(uint16_t patch_id, uint16_t window, uint32_t mask, const uint8_t *payload, size_t len,
+                             uint32_t now_ms) {
+  const uint32_t key = (((uint32_t)patch_id << 16) | window) ^ (mask * 2654435761u);
+  for (const Recent &r : recent_nacks_) {
+    if (r.used && r.key == key && now_ms - r.ms < 1800u) return;
+  }
+  Recent &slot = recent_nacks_[recent_nack_at_++ % 6];
+  slot.key = key;
+  slot.ms = now_ms;
+  slot.used = true;
+  transit_until_ = now_ms + 600000u;
+  transit_forward(KL_TYPE_OTA_NACK, payload, len);
+  if (window == 0xFFFF) transit_until_ = now_ms + 5000u; /* приёмник всё собрал */
 }
 
 void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {

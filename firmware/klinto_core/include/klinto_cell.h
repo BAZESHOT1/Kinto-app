@@ -14,6 +14,7 @@
 #define KLINTO_CELL_H
 
 #include "klinto_config.h"
+#include "klinto_net.h"
 #include "klinto_channel_plan.h"
 
 enum kl_cell_state_t : uint8_t {
@@ -74,6 +75,13 @@ class KlintoCellManager {
   void on_beacon(uint32_t gateway_id, uint8_t hops, int16_t rssi, uint32_t now_ms,
                  uint8_t advertised_channel = 0);
 
+  /**
+   * Маяк с учётом радио. LoRa общая для всех сот: пока слышна своя сота по ESP-NOW, маяки по LoRa канал не меняют.
+   * relay_channel — канал ретранслятора, если он отличается от канала шлюза (маяк пришёл из другой соты), иначе 0.
+   */
+  void on_radio_beacon(uint8_t iface, uint32_t gateway_id, uint8_t hops, int16_t rssi, uint32_t now_ms,
+                       uint8_t advertised_channel, uint8_t relay_channel);
+
   uint8_t channel() const { return current_channel_; }
   uint8_t state() const { return state_; }
   uint32_t best_gateway() const { return best_gateway_; }
@@ -126,6 +134,9 @@ class KlintoCellManager {
     return index < pref_channel_ ? index : (uint8_t)(index + 1);
   }
   uint8_t pref_channel_ = 0;
+  uint32_t espnow_beacon_ms_ = 0;
+  uint32_t lora_beacon_ms_ = 0;
+  uint32_t lora_gateway_ = 0;
   /** Связь с кластером пропала: сначала переподключаемся на том же канале (пробами). */
   uint32_t recover_started_ms_ = 0;
   uint32_t recover_probe_ms_ = 0;

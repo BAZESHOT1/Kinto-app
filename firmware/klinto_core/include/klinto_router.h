@@ -13,6 +13,7 @@
 #include "klinto_config.h"
 #include "klinto_packet.h"
 #include "klinto_dedup.h"
+#include "klinto_metric.h"
 #include "klinto_net.h"
 
 #if defined(ESP_PLATFORM)
@@ -21,6 +22,10 @@
 #if !defined(KL_ROUTE_TABLE_SIZE) && defined(CONFIG_IDF_TARGET_ESP32C3)
 /* C3: память нужна TLS-соединению шлюза с Hub. */
 #define KL_ROUTE_TABLE_SIZE 96
+#endif
+#if !defined(KL_ROUTE_TABLE_SIZE) && defined(CONFIG_IDF_TARGET_ESP32)
+/* Классический ESP32: узлу хватает соседей и нужных направлений, память отдана BLE-клиентам. */
+#define KL_ROUTE_TABLE_SIZE 128
 #endif
 #ifndef KL_ROUTE_TABLE_SIZE
 #define KL_ROUTE_TABLE_SIZE 256
@@ -37,6 +42,10 @@
 #ifndef KL_BCAST_QUEUE
 #define KL_BCAST_QUEUE 8
 #endif
+/** Кандидаты в родители по пути к шлюзам (основной и резервные). */
+#ifndef KL_GW_CANDIDATES
+#define KL_GW_CANDIDATES 6
+#endif
 #define KL_RREQ_RETRY_MS 2500u
 #define KL_RREQ_MAX_TRIES 3
 #define KL_CAP_MOBILE_GW 0x04
@@ -52,6 +61,14 @@ struct kl_route_entry_t {
   uint32_t expires_ms;
   bool valid;
   bool is_gateway;
+  uint8_t cost;
+  /* Резервный путь: подставляется сразу, как только основной перестаёт отвечать. */
+  bool alt_valid;
+  uint8_t alt_iface;
+  uint8_t alt_hops;
+  uint8_t alt_cost;
+  uint32_t alt_next_hop_id;
+  uint32_t alt_seen_ms;
 };
 
 struct kl_neighbor_t {
@@ -67,6 +84,13 @@ struct kl_neighbor_t {
   uint32_t lora_ms;
   int16_t espnow_rssi;
   int16_t lora_rssi;
+  /* Надёжность по транспортам: недавние потери и разброс RSSI (движение). */
+  uint8_t espnow_fail;
+  uint8_t lora_fail;
+  uint8_t espnow_jitter;
+  uint8_t lora_jitter;
+  bool portable;
+  bool low_power;
 };
 
 struct kl_gw_route_t {
@@ -77,6 +101,21 @@ struct kl_gw_route_t {
   uint8_t iface;
   uint8_t hops;
   int16_t rssi;
+  uint32_t last_seen_ms;
+  uint32_t expires_ms;
+  uint8_t cost;
+};
+
+struct kl_gw_candidate_t {
+  bool used;
+  bool mobile;
+  uint8_t iface;
+  uint8_t hops;
+  uint8_t advertised; /* стоимость пути от соседа до шлюза */
+  uint8_t heard;      /* маяков подряд: новый путь должен подтвердиться */
+  int16_t rssi;
+  uint32_t gateway_id;
+  uint32_t next_hop_id;
   uint32_t last_seen_ms;
   uint32_t expires_ms;
 };
@@ -95,6 +134,8 @@ struct kl_ack_slot_t {
   bool via_gateway;
   uint8_t attempts;
   uint32_t deadline_ms;
+  uint32_t hop_id; /* через кого ушёл последний раз: ему засчитывается потеря */
+  uint8_t hop_iface;
   kl_packet_t pkt;
 };
 
@@ -110,6 +151,8 @@ struct kl_bcast_slot_t {
   bool used;
   uint32_t packet_id;
   uint32_t due_ms;
+  uint8_t mask;                  /* на каких транспортах ретрансляция ещё нужна */
+  uint8_t heard[KL_IFACE_COUNT]; /* сколько раз уже услышали этот пакет от других */
   kl_packet_t pkt;
 };
 
@@ -134,6 +177,11 @@ struct kl_router_stats_t {
   uint32_t probes_replied;
   /** Возраст кластерного шлюза в мс (0, если не видели). */
   uint32_t gw_age_ms;
+  /** Переключения на резервный путь и подавленные ограничителями передачи. */
+  uint32_t failovers;
+  uint32_t rate_limited;
+  /** Повторы отправителя, пропущенные дальше (потерялись за этим узлом) или подтверждённые заново. */
+  uint32_t resent;
 };
 
 struct kl_router_sink_t {
@@ -218,6 +266,8 @@ class KlintoRouter {
 
   const kl_route_entry_t *route(uint32_t dst_id) const;
   const kl_gw_route_t *gateway_route() const { return &gw_; }
+  /** Сколько запасных путей к шлюзам известно помимо действующего. */
+  uint8_t gateway_backups(uint32_t now_ms) const;
   /** Диагностика для INFO: сколько beacon'ов услышали и когда последний. */
   uint32_t beacons_rx() const { return beacons_rx_; }
   int32_t gateway_age_ms(uint32_t now_ms) const {
@@ -231,7 +281,7 @@ class KlintoRouter {
   void seed_route(uint32_t dst_id, uint32_t next_hop_id, uint8_t iface, uint8_t hops,
                   int16_t rssi, uint32_t now_ms) {
     KlintoGuard guard(lock_);
-    upsert_route(dst_id, next_hop_id, iface, hops, rssi, now_ms, false);
+    upsert_route(dst_id, next_hop_id, iface, hops, rssi, now_ms, false, 0);
   }
 
   /** Gateway only: broadcast a fresh gradient beacon now. */
@@ -267,23 +317,43 @@ class KlintoRouter {
  private:
   void learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi, uint32_t now_ms,
                       uint8_t hops, bool is_gateway);
-  bool upsert_route(uint32_t dst_id, uint32_t next_hop_id, uint8_t iface, uint8_t hops,
-                    int16_t rssi, uint32_t now_ms, bool is_gateway);
+  bool upsert_route(uint32_t dst_id, uint32_t next_hop_id, uint8_t iface, uint8_t hops, int16_t rssi, uint32_t now_ms,
+                    bool is_gateway, uint8_t advertised);
   const kl_route_entry_t *find_route(uint32_t dst_id) const;
+  kl_route_entry_t *mutable_route(uint32_t dst_id);
+  kl_neighbor_t *find_neighbor(uint32_t node_id);
+  const kl_neighbor_t *find_neighbor(uint32_t node_id) const;
+  uint8_t link_cost(uint32_t node_id, uint8_t iface, int16_t rssi, uint32_t now_ms) const;
+  void note_link(uint32_t node_id, uint8_t iface, bool ok);
+  /** Основной путь не отвечает: перейти на резервный. false — резервного нет. */
+  bool route_failover(uint32_t dst_id, uint32_t now_ms);
+  void learn_gateway(uint32_t gateway_id, uint32_t relay_id, uint8_t iface, uint8_t hops, uint8_t advertised,
+                     int16_t rssi, bool mobile, uint32_t now_ms);
+  void select_gateway(uint32_t now_ms);
+  uint8_t candidate_cost(const kl_gw_candidate_t &c, uint32_t now_ms) const;
+  /** Лучший кандидат мимо указанного соседа (не отправлять пакет назад тому, от кого пришёл). */
+  const kl_gw_candidate_t *gateway_avoiding(uint32_t node_id, uint32_t now_ms) const;
+  /** Выбрать следующий прыжок и передать unicast; used_* — через кого ушло. */
+  bool dispatch(const kl_packet_t *pkt, uint32_t came_from, uint32_t now_ms, uint32_t *used_hop, uint8_t *used_iface);
+  bool control_authentic(const kl_packet_t *pkt, uint32_t now_ms);
+  bool take_token(uint8_t *tokens, uint32_t *refill_ms, uint8_t capacity, uint16_t period_ms, uint32_t now_ms);
+  uint8_t hop_limit(uint8_t known_hops) const;
+  bool pin_gateway_key(uint32_t gateway_id, const uint8_t key[8], uint32_t now_ms);
   void expire(uint32_t now_ms);
   void handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t rssi, uint32_t now_ms);
   void learn_reverse_route(const kl_packet_t *pkt, uint8_t iface, int16_t rssi, uint32_t now_ms);
   void handle_rreq(kl_packet_t *pkt, uint8_t iface, int16_t rssi, uint32_t now_ms);
   void handle_rrep(kl_packet_t *pkt, uint8_t iface, int16_t rssi, uint32_t now_ms);
   void send_ack(const kl_packet_t *original, uint8_t iface, uint32_t now_ms);
-  bool send_rreq(uint32_t target, uint8_t iface_hint, uint32_t now_ms);
+  bool send_rreq(uint32_t target, uint8_t attempt, uint32_t now_ms);
   void schedule_broadcast(const kl_packet_t *pkt, int16_t rssi, uint32_t now_ms, uint8_t iface);
-  void cancel_broadcast(uint32_t packet_id);
+  void cancel_broadcast(uint32_t src_id, uint32_t packet_id, uint8_t iface);
+  void run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms);
   bool transmit(const kl_packet_t *pkt, uint8_t iface, uint32_t next_hop, uint32_t now_ms);
   bool transmit_on_all(const kl_packet_t *pkt, uint32_t now_ms);
-  void queue_pending(const kl_packet_t *pkt, uint8_t iface_hint, uint32_t now_ms);
+  bool queue_pending(const kl_packet_t *pkt, uint8_t iface_hint, uint32_t now_ms);
   void flush_pending(uint32_t dst_id, uint32_t now_ms);
-  void register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t now_ms);
+  void register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t hop_id, uint8_t hop_iface, uint32_t now_ms);
   bool is_gateway() const { return cfg_.role == KL_ROLE_GATEWAY; }
   bool gateway_like() const;
   void emit_mobile_beacon(uint32_t now_ms);
@@ -307,6 +377,31 @@ class KlintoRouter {
   kl_route_entry_t routes_[KL_ROUTE_TABLE_SIZE];
   kl_neighbor_t neighbors_[KL_NEIGHBOR_TABLE];
   kl_gw_route_t gw_;
+  kl_gw_candidate_t gwc_[KL_GW_CANDIDATES] = {};
+  /** Последний принятый маяк действующего шлюза: им отвечаем на пробы соседей, не дожидаясь самого шлюза. */
+  kl_packet_t relay_beacon_;
+  uint32_t relay_beacon_ms_ = 0;
+  uint32_t relay_probe_ms_ = 0;
+  uint32_t lora_beacon_ms_[4] = {};
+  uint32_t lora_beacon_gw_[4] = {};
+  /** Уже проверенные подписи управления (маяк приходит от нескольких соседей). */
+  struct Verified {
+    uint32_t src_id;
+    uint32_t packet_id;
+    uint8_t mac[8];
+  } verified_[8] = {};
+  uint8_t verified_idx_ = 0;
+  /** Ключ шлюза запоминается: чужой ключ под тем же номером отвергается, пока шлюз слышен. */
+  struct KeyPin {
+    uint32_t gateway_id;
+    uint32_t seen_ms;
+    uint8_t key[8];
+  } pins_[4] = {};
+  uint8_t rreq_tokens_ = 8;
+  uint32_t rreq_refill_ms_ = 0;
+  uint32_t decay_slot_ = 0;
+  uint8_t relay_tokens_ = 40;
+  uint32_t relay_refill_ms_ = 0;
   kl_pending_t pending_[KL_PENDING_QUEUE];
   kl_ack_slot_t acks_[KL_ACK_TABLE];
   kl_recent_ack_t recent_acks_[8] = {};
