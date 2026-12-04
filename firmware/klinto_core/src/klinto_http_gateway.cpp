@@ -286,6 +286,41 @@ bool HttpGatewayTransport::post(const String &url, const char *body, size_t len)
   return ok;
 }
 
+bool HttpGatewayTransport::enroll(uint32_t node_id, const uint8_t *request, size_t len, uint8_t *response, size_t cap,
+                                  size_t *out_len) {
+  if (!connected() || !request || !len || len > 128) return false;
+  char hex[257];
+  kl_hex_encode(request, len, hex, sizeof(hex), false);
+  char body[330];
+  const int n = snprintf(body, sizeof(body), "{\"node_id\":%lu,\"request_hex\":\"%s\"}", (unsigned long)node_id, hex);
+  if (n <= 0 || (size_t)n >= sizeof(body) || !open_request(String(base_) + "/v1/kmesh/v1/enroll")) return false;
+  http_.addHeader("content-type", "application/json");
+  const int code = http_.POST((uint8_t *)body, (size_t)n);
+  char reply[320];
+  size_t got = 0;
+  const bool read = code > 0 && read_body(reply, sizeof(reply), &got);
+  http_.end();
+  if (!read) release();
+  if (code != 200 || !read) {
+    Serial.printf("[enroll] node=%lu hub status=%d\n", (unsigned long)node_id, code);
+    return false;
+  }
+  const char *start = strstr(reply, "response_hex");
+  start = start ? strchr(start + 13, '"') : nullptr;
+  const char *end = start ? strchr(start + 1, '"') : nullptr;
+  if (!end) return false;
+  ++start;
+  const size_t bytes = (size_t)(end - start) / 2;
+  if (!bytes || bytes > cap) return false;
+  for (size_t i = 0; i < bytes; ++i) {
+    unsigned v = 0;
+    if (sscanf(start + 2 * i, "%2x", &v) != 1) return false;
+    response[i] = (uint8_t)v;
+  }
+  *out_len = bytes;
+  return true;
+}
+
 bool HttpGatewayTransport::publish(const char *topic, const uint8_t *data, size_t len) {
   if (!connected() || !data || len == 0 || len > 1200) return false;
   const bool presence = topic && strstr(topic, "presence") != nullptr;

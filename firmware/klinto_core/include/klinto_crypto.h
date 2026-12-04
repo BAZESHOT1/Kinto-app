@@ -78,6 +78,8 @@ void kl_ctrl_signer_init();
 #define KL_CTRL_PUB_LEN 33
 #define KL_CTRL_DESC_LEN 97
 bool kl_ctrl_pubkey(uint8_t out[KL_CTRL_PUB_LEN]);
+/** Общий секрет ECDH (координата x) своего ключа управления и чужой сжатой точки P-256. */
+bool kl_ctrl_ecdh(const uint8_t peer[KL_CTRL_PUB_LEN], uint8_t out[32]);
 bool kl_ctrl_descriptor(const uint8_t digest[32], uint8_t out[KL_CTRL_DESC_LEN], size_t *out_len);
 bool kl_ctrl_verify_descriptor(const uint8_t digest[32], const uint8_t *desc, size_t desc_len);
 

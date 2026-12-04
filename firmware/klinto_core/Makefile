@@ -20,7 +20,8 @@ CORE_SRC = \
 	src/klinto_bridge.cpp src/klinto_bridge_access.cpp src/klinto_bridge_frames.cpp src/klinto_access.cpp \
 	src/klinto_ota.cpp \
 	src/klinto_ota_patcher.cpp \
-	src/klinto_owner.cpp
+	src/klinto_owner.cpp \
+	src/klinto_enroll.cpp
 
 OBJS = $(CORE_SRC:.cpp=.o) unishox2.o
 

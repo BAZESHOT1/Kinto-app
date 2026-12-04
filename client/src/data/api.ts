@@ -290,6 +290,8 @@ export type GeoNode = {
   accuracyM: number;
   confidence: number;
   measurements: number;
+  /** Место указал владелец модуля, это не оценка по сигналу. */
+  placed?: boolean;
   observers: number;
   /** Зоны слышимости по уровням сигнала (3 зелёный … 0 коричневый), для каждого радио. */
   coverage: Record<'espnow' | 'lora', Array<{ level: 0 | 1 | 2 | 3; polygon: Array<[number, number]>; samples: number }>>;
@@ -2370,7 +2372,7 @@ export const api = {
 
 export { toB64u };
 
-export interface KmeshModuleAccess { public: boolean; guests: boolean; requests: boolean; relay: boolean; maxClients: number; mapVisible?: boolean }
+export interface KmeshModuleAccess { public: boolean; guests: boolean; requests: boolean; relay: boolean; maxClients: number; mapVisible?: boolean; place?: { lat: number; lon: number; acc: number; at?: string } | null }
 /** Подписанная Hub команда: queued — уже ушла модулю через шлюз. */
 export interface KmeshSignedConfig { epoch: number; p: string; sig: string; queued: boolean }
 export interface KmeshAccessItem {

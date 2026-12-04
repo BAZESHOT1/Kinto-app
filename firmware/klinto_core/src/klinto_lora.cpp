@@ -60,6 +60,21 @@ bool LoraInterface::init(const kl_config_t &cfg) {
   lc.syncWord = cfg.lora.sync_word;
   lc.power = cfg.lora.power_dbm;
   lc.preambleLength = cfg.lora.preamble;
+#if defined(KL_BOARD_POWER_PIN)
+  /* Платы с общим выключателем питания периферии (LilyGO T-Deck): без него радио молчит. */
+  pinMode(KL_BOARD_POWER_PIN, OUTPUT);
+  digitalWrite(KL_BOARD_POWER_PIN, HIGH);
+  delay(100);
+#endif
+#if defined(KL_SPI_IDLE_CS_A)
+  /* Экран и карта памяти висят на той же шине SPI: держим их невыбранными. */
+  pinMode(KL_SPI_IDLE_CS_A, OUTPUT);
+  digitalWrite(KL_SPI_IDLE_CS_A, HIGH);
+#endif
+#if defined(KL_SPI_IDLE_CS_B)
+  pinMode(KL_SPI_IDLE_CS_B, OUTPUT);
+  digitalWrite(KL_SPI_IDLE_CS_B, HIGH);
+#endif
   /* Пины шины из конфигурации (раньше всегда шла SPI по умолчанию). */
   SPI.begin(cfg.lora.sck, cfg.lora.miso, cfg.lora.mosi, cfg.lora.cs);
   int16_t state = RADIOLIB_ERR_UNKNOWN;
@@ -71,6 +86,9 @@ bool LoraInterface::init(const kl_config_t &cfg) {
     phys_ = r;
     radio_ = r;
     /* TCXO: RadioLib сам пробует 1.6 В и откатывается на кварц, если TCXO нет. */
+#if defined(KL_LORA_TCXO_1V8)
+    r->tcxoVoltage = RadioLibTCXOVoltage_t::Voltage1V8;
+#endif
     state = r->begin(lc);
     /* Большинство модулей SX1262 (E22, Heltec, RAK) переключают антенну через DIO2. */
     if (state == RADIOLIB_ERR_NONE) r->setDio2AsRfSwitch(true);
@@ -102,6 +120,30 @@ bool LoraInterface::init(const kl_config_t &cfg) {
                 (double)cfg.lora.bw_khz, (unsigned)cfg.lora.sync_word, (int)cfg.lora.sck, (int)cfg.lora.miso,
                 (int)cfg.lora.mosi, (int)cfg.lora.cs, (int)cfg.lora.rst, irq_pin_, (int)cfg.lora.busy);
   if (state != RADIOLIB_ERR_NONE || !phys_) {
+    if (cfg.lora.chip == KL_LORA_SX1278 || cfg.lora.chip == KL_LORA_SX1276) {
+      /* Что отвечает на шине: 0x12 — SX127x на месте; 0x00 — нет питания или MISO; 0xFF — MISO висит в воздухе. */
+      pinMode(cfg.lora.cs, OUTPUT);
+      digitalWrite(cfg.lora.cs, HIGH);
+      if (cfg.lora.rst >= 0) {
+        pinMode(cfg.lora.rst, OUTPUT);
+        digitalWrite(cfg.lora.rst, LOW);
+        delay(2);
+        digitalWrite(cfg.lora.rst, HIGH);
+        delay(10);
+      }
+      uint8_t seen[3] = {0};
+      for (uint8_t &v : seen) {
+        SPI.beginTransaction(SPISettings(500000, MSBFIRST, SPI_MODE0));
+        digitalWrite(cfg.lora.cs, LOW);
+        SPI.transfer(0x42);
+        v = SPI.transfer(0x00);
+        digitalWrite(cfg.lora.cs, HIGH);
+        SPI.endTransaction();
+        delay(2);
+      }
+      Serial.printf("[lora] version register 0x42 = %02X %02X %02X (SX127x answers 0x12)\n", seen[0], seen[1], seen[2]);
+      version_seen_ = seen[2];
+    }
     inited_ = false;
     return false;
   }
@@ -197,6 +239,9 @@ bool LoraInterface::sendPacket(const uint8_t *data, size_t len, uint32_t next_ho
   }
   TxItem &item = queue_[count_];
   item.priority = priority;
+  item.tries = 0;
+  /* Маяки и телеметрия чуть ждут: сосед мог получить то же по ESP-NOW и сейчас сам передаёт это по LoRa. */
+  item.not_before = millis() + (priority == KL_PRIO_LOW ? 140u + (uint32_t)(esp_random() % 260u) : 0u);
   item.len = (uint16_t)len;
   item.next_hop = next_hop_id;
   item.seq = seq_++;
@@ -233,30 +278,77 @@ bool LoraInterface::trySendNow(const TxItem &item, uint32_t air_ms) {
     airtime_used_ms_ = 0;
   }
   if (airtime_used_ms_ + air_ms > cfg_.lora.max_airtime_ms_per_min) {
+    ++airtime_holds_;
+    tx_hold_until_ = now + 500;
     return false;
   }
-
-  /* CSMA/CA: a handful of CAD probes with exponential jitter. */
-  for (int attempt = 0; attempt < 4; ++attempt) {
-    if (cadClear()) {
-      if (!phys_) return false;
-      transmitting_ = true;
-      const int16_t state = phys_->transmit(const_cast<uint8_t *>(item.data), item.len);
-      transmitting_ = false;
-      if (state == RADIOLIB_ERR_NONE) {
-        airtime_used_ms_ += air_ms;
-        kl_load_note(kl_load_meter(), KL_IFACE_LORA, air_ms * 1000u, millis());
-        tx_packets_++;
-        return true;
-      }
-      return false;
-    }
+  /* Принятый, но ещё не забранный кадр: проверка эфира его бы стёрла. */
+  if (!phys_ || (irq_pin_ >= 0 && digitalRead(irq_pin_) == HIGH)) return false;
+  if (!cadClear()) {
+    /* Эфир занят, вероятно идёт кадр нам: сразу возвращаемся к приёму и слушаем, а не ждём вслепую. */
     ++cad_busy_;
-    uint32_t jitter = 20 + (uint32_t)(esp_random() % (40u << attempt));
-    if (jitter > 180) jitter = 180;
-    vTaskDelay(pdMS_TO_TICKS(jitter));
+    phys_->startReceive();
+    tx_hold_until_ = now + 30 + (uint32_t)(esp_random() % 150u);
+    return false;
   }
-  return false;
+  transmitting_ = true;
+  const int16_t state = phys_->transmit(const_cast<uint8_t *>(item.data), item.len);
+  transmitting_ = false;
+  phys_->startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    ++tx_failed_;
+    last_tx_error_ = state;
+    tx_hold_until_ = millis() + 50;
+    return false;
+  }
+  airtime_used_ms_ += air_ms;
+  kl_load_note(kl_load_meter(), KL_IFACE_LORA, air_ms * 1000u, millis());
+  tx_packets_++;
+  return true;
+}
+
+void LoraInterface::serviceRx() {
+  /* Drain a bounded number of received packets. */
+  /* RX_DONE выставляет IRQ-пин (DIO1 у SX126x/LR2021, DIO0 у SX127x). */
+  if (phys_ && irq_pin_ >= 0 && digitalRead(irq_pin_) == HIGH) {
+    uint8_t buf[256];
+    const size_t plen = phys_->getPacketLength();
+    bool good = false;
+    if (plen > 0 && plen <= KL_MAX_PACKET_SIZE) {
+      const int16_t state = phys_->readData(buf, plen);
+      if (state == RADIOLIB_ERR_NONE) {
+        const int16_t rssi = (int16_t)phys_->getRSSI();
+        last_rssi_ = rssi;
+        last_snr_ = (int16_t)phys_->getSNR();
+        last_quality_ = (int8_t)kl_rssi_to_quality(rssi);
+        rx_packets_++;
+        good = true;
+        /* Нагрузка эфира: считаем все услышанные кадры (до фильтра next_hop). */
+        kl_load_note(kl_load_meter(), KL_IFACE_LORA,
+                     kl_lora_airtime_us(cfg_.lora.sf, (uint32_t)(cfg_.lora.bw_khz * 1000.0f), cfg_.lora.cr, cfg_.lora.preamble, (uint32_t)plen),
+                     millis());
+        pushRx(buf, plen, rssi);
+      }
+    } else {
+      (void)phys_->readData(buf, plen > 0 && plen <= sizeof(buf) ? plen : 1); /* сброс флагов IRQ */
+    }
+    if (!good) ++rx_broken_;
+    phys_->startReceive();
+    /* IRQ-пин висит в «1» без пакетов (не тот пин, не подключён, нет подтяжки): без паузы этот
+     * цикл забирал весь процессор, и шлюз переставал работать. Даём остальным задачам время. */
+    if (good) {
+      irq_noise_ = 0;
+    } else if (++irq_noise_ >= 20) {
+      irq_noise_ = 0;
+      const uint32_t now = millis();
+      if (now - irq_noise_log_ms_ > 60000u) {
+        irq_noise_log_ms_ = now;
+        Serial.printf("[lora] IRQ pin %d stuck high without packets: check IRQ/DIO wiring\n", irq_pin_);
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
 }
 
 void LoraInterface::taskLoop() {
@@ -266,83 +358,56 @@ void LoraInterface::taskLoop() {
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
-
-    /* Drain a bounded number of received packets. */
-    /* RX_DONE выставляет IRQ-пин (DIO1 у SX126x/LR2021, DIO0 у SX127x). */
-    if (phys_ && irq_pin_ >= 0 && digitalRead(irq_pin_) == HIGH) {
-      uint8_t buf[256];
-      const size_t plen = phys_->getPacketLength();
-      bool good = false;
-      if (plen > 0 && plen <= KL_MAX_PACKET_SIZE) {
-        const int16_t state = phys_->readData(buf, plen);
-        if (state == RADIOLIB_ERR_NONE) {
-          const int16_t rssi = (int16_t)phys_->getRSSI();
-          last_quality_ = (int8_t)kl_rssi_to_quality(rssi);
-          rx_packets_++;
-          good = true;
-          /* Нагрузка эфира: считаем все услышанные кадры (до фильтра next_hop). */
-          kl_load_note(kl_load_meter(), KL_IFACE_LORA,
-                       kl_lora_airtime_us(cfg_.lora.sf, (uint32_t)(cfg_.lora.bw_khz * 1000.0f), cfg_.lora.cr, cfg_.lora.preamble, (uint32_t)plen),
-                       millis());
-          pushRx(buf, plen, rssi);
-        }
-      } else {
-        (void)phys_->readData(buf, plen > 0 && plen <= sizeof(buf) ? plen : 1); /* сброс флагов IRQ */
-      }
-      phys_->startReceive();
-      /* IRQ-пин висит в «1» без пакетов (не тот пин, не подключён, нет подтяжки): без паузы этот
-       * цикл забирал весь процессор, и шлюз переставал работать. Даём остальным задачам время. */
-      if (good) {
-        irq_noise_ = 0;
-      } else if (++irq_noise_ >= 20) {
-        irq_noise_ = 0;
-        const uint32_t now = millis();
-        if (now - irq_noise_log_ms_ > 60000u) {
-          irq_noise_log_ms_ = now;
-          Serial.printf("[lora] IRQ pin %d stuck high without packets: check IRQ/DIO wiring\n", irq_pin_);
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-      }
-      vTaskDelay(pdMS_TO_TICKS(1));
+    serviceRx();
+    const uint32_t now = millis();
+    if ((int32_t)(now - tx_hold_until_) < 0) {
+      vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
     }
 
     TxItem item;
     bool have = false;
     {
       KlintoGuard guard(queue_lock_);
-      if (count_ > 0) {
-        int best = -1;
-        for (int i = 0; i < 12; ++i) {
-          if (!queue_[i].len) continue;
-          if (best < 0 || queue_[i].priority < queue_[best].priority ||
-              (queue_[i].priority == queue_[best].priority && queue_[i].seq < queue_[best].seq)) {
-            best = i;
-          }
+      int best = -1;
+      for (int i = 0; i < 12; ++i) {
+        if (!queue_[i].len || (int32_t)(now - queue_[i].not_before) < 0) continue;
+        if (best < 0 || queue_[i].priority < queue_[best].priority ||
+            (queue_[i].priority == queue_[best].priority && queue_[i].seq < queue_[best].seq)) {
+          best = i;
         }
-        if (best >= 0) {
-          item = queue_[best];
-          have = true;
-        } else {
-          count_ = 0;
-        }
+      }
+      if (best >= 0) {
+        item = queue_[best];
+        have = true;
       }
     }
     if (!have) {
-      /* Очередь пуста: выпускаем поток наружу, не задерживая его внутри guard. */
-      vTaskDelay(pdMS_TO_TICKS(5));
+      /* Нечего слать: выпускаем поток наружу, не задерживая его внутри guard. */
+      vTaskDelay(pdMS_TO_TICKS(3));
       continue;
     }
 
-    const uint32_t air_ms_raw = phys_ ? (uint32_t)phys_->getTimeOnAir(item.len) : 1000;
-    /* getTimeOnAir может возвращать абсурдные значения (меньше реального временя на эфир
-     * или перебочить max_airtime_ms_per_min) — поэтому верхняя граница понятнее физически. */
-    const uint32_t air_ms = air_ms_raw > 10000u ? 10000u : air_ms_raw;
-    const bool low = item.priority == KL_PRIO_LOW;
-    if (trySendNow(item, air_ms) || low) {
+    /* Время кадра считаем сами: PhysicalLayer::getTimeOnAir отдаёт микросекунды, и принятые за миллисекунды они
+     * съедали весь бюджет эфира первыми же кадрами. */
+    const uint32_t air_ms = (kl_lora_airtime_us(cfg_.lora.sf, (uint32_t)(cfg_.lora.bw_khz * 1000.0f), cfg_.lora.cr,
+                                                cfg_.lora.preamble, (uint32_t)item.len) +
+                             999u) /
+                            1000u;
+    if (trySendNow(item, air_ms)) {
       /* Remove by seq: sendPacket may have appended/preempted concurrently. */
       remove_item(item.seq);
+    } else if (item.priority == KL_PRIO_LOW) {
+      /* Служебный кадр не ждёт вечно: после нескольких занятых проверок он устарел. */
+      bool drop = false;
+      {
+        KlintoGuard guard(queue_lock_);
+        for (int i = 0; i < 12; ++i) {
+          if (queue_[i].len && queue_[i].seq == item.seq) drop = ++queue_[i].tries >= 12;
+        }
+      }
+      if (drop) remove_item(item.seq);
     }
-    if (phys_) phys_->startReceive();
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
@@ -400,6 +465,7 @@ bool LoraInterface::trySendNow(const TxItem &, uint32_t) { return false; }
 void LoraInterface::remove_item(uint32_t) {}
 bool LoraInterface::cadClear() { return false; }
 bool LoraInterface::applyRadioConfig() { return false; }
+void LoraInterface::serviceRx() {}
 void LoraInterface::applyPendingChannel() {}
 void LoraInterface::pushRx(const uint8_t *, size_t, int16_t) {}
 #endif  // ESP32

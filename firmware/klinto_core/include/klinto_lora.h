@@ -36,20 +36,34 @@ class LoraInterface : public INetInterface {
   int16_t initState() const { return init_state_; }
   uint32_t cadBusy() const { return cad_busy_; }
   uint32_t cadTotal() const { return cad_total_; }
+  uint32_t txFailed() const { return tx_failed_; }
+  int16_t lastTxError() const { return last_tx_error_; }
+  /** Уровень и отношение сигнал/шум последнего принятого кадра. */
+  /** Кадры, дошедшие повреждёнными (CRC), и ложные прерывания. */
+  uint32_t rxBroken() const { return rx_broken_; }
+  /** Ответ регистра версии SX127x, если чип не запустился (0x12 — на месте). */
+  uint8_t versionSeen() const { return version_seen_; }
+  int16_t lastRssi() const { return last_rssi_; }
+  int16_t lastSnr() const { return last_snr_; }
+  /** Кадры, отложенные из-за исчерпанного времени в эфире. */
+  uint32_t airtimeHolds() const { return airtime_holds_; }
 
  private:
   struct TxItem {
     uint8_t priority;
-    uint8_t pad;
+    uint8_t tries; /* сколько раз эфир оказался занят */
     uint16_t len;
     uint32_t next_hop;
     uint32_t seq;
+    uint32_t not_before; /* не раньше этого времени */
     uint8_t data[KL_MAX_PACKET_SIZE];
   };
 
   void taskLoop();
   bool trySendNow(const TxItem &item, uint32_t air_ms);
   void remove_item(uint32_t seq);
+  /** Забрать принятый кадр, если радио выставило прерывание. */
+  void serviceRx();
   bool cadClear();
   bool applyRadioConfig();
   void applyPendingChannel();
@@ -82,6 +96,14 @@ class LoraInterface : public INetInterface {
   int16_t init_state_ = 0;
   volatile uint32_t rx_packets_ = 0;
   volatile uint32_t tx_packets_ = 0;
+  volatile uint32_t tx_failed_ = 0;
+  volatile uint32_t airtime_holds_ = 0;
+  volatile int16_t last_tx_error_ = 0;
+  volatile uint32_t rx_broken_ = 0;
+  uint32_t tx_hold_until_ = 0;
+  uint8_t version_seen_ = 0;
+  volatile int16_t last_rssi_ = 0;
+  volatile int16_t last_snr_ = 0;
   bool setSync(uint8_t sync_word);
 
 #if defined(ESP32)

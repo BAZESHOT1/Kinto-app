@@ -183,7 +183,7 @@ export function GeoMapPanel() {
             {sel.hasLora ? <StatusBadge text="LoRa" tone="neutral" /> : null}
           </View>
           <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
-          <Row label="Место на карте" value={`примерное, ±${sel.accuracyM} м`} />
+          <Row label="Место на карте" value={`${sel.placed ? 'указано владельцем' : 'примерное'}, ±${sel.accuracyM} м`} />
           {details ? (
             <>
               <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' и ') || 'нет данных'} />

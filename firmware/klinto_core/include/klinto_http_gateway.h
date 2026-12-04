@@ -36,6 +36,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   void loop() override;
   /** Закрыть постоянное соединение с Hub (освободить память TLS перед OTA-запросами). */
   void release();
+  /** Выдача ключа: отдать Hub подписанный запрос узла и получить зашифрованный ответ. Только из задачи шлюза. */
+  bool enroll(uint32_t node_id, const uint8_t *request, size_t len, uint8_t *response, size_t cap, size_t *out_len);
 
  private:
   bool post(const String &url, const char *body, size_t len);

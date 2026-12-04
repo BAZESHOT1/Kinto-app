@@ -15,6 +15,7 @@
 #include "klinto_bridge.h"
 #include "klinto_ble_link.h"
 #include "klinto_cell.h"
+#include "klinto_enroll.h"
 #include "klinto_espnow.h"
 #include "klinto_flash_queue.h"
 #include "klinto_gateway.h"
@@ -38,6 +39,9 @@ class KlintoNode {
   /** API Kinto от имени модуля (ключ выдаёт владелец). */
   KlintoMeshApi &api() { return api_; }
   const kl_config_t &config() const { return cfg_; }
+  /** Состояние радио для своих прошивок с экраном. */
+  const LoraInterface &lora() const { return lora_; }
+  const EspNowInterface &espnow() const { return espnow_; }
 
   void setBattery(uint8_t percent, bool charging = false) {
     router_.set_battery(percent, -60);
@@ -151,6 +155,18 @@ class KlintoNode {
   bool mesh_task_started_ = false;
   bool client_task_started_ = false;
   bool gateway_task_started_ = false;
+  /* Автовыдача личного ключа (klinto_enroll): флаги ставят радио- и шлюзовая задачи, тяжёлое — в своих. */
+  struct Enroll {
+    uint8_t nonce[8];
+    uint32_t next_ms;
+    volatile bool reply_due;
+    volatile bool relay_due;
+    uint32_t relay_node;
+    uint8_t relay_request[KL_ENROLL_REQUEST_LEN];
+    uint8_t reply[KL_ENROLL_RESPONSE_LEN];
+  } enroll_ = {};
+  void enrollTick(uint32_t now);
+  void enrollRelay();
   void startMeshTask();
   void startClientTask();
   void startGatewayTask();

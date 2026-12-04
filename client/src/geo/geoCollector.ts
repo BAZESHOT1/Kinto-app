@@ -137,6 +137,18 @@ async function getFix(): Promise<GeoFix | null> {
   }
 }
 
+/** Текущая геопозиция по явному действию пользователя (место модуля на карте): спросит разрешение, если нужно. */
+export async function currentPlace(): Promise<GeoFix> {
+  const permission = await requestGeoPermission();
+  if (permission !== 'granted') {
+    throw new Error(permission === 'denied' ? 'Разрешите приложению доступ к геопозиции' : 'Геолокация недоступна на этом устройстве');
+  }
+  const fix = await getFix();
+  if (!fix) throw new Error('Не удалось определить местоположение. Выйдите к окну или на улицу и повторите.');
+  if (fix.acc > 5000) throw new Error('Местоположение слишком неточное. Включите точную геолокацию и повторите.');
+  return fix;
+}
+
 /** Запрос разрешения на геопозицию (только при явном включении участия). */
 export async function requestGeoPermission(): Promise<'granted' | 'denied' | 'unavailable'> {
   try {

@@ -1,4 +1,5 @@
 /** Страница своего модуля: состояние, кто подключён, профиль доступа и настройки. Меняет их только владелец. */
+import { currentPlace } from '../../src/geo/geoCollector';
 import React from 'react';
 import { Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
@@ -50,6 +51,22 @@ export default function ModuleViewScreen() {
       const res = await api.kmeshModuleAccess(d.mac, patch);
       toast('success', await apply(d.mod6, res.config));
     } catch (e) {
+      toast('error', humanError(e));
+    } finally {
+      setSaving(false);
+      void qc.invalidateQueries({ queryKey: ['kmesh-access'] });
+    }
+  };
+  /** Место модуля берётся с телефона: владелец стоит рядом с модулем. */
+  const placeHere = async (extra: Partial<KmeshModuleAccess> = {}) => {
+    setSaving(true);
+    try {
+      const fix = await currentPlace();
+      await api.kmeshModuleAccess(d.mac, { ...extra, place: { lat: fix.lat, lon: fix.lon, acc: Math.round(Math.max(1, fix.acc)) } });
+      toast('success', `Место модуля сохранено, точность около ${Math.round(fix.acc)} м`);
+    } catch (e) {
+      /* Согласие на показ сохраняется и без геопозиции: место может оцениться по измерениям. */
+      if (Object.keys(extra).length) await api.kmeshModuleAccess(d.mac, extra).catch(() => undefined);
       toast('error', humanError(e));
     } finally {
       setSaving(false);
@@ -143,8 +160,17 @@ export default function ModuleViewScreen() {
         <SettingsSection title="Карта покрытия">
           <GlassCard>
             <SettingsToggle icon="map-outline" title="Показывать на карте"
-              subtitle={d.gateway ? 'Шлюзы видны всем участникам' : 'Все увидят примерное место модуля. Не включайте, если носите его с собой.'}
-              value={d.gateway || Boolean(a.mapVisible)} onValueChange={(mapVisible) => { if (!d.gateway) void save({ mapVisible }); }} />
+              subtitle={d.gateway ? 'Шлюзы видны всем участникам' : 'Все увидят место модуля. Не включайте, если носите его с собой.'}
+              value={d.gateway || Boolean(a.mapVisible)}
+              onValueChange={(mapVisible) => {
+                if (d.gateway) return;
+                if (mapVisible && !a.place) void placeHere({ mapVisible });
+                else void save({ mapVisible });
+              }} />
+            <SettingsRow icon="locate-outline" title={a.place ? 'Обновить место модуля' : 'Указать место модуля'}
+              subtitle={a.place ? `Сохранено, точность около ${Math.round(a.place.acc)} м. Встаньте рядом с модулем.` : 'Не указано: без него модуль может не появиться на карте'}
+              onPress={() => { if (!saving) void placeHere(); }} />
+            {a.place ? <SettingsRow icon="close-circle-outline" title="Убрать место" onPress={() => void save({ place: null })} /> : null}
           </GlassCard>
         </SettingsSection>
       ) : null}

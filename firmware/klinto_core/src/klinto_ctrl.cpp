@@ -170,6 +170,33 @@ bool kl_ctrl_pubkey(uint8_t out[33]) {
   return true;
 }
 
+bool kl_ctrl_ecdh(const uint8_t peer[33], uint8_t out[32]) {
+  std::lock_guard<std::mutex> lock(g_mtx);
+  if (!ensure_key_locked()) return false;
+  mbedtls_ecp_group grp;
+  mbedtls_ecp_point q, r;
+  mbedtls_ecp_group_init(&grp);
+  mbedtls_ecp_point_init(&q);
+  mbedtls_ecp_point_init(&r);
+  uint8_t full[65];
+  size_t len = 0;
+  bool ok = false;
+  do {
+    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) != 0) break;
+    if (mbedtls_ecp_point_read_binary(&grp, &q, peer, kPubLen) != 0) break;
+    if (mbedtls_ecp_check_pubkey(&grp, &q) != 0) break;
+    if (mbedtls_ecp_mul(&grp, &r, &g_d, &q, rng_cb, nullptr) != 0) break;
+    if (mbedtls_ecp_point_write_binary(&grp, &r, MBEDTLS_ECP_PF_UNCOMPRESSED, &len, full, sizeof(full)) != 0) break;
+    if (len != sizeof(full)) break;
+    memcpy(out, full + 1, 32);
+    ok = true;
+  } while (false);
+  mbedtls_ecp_point_free(&r);
+  mbedtls_ecp_point_free(&q);
+  mbedtls_ecp_group_free(&grp);
+  return ok;
+}
+
 bool kl_ctrl_descriptor(const uint8_t digest[32], uint8_t out[97], size_t *out_len) {
   if (!out || !out_len || *out_len < kDescLen) return false;
   if (!kl_ctrl_pubkey(out)) return false;
@@ -214,6 +241,7 @@ void kl_ctrl_signer_init() {
 
 void kl_ctrl_signer_init() {}
 bool kl_ctrl_pubkey(uint8_t *) { return false; }
+bool kl_ctrl_ecdh(const uint8_t *, uint8_t *) { return false; }
 bool kl_ctrl_descriptor(const uint8_t *, uint8_t *, size_t *) { return false; }
 bool kl_ctrl_verify_descriptor(const uint8_t *, const uint8_t *, size_t) { return false; }
 

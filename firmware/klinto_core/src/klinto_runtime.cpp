@@ -689,6 +689,24 @@ void KlintoNode::sinkDeliver(void *ctx, const kl_packet_t *pkt, int16_t rssi, ui
     self->ota_.handle_packet(pkt, kl_uptime_ms());
     return;
   }
+  if (pkt->type == KL_TYPE_DATA_PAYLOAD && self->cfg_.role == KL_ROLE_GATEWAY &&
+      kl_enroll_is(pkt->payload, pkt->payload_len, 1)) {
+    /* Узел без ключа: шлюз отнесёт его запрос Hub. Пока занят — узел повторит. */
+    if (!self->enroll_.relay_due) {
+      self->enroll_.relay_node = pkt->src_id;
+      memcpy(self->enroll_.relay_request, pkt->payload, KL_ENROLL_REQUEST_LEN);
+      self->enroll_.relay_due = true;
+    }
+    return;
+  }
+  if (pkt->type == KL_TYPE_DATA_PAYLOAD && pkt->dst_id == self->cfg_.node_id &&
+      kl_enroll_is(pkt->payload, pkt->payload_len, 2)) {
+    if (!self->enroll_.reply_due) {
+      memcpy(self->enroll_.reply, pkt->payload, KL_ENROLL_RESPONSE_LEN);
+      self->enroll_.reply_due = true;
+    }
+    return;
+  }
   if (pkt->type == KL_TYPE_NODE_PRESENCE) {
     /* Router.presence already reported it; avoid a duplicate publish. */
     return;
@@ -1503,6 +1521,21 @@ void KlintoNode::meshTaskEntry(void *arg) {
                       (unsigned long)self->espnow_.txErr(), self->espnow_.lastTxErr(),
                       (unsigned long)self->espnow_.cbOk(), (unsigned long)self->espnow_.cbFail());
       }
+#if KL_HAS_LORA
+      if (self->cfg_.lora_present) {
+        Serial.printf(
+            "[radio] lora state=%d tx=%lu tx_fail=%lu last_err=%d rx=%lu rssi=%d snr=%d cad_busy=%lu/%lu queue=%u "
+            "airtime_hold=%lu rx_broken=%lu\n",
+            (int)self->lora_.initState(), (unsigned long)self->lora_.txPackets(), (unsigned long)self->lora_.txFailed(),
+            (int)self->lora_.lastTxError(), (unsigned long)self->lora_.rxPackets(), (int)self->lora_.lastRssi(),
+            (int)self->lora_.lastSnr(), (unsigned long)self->lora_.cadBusy(), (unsigned long)self->lora_.cadTotal(),
+            (unsigned)self->lora_.queueDepth(), (unsigned long)self->lora_.airtimeHolds(),
+            (unsigned long)self->lora_.rxBroken());
+        if (self->lora_.initState() != 0) {
+          Serial.printf("[lora] chip not started: version register 0x42 = %02X (SX127x answers 12)\n", self->lora_.versionSeen());
+        }
+      }
+#endif
     }
     /* 30 секунд стабильной работы: подтверждаем OTA-образ и фиксируем build. */
     if (self->ota_pending_) {
@@ -1577,6 +1610,7 @@ void KlintoNode::clientTaskEntry(void *arg) {
     self->bridge_.loop(kl_uptime_ms());
     self->updateAdv();
     self->api_.loop(kl_uptime_ms());
+    self->enrollTick(kl_uptime_ms());
     if (self->ota_state_due_) {
       self->ota_state_due_ = false;
       uint8_t st[6] = {self->ota_.state(), self->ota_.last_reject(), 0, 0, 0, 0};
@@ -1586,6 +1620,78 @@ void KlintoNode::clientTaskEntry(void *arg) {
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
+}
+
+void KlintoNode::enrollTick(uint32_t now) {
+#if KL_AUTO_ENROLL
+  if (enroll_.reply_due) {
+    uint8_t key[32];
+    if (kl_enroll_open(enroll_.reply, KL_ENROLL_RESPONSE_LEN, enroll_.nonce, key)) {
+      char hex[65];
+      kl_hex_encode(key, 32, hex, sizeof(hex), false);
+      char current[72] = {0};
+      kl_nvs_get_str("hw", "mk", current, sizeof(current));
+      kl_nvs_set_uint("hw", "mkauto", 1);
+      if (strcmp(current, hex) != 0) {
+        kl_nvs_set_str("hw", "mk", hex);
+        Serial.println("[enroll] personal key received: restarting");
+        restart_at_ms_ = millis() + 1500;
+      } else {
+        Serial.println("[enroll] personal key confirmed");
+      }
+      enroll_.next_ms = now + 43200000u;
+    }
+    enroll_.reply_due = false;
+  }
+  const bool automatic = kl_nvs_get_uint("hw", "mkauto", 0) == 1;
+  if (cfg_.has_temp_key && !automatic) return; /* ключ выдан приложением или сборщиком */
+  if (!enroll_.next_ms) enroll_.next_ms = now + (cfg_.has_temp_key ? 60000u : 8000u);
+  if ((int32_t)(now - enroll_.next_ms) < 0 || restart_at_ms_) return;
+  const bool gateway = cfg_.role == KL_ROLE_GATEWAY;
+  if (gateway ? WiFi.status() != WL_CONNECTED || enroll_.relay_due : !router_.gateway_route()->valid) {
+    enroll_.next_ms = now + 3000u;
+    return;
+  }
+  /* Без ответа повторяем часто; с ключом — изредка, чтобы Hub продлевал его срок. */
+  enroll_.next_ms = now + 30000u;
+  uint8_t request[KL_ENROLL_REQUEST_LEN];
+  kl_random_bytes(enroll_.nonce, sizeof(enroll_.nonce));
+  if (!kl_enroll_request(cfg_.node_id, enroll_.nonce, request)) return;
+  Serial.println("[enroll] asking the Hub for a personal key");
+  if (gateway) {
+    enroll_.relay_node = cfg_.node_id;
+    memcpy(enroll_.relay_request, request, sizeof(request));
+    enroll_.relay_due = true;
+    return;
+  }
+  kl_packet_t pkt;
+  kl_packet_init(&pkt, KL_TYPE_DATA_PAYLOAD, cfg_.node_id, KL_ANY_GATEWAY_ID, KL_BROADCAST_ID, KL_FLAG_TO_INTERNET);
+  kl_packet_set_payload(&pkt, request, sizeof(request));
+  router_.send(&pkt, kl_uptime_ms(), 0xFF, false);
+#else
+  (void)now;
+#endif
+}
+
+void KlintoNode::enrollRelay() {
+  if (!enroll_.relay_due) return;
+  uint8_t response[KL_ENROLL_RESPONSE_LEN];
+  size_t len = 0;
+  const uint32_t node = enroll_.relay_node;
+  if (http_gateway_.enroll(node, enroll_.relay_request, KL_ENROLL_REQUEST_LEN, response, sizeof(response), &len) &&
+      len == KL_ENROLL_RESPONSE_LEN) {
+    if (node == cfg_.node_id) {
+      memcpy(enroll_.reply, response, len);
+      enroll_.reply_due = true;
+    } else {
+      kl_packet_t pkt;
+      kl_packet_init(&pkt, KL_TYPE_DATA_PAYLOAD, cfg_.node_id, node, KL_BROADCAST_ID, 0);
+      kl_packet_set_payload(&pkt, response, len);
+      router_.forward_downlink(&pkt, kl_uptime_ms());
+      Serial.printf("[enroll] key delivered to node=%lu\n", (unsigned long)node);
+    }
+  }
+  enroll_.relay_due = false;
 }
 
 void KlintoNode::gatewayTaskEntry(void *arg) {
@@ -1617,6 +1723,7 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
       source_started = 0;
       next_ota_check = 0;
     }
+    self->enrollRelay();
     /* Окно чужого образа с Hub (HTTP Range) — только из этой задачи: она не держит радио. */
     kl_ota_esp32_remote_service();
 
