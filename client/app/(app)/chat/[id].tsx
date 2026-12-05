@@ -22,7 +22,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { BlurView } from 'expo-blur';
+import { BlurView } from '../../../src/components/AppBlur';
 import { MotiView } from 'moti';
 import { FlashList } from '@shopify/flash-list';
 import { KeyboardAvoidingView as KCKeyboardAvoidingView } from 'react-native-keyboard-controller';
@@ -1980,8 +1980,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         flex: 1,
         backgroundColor: 'transparent', // фон рисует AppShell/обои — шапка и ввод прозрачные
       }}
-      // Один контроллер клавиатуры: KAV. Ручного paddingBottom больше нет.
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      // Один контроллер клавиатуры: KAV. KeyboardProvider отключает системный resize, поэтому на Android тоже отступ.
+      behavior={Platform.OS === 'web' ? undefined : 'padding'}
       keyboardVerticalOffset={0}
     >
       <View
@@ -2031,8 +2031,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           }}
           onAvatarPress={() => {
             setMenuOpen(false);
-            const peerName = chat?.type === 'direct' ? chat.members.find((m) => m.username !== myUsername)?.username : null;
-            router.push((peerName ? `/user/${peerName}` : chatHref(chat ?? { id: chatId }, myUsername, '/info')) as never);
+            router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never);
           }}
           avatarRef={avatarRef}
           nodeOnline={peerPresence?.nodeOnline}

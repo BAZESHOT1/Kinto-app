@@ -60,56 +60,10 @@ export function MembersTab({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
-  const isDirect = type === 'direct';
-  const peer = isDirect ? members.find((m) => m.username !== myUsername) : null;
-
   const [actionMember, setActionMember] = React.useState<ChatMemberRow | null>(null);
   const [removeMember, setRemoveMember] = React.useState<ChatMemberRow | null>(null);
   const [busyUser, setBusyUser] = React.useState('');
   const [error, setError] = React.useState('');
-
-  if (isDirect) {
-    if (!peer) {
-      return (
-        <GlassCard>
-          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Собеседник ещё не определён.</Text>
-        </GlassCard>
-      );
-    }
-    return (
-      <MotiView
-        from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 8, scale: 0.99 }}
-        animate={{ opacity: 1, translateY: 0, scale: 1 }}
-        transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-      >
-        <GlassCard>
-          <PressableScale
-            onPress={() => onOpenUser(peer.username)}
-            accessibilityRole="button"
-            accessibilityLabel={`Открыть профиль ${peer.displayName || peer.username}`}
-            style={styles.peerRow}
-          >
-            <Avatar
-              name={peer.displayName || peer.username}
-              size={58}
-              nodeOnline={peer.nodeOnline}
-              moduleOnline={peer.moduleOnline}
-            />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '700' }} numberOfLines={1}>
-                {peer.displayName || peer.username}
-              </Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }} numberOfLines={1}>
-                @{peer.username}
-              </Text>
-              <Text style={{ color: theme.accent, fontSize: 12, marginTop: 6, fontWeight: '600' }}>Открыть профиль →</Text>
-            </View>
-            <Ionicons name="chevron-forward" size={16} color={theme.textDisabled} />
-          </PressableScale>
-        </GlassCard>
-      </MotiView>
-    );
-  }
 
   const sorted = [...members].sort((a, b) => {
     const rank = (r: string) => (r === 'owner' ? 0 : r === 'admin' ? 1 : r === 'moderator' ? 2 : 3);
@@ -322,7 +276,7 @@ export function MembersTab({
         onConfirm={() => void remove()}
       />
 
-      {!isDirect && myRole === 'owner' ? (
+      {myRole === 'owner' ? (
         <Text style={{ color: theme.textDisabled, fontSize: 10.5, marginTop: 8, paddingHorizontal: 6, lineHeight: 14 }}>
           Владельца нельзя исключить или понизить. Сначала передайте владение в разделе «Управление».
         </Text>
@@ -332,7 +286,6 @@ export function MembersTab({
 }
 
 const styles = StyleSheet.create({
-  peerRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 7, borderRadius: 10, minHeight: 52 },
   role: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   more: { width: 30, height: 34, alignItems: 'center', justifyContent: 'center' },

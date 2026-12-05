@@ -34,7 +34,8 @@ jobs:
       - run: npx tsc -p tsconfig.json --noEmit
 
   build-ios:
-    runs-on: macos-15
+    # Liquid Glass (UIGlassEffect) есть только в SDK iOS 26.
+    runs-on: macos-26
     needs: typecheck
     defaults:
       run:
@@ -44,6 +45,15 @@ jobs:
       CI: '1'
     steps:
       - uses: actions/checkout@v4
+
+      # React Native 0.76 не собирается Xcode 26.4+ (библиотека fmt), поэтому берём 26.0–26.3.
+      - name: Select Xcode 26
+        working-directory: .
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE="$(ls -d /Applications/Xcode_26.[0-3]*.app | sort -V | tail -n 1)"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
 
       - uses: actions/setup-node@v4
         with:

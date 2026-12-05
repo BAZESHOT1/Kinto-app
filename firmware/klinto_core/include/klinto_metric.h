@@ -22,7 +22,9 @@
 #define KL_COST_HYSTERESIS 6
 #define KL_LINK_FAIL_MAX 128
 #define KL_LINK_FAIL_STEP 64
-#define KL_HOP_LIMIT_MAX 16
+#define KL_HOP_LIMIT_MAX 15
+/** Эфир LoRa общий и медленный: дальше этого числа прыжков кадр по нему не передаётся (по ESP-NOW — до KL_HOP_LIMIT_MAX). */
+#define KL_HOP_LIMIT_LORA 8
 
 struct kl_link_quality_t {
   uint8_t iface;

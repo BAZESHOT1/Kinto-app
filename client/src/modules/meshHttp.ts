@@ -50,6 +50,30 @@ const FRESH_MS: Array<[RegExp, number]> = [
 ];
 const freshFor = (path: string): number => FRESH_MS.find(([re]) => re.test(path))?.[1] ?? 0;
 
+/**
+ * Эфир общий, а в LoRa его считанные секунды в минуту: по kMesh идут сообщения, звонки и то, что пользователь открыл сам.
+ * Остальные чтения приложение повторяет не чаще указанного — между повторами берёт сохранённое на телефоне.
+ */
+const READ_EVERY_MS: Array<[RegExp, number]> = [
+  [/^\/v1\/kmesh\/v1\/access\/here/, 0],
+  [/^\/v1\/calls\/(?!active)/, 0],
+  [/^\/v1\/calls\/active/, 120_000],
+  [/^\/v1\/chats\/[^/?]+\/messages/, 180_000],
+  [/^\/v1\/chats(\?|$)/, 300_000],
+  [/.*/, 300_000],
+];
+/** Отметки, без которых переписка не меняется, по радио не отправляются. */
+const SILENT_WRITES = /\/(typing|view|receipt)$/;
+const READ_MARK_EVERY_MS = 60_000;
+const askedAt = new Map<string, number>();
+
+function dueNow(key: string, every: number): boolean {
+  const now = Date.now();
+  if (now - (askedAt.get(key) ?? 0) < every) return false;
+  askedAt.set(key, now);
+  return true;
+}
+
 const cache = new Map<string, { at: number; res: MeshHttpResponse }>();
 const sharing = new Map<string, Promise<MeshHttpResponse | null>>();
 let active = 0;
@@ -77,6 +101,7 @@ function release(): void {
 /** Пришло событие (новое сообщение и т.п.): следующие чтения должны идти за свежими данными. */
 export function invalidateMeshCache(): void {
   cache.clear();
+  askedAt.clear();
 }
 
 function keyIdFor(deviceId: string): number {
@@ -122,7 +147,7 @@ function handleEnvelope(bytes: Uint8Array): void {
     // Событие от Hub без запроса (например входящий звонок по kMesh).
     if (res.e) {
       if (res.e === 'msg') {
-        invalidateMeshCache();
+        // Само сообщение уже в событии: перечитывать ленту и список по радио незачем.
         // Новое сообщение от Hub по DATA: тот же формат, что раньше приходил через модуль.
         emitMeshEnvelope(res as never);
         return;
@@ -204,13 +229,16 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   const bypass = /^\/v1\/calls\/(?!active)/.test(path);
   if (bypass) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
   if (method !== 'GET') {
+    if (SILENT_WRITES.test(path) || (/\/read$/.test(path) && !dueNow(`read ${path}`, READ_MARK_EVERY_MS))) {
+      return { status: 200, body: { ok: true } };
+    }
     // Запись идёт один раз (без повтора, чтобы не выполнить дважды) и сбрасывает кэш чтения.
     await acquire(!/\/(view|receipt|typing)$/.test(path));
     try {
       return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
     } finally {
       // Служебные отметки (прочитано/просмотрено/печатает) данные не меняют и кэш не сбрасывают.
-      if (!/\/(read|typing|view|receipt)$/.test(path)) invalidateMeshCache();
+      if (!/\/(read|mesh-text|mesh-envelope)$/.test(path)) invalidateMeshCache();
       release();
     }
   }
@@ -219,6 +247,9 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   if (hit && Date.now() - hit.at < freshFor(path)) return hit.res;
   const pendingSame = sharing.get(key);
   if (pendingSame) return pendingSame;
+  const every = READ_EVERY_MS.find(([re]) => re.test(path))?.[1] ?? 0;
+  // Ленте и списку чатов старый ответ не отдаём: в сохранённых на телефоне уже есть пришедшее после него.
+  if (every && !dueNow(key, every)) return /^\/v1\/chats(\/[^/?]+\/messages|\?|$)/.test(path) ? null : (hit?.res ?? null);
   const job = (async () => {
     await acquire(urgent);
     try {

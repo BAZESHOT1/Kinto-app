@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
-import { BlurView } from 'expo-blur';
+import { BlurView } from '../AppBlur';
 import { useTheme } from '../../theme/useTheme';
 import { NATIVE_BLUR_OK } from '../blurSupport';
 

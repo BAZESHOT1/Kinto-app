@@ -841,7 +841,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         }
         const cachedChats =
           qc.getQueryData<Array<{ id?: unknown }>>(['chats', session?.username]) ?? [];
-        for (const chat of cachedChats.slice(0, 50)) {
+        for (const chat of useStore.getState().transportOnline ? cachedChats.slice(0, 50) : []) {
           if (typeof chat?.id === 'string') {
             void api.kmeshV1RegisterRef(chat.id).catch(() => undefined);
           }
@@ -862,7 +862,13 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         };
         if (presenceTimerRef.current) clearInterval(presenceTimerRef.current);
         presence();
-        presenceTimerRef.current = setInterval(presence, 60_000);
+        let beats = 0;
+        presenceTimerRef.current = setInterval(() => {
+          beats += 1;
+          // «Я на связи» раз в минуту одним коротким запросом: по нему Hub знает, через какой модуль слать входящие.
+          if (!useStore.getState().transportOnline) void import('./meshHttp').then((h) => h.meshHttpFetch('/v1/kmesh/v1/access/here')).catch(() => undefined);
+          if (beats % 5 === 0) presence();
+        }, 60_000);
       }
 
       // Без интернета сразу сообщаем Hub, через какой модуль теперь отвечать этому телефону.

@@ -10,7 +10,7 @@
  */
 import React from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
-import { BlurView } from 'expo-blur';
+import { BlurView } from '../AppBlur';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';

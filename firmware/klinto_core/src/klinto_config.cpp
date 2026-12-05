@@ -74,12 +74,12 @@ bool kl_config_validate(kl_config_t *cfg) {
   if (cfg->role > KL_ROLE_GATEWAY) return false;
   if (cfg->wifi_channel < 1 || cfg->wifi_channel > 14) return false;
   if (cfg->ttl == 0) cfg->ttl = KL_DEFAULT_TTL;
-  if (cfg->ttl > 16) cfg->ttl = 16;
+  if (cfg->ttl > 15) cfg->ttl = 15;
   /* Сеть должна переживать 5–6 ретрансляторов: старые NVS-значения (7/1.8 с)
    * обновляем на месте, иначе дальние маршруты рвутся по таймауту ACK. */
   if (cfg->ttl < KL_DEFAULT_TTL) cfg->ttl = KL_DEFAULT_TTL;
   if (cfg->gw_max_hops == 0) cfg->gw_max_hops = KL_DEFAULT_GW_HOPS;
-  if (cfg->gw_max_hops > 16) cfg->gw_max_hops = 16;
+  if (cfg->gw_max_hops > 15) cfg->gw_max_hops = 15;
   if (cfg->gw_max_hops < KL_DEFAULT_GW_HOPS) cfg->gw_max_hops = KL_DEFAULT_GW_HOPS;
   if (cfg->ack_retries > 5) cfg->ack_retries = 5;
   if (cfg->ack_retries < KL_DEFAULT_ACK_RETRIES) cfg->ack_retries = KL_DEFAULT_ACK_RETRIES;

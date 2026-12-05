@@ -229,7 +229,7 @@ export function MediaAlbum({
           </Text>
           {last?.pending ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
           {!last?.pending && last?.mine ? (
-            <Ionicons name={last.delivered ? 'checkmark-done' : 'checkmark'} size={12} color={theme.textSecondary} />
+            <Ionicons name={last.delivered ? 'checkmark-done' : 'checkmark'} size={14} color={last.delivered ? theme.accent : theme.textSecondary} />
           ) : null}
         </View>
 

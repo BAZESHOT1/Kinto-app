@@ -11,9 +11,10 @@
  */
 import React from 'react';
 import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
-import { BlurView } from 'expo-blur';
+import { BlurView } from './AppBlur';
 import { useTheme } from '../theme/useTheme';
 import { NATIVE_BLUR_OK } from './blurSupport';
+import { LiquidGlass, useLiquidGlass } from './liquidGlass';
 
 export const GLASS_BORDER = 'rgba(255, 255, 255, 0.10)';
 /** Заливка кнопок шапки: 12% белого. */
@@ -52,6 +53,8 @@ export function Glass({
   transparent = false,
   ...rest
 }: GlassProps) {
+  const theme = useTheme();
+  const liquid = useLiquidGlass();
   if (transparent) {
     return (
       <View
@@ -66,8 +69,14 @@ export function Glass({
       </View>
     );
   }
+  if (liquid) {
+    return (
+      <LiquidGlass style={[{ borderRadius: radius }, style]} radius={radius} interactive scheme={theme.dark ? 'dark' : 'light'}>
+        {children}
+      </LiquidGlass>
+    );
+  }
   const web = Platform.OS === 'web';
-  const theme = useTheme();
   const light = !theme.dark;
   // Светлая тема: светлое стекло (белая заливка, светлое размытие, тёмная тонкая обводка).
   // Белые полупрозрачные заливки тёмной темы переводим в их светлый аналог.

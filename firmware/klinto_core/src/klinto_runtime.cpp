@@ -397,6 +397,9 @@ bool KlintoNode::begin() {
         Serial.printf("[klinto3] wifi failed ssid=%s status=%d\n", ssid, (int)WiFi.status());
       }
     }
+  } else if (!cfg_.espnow_enabled) {
+    /* Режим «только LoRa»: включённый без дела Wi-Fi занимал общее радио, и модуль почти не был виден по Bluetooth. */
+    WiFi.mode(WIFI_OFF);
   } else {
     WiFi.mode(WIFI_STA);
     /* Носимый узел НЕ должен держать домашний Wi-Fi: ESP-IDF хранит последний AP

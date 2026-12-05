@@ -267,6 +267,10 @@ bool KlintoRouter::transmit(const kl_packet_t *pkt, uint8_t iface, uint32_t next
     }
   }
   if (!(iface_mask_ & (1u << iface))) return false;
+  if (iface == KL_IFACE_LORA && pkt->hop_count >= KL_HOP_LIMIT_LORA) {
+    stats_.dropped_ttl++;
+    return false;
+  }
   /* Переход LoRA: если полезная нагрузка больше поддерживаемого LoRA-пакета —
    * фрагментируем (ESP-NOW передаёт больше, ретрансляторы имеют возможность передать начало). */
   if (iface == KL_IFACE_LORA && pkt->payload_len > KL_LORA_FRAG_MAX) {

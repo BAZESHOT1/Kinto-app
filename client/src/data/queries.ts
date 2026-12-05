@@ -194,7 +194,7 @@ export function useChatMessages(chat: Chat | null) {
           reconciled = messages.map((m) => {
             if (!m.pending || !m.clientId || active.has(m.clientId)) return m;
             changed = true;
-            return { ...m, pending: false, delivered: true, failed: false, kmeshLabel: undefined };
+            return { ...m, pending: false, delivered: true, failed: false };
           });
           if (!changed) reconciled = messages;
         }
@@ -214,7 +214,7 @@ export function useChatMessages(chat: Chat | null) {
           const reconciled = (cached as ViewMessage[]).map((m) => {
             if (!m.pending || !m.clientId || active.has(m.clientId)) return m;
             changed = true;
-            return { ...m, pending: false, delivered: true, failed: false, kmeshLabel: undefined };
+            return { ...m, pending: false, delivered: true, failed: false };
           });
           if (changed) saveMessages(chat.id, reconciled);
           return reconciled;

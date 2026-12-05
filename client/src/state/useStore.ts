@@ -39,6 +39,9 @@ interface AppState {
   themeName: ThemeName;
   setThemeName: (t: ThemeName) => void;
   accentName: AccentName;
+  /** iOS 26: «жидкое стекло» или фирменный вид Kinto. */
+  uiVariant: 'liquid' | 'brand';
+  setUiVariant: (value: 'liquid' | 'brand') => void;
   setAccent: (name: AccentName) => void;
   /** Язык интерфейса (синхронизируется через /me). */
   locale: string;
@@ -128,6 +131,11 @@ export const useStore = create<AppState>((set, get) => ({
     void kv.set('sg:theme', themeName);
   },
   accentName: 'orange',
+  uiVariant: 'liquid',
+  setUiVariant: (uiVariant) => {
+    set({ uiVariant });
+    void kv.set('sg:ui-variant', uiVariant);
+  },
   setAccent: (accentName) => {
     set({ accentName });
     void kv.set('sg:accent', accentName);

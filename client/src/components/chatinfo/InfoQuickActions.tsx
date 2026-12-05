@@ -6,7 +6,7 @@ import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
 import { useReducedMotion } from '../useReducedMotion';
 import { PressableScale } from '../profile/PressableScale';
-import { glassStyle } from '../profile/Glass';
+import { useGlassSurface } from '../profile/Glass';
 
 export interface QuickAction {
   key: string;
@@ -22,6 +22,7 @@ export interface QuickAction {
 export function InfoQuickActions({ actions }: { actions: QuickAction[] }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const glass = useGlassSurface(16);
   return (
     <View style={styles.row}>
       {actions.map((a, index) => {
@@ -45,14 +46,15 @@ export function InfoQuickActions({ actions }: { actions: QuickAction[] }) {
               accessibilityLabel={a.label}
               accessibilityState={{ disabled: a.disabled, selected: a.active }}
               style={[
-                glassStyle(theme.dark, 16),
+                glass.surface,
                 styles.tile,
                 {
                   opacity: a.disabled ? 0.45 : 1,
-                  borderColor: a.active ? theme.accent : (glassStyle(theme.dark, 16) as any).borderColor,
+                  borderColor: a.active ? theme.accent : glass.surface.borderColor,
                 },
               ]}
             >
+              {glass.backdrop}
               <View style={[styles.iconBox, { backgroundColor: a.active ? theme.accentSoft : theme.surfacePressed }]}>
                 <Ionicons name={a.icon} size={19} color={a.active ? theme.accent : color} />
               </View>

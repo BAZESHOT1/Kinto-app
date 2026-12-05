@@ -1,5 +1,6 @@
 import React from 'react';
 import { Platform, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 import { useTheme } from '../../theme/useTheme';
 
 /**
@@ -21,6 +22,20 @@ export function glassStyle(dark: boolean, radius = 20): any {
   };
 }
 
+/**
+ * Для поверхностей со своей разметкой (плитки, капсулы, окна): `surface` — стиль контейнера,
+ * `backdrop` — нативное стекло, которое ставится первым дочерним элементом.
+ */
+export function useGlassSurface(radius: number): { surface: any; backdrop: React.ReactNode } {
+  const theme = useTheme();
+  const liquid = useLiquidGlass();
+  if (!liquid) return { surface: glassStyle(theme.dark, radius), backdrop: null };
+  return {
+    surface: { borderRadius: radius, borderWidth: 0, backgroundColor: 'transparent' },
+    backdrop: <LiquidGlass style={StyleSheet.absoluteFill} radius={radius} scheme={theme.dark ? 'dark' : 'light'} pointerEvents="none" />,
+  };
+}
+
 export function GlassCard({
   children,
   style,
@@ -36,6 +51,14 @@ export function GlassCard({
   glow?: boolean;
 }) {
   const theme = useTheme();
+  const liquid = useLiquidGlass();
+  if (liquid) {
+    return (
+      <LiquidGlass style={[{ borderRadius: radius, padding }, style]} radius={radius} scheme={theme.dark ? 'dark' : 'light'}>
+        {children}
+      </LiquidGlass>
+    );
+  }
   return (
     <View
       style={[

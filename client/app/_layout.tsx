@@ -1137,6 +1137,8 @@ export default function RootLayout() {
       const savedTheme = await kv.get('sg:theme');
       if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') useStore.getState().setThemeName(savedTheme);
       // Акцентная палитра хранится отдельно от темы; неизвестное значение игнорируем.
+      const savedVariant = await kv.get('sg:ui-variant');
+      if (savedVariant === 'liquid' || savedVariant === 'brand') useStore.setState({ uiVariant: savedVariant });
       const savedAccent = await kv.get('sg:accent');
       if (savedAccent && savedAccent in ACCENTS) useStore.getState().setAccent(savedAccent as AccentName);
       // Язык по умолчанию берём локальный; серверные настройки применятся ниже.

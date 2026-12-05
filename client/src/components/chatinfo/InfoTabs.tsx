@@ -5,7 +5,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
 import { useReducedMotion } from '../useReducedMotion';
-import { glassStyle } from '../profile/Glass';
+import { useGlassSurface } from '../profile/Glass';
 
 export interface InfoTabItem {
   key: string;
@@ -26,9 +26,11 @@ export function InfoTabs({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const glass = useGlassSurface(14);
 
   return (
-    <View style={[glassStyle(theme.dark, 14), styles.bar]}>
+    <View style={[glass.surface, styles.bar]}>
+      {glass.backdrop}
       {tabs.map((tab) => {
         const active = tab.key === value;
         return (

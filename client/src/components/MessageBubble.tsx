@@ -1,4 +1,5 @@
 import { Plate, plateFill, PLATE_BLUR } from './chat/Plate';
+import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
 import React from 'react';
 import { Alert, Animated, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -355,6 +356,8 @@ export function MessageBubble({
   const kmeshTotal = (item as { kmeshTotal?: number }).kmeshTotal;
   const kmeshSent = (item as { kmeshSent?: number }).kmeshSent;
   const kmeshLabel = (item as { kmeshLabel?: string }).kmeshLabel;
+  const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel));
+  const mesh = meshSending ? kmeshStage(kmeshLabel, kmeshSent, kmeshTotal) : null;
   const uploading = item.mine && item.pending && (uploadStage != null || (uploadProgress != null && uploadProgress < 1));
   const progressPct = Math.round(Math.max(0, Math.min(1, uploadProgress ?? 0)) * 100);
   const asChannel = Boolean(ext.asChannel || asChannelTitle);
@@ -374,6 +377,10 @@ export function MessageBubble({
   const glassBubbles = theme.dark;
   const onMine = glassBubbles ? '#FFFFFF' : theme.onAccent;
   const mineSub = glassBubbles ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)';
+  // Галочки должны читаться на любом пузыре: тёмном стекле, светлой подложке и цветной заливке.
+  const lightPlate = plate && !theme.dark;
+  const tickSent = lightPlate ? theme.textSecondary : mineSub;
+  const tickRead = theme.dark || lightPlate ? theme.accent : theme.onAccent;
   // Тёмная тема: полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете).
   const bubbleColor = plate && item.mine
     ? plateFill(theme.dark)
@@ -521,8 +528,10 @@ export function MessageBubble({
             },
             first && styles.bubbleFirst,
             item.kind === 'media' && styles.bubbleMedia,
+            mesh ? { overflow: 'hidden' } : null,
           ]}
         >
+          {mesh ? <KmeshFill progress={mesh.progress} color={tickRead} /> : null}
           {/* Вспышка нового входящего поверх пузыря */}
           <Animated.View
             pointerEvents="none"
@@ -623,34 +632,6 @@ export function MessageBubble({
             </View>
           ) : null}
 
-          {/* KMesh: байты кадра и статус подтверждения */}
-          {item.mine && item.pending && (kmeshTotal || kmeshLabel) ? (
-            <View style={{ marginTop: 5, gap: 3 }}>
-              {kmeshTotal ? (
-                <View
-                  style={[
-                    styles.progressTrack,
-                    { backgroundColor: item.mine ? 'rgba(0,0,0,0.18)' : theme.line },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.progressFill,
-                      {
-                        width: `${Math.max(4, Math.min(100, Math.round(((kmeshSent ?? 0) / kmeshTotal) * 100)))}%`,
-                        backgroundColor: item.mine ? onMine : theme.accent,
-                      },
-                    ]}
-                  />
-                </View>
-              ) : null}
-              <Text style={{ fontSize: 9.5, fontWeight: '600', color: item.mine ? mineSub : theme.textSecondary }}>
-                {kmeshLabel ?? 'Отправка…'}
-                {kmeshTotal ? ` · ${Math.min(kmeshSent ?? 0, kmeshTotal)}/${kmeshTotal} Б` : ''}
-              </Text>
-            </View>
-          ) : null}
-
           {item.mine && uploading && onCancelUpload ? (
             <Pressable onPress={onCancelUpload} accessibilityRole="button" accessibilityLabel="Отменить загрузку" hitSlop={6} style={styles.cancelRow}>
               <Text style={{ color: item.mine ? mineSub : theme.textSecondary, fontSize: 11, fontWeight: '700' }}>
@@ -678,6 +659,8 @@ export function MessageBubble({
           ) : null}
 
           <View style={styles.metaRow}>
+            {mesh ? <KmeshCaption text={mesh.caption} color={item.mine ? tickSent : theme.textSecondary} /> : null}
+            {!mesh && item.mine && kmeshLabel ? <Ionicons name="radio-outline" size={10} color={tickSent} accessibilityLabel="Отправлено через kMesh" /> : null}
             {viewsCount != null ? (
               <>
                 <Ionicons name="eye-outline" size={12} color={item.mine ? mineSub : theme.textSecondary} />
@@ -688,13 +671,14 @@ export function MessageBubble({
               {fmtTime(item.createdAt)}
               {ext.edited ? ' · изменено' : ''}
             </Text>
-            {item.pending ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
+            {item.pending && !mesh ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
             {!item.pending && isFailed ? <Ionicons name="close-circle" size={11} color={theme.danger} /> : null}
             {!item.pending && !isFailed && item.mine ? (
               <Ionicons
                 name={item.read ? 'checkmark-done' : 'checkmark'}
-                size={12}
-                color="rgba(26,18,6,0.62)"
+                size={14}
+                color={item.read ? tickRead : tickSent}
+                accessibilityLabel={item.read ? 'Прочитано' : 'Доставлено'}
               />
             ) : null}
             {secret ? <Ionicons name="lock-closed" size={9} color={item.mine ? mineSub : theme.accent} /> : null}

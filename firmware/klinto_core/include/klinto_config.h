@@ -39,8 +39,8 @@
 #define KL_ANY_GATEWAY_ID 0x00000001u
 #define KL_INVALID_ID 0x00000000u
 
-#define KL_DEFAULT_TTL 10
-#define KL_DEFAULT_GW_HOPS 10
+#define KL_DEFAULT_TTL 15
+#define KL_DEFAULT_GW_HOPS 15
 #define KL_DEFAULT_PRESENCE_MS 30000u
 /* Стационарные узлы (роутеры/шлюзы) шлют телеметрию по Trickle реже. */
 #define KL_DEFAULT_STATION_PRESENCE_MS 120000u

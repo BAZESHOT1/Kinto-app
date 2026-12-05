@@ -3,7 +3,7 @@
  * Акцент меняется мгновенно через store; выбор анимируется spring-эффектом.
  */
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
@@ -18,6 +18,7 @@ import {
 } from '../../../src/components/settings/SettingsUI';
 import { PressableScale } from '../../../src/components/profile/PressableScale';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
+import { LIQUID_GLASS_SUPPORTED } from '../../../src/components/liquidGlass';
 import { useStore, type ThemeName } from '../../../src/state/useStore';
 
 /** Варианты темы в порядке отображения. */
@@ -43,6 +44,8 @@ export default function AppearanceScreen() {
   const setThemeName = useStore((s) => s.setThemeName);
   const accentName = useStore((s) => s.accentName);
   const setAccent = useStore((s) => s.setAccent);
+  const uiVariant = useStore((s) => s.uiVariant);
+  const setUiVariant = useStore((s) => s.setUiVariant);
 
   return (
     <SettingsPage title="Внешний вид" subtitle="Тема, акцентный цвет и язык интерфейса">
@@ -74,6 +77,26 @@ export default function AppearanceScreen() {
           Системная тема автоматически следует настройке устройства. Переключение применяется сразу.
         </Text>
       </SettingsSection>
+
+      {Platform.OS === 'ios' ? (
+        <SettingsSection title="Вариант интерфейса" delay={30}>
+          <GlassCard>
+            {([['liquid', 'Жидкое стекло', 'water-outline'], ['brand', 'Фирменный', 'color-palette-outline']] as const).map(([value, label, icon]) => {
+              const selected = LIQUID_GLASS_SUPPORTED ? uiVariant === value : value === 'brand';
+              return (
+                <SettingsRow
+                  key={value}
+                  icon={icon}
+                  title={label}
+                  subtitle={value === 'liquid' ? (LIQUID_GLASS_SUPPORTED ? 'Нативный материал iOS' : 'Нужна iOS 26 или новее') : 'Оформление Kinto'}
+                  onPress={LIQUID_GLASS_SUPPORTED ? () => setUiVariant(value) : undefined}
+                  right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
+                />
+              );
+            })}
+          </GlassCard>
+        </SettingsSection>
+      ) : null}
 
       {/* ------------------------------------------------------ акцент ---- */}
       <SettingsSection title="Акцентный цвет" delay={60}>

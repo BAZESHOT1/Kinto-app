@@ -5,7 +5,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
 import { useReducedMotion } from '../useReducedMotion';
-import { glassStyle } from './Glass';
+import { useGlassSurface } from './Glass';
 
 /** Каркас модального окна профиля: затемнение, стеклянная карточка, крестик. */
 export function ProfileModal({
@@ -25,6 +25,7 @@ export function ProfileModal({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const glass = useGlassSurface(20);
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -34,8 +35,9 @@ export function ProfileModal({
           from={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94, translateY: 12 }}
           animate={{ opacity: 1, scale: 1, translateY: 0 }}
           transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-          style={[glassStyle(theme.dark, 20), styles.card, { maxWidth, ...theme.shadow }]}
+          style={[glass.surface, styles.card, { maxWidth, ...theme.shadow }]}
         >
+          {glass.backdrop}
           <View style={styles.head}>
             <View style={{ flex: 1 }}>
               <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '700' }}>{title}</Text>

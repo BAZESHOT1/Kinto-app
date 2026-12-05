@@ -4,8 +4,9 @@
  */
 import React from 'react';
 import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
-import { BlurView } from 'expo-blur';
+import { BlurView } from '../AppBlur';
 import { useTheme } from '../../theme/useTheme';
+import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 
 export const PLATE_DARK = 'rgba(6,6,8,0.66)';
 export const PLATE_LIGHT = 'rgba(255,255,255,0.78)';
@@ -18,7 +19,15 @@ export function plateFill(dark: boolean): string {
 /** Контейнер с размытой подложкой; радиус и отступы задаёт style. */
 export function Plate({ children, style, radius = 14 }: { children: React.ReactNode; style?: StyleProp<ViewStyle>; radius?: number }) {
   const theme = useTheme();
+  const liquid = useLiquidGlass();
   const fill = plateFill(theme.dark);
+  if (liquid) {
+    return (
+      <LiquidGlass style={[{ borderRadius: radius }, style]} radius={radius} scheme={theme.dark ? 'dark' : 'light'}>
+        {children}
+      </LiquidGlass>
+    );
+  }
   if (Platform.OS === 'web') {
     return (
       <View

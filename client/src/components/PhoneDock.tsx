@@ -22,6 +22,7 @@ import { PressableScale } from './chat/PressableScale';
 import { Avatar } from './Avatar';
 import { motion } from '../theme/motion';
 import { Glass, GLASS_FILL_DOCK } from './Glass';
+import { useGlassSurface } from './profile/Glass';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { DOCK_BOTTOM_GAP, DOCK_HEIGHT, spacing } from '../theme/layout';
 
@@ -47,6 +48,8 @@ export function PhoneDock() {
   const compact = screenWidth < 390;
   const dockWidthTarget = narrow ? 160 : compact ? DOCK_WIDTH_COMPACT : DOCK_WIDTH;
   const haptics = useHaptics();
+  const capsuleGlass = useGlassSurface(24);
+  const menuGlass = useGlassSurface(20);
   const reduced = useReducedMotion();
   const pathname = usePathname();
   const searchActive = useChatSearchActive();
@@ -241,8 +244,9 @@ export function PhoneDock() {
             }}
             accessibilityRole="button"
             accessibilityLabel={`Модуль Kinto подключён, узлов ${routeCount}`}
-            style={[styles.sideCapsule, { backgroundColor: theme.dark ? '#161618' : 'rgba(255,255,255,0.92)', borderColor: theme.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)', maxWidth: narrow ? 52 : compact ? 58 : 68 }]}
+            style={[styles.sideCapsule, { backgroundColor: theme.dark ? '#161618' : 'rgba(255,255,255,0.92)', borderColor: theme.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)', maxWidth: narrow ? 52 : compact ? 58 : 68 }, capsuleGlass.backdrop ? capsuleGlass.surface : null]}
           >
+            {capsuleGlass.backdrop}
             <View style={[styles.dot, { backgroundColor: '#30D158' }]} />
             <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>{routeCount}</Text>
             <Ionicons name="swap-horizontal" size={15} color="#FFD60A" />
@@ -259,8 +263,9 @@ export function PhoneDock() {
               from={{ opacity: 0, translateY: reduced ? 0 : 10, scale: reduced ? 1 : 0.96 }}
               animate={{ opacity: 1, translateY: 0, scale: 1 }}
               transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-              style={[styles.menuCard, { backgroundColor: theme.dark ? '#161618' : 'rgba(255,255,255,0.92)', borderColor: theme.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)' }]}
+              style={[styles.menuCard, { backgroundColor: theme.dark ? '#161618' : 'rgba(255,255,255,0.92)', borderColor: theme.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)' }, menuGlass.backdrop ? menuGlass.surface : null]}
             >
+              {menuGlass.backdrop}
               <Pressable
                 onPress={() => {
                   if (!unread) return;

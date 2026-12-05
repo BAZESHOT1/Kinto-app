@@ -8,6 +8,7 @@ import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-n
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { MotiView } from 'moti';
+import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 import { useTheme } from '../../theme/useTheme';
 import { CONTENT_BOTTOM_PAD, contentWidth, spacing } from '../../theme/layout';
 import { motion } from '../../theme/motion';
@@ -17,6 +18,14 @@ import type { Theme } from '../../theme/theme';
 
 export function GlassCard({ children, style }: { children: React.ReactNode; style?: object }) {
   const theme = useTheme();
+  const liquid = useLiquidGlass();
+  if (liquid) {
+    return (
+      <LiquidGlass style={[styles.card, { borderWidth: 0 }, style]} radius={styles.card.borderRadius} scheme={theme.dark ? 'dark' : 'light'}>
+        {children}
+      </LiquidGlass>
+    );
+  }
   return (
     <View
       style={[
