@@ -1123,6 +1123,7 @@ export interface FirmwareBuilderStatus {
 
 /* ---------------------------------------------------------------- API ---- */
 
+export type CallMeshInfo = { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1300 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
 export const api = {
   /* ---- auth ---- */
   async register(input: {
@@ -1827,10 +1828,14 @@ export const api = {
     serverId?: string;
     /** Ключ сеанса звонка на этом устройстве: другие устройства аккаунта из звонка выводятся. */
     sessionKey?: string;
+    /** Без интернета: вход по kMesh тем же запросом (Hub 1.16+). */
+    mesh?: { bitrate: 3200 | 1300 | 1200 | 700; channel: 'e-kmesh' | 'l-kmesh' };
   }) =>
     req<{
       ok: true;
       callId: string;
+      mesh?: CallMeshInfo;
+      peers?: number;
       rejoined?: boolean;
       /** Сервер, на котором идёт звонок: медиа-трафик — напрямую на его домен. */
       server: { id: string; url: string; domain: string; region: string };
@@ -1888,7 +1893,8 @@ export const api = {
     req<{
       ok: true;
       callId: string;
-      mesh: { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1300 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
+      mesh: CallMeshInfo;
+      peers?: number;
     }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/join`, { method: 'POST', body: JSON.stringify({ bitrate, channel, sessionKey }) }),
   callMeshLeave: (callId: string) =>
     req<{ ok: true }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/leave`, { method: 'POST', body: '{}' }),

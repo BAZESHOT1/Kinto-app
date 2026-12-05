@@ -73,6 +73,32 @@ inline uint32_t kl_lora_airtime_us(uint8_t sf, uint32_t bw_hz, uint8_t cr_den, u
 /** Время в эфире ESP-NOW-кадра: 1 Мбит/с, ~60 байт заголовков 802.11 + преамбула 192 мкс. */
 inline uint32_t kl_espnow_airtime_us(uint32_t frame_len) { return (frame_len + 60u) * 8u + 192u; }
 
+/**
+ * Нагрузка кластера в одном байте маяка шлюза (поле frag_total): старшие 4 бита — LoRa (шаг 4 %), младшие — ESP-NOW
+ * (шаг 7 %). Значение 0 в половине байта — «неизвестно». Отдельного эфира это не занимает: маяк и так передаётся.
+ */
+inline uint8_t kl_load_code(uint8_t pct, uint8_t step) {
+  const uint32_t n = 1u + (pct + step - 1u) / step;
+  return (uint8_t)(n > 15u ? 15u : n);
+}
+
+/** Проценты из половины байта; 255 — неизвестно. */
+inline uint8_t kl_load_decode(uint8_t code, uint8_t step) {
+  if (!code) return 255;
+  const uint32_t pct = (uint32_t)(code - 1u) * step;
+  return (uint8_t)(pct > 100u ? 100u : pct);
+}
+
+#define KL_LOAD_STEP_LORA 4u
+#define KL_LOAD_STEP_ESPNOW 7u
+
+/** Самое занятое место по каждому каналу из двух байтов. */
+inline uint8_t kl_load_merge(uint8_t a, uint8_t b) {
+  const uint8_t hi = (a & 0xF0) > (b & 0xF0) ? (a & 0xF0) : (b & 0xF0);
+  const uint8_t lo = (a & 0x0F) > (b & 0x0F) ? (a & 0x0F) : (b & 0x0F);
+  return (uint8_t)(hi | lo);
+}
+
 /** Общий счётчик узла (радиодрайверы, роутер и мост используют один). */
 inline kl_load_meter_t *kl_load_meter() {
   static kl_load_meter_t m;

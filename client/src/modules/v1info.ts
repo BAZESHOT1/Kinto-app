@@ -1,5 +1,5 @@
 /** ModuleInfo из KMesh_v1 INFO: общий разбор для телефона и браузера. */
-import { setMeshLinkState } from '../call/meshLinkState';
+import { meshLoads, setMeshLinkState } from '../call/meshLinkState';
 import { normalizeInfo, type ModuleHw, type ModuleInfo } from './types';
 
 /** nodeId/hardwareId выводятся из node_id; уровень доступа и список клиентов есть только в этом INFO. */
@@ -10,14 +10,11 @@ export function moduleInfoFromV1(payload: Uint8Array, previousBattery?: number):
     if (!nodeId) return null;
     // Путь до шлюза для выбора канала звонка: приходит только в v1 INFO (каждые 15 с).
     if (raw.gi != null || Array.isArray(raw.ld)) {
-      const ld = Array.isArray(raw.ld) ? (raw.ld as unknown[]) : [];
-      const pct = (v: unknown): number => Math.max(0, Math.min(100, Number(v) || 0));
       setMeshLinkState({
         gateway: raw.gateway === true,
         gwIface: Number.isFinite(Number(raw.gi)) ? Number(raw.gi) : 255,
         loraPath: Number(raw.lp) === 1,
-        loraLoad: pct(ld[0]),
-        espnowLoad: pct(ld[1]),
+        ...meshLoads(raw.ld, raw.cl),
       });
     }
     const roleNum = Number(raw.role ?? 0);

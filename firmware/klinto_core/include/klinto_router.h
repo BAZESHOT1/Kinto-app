@@ -278,6 +278,9 @@ class KlintoRouter {
     return gw_.valid ? (int32_t)(now_ms - gw_.last_seen_ms) : -1;
   }
   uint8_t channel() const { return cfg_.wifi_channel; }
+  /** Нагрузка кластера по транспорту, %: своя и услышанная по пути от шлюза (в том числе по каналу, которого у этого
+   * модуля нет). 255 — неизвестно. */
+  uint8_t cluster_load(uint8_t iface, uint32_t now_ms) const;
   const kl_neighbor_t *neighbors() const { return neighbors_; }
   uint16_t neighbor_count() const;
 
@@ -386,6 +389,9 @@ class KlintoRouter {
   /** Последний принятый маяк действующего шлюза: им отвечаем на пробы соседей, не дожидаясь самого шлюза. */
   kl_packet_t relay_beacon_;
   uint32_t relay_beacon_ms_ = 0;
+  uint8_t parent_load_ = 0;
+  uint32_t parent_load_ms_ = 0;
+  uint8_t cluster_load_byte(uint32_t now_ms) const;
   uint32_t relay_probe_ms_ = 0;
   uint32_t lora_beacon_ms_[4] = {};
   uint32_t lora_beacon_gw_[4] = {};

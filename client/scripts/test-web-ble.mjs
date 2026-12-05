@@ -18,7 +18,7 @@ const stubs = {
       pass: { prefix: 'aabbccdd', netId: 7, keyId: 9, pub, iat: 1, exp: 4000000000, sig: '00'.repeat(64) } }) };`,
   'crypto/storage': `const m = new Map(); export const kv = { get: async (k) => m.get(k) ?? null, set: async (k, v) => void m.set(k, v) };`,
   'crypto/random': `import { webcrypto } from 'node:crypto'; export const randomBytes = (n) => webcrypto.getRandomValues(new Uint8Array(n));`,
-  'call/meshLinkState': `export const setMeshLinkState = () => {};`,
+  'call/meshLinkState': `export const setMeshLinkState = () => {}; export const meshLoads = () => ({});`,
 };
 
 await build({

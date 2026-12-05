@@ -35,7 +35,9 @@ let segSeq = Math.floor(Math.random() * 60000);
 
 const SEGMENT_MAX = 192;
 const REQUEST_TIMEOUT_MS = 45_000;
-const JOIN_ATTEMPT_MS = 12_000;
+/** Команды звонка: через столько без ответа уходит ещё один запрос, а прежние продолжают ждать. */
+const JOIN_HEDGE_MS = 7_000;
+const JOIN_WAIT_MS = 30_000;
 /** Чтение повторяется один раз: потеря любого пакета ответа губит ответ целиком. */
 const GET_ATTEMPT_MS = 25_000;
 /** Канал узкий (несколько пакетов в секунду): одновременно в эфире не больше двух запросов. */
@@ -252,11 +254,7 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
     // Вход в голосовой канал повторять безопасно: потерянный пакет не должен превращаться в минуту «Соединение…».
     // Начало звонка тоже: повторный запрос того же чата Hub превращает во вход в уже созданный звонок.
     if (!/\/calls\/(start|[^/]+\/(mesh\/)?join)$/.test(path)) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const res = await sendOnce(path, init, JOIN_ATTEMPT_MS);
-      if (res) return res;
-    }
-    return null;
+    return hedged(() => sendOnce(path, init, JOIN_WAIT_MS), 4, JOIN_HEDGE_MS);
   }
   if (method !== 'GET') {
     if (SILENT_WRITES.test(path) || (/\/read$/.test(path) && !dueNow(`read ${path}`, READ_MARK_EVERY_MS))) {
@@ -297,6 +295,35 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   })();
   sharing.set(key, job);
   return job;
+}
+
+/** Первый пришедший ответ из нескольких запросов, отправляемых с паузой; поздний ответ прежнего запроса тоже годится. */
+function hedged(send: () => Promise<MeshHttpResponse | null>, attempts: number, everyMs: number): Promise<MeshHttpResponse | null> {
+  return new Promise((resolve) => {
+    let started = 0;
+    let failed = 0;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (res: MeshHttpResponse | null) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(res);
+    };
+    const next = () => {
+      if (done || started >= attempts) return;
+      started += 1;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(next, everyMs);
+      void send().catch(() => null).then((res) => {
+        if (res) return finish(res);
+        failed += 1;
+        if (failed >= attempts) finish(null);
+        else if (failed >= started) next();
+      });
+    };
+    next();
+  });
 }
 
 /** Запрос через указанное соединение, а не через рабочий модуль: пока владелец не разрешил доступ, рабочего модуля нет. */

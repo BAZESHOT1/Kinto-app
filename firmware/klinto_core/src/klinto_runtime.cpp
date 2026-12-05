@@ -828,7 +828,7 @@ void KlintoNode::sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uin
     self->bridge_.clock().note(kl_read_le32(pkt->payload + 11), kl_uptime_ms());
   }
   self->cell_.on_radio_beacon(iface, gateway_id, pkt->hop_count, rssi, kl_uptime_ms(), advertised_channel,
-                              pkt->frag_total ? 0 : pkt->frag_index);
+                              pkt->frag_index);
 }
 
 bool KlintoNode::cellApplyChannel(void *ctx, uint8_t wifi_channel) {

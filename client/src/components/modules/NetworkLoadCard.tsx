@@ -62,7 +62,8 @@ export function NetworkLoadCard({ info }: { info: ModuleInfo }) {
   const state = getMeshLinkState();
   if (!state) return null;
 
-  const hasLora = info.lora ? info.lora[0] === 1 : state.loraLoad > 0;
+  const ownLora = info.lora ? info.lora[0] === 1 : state.loraLoad > 0;
+  const hasLora = ownLora || Boolean(state.loraKnown);
   const espnow = levelOf(state.espnowLoad, 40, 70);
   const lora = levelOf(state.loraLoad, 10, 30);
   const queue = info.queue + (info.clientQueue ?? 0);
@@ -79,7 +80,7 @@ export function NetworkLoadCard({ info }: { info: ModuleInfo }) {
     <GlassCard style={{ marginBottom: 14 }}>
       <View style={{ padding: 16, gap: 14 }}>
         <View style={{ gap: 3 }}>
-          <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>Нагрузка сети рядом с вами</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>Нагрузка сети на пути до шлюза</Text>
           <Text accessibilityLiveRegion="polite" style={{ color: theme.textPrimary, fontSize: 15, lineHeight: 21 }}>
             {summary}
           </Text>
@@ -95,10 +96,12 @@ export function NetworkLoadCard({ info }: { info: ModuleInfo }) {
             title="Дальняя связь (LoRa)"
             percent={state.loraLoad}
             level={lora}
-            note="Медленный общий канал: каждому модулю разрешено передавать не больше 10% времени."
+            note={ownLora
+              ? 'Медленный общий канал: каждому модулю разрешено передавать не больше 10% времени.'
+              : 'На этом модуле LoRa нет: нагрузку сообщают соседние модули по пути до шлюза.'}
           />
         ) : (
-          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>LoRa на этом модуле нет или она выключена.</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Нагрузка LoRa пока неизвестна: на пути до шлюза её никто не сообщил.</Text>
         )}
         <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>
           В очереди модуля: {queue} пак.{neighbors != null ? ` · соседних модулей: ${neighbors}` : ''}

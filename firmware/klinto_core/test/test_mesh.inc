@@ -616,6 +616,8 @@ static void test_mesh_cross_hop(void) {
   CHECK(net.parent_is(r, g, KL_IFACE_LORA));
   /* Первый прыжок клиента — ESP-NOW, но он знает, что дальше есть LoRa. */
   CHECK(net.r(a).gateway_route()->via_lora && net.r(r).gateway_route()->via_lora);
+  /* Нагрузку LoRa знает и модуль без LoRa: она приходит в маяке. */
+  CHECK(net.r(a).cluster_load(KL_IFACE_LORA, net.now) != 255);
   {
     mesh::Net pure;
     const int x = pure.add(12, KL_ROLE_CLIENT, false);
@@ -666,8 +668,18 @@ static void test_mesh_cross_hop(void) {
   CHECK(gone == 0);
 }
 
+static void test_mesh_cluster_load(void) {
+  CHECK(kl_load_decode(kl_load_code(0, KL_LOAD_STEP_LORA), KL_LOAD_STEP_LORA) == 0);
+  CHECK(kl_load_decode(kl_load_code(30, KL_LOAD_STEP_LORA), KL_LOAD_STEP_LORA) == 32);
+  CHECK(kl_load_decode(kl_load_code(100, KL_LOAD_STEP_ESPNOW), KL_LOAD_STEP_ESPNOW) == 98);
+  CHECK(kl_load_decode(0, KL_LOAD_STEP_LORA) == 255);
+  CHECK(kl_load_merge(0x21, 0x13) == 0x23);
+  CHECK(kl_load_merge(0x00, 0x52) == 0x52);
+}
+
 static void test_mesh(void) {
   kl_load_reset(kl_load_meter());
+  test_mesh_cluster_load();
   test_mesh_signed_relay_beacon();
   test_mesh_mixed_path();
   test_mesh_cross_hop();

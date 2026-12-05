@@ -16,7 +16,7 @@
  */
 
 /** Магия начала кадра. */
-import { setMeshLinkState } from '../call/meshLinkState';
+import { meshLoads, setMeshLinkState } from '../call/meshLinkState';
 
 export const FRAME_MAGIC = [0xa5, 0x5a] as const;
 /** Версия протокола. */
@@ -403,8 +403,7 @@ export function parseModuleInfo(payload: Uint8Array): ModuleInfoPayload | null {
       gateway: source.gateway === true || Number(source.gateway) === 1,
       gwIface: num(source.gi, 255),
       loraPath: Number(source.lp) === 1,
-      loraLoad: ldRaw ? Math.max(0, Math.min(100, num(ldRaw[0], 0))) : 0,
-      espnowLoad: ldRaw ? Math.max(0, Math.min(100, num(ldRaw[1], 0))) : 0,
+      ...meshLoads(ldRaw, source.cl),
     });
   }
   return {

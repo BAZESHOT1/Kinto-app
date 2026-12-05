@@ -256,7 +256,7 @@ function ActiveCall({ session }: { session: CallSession }) {
           }
         } else {
           // Без интернета вход в чужой звонок — один запрос по радио: callMeshJoin делает всё сразу.
-          res = (joinId ? (meshMode ? { callId: joinId } : await api.callJoin(joinId, session.key)) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key })) as unknown as StartRes;
+          res = (joinId ? (meshMode ? { callId: joinId } : await api.callJoin(joinId, session.key)) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key, mesh: meshChannel ? { bitrate: 1300, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' } : undefined })) as unknown as StartRes;
         }
 
         if (cancelled || !res) return;
@@ -265,7 +265,9 @@ function ActiveCall({ session }: { session: CallSession }) {
         useCallStore.getState().setIncoming(null);
         if (meshMode) {
           // E-kMesh: голос идёт Codec2 через модуль, комната LiveKit подключается шлюзом на сервере.
-          const m = await api.callMeshJoin(res.callId, 1300, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
+          const m = res.mesh
+            ? { mesh: res.mesh, peers: res.peers }
+            : await api.callMeshJoin(res.callId, 1300, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
           meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' }, () => {
             // Через kMesh нет списка комнаты: услышали голос — значит собеседник в звонке.
             showRemoteRef.current();
@@ -276,8 +278,8 @@ function ActiveCall({ session }: { session: CallSession }) {
           playCallConnect();
           setPhase('connected');
           setParticipants((cur) => [{ id: 'me', name: 'Вы', local: true, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }, ...cur.filter((x) => !x.local)]);
-          // Отвечаем на личный звонок: звонящий уже в нём.
-          if (isDirect && joinId) showRemoteRef.current();
+          // Отвечаем на личный звонок: звонящий уже в нём. Звоним сами — собеседник мог ответить раньше, чем мы вошли.
+          if (isDirect && (joinId || (m.peers ?? 0) > 0)) showRemoteRef.current();
           return;
         }
         const room = await joinWith(res.server.url, res.token);

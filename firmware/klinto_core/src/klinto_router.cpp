@@ -1,6 +1,7 @@
 #include "klinto_router.h"
 #include "klinto_codec.h"
 #include "klinto_crypto.h"
+#include "klinto_load.h"
 #include "klinto_util.h"
 
 #include <stdio.h>
@@ -524,6 +525,24 @@ bool KlintoRouter::send_rreq(uint32_t target, uint8_t attempt, uint32_t now_ms) 
   return transmit_on_all(&req, now_ms);
 }
 
+/* Маяк идёт от шлюза к дальним модулям: каждый добавляет свою нагрузку и берёт наибольшую. Только от родителя по
+ * действующему пути — поэтому значения не ходят по кругу и устаревают вместе с путём. */
+uint8_t KlintoRouter::cluster_load_byte(uint32_t now_ms) const {
+  uint8_t own = 0;
+  if (iface_mask_ & (1u << KL_IFACE_LORA))
+    own = (uint8_t)(kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_LORA, now_ms), KL_LOAD_STEP_LORA) << 4);
+  if (iface_mask_ & (1u << KL_IFACE_ESPNOW))
+    own |= kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, now_ms), KL_LOAD_STEP_ESPNOW);
+  const bool fresh = !is_gateway() && gw_.valid && parent_load_ms_ && now_ms - parent_load_ms_ < 30000u;
+  return fresh ? kl_load_merge(own, parent_load_) : own;
+}
+
+uint8_t KlintoRouter::cluster_load(uint8_t iface, uint32_t now_ms) const {
+  const uint8_t b = cluster_load_byte(now_ms);
+  return iface == KL_IFACE_LORA ? kl_load_decode((uint8_t)(b >> 4), KL_LOAD_STEP_LORA)
+                                : kl_load_decode((uint8_t)(b & 0x0F), KL_LOAD_STEP_ESPNOW);
+}
+
 /* ------------------------------------------------------------ receiving -- */
 
 void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t rssi,
@@ -550,6 +569,8 @@ void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t 
   if (gw_.valid && gw_.gateway_id == gateway_id && gw_.next_hop_id == relay_id && gw_.iface == iface) {
     relay_beacon_ = *pkt;
     relay_beacon_ms_ = now_ms;
+    parent_load_ = pkt->frag_total;
+    parent_load_ms_ = now_ms;
     upsert_route(gateway_id, relay_id, iface, (uint8_t)(pkt->hop_count + 1), rssi, now_ms, true, advertised);
   }
 }
@@ -968,8 +989,8 @@ void KlintoRouter::run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms) {
   if (pkt.type == KL_TYPE_GW_BEACON && pkt.payload_len >= 11) {
     /* Маяк из другой соты (пришёл по общей LoRa): в неподписанном поле frag_index сообщаем соседям свой канал. */
     pkt.frag_index = pkt.payload[10] != cfg_.wifi_channel ? cfg_.wifi_channel : 0;
-    pkt.frag_total = 0;
   }
+  if (pkt.type == KL_TYPE_GW_BEACON) pkt.frag_total = cluster_load_byte(now_ms);
 #if !KL_KMESH_V1
   // v1 переписывает payload ретранслированного управления. В v2 подпись
   // покрывает payload — ретранслятор обязан пересылать его как есть.
@@ -1145,6 +1166,8 @@ void KlintoRouter::emit_gateway_beacon_locked(uint32_t now_ms, bool allow_cached
   kl_write_le32(payload + 11, unix_s);
   kl_packet_set_payload(&beacon, payload, unix_s ? 15 : 11);
   kmesh_sign_control(&beacon);
+  /* Поле вне подписи: ретрансляторы заменяют его своим значением. */
+  beacon.frag_total = cluster_load_byte(now_ms);
   cached_beacon_ = beacon;
   cached_beacon_valid_ = true;
   cached_beacon_ms_ = now_ms;
