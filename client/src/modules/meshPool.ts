@@ -122,7 +122,10 @@ export function autoCandidates(list: NearbyModule[], exclude: Set<string> = new 
 /** Неудача: следующая попытка позже — 30 с, 1, 2, 4 … до 10 минут. Остальным модулям это не мешает. */
 export function noteFailure(mod6: string): void {
   const fails = (retryAt.get(mod6)?.fails ?? 0) + 1;
-  retryAt.set(mod6, { fails, at: Date.now() + Math.min(600_000, 15_000 * 2 ** fails) });
+  /* Свой модуль чаще всего просто перезагружается (обновление, питание): десять минут без попыток выглядели как
+   * «приложение его не видит». Для него пауза не больше минуты. */
+  const limit = nearby.find((d) => d.mod6 === mod6)?.kind === 'own' ? 60_000 : 600_000;
+  retryAt.set(mod6, { fails, at: Date.now() + Math.min(limit, 15_000 * 2 ** fails) });
 }
 
 /** Права изменились — пробуем модули сразу, не дожидаясь паузы. */

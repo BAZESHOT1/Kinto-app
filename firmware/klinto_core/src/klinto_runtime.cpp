@@ -3,6 +3,7 @@
 #if defined(ESP32)
 
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 #include <esp_mac.h>
 #include <LittleFS.h>
 #include <WiFi.h>
@@ -1470,6 +1471,13 @@ static void kl_watchdog_start() {
 void KlintoNode::meshTaskEntry(void *arg) {
   KlintoNode *self = (KlintoNode *)arg;
   kl_watchdog_start();
+  /* Подписи P-256 считаются в этой задаче и на классическом ESP32 надолго занимают ядро: системный сторож простоя
+   * перезагружал исправный модуль. Даём ему 30 с; за зависанием самой задачи следят ещё два сторожа ниже. */
+  esp_task_wdt_config_t wdt = {};
+  wdt.timeout_ms = 30000;
+  wdt.idle_core_mask = 1; /* как в сборке Arduino: простой проверяется только на ядре 0 */
+  wdt.trigger_panic = true;
+  esp_task_wdt_reconfigure(&wdt);
   kl_crash_report();
   kl_rwdt_start();
   uint32_t last_tick = 0;
@@ -1518,6 +1526,22 @@ void KlintoNode::meshTaskEntry(void *arg) {
         logged_reject = rej;
         if (self->ota_.state() == KL_OTA_DOWNLOADING) {
           Serial.printf("[ota] downloading %u/%u chunks\n", (unsigned)self->ota_.received(), (unsigned)self->ota_.total());
+        }
+      }
+      /* Передатчик Wi-Fi может встать насовсем: кадры не уходят (очередь переполнена), подтверждения отправки не
+       * приходят, у шлюза заодно рвётся связь с Hub. Сам он не восстанавливается — перезагружаемся. */
+      if (self->cfg_.espnow_enabled) {
+        static uint32_t done_seen = 0, errors_seen = 0, moved_ms = 0;
+        const uint32_t done = self->espnow_.cbOk() + self->espnow_.cbFail();
+        if (done != done_seen || !moved_ms) {
+          done_seen = done;
+          errors_seen = self->espnow_.txErr();
+          moved_ms = now;
+        } else if (now - moved_ms >= 60000u && self->espnow_.txErr() - errors_seen >= 40u &&
+                   self->ota_.state() != KL_OTA_DOWNLOADING) {
+          Serial.println("[watchdog] radio transmitter stuck: restart");
+          Serial.flush();
+          esp_restart();
         }
       }
       if (self->cfg_.espnow_enabled) {

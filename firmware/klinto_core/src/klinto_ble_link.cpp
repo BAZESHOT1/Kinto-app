@@ -184,7 +184,12 @@ bool BleClientLink::send_to(uint8_t client, const uint8_t *data, size_t len) {
 }
 
 void BleClientLink::poll(uint32_t now_ms) {
-  (void)now_ms;
+  /* Реклама может не запуститься или молча остановиться, и тогда телефоны модуль не находят: проверяем раз в 5 с. */
+  static uint32_t checked_ms = 0;
+  if (now_ms - checked_ms >= 5000u) {
+    checked_ms = now_ms;
+    if (count_ < slots() && !NimBLEDevice::getAdvertising()->isAdvertising()) adv_dirty_ = true;
+  }
   if (adv_dirty_) refreshAdv();
   /* Разбор принятых байтов — в контексте задачи клиента. */
   uint8_t chunk[256];

@@ -294,11 +294,16 @@ export async function handlePeerEnvelope(env: DataEnvelope): Promise<void> {
  */
 export async function deliverMeshText(chatId: string, text: string, clientId?: string): Promise<boolean> {
   const gateway = meshHttpAvailable();
-  if (gateway && Date.now() >= hubDownUntil) {
+  const hubFirst = gateway && Date.now() >= hubDownUntil;
+  if (hubFirst) {
     if (await sendTextViaData(chatId, text, clientId)) return true;
     if (myChats().find((c) => c.id === chatId)?.encryption !== 'e2e') hubDownUntil = Date.now() + 120_000;
   }
   if (clientId && (await sendPeerMessage(chatId, text, clientId))) return true;
-  return gateway ? false : sendTextViaData(chatId, text, clientId);
+  if (hubFirst) return false;
+  // Напрямую никто не принял, а Hub в этой попытке ещё не пробовали: пауза после его отказа не должна копить очередь.
+  const sent = await sendTextViaData(chatId, text, clientId);
+  if (sent) hubDownUntil = 0;
+  return sent;
 }
 let hubDownUntil = 0;
