@@ -72,7 +72,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   uint32_t cursor_;
   uint32_t last_poll_ms_;
   /* Интервал опроса downlink: Hub может ускорить его на время звонка (поле poll_ms в ответе). */
-  uint32_t poll_interval_ms_ = 1800;
+  uint32_t poll_interval_ms_ = 700;
+  uint32_t busy_until_ms_ = 0; /* до этого времени опрос частый */
   char body_[4096];
   size_t body_len_;
   size_t parse_pos_;

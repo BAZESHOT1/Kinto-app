@@ -341,6 +341,20 @@ void KlintoRouter::flush_pending(uint32_t dst_id, uint32_t now_ms) {
   }
 }
 
+/* Первый повтор — как только квитанция уже должна была вернуться: потерянный в эфире кадр иначе задерживал
+ * сообщение на секунды. Дальше паузы растут до настроенных, чтобы не забивать занятый эфир. */
+uint32_t KlintoRouter::ack_wait_ms(uint32_t dst_id, uint8_t iface, uint8_t attempts) const {
+  const kl_route_entry_t *r = dst_id == KL_ANY_GATEWAY_ID ? nullptr : find_route(dst_id);
+  uint32_t hops = r ? r->hops : dst_id == KL_ANY_GATEWAY_ID && gw_.valid ? gw_.hops : 3u;
+  if (hops < 1) hops = 1;
+  if (hops > 8) hops = 8;
+  /* Путь дальше первого прыжка может идти по LoRa, даже если первый — ESP-NOW. */
+  const uint32_t first = (iface == KL_IFACE_LORA ? 2500u : 1200u) + (hops - 1) * 900u;
+  if (attempts == 0) return first;
+  if (attempts == 1) return first * 2;
+  return cfg_.ack_timeout_ms * (attempts - 1u) + (iface == KL_IFACE_LORA ? 2000u : 0u);
+}
+
 void KlintoRouter::register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t hop_id, uint8_t hop_iface,
                                 uint32_t now_ms) {
   kl_ack_slot_t *slot = nullptr;
@@ -358,7 +372,7 @@ void KlintoRouter::register_ack(const kl_packet_t *pkt, bool via_gateway, uint32
   slot->attempts = 0;
   slot->hop_id = hop_id;
   slot->hop_iface = hop_iface;
-  slot->deadline_ms = now_ms + cfg_.ack_timeout_ms + (hop_iface == KL_IFACE_LORA ? 2000u : 0u);
+  slot->deadline_ms = now_ms + ack_wait_ms(pkt->dst_id, hop_iface, 0);
   slot->pkt = *pkt;
 }
 
@@ -1028,7 +1042,7 @@ void KlintoRouter::tick(uint32_t now_ms) {
     } else if (to_gw) {
       transmit_on_all(&slot.pkt, now_ms);
     }
-    slot.deadline_ms = now_ms + cfg_.ack_timeout_ms * slot.attempts + (iface == KL_IFACE_LORA ? 2000u : 0u);
+    slot.deadline_ms = now_ms + ack_wait_ms(slot.pkt.dst_id, iface, slot.attempts);
   }
 
   /* Pending queue: retry route discovery. */

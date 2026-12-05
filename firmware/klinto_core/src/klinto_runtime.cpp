@@ -344,6 +344,10 @@ bool KlintoNode::begin() {
   kl_ctrl_signer_init();
 #endif
 
+#ifdef KL_TEST_LORA_ONLY
+  cfg_.espnow_enabled = false; /* стендовая проверка прыжка только по LoRa; в выпускаемые сборки не входит */
+#endif
+
   Serial.printf("[klinto3] role=%u node=%lu iface=%s%s\n", (unsigned)cfg_.role,
                 (unsigned long)cfg_.node_id, cfg_.espnow_enabled ? "espnow" : "",
                 cfg_.lora_present ? "+lora" : "");
@@ -525,7 +529,10 @@ bool KlintoNode::begin() {
        * режиме почти не принимает (не подключён к точке доступа). Держим окно приёма максимальным. */
       esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
       esp_wifi_connectionless_module_set_wake_interval(100);
-      esp_now_set_wake_window(100);
+#ifndef KL_ESPNOW_WAKE_MS
+#define KL_ESPNOW_WAKE_MS 100
+#endif
+      esp_now_set_wake_window(KL_ESPNOW_WAKE_MS);
       esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
     }
     Serial.printf("[klinto3] heap after BLE: free=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
@@ -1393,6 +1400,9 @@ void KlintoNode::onConfigJson(const char *json, size_t len, bool owner) {
   }
 }
 
+/* Передатчик 10 секунд не отдаёт ни одного кадра, а ошибки отправки копятся. */
+static bool kl_radio_stuck(uint32_t now, uint32_t moved_ms, uint32_t errors) { return now - moved_ms >= 10000u && errors >= 12u; }
+
 /* ---- сторож задач ------------------------------------------------------------
  * Таймер esp_timer не зависит от задач модуля: если mesh-цикл (а у шлюза и цикл связи с Hub) перестал крутиться,
  * печатаем, где застряли, и перезагружаемся — зависший узел не должен молча выпадать из сети. */
@@ -1531,13 +1541,19 @@ void KlintoNode::meshTaskEntry(void *arg) {
       /* Передатчик Wi-Fi может встать насовсем: кадры не уходят (очередь переполнена), подтверждения отправки не
        * приходят, у шлюза заодно рвётся связь с Hub. Сам он не восстанавливается — перезагружаемся. */
       if (self->cfg_.espnow_enabled) {
-        static uint32_t done_seen = 0, errors_seen = 0, moved_ms = 0;
+        static uint32_t done_seen = 0, errors_seen = 0, moved_ms = 0, rejoined_ms = 0;
         const uint32_t done = self->espnow_.cbOk() + self->espnow_.cbFail();
         if (done != done_seen || !moved_ms) {
           done_seen = done;
           errors_seen = self->espnow_.txErr();
           moved_ms = now;
-        } else if (now - moved_ms >= 60000u && self->espnow_.txErr() - errors_seen >= 40u &&
+        } else if (kl_radio_stuck(now, moved_ms, self->espnow_.txErr() - errors_seen) && WiFi.status() == WL_CONNECTED &&
+                   self->cfg_.role == KL_ROLE_GATEWAY && rejoined_ms != moved_ms) {
+          /* Сначала переподключаемся к точке доступа: это сбрасывает очередь передатчика без перезагрузки. */
+          rejoined_ms = moved_ms;
+          Serial.println("[watchdog] radio transmitter stuck: reconnecting Wi-Fi");
+          WiFi.disconnect(false, false);
+        } else if (now - moved_ms >= 30000u && self->espnow_.txErr() - errors_seen >= 40u &&
                    self->ota_.state() != KL_OTA_DOWNLOADING) {
           Serial.println("[watchdog] radio transmitter stuck: restart");
           Serial.flush();
@@ -1757,7 +1773,17 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
     /* Окно чужого образа с Hub (HTTP Range) — только из этой задачи: она не держит радио. */
     kl_ota_esp32_remote_service();
 
-    if (!self->ota_.source_active() && !self->ota_pending_ &&
+    /* Проверка обновлений рвёт соединение с Hub и занимает секунды: пока идёт обмен, откладываем её (но не дольше 15 мин). */
+    static uint32_t seen_down = 0, down_at = 0;
+    const uint32_t down = self->gateway_.stats()->downlink_ok;
+    if (down != seen_down) {
+      seen_down = down;
+      down_at = now ? now : 1;
+    }
+    const bool exchanging = next_ota_check && now >= next_ota_check && down_at && now - down_at < 30000u &&
+                            now - next_ota_check < 900000u;
+
+    if (!exchanging && !self->ota_.source_active() && !self->ota_pending_ &&
         (next_ota_check == 0 || now >= next_ota_check)) {
       next_ota_check = now + 120000u;
       const char *url = strncmp(self->cfg_.hub_url, "http", 4) == 0 ? self->cfg_.hub_url
@@ -1835,7 +1861,9 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
               }
               if (started) {
                 source_started = now;
-                source_limit = full ? 2400000u : KL_OTA_SOURCE_ROTATE_MS;
+                /* По LoRa те же байты идут в разы дольше: раздачу не обрываем раньше, чем она успевает пройти. */
+                const bool slow = (m.ifc_mask & 2) != 0;
+                source_limit = full ? (slow ? 21600000u : 2400000u) : (slow ? 7200000u : KL_OTA_SOURCE_ROTATE_MS);
                 Serial.printf("[ota] gateway sources %s v%u %u -> %u (%s, %lu bytes, ifc=0x%02x)\n", chip, variant,
                               base, (unsigned)m.target_build, full ? "full" : "patch",
                               (unsigned long)m.patch_size, (unsigned)m.ifc_mask);
@@ -1846,7 +1874,8 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
         }
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(100));
+    /* Пакет из радио уходит в Hub без лишней паузы. */
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 

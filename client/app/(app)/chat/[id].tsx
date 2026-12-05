@@ -582,6 +582,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const showSub = Keyboard.addListener(showEvent, (event) => {
       setKeyboardOpen(true);
       setKeyboardHeight(Platform.OS === 'ios' ? Math.max(0, event.endCoordinates?.height ?? 0) : 0);
+      // Лента поднимается вместе с клавиатурой: если читали конец переписки, он остаётся над полем ввода.
+      if (atBottomRef.current) for (const ms of [60, 300]) setTimeout(() => scrollToEndRef.current?.(), ms);
     });
     const hideSub = Keyboard.addListener(hideEvent, () => {
       setKeyboardOpen(false);
@@ -2367,7 +2369,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                     ? 'Сообщение'
                     : 'Ожидаем ключ чата…'
             }
-            placeholderTextColor={theme.textDisabled}
+            placeholderTextColor={theme.textSecondary}
             accessibilityLabel="Поле ввода сообщения"
             onContentSizeChange={(e) => {
               const h = e.nativeEvent.contentSize.height;
@@ -2386,7 +2388,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             style={[
               styles.input,
               {
-                backgroundColor: 'transparent', // поле ввода прозрачное — фон чата просвечивает
+                // Плотная подложка: на светлых обоях и пузырях под полем текст сливался с фоном.
+                backgroundColor: theme.surfaceElevated,
                 color: theme.textPrimary,
                 borderWidth: 0,
                 maxWidth: contentWidth.chat,

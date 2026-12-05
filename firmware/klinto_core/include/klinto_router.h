@@ -354,6 +354,7 @@ class KlintoRouter {
   bool transmit_on_all(const kl_packet_t *pkt, uint32_t now_ms);
   bool queue_pending(const kl_packet_t *pkt, uint8_t iface_hint, uint32_t now_ms);
   void flush_pending(uint32_t dst_id, uint32_t now_ms);
+  uint32_t ack_wait_ms(uint32_t dst_id, uint8_t iface, uint8_t attempts) const;
   void register_ack(const kl_packet_t *pkt, bool via_gateway, uint32_t hop_id, uint8_t hop_iface, uint32_t now_ms);
   bool is_gateway() const { return cfg_.role == KL_ROLE_GATEWAY; }
   bool gateway_like() const;

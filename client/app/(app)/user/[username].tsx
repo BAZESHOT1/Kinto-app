@@ -1,6 +1,7 @@
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { MotiView } from 'moti';
+import { useQueryClient } from '@tanstack/react-query';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { safeBack } from '../../../src/navigation/safeBack';
 import { useTheme } from '../../../src/theme/useTheme';
@@ -21,7 +22,7 @@ import { ConfirmModal } from '../../../src/components/profile/ConfirmModal';
 import { Btn } from '../../../src/components/Btn';
 import { useMe, useUserProfile, useSetBlock, useReportUser, useCreateChat, useUpdateProfile, humanError } from '../../../src/data/queries';
 import * as api from '../../../src/data/api';
-import type { UserProfile } from '../../../src/data/api';
+import type { Chat, UserProfile } from '../../../src/data/api';
 import { useStore } from '../../../src/state/useStore';
 import { useCallStore } from '../../../src/call/callStore';
 
@@ -44,6 +45,7 @@ export default function UserProfileScreen() {
   const toggleMutedUser = useStore((s) => s.toggleMutedUser);
   const pushToast = useStore((s) => s.pushToast);
 
+  const qc = useQueryClient();
   const profileQuery = useUserProfile(username || null);
   const profile = profileQuery.data as UserProfile | undefined;
   const meQuery = useMe();
@@ -182,8 +184,17 @@ export default function UserProfileScreen() {
 
   async function startCall() {
     try {
-      const chat = await api.api.createChat({ type: 'direct', username } as never);
-      useCallStore.getState().openCall({ chatId: chat.id, chatType: 'direct', joinId: '', title, mesh: false });
+      // Без связи с Hub createChat не выполнится: звоним в уже известный личный чат из локального кэша.
+      const cachedDirect = useStore.getState().transportOnline
+        ? undefined
+        : qc
+            .getQueriesData<Chat[]>({ queryKey: ['chats'] })
+            .flatMap(([, list]) => (Array.isArray(list) ? list : []))
+            .find(
+              (c) => c.type === 'direct' && c.members.some((m) => m.username.toLowerCase() === username.toLowerCase()),
+            );
+      const chatId = cachedDirect?.id ?? (await api.api.createChat({ type: 'direct', username } as never)).id;
+      useCallStore.getState().openCall({ chatId, chatType: 'direct', joinId: '', title, mesh: false });
     } catch (e) {
       pushToast({ kind: 'error', message: humanError(e) });
     }

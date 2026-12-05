@@ -89,6 +89,8 @@ export const useCallStore = create<CallStoreState>((set, get) => ({
   },
 }));
 
+const rung = new Set<string>();
+
 /** Событие `call_incoming` из WebSocket → приглашение (игнорируем свои и дубли). */
 export function handleCallIncomingEvent(event: Record<string, unknown>, myUserId: string | undefined): void {
   const server = event.server as CallServerInfo | undefined;
@@ -96,6 +98,9 @@ export function handleCallIncomingEvent(event: Record<string, unknown>, myUserId
   if (event.from === myUserId) return;
   const s = useCallStore.getState();
   if (s.activeCallId === event.callId) return;
+  // Повтор приглашения по kMesh не поднимает заново звонок, который уже показан и отклонён.
+  if (rung.has(event.callId) && s.incoming?.callId !== event.callId) return;
+  rung.add(event.callId);
   // Windows-оболочка: окно может быть скрыто в трее — поднимаем его и показываем системное уведомление.
   try {
     (globalThis as { kintoDesktop?: { incomingCall?: (name: string) => void } }).kintoDesktop?.incomingCall?.(String(event.fromName ?? 'Звонок'));

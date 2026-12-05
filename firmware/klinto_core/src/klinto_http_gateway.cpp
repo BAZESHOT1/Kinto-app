@@ -16,7 +16,7 @@ extern volatile uint32_t g_kl_hub_ok_ms;
 #include "klinto_platform_esp32.h"
 
 #ifndef KL_GATEWAY_POLL_MS
-#define KL_GATEWAY_POLL_MS 1800u
+#define KL_GATEWAY_POLL_MS 700u
 #endif
 
 namespace {
@@ -358,12 +358,14 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
     const struct timeval tv = {(time_t)unix_s, 0};
     settimeofday(&tv, nullptr);
   }
-  /* Hub просит опрашивать чаще (голос звонка): 250..5000 мс; без поля — стандартные 1.8 с. */
+  /* Задержка доставки — это в первую очередь пауза между опросами. Пока идёт обмен, спрашиваем чаще; Hub может
+   * задать свою паузу (голос звонка): 250..5000 мс. */
+  if (strstr(body_, "\"kind\"")) busy_until_ms_ = now_ms + 20000u;
   uint32_t poll_ms = 0;
   if (json_uint(body_, body_ + body_len_, "poll_ms", &poll_ms) && poll_ms >= 250 && poll_ms <= 5000) {
     poll_interval_ms_ = poll_ms;
   } else {
-    poll_interval_ms_ = KL_GATEWAY_POLL_MS;
+    poll_interval_ms_ = (int32_t)(busy_until_ms_ - now_ms) > 0 ? 300u : KL_GATEWAY_POLL_MS;
   }
   return true;
 }

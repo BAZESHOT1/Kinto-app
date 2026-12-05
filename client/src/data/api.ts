@@ -1242,6 +1242,8 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ chatId }),
     }),
+  recentPresence: () =>
+    req<{ users: { username: string; online: boolean; lastSeenAt: string | null }[] }>('/v1/presence/recent'),
   userProfile: (username: string) =>
     req<UserProfile>('/v1/users/' + encodeURIComponent(username) + '/profile'),
   setBlock: (username: string, blocked: boolean) =>

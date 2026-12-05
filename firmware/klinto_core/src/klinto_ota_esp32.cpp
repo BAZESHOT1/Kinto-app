@@ -33,7 +33,9 @@ namespace {
 
 /* Окно чужого образа для раздачи шлюзом (KL_OTA_SRC_REMOTE): 32 чанка. */
 constexpr uint32_t kRemoteWindow = KL_OTA_WINDOW * KL_OTA_CHUNK_DATA;
-uint8_t g_remote_buf[kRemoteWindow];
+/* Окно чужого образа нужно только шлюзу во время раздачи: память берётся при первой раздаче, а не лежит в каждом
+ * модуле (дважды по 6 КБ). */
+uint8_t *g_remote_buf = nullptr;
 volatile uint32_t g_remote_off = 0xFFFFFFFFu;
 volatile uint32_t g_remote_len = 0;
 volatile uint32_t g_remote_want = 0xFFFFFFFFu;
@@ -282,7 +284,7 @@ bool remote_read(void *, uint32_t offset, uint8_t *out, size_t len) {
   if (!out || !len || !g_remote_size) return false;
   bool hit = false;
   portENTER_CRITICAL(&g_remote_mux);
-  if (g_remote_off != 0xFFFFFFFFu && offset >= g_remote_off && offset + len <= g_remote_off + g_remote_len) {
+  if (g_remote_buf && g_remote_off != 0xFFFFFFFFu && offset >= g_remote_off && offset + len <= g_remote_off + g_remote_len) {
     memcpy(out, g_remote_buf + (offset - g_remote_off), len);
     hit = true;
   } else {
@@ -460,6 +462,7 @@ bool kl_ota_esp32_load_manifest(kl_ota_manifest_t *out) {
 }
 
 void kl_ota_esp32_remote_set(const char *hub_url, const char *token, const char *path, uint32_t size) {
+  if (!g_remote_buf) g_remote_buf = (uint8_t *)malloc(kRemoteWindow);
   portENTER_CRITICAL(&g_remote_mux);
   strncpy(g_remote_url, hub_url ? hub_url : "", sizeof(g_remote_url) - 1);
   strncpy(g_remote_token, token ? token : "", sizeof(g_remote_token) - 1);
@@ -850,7 +853,9 @@ void kl_ota_esp32_remote_service() {
   HttpUrl url;
   if (!parseHttpUrl(url_s, &url)) return;
   const uint32_t len = (size - want) > kRemoteWindow ? kRemoteWindow : (size - want);
-  static uint8_t tmp[kRemoteWindow];
+  static uint8_t *tmp = nullptr;
+  if (!tmp) tmp = (uint8_t *)malloc(kRemoteWindow);
+  if (!tmp || !g_remote_buf) return;
   if (!httpGetRange(url, token, path, want, len, tmp)) return;
   portENTER_CRITICAL(&g_remote_mux);
   memcpy(g_remote_buf, tmp, len);

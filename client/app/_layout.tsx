@@ -19,6 +19,7 @@ import { AppState, Platform, View, ActivityIndicator, StyleSheet, Text } from 'r
 import Head from 'expo-router/head';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
+import { startPresencePolling } from '../src/data/presence';
 import { useTheme } from '../src/theme/useTheme';
 import { ACCENTS, type AccentName } from '../src/theme/theme';
 import { useBodyBackground } from '../src/theme/useBodyBackground';
@@ -816,6 +817,12 @@ function RealtimeBridge() {
       });
     };
     const unsubPeer = onPeerEvent((event) => {
+      if (event.type === 'saved') {
+        void patchFeed(event.chatId, (list) =>
+          list.map((m) => (m?.clientId === event.clientId ? { ...m, unsynced: false, viaMesh: true, pending: false, delivered: true, failed: false, kmeshLabel: undefined } : m)),
+        );
+        return;
+      }
       if (event.type === 'delivered') {
         void patchFeed(event.chatId, (list) =>
           list.map((m) => (m?.clientId === event.clientId ? { ...m, unsynced: true, viaMesh: true, pending: false, delivered: true, kmeshLabel: undefined } : m)),
@@ -1313,6 +1320,8 @@ export default function RootLayout() {
     if (!sessionState) return;
     void import('../src/modules/meshHttp').then((m) => m.ensureMeshEvents()).catch(() => undefined);
   }, [sessionState?.userId]);
+
+  useEffect(() => (sessionState ? startPresencePolling(queryClient) : undefined), [sessionState?.userId]);
 
   useEffect(() => {
     if (!ready) return undefined;

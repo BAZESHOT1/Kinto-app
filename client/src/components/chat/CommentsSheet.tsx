@@ -454,7 +454,7 @@ export function CommentsSheet({
                     onChangeText={setText}
                     multiline
                     placeholder="Комментарий"
-                    placeholderTextColor={theme.textDisabled}
+                    placeholderTextColor={theme.textSecondary}
                     accessibilityLabel="Текст комментария"
                     maxLength={2000}
                     style={[

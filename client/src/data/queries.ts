@@ -1,3 +1,4 @@
+import { applyPresence } from './presence';
 import * as React from 'react';
 /**
  * Серверные данные (react-query). Все вызовы — реальные, без кеширования моков.
@@ -210,43 +211,17 @@ export function useChatMessages(chat: Chat | null) {
       const me = useStore.getState().me;
       try {
         const messages = await loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
-        // Старые «часики» из кэша: если сообщение уже не ждёт в outbox kMesh,
-        // значит Hub его принял (или оно ушло по HTTP) — снимаем ожидание.
-        const hasPending = messages.some((m) => m.pending && m.clientId);
-        let reconciled = messages;
-        if (hasPending) {
-          const outbox = await kmeshV1List().catch(() => []);
-          const active = new Set(
-            outbox.flatMap((item) => [item.clientId, item.msgUuid]).filter((v): v is string => Boolean(v)),
-          );
-          let changed = false;
-          reconciled = messages.map((m) => {
-            if (!m.pending || !m.clientId || active.has(m.clientId)) return m;
-            changed = true;
-            return { ...m, pending: false, delivered: true, failed: false };
-          });
-          if (!changed) reconciled = messages;
-        }
+        // «Часики» снимает только подтверждение: копия того же сообщения от Hub. Отсутствие в какой-либо очереди
+        // доставкой не является — так неотправленное по kMesh показывалось как дошедшее.
+        const confirmed = new Set(messages.filter((m) => !m.pending && m.clientId).map((m) => m.clientId));
+        const reconciled = messages.filter((m) => !(m.pending && m.clientId && confirmed.has(m.clientId)));
         saveMessages(chat.id, reconciled);
         return reconciled;
       } catch (error) {
         // Без интернета показываем последние сохранённые сообщения чата.
         const cached = await loadCachedMessages(chat.id);
         if (cached) {
-          // Офлайн-кэш мог сохранить «ожидание подтверждения» от старой сборки.
-          // Сверяем с очередью kMesh и снимаем ожидание у уже отправленных.
-          const outbox = await kmeshV1List().catch(() => []);
-          const active = new Set(
-            outbox.flatMap((item) => [item.clientId, item.msgUuid]).filter((v): v is string => Boolean(v)),
-          );
-          let changed = false;
-          const reconciled = (cached as ViewMessage[]).map((m) => {
-            if (!m.pending || !m.clientId || active.has(m.clientId)) return m;
-            changed = true;
-            return { ...m, pending: false, delivered: true, failed: false };
-          });
-          if (changed) saveMessages(chat.id, reconciled);
-          return reconciled;
+          return cached as ViewMessage[];
         }
         if (!useStore.getState().transportOnline) return [];
         throw error;
@@ -681,6 +656,7 @@ export function useUserProfile(username: string | null) {
       }
     },
     enabled: Boolean(username),
+    select: applyPresence,
     retry: false,
     staleTime: STALE.profile,
     gcTime: 10 * 60_000,

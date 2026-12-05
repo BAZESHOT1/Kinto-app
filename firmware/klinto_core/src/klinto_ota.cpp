@@ -608,7 +608,7 @@ void KlintoOta::tick(uint32_t now_ms) {
     const uint32_t since = last_progress_ms_ ? last_progress_ms_ : last_packet_ms_;
     if (since && now_ms - since > stall_ms) {
       abort_update((manifest_.ifc_mask & 2) ? "no progress (lora)" : "no progress");
-    } else if (started_ms_ && now_ms - started_ms_ > 5400000u) {
+    } else if (started_ms_ && now_ms - started_ms_ > ((manifest_.ifc_mask & 2) ? 43200000u : 5400000u)) {
       abort_update("download too long");
     }
   }

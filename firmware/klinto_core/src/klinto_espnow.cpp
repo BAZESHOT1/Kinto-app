@@ -94,14 +94,15 @@ bool EspNowInterface::init(const kl_config_t &cfg) {
 #endif
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0) && !KL_ESPNOW_LR_RATE
   {
-    /* Явная скорость broadcast: 6 Мбит/с OFDM (802.11g) — её одинаково принимают и C3, и классический ESP32.
-     * Скорость по умолчанию зависит от режима STA и платы, и пара C3-шлюз → ESP32-носимый её не слышала. */
+    /* Явная скорость broadcast: 1 Мбит/с (802.11b). Её одинаково принимают все чипы, а чувствительность на 7–8 дБ
+     * лучше, чем на 6 Мбит/с: на краю связи 6 Мбит/с кадры в одну сторону пропадали полностью, и обмен уходил в LoRa.
+     * Эфира это занимает около 2,5 мс на полный кадр — для нашей нагрузки незаметно. */
     esp_now_rate_config_t rate;
     memset(&rate, 0, sizeof(rate));
-    rate.phymode = WIFI_PHY_MODE_11G;
-    rate.rate = WIFI_PHY_RATE_6M;
+    rate.phymode = WIFI_PHY_MODE_11B;
+    rate.rate = WIFI_PHY_RATE_1M_L;
     const esp_err_t rc = esp_now_set_peer_rate_config(kBroadcastMac, &rate);
-    Serial.printf("[radio] espnow rate 6M cfg=%s\n", rc == ESP_OK ? "OK" : "FAIL");
+    Serial.printf("[radio] espnow rate 1M cfg=%s\n", rc == ESP_OK ? "OK" : "FAIL");
   }
 #endif
   inited_ = true;

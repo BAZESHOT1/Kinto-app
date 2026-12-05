@@ -235,6 +235,7 @@ export async function sendTextViaMesh(
   clientId?: string,
 ): Promise<boolean> {
   if (!text) return false;
+  if (clientId && pendingV1.some((entry) => entry.clientId === clientId)) return true;
   // Все тексты идут через одну очередь строго по порядку: параллельные записи в BLE мешали друг
   // другу, а пользователь не видел, что сообщение ждёт. Модуль не подключён — ждём подключения.
   pendingV1.push({ chatId, text, clientId, attempts: 0, queuedAt: Date.now() });

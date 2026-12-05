@@ -19,8 +19,13 @@
 #define KL_ESPNOW_MIN_TX_GAP_MS 1u
 /** Сколько раз повторяем кадр, прежде чем выбросить его из очереди. */
 #define KL_ESPNOW_MAX_RETRIES 3u
-/** Очередь ожидания: 48 кадров — разрешает поток при быстром pacing (1 мс). */
+/** Очередь ожидания ESP-NOW. Шлюзу — 48 кадров под поток на весь кластер; модулю с BLE хватает 24: каждый кадр —
+ * четверть килобайта ОЗУ, которого на классическом ESP32 и C3 мало. */
+#if defined(KL_IS_GATEWAY) && KL_IS_GATEWAY
 #define KL_ESPNOW_TX_QUEUE 48u
+#else
+#define KL_ESPNOW_TX_QUEUE 24u
+#endif
 
 class EspNowInterface : public INetInterface {
  public:

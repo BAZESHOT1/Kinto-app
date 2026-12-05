@@ -275,6 +275,12 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       const previous = connectionRef.current;
       const previousInfo = infoRef.current;
       const guest = isGuest(nextInfo);
+      /* То же соединение принимают и мастер подключения, и страховочный таймер. Второй раз оно не принимается: иначе
+       * на нём оказывалось два обработчика, и каждый кадр разбирался и подтверждался дважды, вдвое занимая эфир. */
+      if (previous === transport && v1ClientRef.current && previousInfo && previousInfo.hardwareId === nextInfo.hardwareId
+        && isGuest(previousInfo) === guest) {
+        return;
+      }
       connectionRef.current = transport;
       infoRef.current = nextInfo;
       // Транспорт уже открыт — сразу разрешаем отправку, не дожидаясь
@@ -598,7 +604,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
                 }
               }
               // Оптимистичное сообщение в ленте: снимаем «часики» по ACK/доставке.
-              const delivered = event.status === 2 || event.status === 4;
+              // 2 — квитанция узла сети, а не получателя и не Hub: сообщение ещё в пути.
+              const delivered = event.status === 4;
               const failed = event.status === 5;
               const label =
                 event.status === 0
@@ -606,7 +613,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
                   : event.status === 1
                     ? 'Передано в mesh…'
                     : event.status === 2
-                      ? 'Доставлено устройству'
+                      ? 'Передано в mesh · ждём подтверждения'
                       : event.status === 3
                         ? 'Шлюз принял · ждём подтверждения Hub…'
                         : event.status === 4
@@ -810,6 +817,15 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         });
         void v1.hello();
         void v1.syncOutbox().catch(() => undefined);
+        // Очередь отправки в модуль живёт в памяти: после перезапуска приложения неподтверждённые тексты берём из
+        // сохранённой очереди досылки, иначе без интернета они так и остались бы неотправленными.
+        void import('../data/db').then(async (db) => {
+          const { sendTextViaMesh } = await import('./meshLink');
+          for (const item of await db.listOutbox()) {
+            const text = (item as { text?: unknown }).text;
+            if (typeof text === 'string' && text && item.clientId) await sendTextViaMesh(item.chatId, text, item.clientId);
+          }
+        }).catch(() => undefined);
         // После переподключения модуля повторяем сообщения, чьё подтверждение Hub
         // потерялось (перезагрузка модуля/обрыв): тот же msg_uuid и nonce, без дублей.
         setTimeout(() => {

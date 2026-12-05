@@ -55,7 +55,9 @@ export interface PeerMessage {
   scheme: 'server' | 'e2e';
 }
 export type PeerEvent =
-  { type: 'message'; message: PeerMessage } | { type: 'delivered'; chatId: string; clientId: string };
+  | { type: 'message'; message: PeerMessage }
+  | { type: 'delivered'; chatId: string; clientId: string }
+  | { type: 'saved'; chatId: string; clientId: string };
 
 const listeners = new Set<(e: PeerEvent) => void>();
 export function onPeerEvent(fn: (e: PeerEvent) => void): () => void {
@@ -296,14 +298,24 @@ export async function deliverMeshText(chatId: string, text: string, clientId?: s
   const gateway = meshHttpAvailable();
   const hubFirst = gateway && Date.now() >= hubDownUntil;
   if (hubFirst) {
-    if (await sendTextViaData(chatId, text, clientId)) return true;
+    if (await sendTextViaData(chatId, text, clientId)) return saved(chatId, clientId);
     if (myChats().find((c) => c.id === chatId)?.encryption !== 'e2e') hubDownUntil = Date.now() + 120_000;
   }
   if (clientId && (await sendPeerMessage(chatId, text, clientId))) return true;
   if (hubFirst) return false;
   // Напрямую никто не принял, а Hub в этой попытке ещё не пробовали: пауза после его отказа не должна копить очередь.
   const sent = await sendTextViaData(chatId, text, clientId);
-  if (sent) hubDownUntil = 0;
-  return sent;
+  if (!sent) return false;
+  hubDownUntil = 0;
+  return saved(chatId, clientId);
 }
 let hubDownUntil = 0;
+
+/** Hub подтвердил сохранение: пузырь получает «доставлено», из очереди досылки сообщение убирается. */
+function saved(chatId: string, clientId?: string): true {
+  if (clientId) {
+    void import('../data/db').then((m) => m.removeOutbox(clientId)).catch(() => undefined);
+    emit({ type: 'saved', chatId, clientId });
+  }
+  return true;
+}

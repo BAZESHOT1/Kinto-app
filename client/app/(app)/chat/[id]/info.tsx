@@ -79,6 +79,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
   const session = useStore((s) => s.session);
   const myUsername = session?.username ?? '';
+  const transportOnline = useStore((s) => s.transportOnline);
   const qc = useQueryClient();
   const pushToast = useStore((s) => s.pushToast);
   const mutedChats = useStore((s) => s.mutedChats);
@@ -106,10 +107,15 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
   React.useEffect(() => {
     let alive = true;
-    void api.api.callCanStart(chatId).then((r) => {
-      if (alive) setCanStartCall(r.canStart);
-    }).catch(() => undefined);
-    return () => { alive = false; };
+    void api.api
+      .callCanStart(chatId)
+      .then((r) => {
+        if (alive) setCanStartCall(r.canStart);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
   }, [chatId]);
 
   const createChat = useCreateChat();
@@ -150,7 +156,9 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     if (!loadedOnce.current) setLoading(true);
     setLoadError('');
     const fromList = () =>
-      qc.getQueryData<Chat>(['chat', chatId]) ?? qc.getQueryData<Chat[]>(['chats', myUsername])?.find((c) => c.id === chatId) ?? null;
+      qc.getQueryData<Chat>(['chat', chatId]) ??
+      qc.getQueryData<Chat[]>(['chats', myUsername])?.find((c) => c.id === chatId) ??
+      null;
     // Без интернета ответ по радио идёт десятки секунд: сначала показываем сохранённое.
     const saved = !loadedOnce.current && !useStore.getState().transportOnline ? fromList() : null;
     if (saved) {
@@ -222,7 +230,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   const canManageTopics = !isDirect && type === 'group' && topicsQ.data?.canManage === true;
 
   const pinned = chat?.pinnedMessage ?? null;
-  const pinnedMessage = pinned ? messages.find((m) => m.id === pinned.id) ?? null : null;
+  const pinnedMessage = pinned ? (messages.find((m) => m.id === pinned.id) ?? null) : null;
   const pinnedText = pinnedMessage
     ? pinnedMessage.text || pinnedMessage.file?.name || 'Вложение'
     : pinned
@@ -387,7 +395,15 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   async function changeInviteOverride(member: ChatMemberRow, value: 'allow' | 'deny' | null) {
     try {
       await api.api.setInviteOverride(chatId, member.userId, value);
-      pushToast({ kind: 'success', message: value === 'allow' ? `@${member.username} может приглашать` : value === 'deny' ? `@${member.username} не может приглашать` : 'Право приглашать сброшено' });
+      pushToast({
+        kind: 'success',
+        message:
+          value === 'allow'
+            ? `@${member.username} может приглашать`
+            : value === 'deny'
+              ? `@${member.username} не может приглашать`
+              : 'Право приглашать сброшено',
+      });
       await loadChat();
       void qc.invalidateQueries({ queryKey: ['chats'] });
     } catch (e: unknown) {
@@ -456,13 +472,25 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   }
 
   const canInvite = !isDirect && chat?.canInvite !== false;
+  // Без связи с Hub ответ /calls/can-start не приходит: решаем по локальным данным, как сервер (личный чат — всегда, группа — владелец/админ).
+  const callAllowed =
+    canStartCall || (!transportOnline && !isChannel && (isDirect || myRole === 'owner' || myRole === 'admin'));
   const blockedByMe = Boolean(profile?.blockedByMe);
 
   const quickActions: QuickAction[] = [
     ...(isChannel && !isOwner && !subscribed
-      ? [{ key: 'subscribe', icon: 'add-circle-outline' as const, label: 'Подписаться', onPress: () => void toggleSubscription() }]
+      ? [
+          {
+            key: 'subscribe',
+            icon: 'add-circle-outline' as const,
+            label: 'Подписаться',
+            onPress: () => void toggleSubscription(),
+          },
+        ]
       : []),
-    ...(canStartCall ? [{ key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => startCall(false) }] : []),
+    ...(callAllowed
+      ? [{ key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => startCall(false) }]
+      : []),
     {
       key: 'mute',
       icon: muted ? 'notifications-off-outline' : 'notifications-outline',
@@ -470,20 +498,45 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
       active: muted,
       onPress: () => void toggleMute(),
     },
-    { key: 'search', icon: 'search-outline', label: 'Поиск', onPress: () => router.push(`/chat/${chatId}?search=1` as never) },
+    {
+      key: 'search',
+      icon: 'search-outline',
+      label: 'Поиск',
+      onPress: () => router.push(`/chat/${chatId}?search=1` as never),
+    },
     { key: 'more', icon: 'ellipsis-horizontal', label: 'Ещё', onPress: () => setMoreOpen(true) },
   ];
 
   const more: SheetAction[] = [];
-  if (canStartCall && Platform.OS !== 'web') {
-    more.push({ key: 'mesh-call', icon: 'radio-outline', label: 'Звонок через E-kMesh (Codec2)', onPress: () => startCall(true) });
+  if (callAllowed && Platform.OS !== 'web') {
+    more.push({
+      key: 'mesh-call',
+      icon: 'radio-outline',
+      label: 'Звонок через E-kMesh (Codec2)',
+      onPress: () => startCall(true),
+    });
   }
   if (isDirect && peer) {
     if (encryption === 'server') {
-      more.push({ key: 'secret', icon: 'lock-closed-outline', label: 'Начать секретный чат', onPress: () => void createSecretChat() });
+      more.push({
+        key: 'secret',
+        icon: 'lock-closed-outline',
+        label: 'Начать секретный чат',
+        onPress: () => void createSecretChat(),
+      });
     }
-    more.push({ key: 'add-to-chat', icon: 'person-add-outline', label: 'Пригласить в группу или канал', onPress: () => setAddToChatOpen(true) });
-    more.push({ key: 'share', icon: 'share-social-outline', label: 'Поделиться профилем', onPress: () => void shareProfile() });
+    more.push({
+      key: 'add-to-chat',
+      icon: 'person-add-outline',
+      label: 'Пригласить в группу или канал',
+      onPress: () => setAddToChatOpen(true),
+    });
+    more.push({
+      key: 'share',
+      icon: 'share-social-outline',
+      label: 'Поделиться профилем',
+      onPress: () => void shareProfile(),
+    });
     more.push({ key: 'qr', icon: 'qr-code-outline', label: 'QR-код', onPress: () => setQrOpen(true) });
   }
   if (chat?.canSetBackground) {
@@ -502,14 +555,38 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
       danger: !blockedByMe,
       onPress: () => (blockedByMe ? void unblock() : setConfirm('block')),
     });
-    more.push({ key: 'report', icon: 'flag-outline', label: 'Пожаловаться', danger: true, onPress: () => setReportOpen(true) });
-    more.push({ key: 'delete', icon: 'trash-outline', label: 'Удалить чат', danger: true, onPress: () => setConfirm('delete') });
+    more.push({
+      key: 'report',
+      icon: 'flag-outline',
+      label: 'Пожаловаться',
+      danger: true,
+      onPress: () => setReportOpen(true),
+    });
+    more.push({
+      key: 'delete',
+      icon: 'trash-outline',
+      label: 'Удалить чат',
+      danger: true,
+      onPress: () => setConfirm('delete'),
+    });
   }
   if (isChannel && !isOwner && subscribed) {
-    more.push({ key: 'unsubscribe', icon: 'exit-outline', label: 'Отписаться от канала', danger: true, onPress: () => void toggleSubscription() });
+    more.push({
+      key: 'unsubscribe',
+      icon: 'exit-outline',
+      label: 'Отписаться от канала',
+      danger: true,
+      onPress: () => void toggleSubscription(),
+    });
   }
   if (type === 'group') {
-    more.push({ key: 'leave', icon: 'exit-outline', label: 'Покинуть группу', danger: true, onPress: () => setConfirm('leave') });
+    more.push({
+      key: 'leave',
+      icon: 'exit-outline',
+      label: 'Покинуть группу',
+      danger: true,
+      onPress: () => setConfirm('leave'),
+    });
   }
 
   const count = chat?.membersCount ?? members.length;
@@ -535,7 +612,10 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     const fallbackMembers = Number(params.members) || 0;
     const isClosed = fallbackVisibility === 'closed';
     return (
-      <ScrollView contentContainerStyle={{ padding: 12, paddingTop: 44, paddingBottom: CONTENT_BOTTOM_PAD }} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={{ padding: 12, paddingTop: 44, paddingBottom: CONTENT_BOTTOM_PAD }}
+        showsVerticalScrollIndicator={false}
+      >
         <View style={styles.center}>
           <PressableScale
             onPress={() => safeBack(router, '/chat/' + chatId)}
@@ -549,24 +629,42 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
           <GlassCard glow padding={20} style={{ alignItems: 'center' }}>
             <Avatar name={fallbackTitle} size={78} hasModule={false} hasNode={false} />
-            <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '700', marginTop: 12, textAlign: 'center' }}>
+            <Text
+              style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '700', marginTop: 12, textAlign: 'center' }}
+            >
               {fallbackTitle}
             </Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 9, justifyContent: 'center' }}>
               <View style={[styles.fallbackBadge, { backgroundColor: theme.surfacePressed, borderColor: theme.line }]}>
-                <Ionicons name={fallbackType === 'channel' ? 'megaphone-outline' : 'people-outline'} size={11} color={theme.textSecondary} />
+                <Ionicons
+                  name={fallbackType === 'channel' ? 'megaphone-outline' : 'people-outline'}
+                  size={11}
+                  color={theme.textSecondary}
+                />
                 <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
                   {fallbackType === 'channel' ? 'Канал' : 'Группа'}
                 </Text>
               </View>
               <View style={[styles.fallbackBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
-                <Ionicons name={fallbackVisibility === 'private' ? 'key-outline' : fallbackVisibility === 'closed' ? 'shield-half-outline' : 'globe-outline'} size={11} color={theme.accent} />
+                <Ionicons
+                  name={
+                    fallbackVisibility === 'private'
+                      ? 'key-outline'
+                      : fallbackVisibility === 'closed'
+                        ? 'shield-half-outline'
+                        : 'globe-outline'
+                  }
+                  size={11}
+                  color={theme.accent}
+                />
                 <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
                   {visibilityLabel(fallbackVisibility, fallbackType)}
                 </Text>
               </View>
               {fallbackMembers > 0 ? (
-                <View style={[styles.fallbackBadge, { backgroundColor: theme.surfacePressed, borderColor: theme.line }]}>
+                <View
+                  style={[styles.fallbackBadge, { backgroundColor: theme.surfacePressed, borderColor: theme.line }]}
+                >
                   <Ionicons name="person-outline" size={11} color={theme.textSecondary} />
                   <Text style={{ color: theme.textSecondary, fontSize: 11, fontWeight: '600' }}>
                     {fallbackMembers} {fallbackType === 'channel' ? 'подписчиков' : 'участников'}
@@ -576,12 +674,16 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
             </View>
 
             {params.description ? (
-              <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}>
+              <Text
+                style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}
+              >
                 {String(params.description)}
               </Text>
             ) : null}
 
-            <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 12, textAlign: 'center' }}>
+            <Text
+              style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 12, textAlign: 'center' }}
+            >
               {isClosed
                 ? 'Это закрытая группа: отправьте заявку, и администратор её рассмотрит.'
                 : fallbackVisibility === 'private'
@@ -591,9 +693,19 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
             <View style={{ width: '100%', marginTop: 16 }}>
               {joinPending ? (
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, paddingVertical: 12 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 7,
+                    paddingVertical: 12,
+                  }}
+                >
                   <Ionicons name="hourglass-outline" size={16} color={theme.warning} />
-                  <Text style={{ color: theme.warning, fontSize: 13, fontWeight: '600' }}>Заявка отправлена, ожидайте одобрения</Text>
+                  <Text style={{ color: theme.warning, fontSize: 13, fontWeight: '600' }}>
+                    Заявка отправлена, ожидайте одобрения
+                  </Text>
                 </View>
               ) : (
                 <Btn
@@ -628,16 +740,18 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
   const deleteDialog = (
     <ConfirmDialog
-        visible={confirm === 'delete'}
-        title="Удалить чат?"
-        message={'«Удалить у всех» — чат и сообщения удалятся на серверах (хранятся ещё 7 дней на случай обращения в поддержку).\n«Удалить только у себя» — чат и сообщения исчезнут только у вас, на сервере они сохранятся.'}
-        confirmLabel="Удалить у всех"
-        secondaryLabel="Удалить только у себя"
-        onSecondary={() => void doDelete('me')}
-        busy={deleteChat.isPending}
-        onCancel={() => setConfirm('')}
-        onConfirm={() => void doDelete('all')}
-      />
+      visible={confirm === 'delete'}
+      title="Удалить чат?"
+      message={
+        '«Удалить у всех» — чат и сообщения удалятся на серверах (хранятся ещё 7 дней на случай обращения в поддержку).\n«Удалить только у себя» — чат и сообщения исчезнут только у вас, на сервере они сохранятся.'
+      }
+      confirmLabel="Удалить у всех"
+      secondaryLabel="Удалить только у себя"
+      onSecondary={() => void doDelete('me')}
+      busy={deleteChat.isPending}
+      onCancel={() => setConfirm('')}
+      onConfirm={() => void doDelete('all')}
+    />
   );
 
   if (managing && manageAvailable) {
@@ -660,7 +774,12 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
         onBack={() => safeBack(router, '/chat/' + chatId)}
         right={
           manageAvailable
-            ? { label: 'Изм.', badge: managePending || undefined, accessibilityLabel: 'Управление чатом', onPress: () => setManaging(true) }
+            ? {
+                label: 'Изм.',
+                badge: managePending || undefined,
+                accessibilityLabel: 'Управление чатом',
+                onPress: () => setManaging(true),
+              }
             : undefined
         }
       >
@@ -668,17 +787,23 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           name={title}
           subtitle={subtitle}
           subtitleAccent={Boolean(isDirect && profile?.online)}
-          avatar={isDirect ? profile?.avatar ?? peer?.avatar ?? null : chat.avatar ?? null}
-          nodeOnline={isDirect ? profile?.nodeOnline ?? peer?.nodeOnline : undefined}
-          moduleOnline={isDirect ? profile?.moduleOnline ?? peer?.moduleOnline : undefined}
+          avatar={isDirect ? (profile?.avatar ?? peer?.avatar ?? null) : (chat.avatar ?? null)}
+          nodeOnline={isDirect ? (profile?.nodeOnline ?? peer?.nodeOnline) : undefined}
+          moduleOnline={isDirect ? (profile?.moduleOnline ?? peer?.moduleOnline) : undefined}
           locked={encryption === 'e2e'}
-          tag={isDirect ? undefined : visibilityLabel(normalizeVisibility(chat.visibility), isChannel ? 'channel' : 'group')}
+          tag={
+            isDirect
+              ? undefined
+              : visibilityLabel(normalizeVisibility(chat.visibility), isChannel ? 'channel' : 'group')
+          }
         />
 
         <InfoQuickActions actions={quickActions} />
 
         {fromCache ? (
-          <Text style={[styles.note, { color: theme.textSecondary }]}>Данные из локального кэша: связи с Hub нет, работает kMesh.</Text>
+          <Text style={[styles.note, { color: theme.textSecondary }]}>
+            Данные из локального кэша: связи с Hub нет, работает kMesh.
+          </Text>
         ) : null}
         {blockedByMe ? (
           <Text style={[styles.note, { color: theme.danger }]}>Вы заблокировали этого пользователя.</Text>
@@ -692,14 +817,26 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
             username={peer.username}
             badgeFacts={
               profile
-                ? { createdAt: profile.createdAt, sharedChats: profile.sharedChats.length, nodeOnline: profile.nodeOnline, moduleOnline: profile.moduleOnline }
+                ? {
+                    createdAt: profile.createdAt,
+                    sharedChats: profile.sharedChats.length,
+                    nodeOnline: profile.nodeOnline,
+                    moduleOnline: profile.moduleOnline,
+                  }
                 : undefined
             }
           />
         ) : (
           <InfoSection>
             {chat.description ? <InfoRow value={chat.description} label="Описание" lines={20} /> : null}
-            {canInvite ? <InfoRow icon="link-outline" value="Скопировать ссылку-приглашение" accent onPress={() => void copyShareLink()} /> : null}
+            {canInvite ? (
+              <InfoRow
+                icon="link-outline"
+                value="Скопировать ссылку-приглашение"
+                accent
+                onPress={() => void copyShareLink()}
+              />
+            ) : null}
             {canManageTopics ? (
               <InfoRow
                 icon="albums-outline"
@@ -744,7 +881,12 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
 
         {pinned ? (
           <View style={{ marginTop: 10 }}>
-            <PinnedCard text={pinnedText} username={pinned.senderUsername} loading={unpinLoading} onUnpin={() => void unpin()} />
+            <PinnedCard
+              text={pinnedText}
+              username={pinned.senderUsername}
+              loading={unpinLoading}
+              onUnpin={() => void unpin()}
+            />
           </View>
         ) : null}
 
@@ -763,7 +905,12 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
               {canInvite ? (
                 <View style={{ marginBottom: 10 }}>
                   <InfoSection>
-                    <InfoRow icon="person-add-outline" value={isChannel ? 'Добавить подписчиков' : 'Добавить участников'} accent onPress={() => setInviteOpen(true)} />
+                    <InfoRow
+                      icon="person-add-outline"
+                      value={isChannel ? 'Добавить подписчиков' : 'Добавить участников'}
+                      accent
+                      onPress={() => setInviteOpen(true)}
+                    />
                   </InfoSection>
                 </View>
               ) : null}
@@ -800,12 +947,27 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
       <ActionSheet visible={moreOpen} actions={more} onClose={() => setMoreOpen(false)} />
       {isDirect && peer ? (
         <>
-          <ProfileQrModal visible={qrOpen} username={peer.username} displayName={title} onClose={() => setQrOpen(false)} />
-          <InviteToChatModal visible={addToChatOpen} username={peer.username} displayName={title} onClose={() => setAddToChatOpen(false)} />
+          <ProfileQrModal
+            visible={qrOpen}
+            username={peer.username}
+            displayName={title}
+            onClose={() => setQrOpen(false)}
+          />
+          <InviteToChatModal
+            visible={addToChatOpen}
+            username={peer.username}
+            displayName={title}
+            onClose={() => setAddToChatOpen(false)}
+          />
         </>
       ) : null}
 
-      <InviteMembersModal visible={inviteOpen} chatId={chatId} title={chat?.title ?? ''} onClose={() => setInviteOpen(false)} />
+      <InviteMembersModal
+        visible={inviteOpen}
+        chatId={chatId}
+        title={chat?.title ?? ''}
+        onClose={() => setInviteOpen(false)}
+      />
 
       <ConfirmModal
         visible={confirm === 'leave'}
