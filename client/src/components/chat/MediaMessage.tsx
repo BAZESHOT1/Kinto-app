@@ -377,7 +377,7 @@ async function createVoicePlayer(
   }
   const FS = await import('expo-file-system');
   const { Audio: ExpoAudio } = await import('expo-av');
-  const ext = mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('ogg') ? 'ogg' : mime.includes('mpeg') ? 'mp3' : 'webm';
+  const ext = mime.includes('wav') ? 'wav' : mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('ogg') ? 'ogg' : mime.includes('mpeg') ? 'mp3' : 'webm';
   const path = `${FS.cacheDirectory}voice-${Date.now()}.${ext}`;
   const { toB64 } = await import('../../crypto/core');
   await FS.writeAsStringAsync(path, toB64(bytes), { encoding: FS.EncodingType.Base64 });
@@ -503,6 +503,7 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
         </View>
         <Text style={{ color: timeColor, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
           {formatDuration(shown ?? 0) || '0:00'}
+          {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
         </Text>
       </View>
     </Pressable>

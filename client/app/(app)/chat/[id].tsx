@@ -1328,7 +1328,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         );
       }
     };
-    if (attached.length && channel !== 'internet') {
+    if (attached.length && channel !== 'internet' && !attached.every((a) => a.mime === 'audio/codec2')) {
       Alert.alert('Медиа только через интернет', 'Сообщение с вложениями будет отправлено, когда появится интернет. Продолжить?', [
         { text: 'Отмена', style: 'cancel' },
         { text: 'Продолжить', onPress: proceed },
@@ -2400,7 +2400,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               onSend={(file) => onAttach(file)}
               onError={(message) => pushToast({ kind: 'error', message })}
               disabled={!canCompose}
-              maxSeconds={channel === 'internet' ? 3600 : 30}
+              mesh={channel !== 'internet'}
+              maxSeconds={channel === 'internet' ? 3600 : 60}
             />
           ) : null}
           {text.trim() || editing || pendingFiles.length ? (

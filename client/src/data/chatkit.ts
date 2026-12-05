@@ -32,6 +32,10 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    /** Звук прямо в сообщении (голосовое kMesh, Codec2, base64url). */
+    data?: string;
+    /** Это начало длинной записи: целиком она загрузится при интернете. */
+    truncated?: boolean;
   };
   files?: Array<{
     id: string;
@@ -40,6 +44,8 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    data?: string;
+    truncated?: boolean;
   }>;
 }
 

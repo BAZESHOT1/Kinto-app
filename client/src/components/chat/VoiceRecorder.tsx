@@ -13,6 +13,8 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
+import { meshVoiceEngine } from '../../data/voiceMesh';
+import { useStore } from '../../state/useStore';
 
 const fmtSec = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 const LOCK_DY = -60;
@@ -162,12 +164,15 @@ export function VoiceRecorder({
   onError,
   disabled,
   maxSeconds = 3600,
+  mesh = false,
 }: {
   onSend: (file: PickedFile) => void;
   onError?: (message: string) => void;
   disabled?: boolean;
   /** Интернет: 60 минут; E-kMesh: 30 секунд. */
   maxSeconds?: number;
+  /** Без интернета: запись в Codec2 для kMesh, не длиннее минуты. */
+  mesh?: boolean;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -196,7 +201,7 @@ export function VoiceRecorder({
 
   const begin = React.useCallback(() => {
     if (disabled || phaseRef.current !== 'idle') return;
-    const engine = Platform.OS === 'web' ? webEngine() : nativeEngine();
+    const engine = mesh ? meshVoiceEngine() : Platform.OS === 'web' ? webEngine() : nativeEngine();
     engineRef.current = engine;
     setPhase('holding');
     setSeconds(0);
@@ -209,6 +214,7 @@ export function VoiceRecorder({
             if (s + 1 >= maxSeconds) {
               // Достигли лимита — реально останавливаем запись, а не только счётчик.
               setTimeout(() => void endRef.current?.(false), 0);
+              if (mesh) useStore.getState().pushToast({ kind: 'info', message: 'По kMesh голосовое не длиннее 60 секунд: запись остановлена' });
               return maxSeconds;
             }
             return s + 1;
@@ -221,7 +227,7 @@ export function VoiceRecorder({
         onError?.(Platform.OS === 'web' ? 'Нет доступа к микрофону — разрешите запись звука в браузере' : 'Нет доступа к микрофону — разрешите его в настройках');
       },
     );
-  }, [disabled, haptic, onError]);
+  }, [disabled, haptic, maxSeconds, mesh, onError]);
 
   const end = React.useCallback(
     async (cancel: boolean) => {

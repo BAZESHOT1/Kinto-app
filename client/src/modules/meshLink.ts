@@ -174,7 +174,8 @@ export function canSendViaMesh(): boolean {
  * интернета: такие сообщения надёжнее отправить по HTTP, чем ждать модуль.
  */
 export function takeUnsentMeshTexts(): Array<{ chatId: string; text: string; clientId?: string }> {
-  const unsent = pendingV1.splice(0, pendingV1.length).map(({ chatId, text, clientId }) => ({ chatId, text, clientId }));
+  // Голосовые досылаются из общей очереди сообщений: текстом их отправлять нельзя.
+  const unsent = pendingV1.splice(0, pendingV1.length).filter((e) => !e.text.startsWith('\u0001')).map(({ chatId, text, clientId }) => ({ chatId, text, clientId }));
   const delivered = takeMeshTextsForServer();
   return [...unsent, ...delivered];
 }

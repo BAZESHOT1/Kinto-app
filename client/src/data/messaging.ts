@@ -32,6 +32,7 @@ import { compressImage, uploadBytesWithProgress, type UploadStage } from './uplo
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
 import { loadCachedMessages } from './cache';
 import { markNonce } from './seenNonces';
+import { MESH_VOICE_MIME, meshVoiceText, meshVoiceToWav } from './voiceMesh';
 import { ensureLong, LONG_PLACEHOLDER, readLong, type LongRef } from './longText';
 import { useStore } from '../state/useStore';
 
@@ -446,7 +447,11 @@ export async function sendMessage(
     if (opts.httpOnly) throw e;
     void e;
     // Нет интернета, но подключён модуль — отдаём шифротекст в USB/BLE mesh.
-    const viaMesh = await sendViaMesh(chatId, item);
+    // В E2E-чате голосовое уходит только шифротекстом: открытую запись Hub получать не должен.
+    const voice = encryption === 'server' && payload.file?.mime === MESH_VOICE_MIME ? payload.file : undefined;
+    const viaMesh = voice?.data
+      ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1), clientId)
+      : await sendViaMesh(chatId, item);
     console.log('[msg]', 'http failed, via mesh', { viaMesh, chatId });
     if (viaMesh) {
       // Оставляем сообщение в очереди: получатель уже увидел его через mesh,
@@ -1034,6 +1039,11 @@ export async function attachManyAndSendWithProgress(
           compressed = { bytes: file.bytes, mime: file.mime };
         }
       }
+      if (file.mime === MESH_VOICE_MIME) {
+        // Голосовое kMesh не загружается на узлы: оно целиком внутри сообщения.
+        prepared.push({ id: 'inline', key: '', name: file.name, mime: file.mime, size: file.bytes.length, duration: file.duration, data: toB64u(file.bytes) });
+        continue;
+      }
       callbacks.onStage?.('encrypt');
       const encrypted = encryptFileBytes(compressed.bytes);
       const uploaded = await uploadBytesWithProgress(encrypted.bytes, {
@@ -1162,6 +1172,9 @@ export async function attachAndSend(
 
 export async function openMessageFile(vm: ViewMessage): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
+  if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
+    return { bytes: await meshVoiceToWav(vm.file.data), mime: 'audio/wav', name: vm.file.name };
+  }
   const bytes = await downloadObject(vm.file.id);
   if (!bytes) return null;
   const plain = decryptFileBytes(fromB64u(vm.file.key), bytes);
