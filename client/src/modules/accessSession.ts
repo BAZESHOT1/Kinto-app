@@ -10,7 +10,7 @@ import { authAnswer, authBegin, parseAuthResult, type AccessResult } from './acc
 export type AccessOutcome = 'done' | 'unsupported' | 'no-pass' | 'no-answer';
 
 const CHALLENGE_MS = 5000;
-const RESULT_MS = 8000;
+const RESULT_MS = 15_000;
 
 export class AccessSession {
   /** Последнее решение модуля об уровне доступа. */
@@ -26,7 +26,8 @@ export class AccessSession {
     const result = parseAuthResult(payload);
     if (!result) return null;
     this.result = result;
-    this.answered?.(result);
+    // «Нужен вход» модуль присылает и сам, пока наш ответ ещё в пути: на слабой связи это не отказ, ждём решения дальше.
+    if (!(result.level === 'none' && result.reason === 1)) this.answered?.(result);
     return result;
   }
 
