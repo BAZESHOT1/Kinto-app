@@ -72,6 +72,8 @@ export interface ViewMessage {
   /** Получатель открыл чат: две галочки. */
   read?: boolean;
   /** Состояние отправки через kMesh. */
+  /** Получено по kMesh и ещё не перечитано с сервера. */
+  viaMesh?: boolean;
   kmeshLabel?: string;
   /** KMesh msg_uuid: по нему приходят квитанции. */
   msgUuid?: string;
@@ -810,13 +812,16 @@ export async function loadChatMessages(chat: Chat, myUsername: string, limit = 6
   // Плюс оптимистичные сообщения из локального кэша, которых уже нет в
   // очереди (например, отправленные через mesh и ожидающие синхронизации).
   const cached = (await loadCachedMessages(chat.id).catch(() => null)) as ViewMessage[] | null;
+  const newestSeq = envs.reduce((max, env) => Math.max(max, env.seq || 0), 0);
   if (Array.isArray(cached)) {
     for (const m of cached) {
-      if (!m || (!m.pending && !m.failed && m.seq > 0)) continue;
+      // Пришедшее по kMesh новее всего, что вернул сервер (ответ мог быть старым): не выбрасываем.
+      const freshMesh = Boolean(m?.viaMesh && m.seq > newestSeq);
+      if (!m || (!freshMesh && !m.pending && !m.failed && m.seq > 0)) continue;
       if (m.clientId && confirmedClients.has(m.clientId)) continue;
       if (m.id && serverIds.has(m.id)) continue;
       if (pending.some((p) => p.clientId && p.clientId === m.clientId)) continue;
-      pending.push({ ...m, pending: true, delivered: false });
+      pending.push(freshMesh ? m : { ...m, pending: true, delivered: false });
     }
   }
   if (!pending.length) return out;

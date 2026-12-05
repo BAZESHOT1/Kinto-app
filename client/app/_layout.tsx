@@ -42,7 +42,7 @@ import { handleCallIncomingEvent, useCallStore } from '../src/call/callStore';
 import { CallHost } from '../src/call/CallHost';
 import { api, apiBase, ensureAccessToken, getSession, setSession, initSession, wsUrl, wsFallbackUrl, type Envelope } from '../src/data/api';
 import { applyServerPreferences, initPreferenceSync } from '../src/data/preferences';
-import { loadCaches, loadProfileCaches, preloadMessageCaches, getCachedMe, getCachedChatPreviews, findCachedChat } from '../src/data/cache';
+import { loadCaches, loadProfileCaches, preloadMessageCaches, loadCachedMessages, saveMessages, getCachedMe, getCachedChatPreviews, findCachedChat } from '../src/data/cache';
 import { ensureWebPushPermission, initPush, requestWebPushPermission } from '../src/push';
 import { showMeshLocalNotification } from '../src/push/local';
 import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
@@ -798,28 +798,36 @@ function RealtimeBridge() {
           ({ id: chatId, type: 'direct', encryption: 'server', members: [] } as any);
         const message = await decryptEnvelopeAuto(
           {
-            id: item.clientId || `mesh-${Date.now()}`,
+            id: item.id || item.clientId || `mesh-${Date.now()}`,
             chatId,
-            seq: 0,
+            seq: Number(item.seq) || 0,
+            clientId: item.clientId,
             senderUserId: item.senderUserId,
             senderUsername: item.senderUsername || 'Модуль',
             kind: item.kind || 'text',
             createdAt: item.createdAt || new Date().toISOString(),
             nonce: item.nonce,
             header: item.header,
-            ciphertext,
-            mine: false,
+            // Именно envelopeB64: конверт без него и без objectId читается как пустое системное сообщение.
+            envelopeB64: ciphertext,
+            scheme: item.scheme,
+            keyVersion: item.keyVersion,
+            replyTo: item.replyTo,
           } as any,
           chat,
           meName,
         ).catch(() => null);
         if (!message) return;
+        // Сохраняем в ленту на устройстве: иначе без интернета перечитывание ленты стирало пришедшее по kMesh.
+        const cached = ((await loadCachedMessages(chatId).catch(() => null)) ?? []) as any[];
         queryClient.setQueryData<any[]>(['messages', chatId], (prev) => {
-          const list = Array.isArray(prev) ? prev : [];
-          if (list.some((m) => m?.id === message.id || (m?.clientId && m.clientId === item.clientId))) return list;
-          return [...list, message].sort(
+          const list = Array.isArray(prev) && prev.length ? prev : cached;
+          if (list.some((m) => m?.id === message.id || (m?.clientId && m.clientId === message.clientId))) return list;
+          const next = [...list, { ...message, viaMesh: true }].sort(
             (a, b) => new Date(a?.createdAt ?? 0).getTime() - new Date(b?.createdAt ?? 0).getTime(),
           );
+          saveMessages(chatId, next);
+          return next;
         });
         // Список чатов обновляем сразу и локально (без интернета HTTP-перезагрузка падает).
         bumpChatInList(queryClient, chatId, message.createdAt, false);
