@@ -3,6 +3,7 @@ import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
+import { NetworkLoadCard } from '../../src/components/modules/NetworkLoadCard';
 import { AccessRequestCard, IconTile, useKmesh, type KmeshDevice, type Tone } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
 import { StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
@@ -72,6 +73,8 @@ export default function KmeshHomeScreen() {
           </View>
         </View>
       </GlassCard>
+
+      {k.primary ? <NetworkLoadCard info={k.primary} /> : null}
 
       {requests.length ? (
         <SettingsSection title="Запросы доступа">
