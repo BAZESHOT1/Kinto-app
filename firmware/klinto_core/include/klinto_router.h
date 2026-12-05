@@ -105,9 +105,12 @@ struct kl_gw_route_t {
   uint32_t last_seen_ms;
   uint32_t expires_ms;
   uint8_t cost;
+  /** На пути до шлюза есть хотя бы один прыжок LoRa. */
+  bool via_lora;
 };
 
 struct kl_gw_candidate_t {
+  bool via_lora;
   bool used;
   bool mobile;
   uint8_t iface;
@@ -329,7 +332,7 @@ class KlintoRouter {
   /** Основной путь не отвечает: перейти на резервный. false — резервного нет. */
   bool route_failover(uint32_t dst_id, uint32_t now_ms);
   void learn_gateway(uint32_t gateway_id, uint32_t relay_id, uint8_t iface, uint8_t hops, uint8_t advertised,
-                     int16_t rssi, bool mobile, uint32_t now_ms);
+                     int16_t rssi, bool mobile, uint32_t now_ms, bool via_lora = false);
   void select_gateway(uint32_t now_ms);
   uint8_t candidate_cost(const kl_gw_candidate_t &c, uint32_t now_ms) const;
   /** Лучший кандидат мимо указанного соседа (не отправлять пакет назад тому, от кого пришёл). */

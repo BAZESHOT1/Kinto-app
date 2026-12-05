@@ -15,6 +15,7 @@ export function moduleInfoFromV1(payload: Uint8Array, previousBattery?: number):
       setMeshLinkState({
         gateway: raw.gateway === true,
         gwIface: Number.isFinite(Number(raw.gi)) ? Number(raw.gi) : 255,
+        loraPath: Number(raw.lp) === 1,
         loraLoad: pct(ld[0]),
         espnowLoad: pct(ld[1]),
       });

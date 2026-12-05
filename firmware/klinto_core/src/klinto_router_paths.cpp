@@ -165,7 +165,7 @@ uint8_t KlintoRouter::candidate_cost(const kl_gw_candidate_t &c, uint32_t now_ms
 }
 
 void KlintoRouter::learn_gateway(uint32_t gateway_id, uint32_t relay_id, uint8_t iface, uint8_t hops,
-                                 uint8_t advertised, int16_t rssi, bool mobile, uint32_t now_ms) {
+                                 uint8_t advertised, int16_t rssi, bool mobile, uint32_t now_ms, bool via_lora) {
   kl_gw_candidate_t *slot = nullptr;
   for (uint8_t i = 0; i < KL_GW_CANDIDATES; ++i) {
     kl_gw_candidate_t &c = gwc_[i];
@@ -200,6 +200,7 @@ void KlintoRouter::learn_gateway(uint32_t gateway_id, uint32_t relay_id, uint8_t
   slot->hops = hops;
   slot->advertised = advertised;
   slot->mobile = mobile;
+  slot->via_lora = via_lora || iface == KL_IFACE_LORA;
   slot->rssi = slot->heard > 1 ? (int16_t)((slot->rssi * 3 + rssi) / 4) : rssi;
   slot->last_seen_ms = now_ms;
   slot->expires_ms = now_ms + (mobile ? (uint32_t)cfg_.mobile_gw_ttl_ms
@@ -244,6 +245,7 @@ void KlintoRouter::select_gateway(uint32_t now_ms) {
   gw_.gateway_id = chosen->gateway_id;
   gw_.next_hop_id = chosen->next_hop_id;
   gw_.iface = chosen->iface;
+  gw_.via_lora = chosen->via_lora;
   gw_.hops = chosen->hops;
   gw_.rssi = chosen->rssi;
   gw_.last_seen_ms = chosen->last_seen_ms;

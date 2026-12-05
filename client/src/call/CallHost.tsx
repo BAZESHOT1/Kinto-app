@@ -344,7 +344,8 @@ function ActiveCall({ session }: { session: CallSession }) {
     if (phase !== 'connected' || !meshMode) return undefined;
     let pending = 0;
     const timer = setInterval(() => {
-      const iface = getMeshLinkState()?.gwIface;
+      const link = getMeshLinkState();
+      const iface = link?.loraPath ? 1 : link?.gwIface;
       if (iface === 1 || (iface !== 0 && loraCallRef.current)) pending += 5;
       if (pending < 15) return;
       const seconds = pending;

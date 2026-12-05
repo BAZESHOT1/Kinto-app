@@ -545,7 +545,8 @@ void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t 
   if (is_gateway()) return;
 
   const uint8_t advertised = pkt->hop_count ? kl_cost_advertised(pkt->qos, pkt->hop_count) : 0;
-  learn_gateway(gateway_id, relay_id, iface, pkt->hop_count, advertised, rssi, mobile, now_ms);
+  learn_gateway(gateway_id, relay_id, iface, pkt->hop_count, advertised, rssi, mobile, now_ms,
+                (pkt->flags & KL_BEACON_VIA_LORA) != 0);
   if (gw_.valid && gw_.gateway_id == gateway_id && gw_.next_hop_id == relay_id && gw_.iface == iface) {
     relay_beacon_ = *pkt;
     relay_beacon_ms_ = now_ms;
@@ -936,6 +937,7 @@ void KlintoRouter::run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms) {
       /* Объявляем свой действующий путь, а не тот, которым пришла эта копия. */
       pkt.hop_count = (uint8_t)(gw_.hops + 1);
       pkt.qos = gw_.cost;
+      pkt.flags = (uint8_t)(gw_.via_lora ? pkt.flags | KL_BEACON_VIA_LORA : pkt.flags & ~KL_BEACON_VIA_LORA);
     } else {
       pkt.hop_count++;
       pkt.qos = kl_cost_clamp((uint32_t)pkt.qos + KL_COST_ESPNOW_HOP);

@@ -84,7 +84,7 @@ export function createVoiceLeveler(): (pcm: Int16Array) => void {
  * Расписание воспроизведения по номерам кадров отправителя: запас на неравномерную доставку, повторы
  * отбрасываются, переставленные местами пакеты встают на свои места, а после паузы речи отсчёт начинается заново.
  */
-export function createPlayout(frameSec: number, startCushion = 0.7) {
+export function createPlayout(frameSec: number, startCushion = 0.4) {
   let cushion = startCushion;
   let anchorAt = 0;
   let anchorIdx = -1;

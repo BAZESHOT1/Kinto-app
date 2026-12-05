@@ -525,7 +525,7 @@ bool KlintoClientBridge::send_info(uint8_t client) {
       "{\"v\":3,\"kind\":\"info\",\"nodeId\":%lu,\"role\":%u,\"mtu\":%u,\"queue\":%u,"
       "\"gateway\":%s,\"ownerNetId\":%lu,\"ownerPrefix\":\"%s\",\"bleMod6\":\"%s\","
       "\"hardwareId\":\"%s\",\"firmware\":\"" KL_FIRMWARE_VERSION "\",\"build\":%u,\"battery\":%u,\"attached\":true,"
-      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d]}",
+      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d],\"lp\":%u}",
       (unsigned long)cfg_.node_id, (unsigned)cfg_.role,
       (unsigned)(link_ ? link_->client_mtu(client) : 0), (unsigned)(outbox_ ? outbox_->count() : 0),
       gateway ? "true" : "false",
@@ -541,7 +541,9 @@ bool KlintoClientBridge::send_info(uint8_t client) {
       (unsigned)((router_ && router_->gateway_route()->valid) ? router_->gateway_route()->iface : (gateway ? 254 : 255)),
       (unsigned)kl_load_percent(kl_load_meter(), KL_IFACE_LORA, kl_uptime_ms()),
       (unsigned)kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, kl_uptime_ms()),
-      (unsigned)(router_ ? router_->lora_state() : 0), (int)(router_ ? router_->lora_err() : 0));
+      (unsigned)(router_ ? router_->lora_state() : 0), (int)(router_ ? router_->lora_err() : 0),
+      /* lp: на всём пути до шлюза есть прыжок LoRa. */
+      (unsigned)((router_ && router_->gateway_route()->valid && router_->gateway_route()->via_lora) ? 1 : 0));
   if (n <= 0 || (size_t)n >= sizeof(info)) return false;
   /* Карта кластера: имя модуля и соседи, которых он слышит напрямую за последние 60 с.
    * nb: [[nodeId, rssi, flags]], flags: 1 — шлюз, 2 — по LoRa. */

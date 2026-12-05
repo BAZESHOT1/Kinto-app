@@ -48,6 +48,10 @@ enum kl_packet_flags_t : uint8_t {
   KL_FLAG_SERVER_RESIGN = 0x80
 };
 
+/** Только в маяке шлюза: на пути от передатчика до шлюза есть прыжок LoRa. Флаги не входят в подпись управления,
+ * поэтому ретранслятор выставляет бит по своему пути; старые прошивки пересылают его без изменений. */
+#define KL_BEACON_VIA_LORA 0x40
+
 #define KL_PACKET_MAGIC 0xA7
 #define KL_PACKET_VERSION 4
 #define KL_PACKET_HEADER_SIZE 38

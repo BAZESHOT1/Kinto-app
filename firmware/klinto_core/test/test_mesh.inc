@@ -614,6 +614,18 @@ static void test_mesh_cross_hop(void) {
   net.run(20000);
   CHECK(net.parent_is(a, r, KL_IFACE_ESPNOW));
   CHECK(net.parent_is(r, g, KL_IFACE_LORA));
+  /* Первый прыжок клиента — ESP-NOW, но он знает, что дальше есть LoRa. */
+  CHECK(net.r(a).gateway_route()->via_lora && net.r(r).gateway_route()->via_lora);
+  {
+    mesh::Net pure;
+    const int x = pure.add(12, KL_ROLE_CLIENT, false);
+    const int y = pure.add(22, KL_ROLE_ROUTER, false);
+    const int z = pure.add(98, KL_ROLE_GATEWAY, false);
+    pure.link(x, y, KL_IFACE_ESPNOW, -70);
+    pure.link(y, z, KL_IFACE_ESPNOW, -70);
+    pure.run(20000);
+    CHECK(pure.r(x).gateway_route()->valid && !pure.r(x).gateway_route()->via_lora);
+  }
   /* Запрос из нескольких сегментов вверх и ответ из нескольких сегментов вниз. */
   for (uint64_t i = 0; i < 6; ++i) {
     const uint64_t up = net.uplink(a, 0x900 + i);
