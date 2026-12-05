@@ -134,6 +134,8 @@ class KlintoCellManager {
     return index < pref_channel_ ? index : (uint8_t)(index + 1);
   }
   uint8_t pref_channel_ = 0;
+  /** Последний маяк пришёл через ретранслятор: такие идут реже и теряются чаще. */
+  bool relayed_ = false;
   uint32_t espnow_beacon_ms_ = 0;
   uint32_t lora_beacon_ms_ = 0;
   uint32_t lora_gateway_ = 0;

@@ -41,6 +41,8 @@ struct Net {
   uint32_t tx[KL_IFACE_COUNT] = {0, 0};
   uint32_t loss_every = 0; /* терять каждый N-й принятый кадр */
   uint32_t seen_frames = 0;
+  uint32_t loss_pct = 0; /* случайные потери, %: без совпадений с ритмом повторов */
+  uint32_t rnd = 1;
   int drop_type = -1; /* однократно потерять кадр этого типа на пути к узлу drop_to */
   int drop_to = -1;
 
@@ -108,6 +110,7 @@ struct Net {
       air.swap(later);
       for (const Frame &f : due) {
         if (loss_every && ++seen_frames % loss_every == 0) continue;
+        if (loss_pct && ((rnd = rnd * 1103515245u + 12345u) >> 16) % 100u < loss_pct) continue;
         if (drop_to == f.to && drop_type == f.pkt.type) {
           drop_to = -1;
           continue;
@@ -600,10 +603,62 @@ static void test_mesh_inter_cell(void) {
   CHECK(cell.channel() == 12);
 }
 
+/* Стенд: модуль только с ESP-NOW -> ретранслятор ESP-NOW + LoRa -> шлюз по LoRa. Обе стороны, пачки, голос, потери. */
+static void test_mesh_cross_hop(void) {
+  mesh::Net net;
+  const int a = net.add(11, KL_ROLE_CLIENT, false);
+  const int r = net.add(21, KL_ROLE_ROUTER, true);
+  const int g = net.add(99, KL_ROLE_GATEWAY, true);
+  net.link(a, r, KL_IFACE_ESPNOW, -87);
+  net.link(r, g, KL_IFACE_LORA, -112);
+  net.run(20000);
+  CHECK(net.parent_is(a, r, KL_IFACE_ESPNOW));
+  CHECK(net.parent_is(r, g, KL_IFACE_LORA));
+  /* Запрос из нескольких сегментов вверх и ответ из нескольких сегментов вниз. */
+  for (uint64_t i = 0; i < 6; ++i) {
+    const uint64_t up = net.uplink(a, 0x900 + i);
+    const uint64_t down = net.downlink(g, 11, 0xa00 + i);
+    net.run(1500);
+    CHECK(net.n(g).got.count(up) == 1);
+    CHECK(net.n(a).got.count(down) == 1);
+  }
+  net.run(8000);
+  CHECK(net.n(a).confirmed.size() == 6 && net.n(g).confirmed.size() == 6);
+  /* Случайно теряется каждый пятый кадр (на пути из двух прыжков — до трети пакетов): повторы доводят всё, без дублей. */
+  net.loss_pct = 20;
+  int up_ok = 0, down_ok = 0;
+  const int sent = 24, before = net.n(a).deliveries;
+  const size_t up_failed = net.n(a).failed.size(), down_failed = net.n(g).failed.size();
+  for (int i = 0; i < sent; ++i) {
+    net.uplink(a, 0xb00 + i);
+    net.downlink(g, 11, 0xc00 + i);
+    net.run(6000);
+  }
+  net.run(60000);
+  for (int i = 0; i < sent; ++i) {
+    up_ok += (int)net.n(g).got.count(0xb00 + i);
+    down_ok += (int)net.n(a).got.count(0xc00 + i);
+  }
+  printf("  cross hop, loss 20%%: up %d/%d down %d/%d, reported failed %d/%d\n", up_ok, sent, down_ok, sent,
+         (int)(net.n(a).failed.size() - up_failed), (int)(net.n(g).failed.size() - down_failed));
+  CHECK(up_ok >= sent - 1 && down_ok >= sent - 1);
+  CHECK(net.n(a).deliveries - before == down_ok);
+  /* Маяк шлюза за LoRa доходит редко и с потерями: путь не должен пропадать между услышанными. */
+  net.loss_pct = 30;
+  int gone = 0;
+  for (int i = 0; i < 120; ++i) {
+    net.run(1000);
+    if (!net.r(a).gateway_route()->valid) ++gone;
+  }
+  printf("  cross hop, loss 30%%: gateway route missing %d of 120 s\n", gone);
+  CHECK(gone == 0);
+}
+
 static void test_mesh(void) {
   kl_load_reset(kl_load_meter());
   test_mesh_signed_relay_beacon();
   test_mesh_mixed_path();
+  test_mesh_cross_hop();
   test_mesh_peer_broadcast();
   test_mesh_transport_failover();
   test_mesh_node_failure();

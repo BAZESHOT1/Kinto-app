@@ -152,6 +152,7 @@ void KlintoCellManager::on_beacon(uint32_t gateway_id, uint8_t hops, int16_t rss
 
   if (state_ == KL_CELL_LOCKED) {
     last_beacon_ms_ = now_ms;
+    relayed_ = hops > 0;
     missed_beacons_ = 0;
     /* Шлюз сменил канал AP — переезжаем сразу, не дожидаясь таймаута. */
     /* on_beacon идёт под блокировкой роутера, apply() возьмёт её снова: отложим в tick(). */
@@ -274,7 +275,8 @@ void KlintoCellManager::tick(uint32_t now_ms) {
       pending_channel_ = 0;
       apply(ch);
     }
-    if (now_ms - last_beacon_ms_ > cell_.beacon_timeout_ms) {
+    /* Через ретранслятор (возможно, с участком LoRa) маяки редки: уход на поиск оглушает узел для соседа. */
+    if (now_ms - last_beacon_ms_ > cell_.beacon_timeout_ms * (relayed_ ? 3u : 1u)) {
       if (!recover_started_ms_) {
         recover_started_ms_ = now_ms;
         recover_probe_ms_ = 0;

@@ -148,13 +148,19 @@ bool KlintoRouter::route_failover(uint32_t dst_id, uint32_t now_ms) {
 
 /* ----------------------------------------------------------------- шлюзы --- */
 
+/* Маяк, прошедший по LoRa хотя бы на одном прыжке, приходит редко (не чаще раза в 9 с) и теряется чаще:
+ * по обычному сроку такой путь «пропадал» после первой же потери. */
+static bool slow_path(uint8_t iface, uint8_t advertised) {
+  return iface == KL_IFACE_LORA || advertised >= KL_COST_LORA_HOP;
+}
+
 uint8_t KlintoRouter::candidate_cost(const kl_gw_candidate_t &c, uint32_t now_ms) const {
   uint32_t cost = (uint32_t)link_cost(c.next_hop_id, c.iface, c.rssi, now_ms) + c.advertised;
   if (c.mobile) cost += 16;
   /* Пропущенные маяки: путь ещё не истёк, но уступает тем, кого слышно. */
   const uint32_t quiet = now_ms - c.last_seen_ms;
   const uint32_t interval = cfg_.gw_beacon_interval_ms;
-  if (!c.mobile && quiet > (c.iface == KL_IFACE_LORA ? interval * 7 / 2 : interval * 11 / 5)) cost += 64;
+  if (!c.mobile && quiet > (slow_path(c.iface, c.advertised) ? interval * 7 / 2 : interval * 11 / 5)) cost += 64;
   return kl_cost_clamp(cost);
 }
 
@@ -197,7 +203,7 @@ void KlintoRouter::learn_gateway(uint32_t gateway_id, uint32_t relay_id, uint8_t
   slot->rssi = slot->heard > 1 ? (int16_t)((slot->rssi * 3 + rssi) / 4) : rssi;
   slot->last_seen_ms = now_ms;
   slot->expires_ms = now_ms + (mobile ? (uint32_t)cfg_.mobile_gw_ttl_ms
-                                      : cfg_.gw_beacon_interval_ms * (iface == KL_IFACE_LORA ? 5u : 3u));
+                                      : cfg_.gw_beacon_interval_ms * (slow_path(iface, advertised) ? 8u : 3u));
   select_gateway(now_ms);
 }
 

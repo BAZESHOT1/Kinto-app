@@ -899,7 +899,7 @@ static void test_cell_manager(void) {
   for (int step = 0; step < 40 && cell.scanning(); ++step) {
     t += 90;
     cell.tick(t);
-    if (cell.scan_channel() == 3) cell.on_beacon(2003u, 1, -55, t);
+    if (cell.scan_channel() == 3) cell.on_beacon(2003u, 0, -55, t);
   }
   cell.tick(t + 10);
   CHECK(cell.state() == KL_CELL_LOCKED);
@@ -910,8 +910,8 @@ static void test_cell_manager(void) {
   CHECK(host.probes >= 2); /* на каждом канале уходят пробы GW_PROBE */
 
   /* Слабый сигнал не уводит модуль с канала кластера: связь есть. */
-  cell.on_beacon(2003u, 1, -95, 6000);
-  cell.on_beacon(2003u, 1, -96, 6001);
+  cell.on_beacon(2003u, 0, -95, 6000);
+  cell.on_beacon(2003u, 0, -96, 6001);
   CHECK(!cell.scanning());
   CHECK(cell.channel() == 3);
 
@@ -923,7 +923,7 @@ static void test_cell_manager(void) {
   cell.tick(6001 + 14000);
   CHECK(host.probes > probes_before);
   /* Шлюз ответил на пробу на том же канале — остаёмся. */
-  cell.on_beacon(2003u, 1, -60, 6001 + 15000);
+  cell.on_beacon(2003u, 0, -60, 6001 + 15000);
   cell.tick(6001 + 20000);
   CHECK(!cell.scanning());
   CHECK(cell.channel() == 3);
@@ -937,7 +937,7 @@ static void test_cell_manager(void) {
   for (int step = 0; step < 60 && cell.scanning(); ++step) {
     t += 150;
     cell.tick(t);
-    if (cell.scan_channel() == 7) cell.on_beacon(3007u, 1, -60, t);
+    if (cell.scan_channel() == 7) cell.on_beacon(3007u, 0, -60, t);
   }
   cell.tick(t + 10);
   CHECK(cell.state() == KL_CELL_LOCKED);

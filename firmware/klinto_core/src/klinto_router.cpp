@@ -1029,6 +1029,8 @@ void KlintoRouter::tick(uint32_t now_ms) {
       kl_route_entry_t *r = mutable_route(slot.pkt.dst_id);
       if (r) r->valid = false;
       send_rreq(slot.pkt.dst_id, (uint8_t)(slot.attempts - 1), now_ms);
+      /* Замены пути пока нет: повтор всё равно уходит прежним соседом — потеря в эфире не значит, что путь пропал. */
+      if (slot.hop_id != KL_INVALID_ID) transmit(&slot.pkt, slot.hop_iface, slot.hop_id, now_ms);
       slot.deadline_ms = now_ms + cfg_.ack_timeout_ms;
       continue;
     }
@@ -1041,6 +1043,8 @@ void KlintoRouter::tick(uint32_t now_ms) {
       transmit(&slot.pkt, gw_.iface, gw_.next_hop_id, now_ms);
     } else if (to_gw) {
       transmit_on_all(&slot.pkt, now_ms);
+    } else if (slot.hop_id != KL_INVALID_ID) {
+      transmit(&slot.pkt, slot.hop_iface, slot.hop_id, now_ms);
     }
     slot.deadline_ms = now_ms + ack_wait_ms(slot.pkt.dst_id, iface, slot.attempts);
   }

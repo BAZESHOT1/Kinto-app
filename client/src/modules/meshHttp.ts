@@ -250,7 +250,8 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   const bypass = /^\/v1\/calls\/(?!active)/.test(path);
   if (bypass) {
     // Вход в голосовой канал повторять безопасно: потерянный пакет не должен превращаться в минуту «Соединение…».
-    if (!/\/mesh\/join$/.test(path)) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
+    // Начало звонка тоже: повторный запрос того же чата Hub превращает во вход в уже созданный звонок.
+    if (!/\/calls\/(start|[^/]+\/(mesh\/)?join)$/.test(path)) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const res = await sendOnce(path, init, JOIN_ATTEMPT_MS);
       if (res) return res;
