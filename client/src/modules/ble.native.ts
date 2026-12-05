@@ -266,6 +266,12 @@ function scansUnfiltered(): boolean {
 /** Уже подключённые телефоном модули: они продолжают рекламироваться, второй раз подключаться к ним нельзя. */
 const openDevices = new Set<string>();
 
+/** Есть ли у подключённого модуля характеристика для записи. */
+async function hasWriteChar(deviceId: string): Promise<boolean> {
+  const chars = await manager().characteristicsForDevice(deviceId, BLE_UUIDS.service).catch(() => []);
+  return chars.some((c) => c.uuid.toLowerCase() === BLE_UUIDS.rx);
+}
+
 /**
  * BLE-подключение к модулю. Сканирует по сервису a5c0 (при неудаче — без
  * фильтра), подключается, слушает a5c2 и пишет в a5c1 чанками по 20 байт.
@@ -709,6 +715,16 @@ export class NativeBleTransport implements ModuleConnection {
       this.deviceId = device.id;
       openDevices.add(device.id);
       await device.discoverAllServicesAndCharacteristics();
+      // Android после быстрого перезапуска приложения может отдать неполный список: уведомления приходят,
+      // а писать некуда. Такое соединение открываем заново.
+      if (!(await hasWriteChar(device.id))) {
+        dbg('services incomplete, reconnecting');
+        await manager().cancelDeviceConnection(device.id).catch(() => undefined);
+        await delay(1500);
+        device = await manager().connectToDevice(device.id, { requestMTU: 185, timeout: 15_000 });
+        await device.discoverAllServicesAndCharacteristics();
+        if (!(await hasWriteChar(device.id))) throw new Error('ble_incomplete_services');
+      }
       this.mtu = Math.max(23, Number(device.mtu || 185));
       try {
         const withMtu = await manager().requestMTUForDevice(device.id, 185);
@@ -722,7 +738,12 @@ export class NativeBleTransport implements ModuleConnection {
         await manager().requestConnectionPriorityForDevice(device.id, 1).catch(() => undefined);
       }
     } catch (error) {
+      const failed = this.deviceId;
       this.deviceId = null;
+      if (failed) {
+        openDevices.delete(failed);
+        await manager().cancelDeviceConnection(failed).catch(() => undefined);
+      }
       throw new ModuleTransportError(
         `Не удалось подключиться к модулю: ${error instanceof Error ? error.message : String(error)}`,
         'io',
@@ -1063,7 +1084,10 @@ export class NativeBleTransport implements ModuleConnection {
     };
     const next = this.writeChain.then(run, run);
     // Ошибку одного кадра не тащим в очередь следующих запросов.
-    this.writeChain = next.catch(() => undefined);
+    this.writeChain = next.catch((error) => {
+      // Писать некуда — соединение негодно: объявляем разрыв, и модуль подключается заново.
+      if (!this.closing && /(characteristic|service) .*not found/i.test(errorMessage(error))) this.emitDisconnect();
+    });
     return next;
   }
 

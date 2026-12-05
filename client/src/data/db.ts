@@ -77,6 +77,12 @@ async function native(): Promise<NonNullable<typeof sqliteDb> | null> {
            updated_at TEXT NOT NULL
          );`,
       );
+      // Открытые поля сообщения (текст, вложение): без них после перезапуска без интернета нечего переотправить.
+      try {
+        await db.execAsync("ALTER TABLE outbox ADD COLUMN extra TEXT NOT NULL DEFAULT ''");
+      } catch {
+        /* колонка уже есть */
+      }
       // clientId сообщения в ленте: по нему статусы доставки kMesh находят свой пузырь.
       try {
         await db.execAsync("ALTER TABLE kmesh_v1_outbox ADD COLUMN client_id TEXT NOT NULL DEFAULT ''");
@@ -107,11 +113,20 @@ export async function enqueueOutbox(item: Omit<OutboxItem, 'state' | 'attempts'>
   }
   const db = await native();
   if (!db) return;
+  const { id, chatId, objectId, nonce, header, kind, createdAt, clientId: _clientId, envelopeB64, ...extra } = item;
   await db.runAsync(
-    `INSERT OR REPLACE INTO outbox (id, chat_id, object_id, nonce, header, kind, created_at, envelope_b64, state, attempts)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    item.id, item.chatId, item.objectId, item.nonce, item.header, item.kind, item.createdAt, item.envelopeB64, 'pending', 0,
+    `INSERT OR REPLACE INTO outbox (id, chat_id, object_id, nonce, header, kind, created_at, envelope_b64, state, attempts, extra)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    id, chatId, objectId, nonce, header, kind, createdAt, envelopeB64, 'pending', 0, JSON.stringify(extra),
   );
+}
+
+function parseExtra(raw?: string): object {
+  try {
+    return raw ? (JSON.parse(raw) as object) : {};
+  } catch {
+    return {};
+  }
 }
 
 export async function listOutbox(): Promise<OutboxItem[]> {
@@ -125,9 +140,10 @@ export async function listOutbox(): Promise<OutboxItem[]> {
   const db = await native();
   if (!db) return [];
   const rows = await db.getAllAsync<{
-    id: string; chat_id: string; object_id: string; nonce: string; header: string; kind: string; created_at: string; envelope_b64: string; state: string; attempts: number;
+    id: string; chat_id: string; object_id: string; nonce: string; header: string; kind: string; created_at: string; envelope_b64: string; state: string; attempts: number; extra?: string;
   }>('SELECT * FROM outbox ORDER BY created_at ASC LIMIT 200');
   return rows.map((r) => ({
+    ...parseExtra(r.extra),
     id: r.id,
     chatId: r.chat_id,
     objectId: r.object_id,

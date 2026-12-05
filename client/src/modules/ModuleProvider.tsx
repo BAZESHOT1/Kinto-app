@@ -830,9 +830,16 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         // сохранённой очереди досылки, иначе без интернета они так и остались бы неотправленными.
         void import('../data/db').then(async (db) => {
           const { sendTextViaMesh } = await import('./meshLink');
+          const { MESH_VOICE_MIME, meshVoiceText } = await import('../data/voiceMesh');
           for (const item of await db.listOutbox()) {
-            const text = (item as { text?: unknown }).text;
-            if (typeof text === 'string' && text && item.clientId) await sendTextViaMesh(item.chatId, text, item.clientId);
+            const { text, file } = item as { text?: unknown; file?: { mime?: string; data?: string; duration?: number; name?: string } };
+            if (!item.clientId) continue;
+            if (file?.mime === MESH_VOICE_MIME && file.data) {
+              // Голосовое E2E-чата открытым не отправляем: оно уйдёт шифротекстом, когда появится интернет.
+              if (item.header.includes('"scheme":"server"')) {
+                await sendTextViaMesh(item.chatId, meshVoiceText(file.data, file.duration ?? 1, file.name), item.clientId);
+              }
+            } else if (typeof text === 'string' && text) await sendTextViaMesh(item.chatId, text, item.clientId);
           }
         }).catch(() => undefined);
         // После переподключения модуля повторяем сообщения, чьё подтверждение Hub
