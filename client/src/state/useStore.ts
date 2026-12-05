@@ -109,7 +109,13 @@ interface AppState {
   chatPreviews: Record<string, ChatPreview>;
   hydrateChatPreviews: (previews: Record<string, ChatPreview>) => void;
   setChatPreview: (chatId: string, preview: ChatPreview) => void;
+  /** Уведомления о модулях kMesh: все, только внутри приложения, только запросы доступа или никаких. */
+  moduleNotify: ModuleNotify;
+  setModuleNotify: (mode: ModuleNotify) => void;
 }
+
+export type ModuleNotify = 'all' | 'inapp' | 'requests' | 'off';
+const MODULE_NOTIFY: ModuleNotify[] = ['all', 'inapp', 'requests', 'off'];
 
 /** Тема читается синхронно при старте (web), иначе первый кадр рисуется светлой темой и часть строк остаётся с тёмным текстом. */
 function readStoredTheme(): ThemeName {
@@ -248,6 +254,11 @@ export const useStore = create<AppState>((set, get) => ({
   dismissAllInApp: () => set({ inApp: [] }),
   chatPreviews: {},
   hydrateChatPreviews: (chatPreviews) => set({ chatPreviews }),
+  moduleNotify: 'all',
+  setModuleNotify: (moduleNotify) => {
+    set({ moduleNotify });
+    void kv.set('sg:module-notify', moduleNotify).catch(() => undefined);
+  },
   setChatPreview: (chatId, preview) => {
     set({ chatPreviews: { ...get().chatPreviews, [chatId]: preview } });
     saveChatPreview(get().me?.username, chatId, preview);
@@ -258,3 +269,7 @@ setTimeout(() => void kv.get('sg:theme').then?.((v: string | null) => {
   // инициализация темы подхватывается в RootLayout — здесь только типы
   void v;
 }), 0);
+
+void kv.get('sg:module-notify').then((v: string | null) => {
+  if (v && (MODULE_NOTIFY as string[]).includes(v)) useStore.setState({ moduleNotify: v as ModuleNotify });
+}).catch(() => undefined);

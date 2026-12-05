@@ -96,6 +96,8 @@ import {
   setLastReadMessageId,
   setSavedScrollOffset,
 } from '../../../src/storage/chatState';
+import { setVoiceQueue, stopVoice } from '../../../src/components/chat/voicePlayback';
+import { previewTextOf } from '../../../src/data/voiceLabel';
 
 /** Chat + новые поля контракта (data-слой реализует параллельно). */
 type ChatExt = api.Chat & {
@@ -477,13 +479,16 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (last && (last.text || last.kind !== 'text')) {
       useStore.getState().setChatPreview(chatId, {
         id: last.id,
-        text: String(last.text ?? ''),
+        text: previewTextOf(last),
         kind: last.kind,
         mine: Boolean(last.mine),
         at: last.createdAt,
       });
     }
   }, [chatId, allMessages, chat?.lastReadSeq]);
+
+  useEffect(() => setVoiceQueue(allMessages), [allMessages]);
+  useEffect(() => () => stopVoice(), [chatId]);
 
   useEffect(() => {
     messageIndexRef.current = new Map(allMessages.map((m, index) => [m.id, index]));
@@ -1477,6 +1482,30 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setTimeout(() => inputRef.current?.focus(), 60);
   }
 
+  /** Голосовое уходит сразу по окончании записи, без черновика. */
+  function sendVoice(file: PickedFile) {
+    if (!canCompose) {
+      setError(isE2e ? 'Ключ чата ещё не получен — голосовое отправить нельзя.' : 'Чат ещё загружается — попробуйте через мгновение.');
+      return;
+    }
+    setError('');
+    try {
+      sounds.send();
+      haptics.send();
+    } catch {
+      /* звук не критичен */
+    }
+    const send = () => startMediaUpload(file, replyTo?.id);
+    if (channel !== 'internet' && file.mime !== 'audio/codec2') {
+      Alert.alert('Медиа только через интернет', 'Голосовое будет отправлено, когда появится интернет. Продолжить?', [
+        { text: 'Отмена', style: 'cancel' },
+        { text: 'Продолжить', onPress: send },
+      ]);
+      return;
+    }
+    send();
+  }
+
   /* -------------------------------------------- drag&drop файлов (только web) */
   const onAttachRef = useRef(onAttach);
   onAttachRef.current = onAttach;
@@ -2390,7 +2419,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </Glass>
           {!text.trim() && !editing && pendingFiles.length === 0 ? (
             <VoiceRecorder
-              onSend={(file) => onAttach(file)}
+              onSend={(file) => sendVoice(file)}
               onError={(message) => pushToast({ kind: 'error', message })}
               disabled={!canCompose}
               mesh={channel !== 'internet'}

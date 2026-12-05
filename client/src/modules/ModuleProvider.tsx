@@ -1012,7 +1012,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       refreshLists();
       // Уведомление о подключении (не чаще раза в 5 минут на устройство).
       const deviceKey = `${nextInfo.hardwareId}:${Math.floor(Date.now() / 300_000)}`;
-      if (connectedToastRef.current !== deviceKey) {
+      const notify = useStore.getState().moduleNotify;
+      if ((notify === 'all' || notify === 'inapp') && connectedToastRef.current !== deviceKey) {
         connectedToastRef.current = deviceKey;
         useStore.getState().pushToast({
           kind: 'success',

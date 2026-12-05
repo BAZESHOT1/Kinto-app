@@ -369,7 +369,9 @@ async function checkGranted(): Promise<void> {
   onGranted?.(w.transport, info);
   const body = `${w.name} подключён.`;
   useStore.getState().pushToast({ kind: 'success', message: `Владелец разрешил доступ. ${body}` });
-  void showMeshLocalNotification({ chatId: '', title: 'Владелец разрешил доступ', body, kind: 'module' }).catch(() => undefined);
+  const mode = useStore.getState().moduleNotify;
+  if (mode === 'requests' || mode === 'inapp') useStore.getState().pushToast({ kind: 'success', message: `Владелец разрешил доступ. ${body}` });
+  if (mode === 'all') void showMeshLocalNotification({ chatId: '', title: 'Владелец разрешил доступ', body, kind: 'module' }).catch(() => undefined);
 }
 
 /** Событие доступа от Hub — через интернет или kMesh. */

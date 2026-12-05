@@ -26,7 +26,7 @@ export function watchModuleLinks(): () => void {
       const now = connected();
       if (now === announced) return;
       announced = now;
-      if (!useStore.getState().session) return;
+      if (!useStore.getState().session || useStore.getState().moduleNotify !== 'all') return;
       void showMeshLocalNotification({
         chatId: '',
         kind: 'module',

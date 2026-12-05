@@ -10,13 +10,17 @@ import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { useTheme } from '../theme/useTheme';
 import { useReducedMotion } from './useReducedMotion';
 import { useModuleConnection } from '../modules/ModuleProvider';
+import { useStore } from '../state/useStore';
 
 export function ModuleAutoBanner() {
   const theme = useTheme();
   const reduced = useReducedMotion();
   const insets = useLayoutInsets();
   const connection = useModuleConnection();
-  const auto = connection.autoModule;
+  const notify = useStore((s) => s.moduleNotify);
+  const found = connection.autoModule;
+  // «Только запросы» — из окон остаются запрос доступа к частному модулю и его отправка.
+  const auto = notify === 'off' || (notify === 'requests' && found?.phase !== 'request' && found?.phase !== 'asked') ? null : found;
   const last = React.useRef(auto);
   if (auto) last.current = auto;
   const data = auto ?? last.current;

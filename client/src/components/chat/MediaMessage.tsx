@@ -18,6 +18,7 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { saveToDevice } from '../../data/files';
+import { toggleVoice, useVoiceState } from './voicePlayback';
 
 /** Размеры медиа-пузыря: крупное фото, но не на весь экран. */
 const MEDIA_W = 268;
@@ -348,62 +349,6 @@ function MediaVideo({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
   );
 }
 
-/** Плеер голосового: web — HTMLAudio, iOS/Android — expo-av из временного файла. */
-interface VoicePlayer {
-  play(): Promise<void>;
-  pause(): Promise<void>;
-  release(): void;
-}
-
-async function createVoicePlayer(
-  bytes: Uint8Array,
-  mime: string,
-  on: { duration: (s: number) => void; position: (s: number) => void; ended: () => void },
-): Promise<VoicePlayer> {
-  if (Platform.OS === 'web') {
-    const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime || 'audio/webm' }));
-    const audio = new globalThis.Audio(url);
-    audio.onloadedmetadata = () => Number.isFinite(audio.duration) && on.duration(audio.duration);
-    audio.ontimeupdate = () => on.position(audio.currentTime);
-    audio.onended = () => on.ended();
-    return {
-      play: () => audio.play(),
-      pause: async () => audio.pause(),
-      release: () => {
-        audio.pause();
-        URL.revokeObjectURL(url);
-      },
-    };
-  }
-  const FS = await import('expo-file-system');
-  const { Audio: ExpoAudio } = await import('expo-av');
-  const ext = mime.includes('wav') ? 'wav' : mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('ogg') ? 'ogg' : mime.includes('mpeg') ? 'mp3' : 'webm';
-  const path = `${FS.cacheDirectory}voice-${Date.now()}.${ext}`;
-  const { toB64 } = await import('../../crypto/core');
-  await FS.writeAsStringAsync(path, toB64(bytes), { encoding: FS.EncodingType.Base64 });
-  await ExpoAudio.setAudioModeAsync({ playsInSilentModeIOS: true, allowsRecordingIOS: false }).catch(() => undefined);
-  const { sound } = await ExpoAudio.Sound.createAsync({ uri: path }, { shouldPlay: false, progressUpdateIntervalMillis: 150 }, (st) => {
-    if (!st.isLoaded) return;
-    if (st.durationMillis) on.duration(st.durationMillis / 1000);
-    on.position(st.positionMillis / 1000);
-    if (st.didJustFinish) on.ended();
-  });
-  return {
-    play: async () => {
-      const st = await sound.getStatusAsync();
-      if (st.isLoaded && st.durationMillis && st.positionMillis >= st.durationMillis - 50) await sound.setPositionAsync(0);
-      await sound.playAsync();
-    },
-    pause: async () => {
-      await sound.pauseAsync();
-    },
-    release: () => {
-      void sound.unloadAsync().catch(() => undefined);
-      void FS.deleteAsync(path, { idempotent: true }).catch(() => undefined);
-    },
-  };
-}
-
 /** Детерминированная «волна» по id сообщения: у каждого голосового своя форма. */
 function waveOf(id: string, n: number): number[] {
   let h = 2166136261;
@@ -420,58 +365,11 @@ function waveOf(id: string, n: number): number[] {
 function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
   const theme = useTheme();
   const mine = Boolean(item.mine);
-  const [playing, setPlaying] = React.useState(false);
-  const [loading, setLoading] = React.useState(false);
-  const [broken, setBroken] = React.useState(false);
+  const voice = useVoiceState(item);
+  const { playing, loading, broken, position } = voice;
   // Длительность сохраняется при отправке — показываем сразу, а не 0:00.
-  const [duration, setDuration] = React.useState<number | null>(item.file?.duration ?? null);
-  React.useEffect(() => {
-    if (item.file?.duration) setDuration(item.file.duration);
-  }, [item.file?.duration]);
-  const [position, setPosition] = React.useState(0);
-  const playerRef = React.useRef<VoicePlayer | null>(null);
+  const duration = voice.duration ?? item.file?.duration ?? null;
   const bars = React.useMemo(() => waveOf(String(item.id), 30), [item.id]);
-
-  const toggle = React.useCallback(async () => {
-    if (loading) return;
-    if (playerRef.current) {
-      if (playing) {
-        await playerRef.current.pause().catch(() => undefined);
-        setPlaying(false);
-      } else {
-        await playerRef.current.play().catch(() => undefined);
-        setPlaying(true);
-      }
-      return;
-    }
-    setLoading(true);
-    setBroken(false);
-    try {
-      const opened = await openMessageFile(item);
-      if (!opened) {
-        setBroken(true);
-        return;
-      }
-      playerRef.current = await createVoicePlayer(opened.bytes, opened.mime || item.file?.mime || 'audio/webm', {
-        duration: (d) => setDuration(d),
-        position: (p) => setPosition(p),
-        ended: () => {
-          setPlaying(false);
-          setPosition(0);
-        },
-      });
-      await playerRef.current.play();
-      setPlaying(true);
-    } catch (e) {
-      console.warn('[voice] playback failed', e);
-      // Плеер создан, но запуск отклонён (iOS требует нового касания) — следующее нажатие сыграет.
-      if (!playerRef.current) setBroken(true);
-    } finally {
-      setLoading(false);
-    }
-  }, [item, loading, playing]);
-
-  React.useEffect(() => () => playerRef.current?.release(), []);
 
   const progress = duration ? Math.min(1, position / duration) : 0;
   const played = theme.dark || mine ? (mine && !theme.dark ? theme.onAccent : '#FFFFFF') : theme.accent;
@@ -481,7 +379,7 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
 
   return (
     <Pressable
-      onPress={() => void toggle()}
+      onPress={() => toggleVoice(item)}
       accessibilityRole="button"
       accessibilityLabel={playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
       style={({ pressed }) => [styles.audioCard, { width: Math.min(width, 280), opacity: pressed ? 0.85 : 1 }]}

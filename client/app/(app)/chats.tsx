@@ -85,6 +85,7 @@ import { onReadAllRequest } from '../../src/state/chatEvents';
 import { dbGet, dbSet } from '../../src/data/db';
 import { useSearchGroupsSafe, type GroupSearchItem } from '../../src/components/chatinfo/ManageData';
 import { hasRight, visibilityLabel, normalizeVisibility } from '../../src/components/chatinfo/ManageTypes';
+import { previewTextOf } from '../../src/data/voiceLabel';
 
 /* ------------------------------------------------------------------ утилиты */
 
@@ -832,7 +833,7 @@ export default function ChatsScreen() {
               if (last) {
                 useStore.getState().setChatPreview(chat.id, {
                   id: last.id,
-                  text: String(last.text ?? ''),
+                  text: previewTextOf(last),
                   kind: last.kind,
                   mine: Boolean(last.mine),
                   at: last.createdAt,
@@ -2964,7 +2965,7 @@ function MessageRow({
   onPress: () => void;
 }) {
   const message = hit.message;
-  const text = message.text?.trim() || (message.file?.name ? `Файл: ${message.file.name}` : 'Медиа-сообщение');
+  const text = previewTextOf(message) || (message.file?.name ? `Файл: ${message.file.name}` : 'Медиа-сообщение');
   return (
     <PressableScale
       pressedScale={0.985}

@@ -15,6 +15,7 @@ import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
 import { meshVoiceEngine } from '../../data/voiceMesh';
 import { useStore } from '../../state/useStore';
+import { stopVoice } from './voicePlayback';
 
 const fmtSec = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 const LOCK_DY = -60;
@@ -201,6 +202,7 @@ export function VoiceRecorder({
 
   const begin = React.useCallback(() => {
     if (disabled || phaseRef.current !== 'idle') return;
+    stopVoice();
     const engine = mesh ? meshVoiceEngine() : Platform.OS === 'web' ? webEngine() : nativeEngine();
     engineRef.current = engine;
     setPhase('holding');

@@ -18,7 +18,7 @@ import { SettingsRowsSkeleton } from '../../../src/components/skeletons/PageSkel
 import { useChats, useMe, useUpdateProfile } from '../../../src/data/queries';
 import { api } from '../../../src/data/api';
 import { kv } from '../../../src/crypto/storage';
-import { useStore } from '../../../src/state/useStore';
+import { useStore, type ModuleNotify } from '../../../src/state/useStore';
 import { ensureWebPushPermission, requestWebPushPermission } from '../../../src/push';
 
 /** Читает булеву настройку из localStorage/AsyncStorage. */
@@ -67,6 +67,13 @@ function useStoredToggle(
   return [value, set];
 }
 
+const MODULE_NOTIFY_OPTIONS: Array<{ key: ModuleNotify; icon: keyof typeof Ionicons.glyphMap; title: string; subtitle: string }> = [
+  { key: 'all', icon: 'notifications-outline', title: 'Включить', subtitle: 'Уведомления системы и внутри приложения' },
+  { key: 'inapp', icon: 'albums-outline', title: 'В приложении', subtitle: 'Только окна и подсказки внутри приложения' },
+  { key: 'requests', icon: 'key-outline', title: 'Только запросы', subtitle: 'Внутри приложения: запрос доступа к частному модулю' },
+  { key: 'off', icon: 'notifications-off-outline', title: 'Выключить полностью', subtitle: 'Не сообщать о модулях совсем' },
+];
+
 export default function NotificationsScreen() {
   const theme = useTheme();
   // На ПК вибрации нет — строку настроек показываем только на смартфоне.
@@ -74,6 +81,9 @@ export default function NotificationsScreen() {
   const chats = useChats();
   const mutedChats = useStore((s) => s.mutedChats);
   const toggleMuted = useStore((s) => s.toggleMuted);
+
+  const moduleNotify = useStore((s) => s.moduleNotify);
+  const setModuleNotify = useStore((s) => s.setModuleNotify);
 
   const [sounds, setSounds] = useStoredToggle('sg:sounds', 'sg-sounds-changed');
   const [haptics, setHaptics] = useStoredToggle('sg:haptics', 'sg-haptics-changed');
@@ -201,6 +211,24 @@ export default function NotificationsScreen() {
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
           Личные звонки это не затрагивает. Присоединиться к идущему звонку можно из самого чата.
+        </Text>
+      </SettingsSection>
+
+      <SettingsSection title="Модули kMesh" delay={52}>
+        <GlassCard>
+          {MODULE_NOTIFY_OPTIONS.map((o) => (
+            <SettingsRow
+              key={o.key}
+              icon={o.icon}
+              title={o.title}
+              subtitle={o.subtitle}
+              onPress={() => setModuleNotify(o.key)}
+              right={moduleNotify === o.key ? <Ionicons name="checkmark-circle" size={22} color={theme.accent} /> : <Ionicons name="ellipse-outline" size={22} color={theme.textDisabled} />}
+            />
+          ))}
+        </GlassCard>
+        <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
+          О подключении и отключении модулей. Постоянное уведомление Android о работе kMesh в фоне требует сама система.
         </Text>
       </SettingsSection>
 

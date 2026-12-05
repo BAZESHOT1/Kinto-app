@@ -52,6 +52,7 @@ import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
 import { flushSignedOfflineBatch } from '../src/mesh/OfflineSyncService';
 import { takeHandoffSession } from '../src/utils/secureContext';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
+import { previewTextOf } from '../src/data/voiceLabel';
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
@@ -802,6 +803,9 @@ function RealtimeBridge() {
           const list = Array.isArray(prev) && prev.length ? prev : cached;
           const next = list.map((m) => (m?.id === ref.id ? { ...m, ...body, longRef: undefined } : m));
           saveMessages(ref.chatId, next);
+          const shown = useStore.getState().chatPreviews[ref.chatId];
+          const label = previewTextOf(body as never) || previewTextOf({ file: body.file });
+          if (shown && shown.id === ref.id && label) useStore.getState().setChatPreview(ref.chatId, { ...shown, text: label });
           return next;
         });
       })();
@@ -856,9 +860,9 @@ function RealtimeBridge() {
           : [...list, message].sort((a, b) => new Date(a?.createdAt ?? 0).getTime() - new Date(b?.createdAt ?? 0).getTime()),
       );
       bumpChatInList(queryClient, p.chatId, p.createdAt, false);
-      useStore.getState().setChatPreview(p.chatId, { id: message.id, text: message.text, kind: message.kind as never, mine: false, at: p.createdAt });
+      useStore.getState().setChatPreview(p.chatId, { id: message.id, text: previewTextOf(message), kind: message.kind as never, mine: false, at: p.createdAt });
       if (AppState.currentState !== 'active' && !useStore.getState().mutedChats.includes(p.chatId)) {
-        void showMeshLocalNotification({ chatId: p.chatId, messageId: message.id, title: p.senderUsername, body: message.text || 'Голосовое сообщение', kind: message.kind as never });
+        void showMeshLocalNotification({ chatId: p.chatId, messageId: message.id, title: p.senderUsername, body: previewTextOf(message) || 'Вложение', kind: message.kind as never });
       }
     });
 
@@ -915,7 +919,7 @@ function RealtimeBridge() {
         if (useStore.getState().transportOnline) void queryClient.invalidateQueries({ queryKey: ['chats'] });
         const meId = getSession()?.userId;
         if (!item.senderUserId || item.senderUserId !== meId) {
-          const previewText = String(message.text ?? '').trim();
+          const previewText = previewTextOf(message);
           if (previewText || message.kind !== 'text') {
             useStore.getState().setChatPreview(chatId, {
               id: typeof message.id === 'string' ? message.id : item.clientId || `mesh-${Date.now()}`,
@@ -943,7 +947,7 @@ function RealtimeBridge() {
                 ? String(message.senderUsername || cached?.title || 'Сообщение')
                 : String(cached?.title || message.senderUsername || 'Сообщение');
             const body =
-              String(message.text ?? '').trim() ||
+              previewTextOf(message) ||
               (message.kind === 'media' ? 'Медиа' : message.kind === 'text' ? 'Новое сообщение' : 'Вложение');
             await showMeshLocalNotification({
               chatId,
@@ -1080,7 +1084,7 @@ function RealtimeBridge() {
       let text = '';
       try {
         const vm = await decryptEnvelopeAuto(env as never, chat as never, meName);
-        text = String(vm.text ?? '').trim();
+        text = previewTextOf(vm);
       } catch {
         text = '';
       }
