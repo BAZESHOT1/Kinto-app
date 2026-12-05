@@ -5,8 +5,10 @@
 export interface MeshAudioIO {
   /** Начать захват микрофона: onPcm получает куски по 160 отсчётов (20 мс, 8 кГц, Int16). */
   start(onPcm: (pcm: Int16Array) => void): Promise<void>;
-  /** Поставить кусок PCM в очередь воспроизведения; gapMs — пауза перед ним (тишина говорящего). */
-  play(pcm: Int16Array, gapMs?: number): void;
+  /** Часы вывода, секунды. */
+  now(): number;
+  /** Воспроизвести кусок PCM начиная с момента at по часам вывода. */
+  play(pcm: Int16Array, at: number): void;
   setMuted(muted: boolean): void;
   stop(): void;
 }
@@ -19,7 +21,6 @@ export function createMeshAudioIO(): MeshAudioIO {
   let processor: ScriptProcessorNode | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
   let muted = false;
-  let nextTime = 0;
   let acc = new Int16Array(0);
 
   return {
@@ -53,9 +54,9 @@ export function createMeshAudioIO(): MeshAudioIO {
       };
       source.connect(processor);
       processor.connect(ctx.destination); // без подключения к destination ScriptProcessor не работает; вход в выход не пишем
-      nextTime = 0;
     },
-    play(pcm, gapMs = 0) {
+    now: () => ctx?.currentTime ?? 0,
+    play(pcm, at) {
       if (!ctx) return;
       const buf = ctx.createBuffer(1, pcm.length, 8000);
       const ch = buf.getChannelData(0);
@@ -63,12 +64,7 @@ export function createMeshAudioIO(): MeshAudioIO {
       const node = ctx.createBufferSource();
       node.buffer = buf;
       node.connect(ctx.destination);
-      const now = ctx.currentTime;
-      // Джиттер-буфер 150 мс: кадры по mesh приходят пачками; после паузы начинаем с запасом.
-      if (nextTime < now + 0.05) nextTime = now + 0.15;
-      else if (gapMs > 0) nextTime += Math.min(gapMs, 400) / 1000;
-      node.start(nextTime);
-      nextTime += pcm.length / 8000;
+      node.start(Math.max(at, ctx.currentTime + 0.01));
     },
     setMuted(m) {
       muted = m;

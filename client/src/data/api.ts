@@ -1884,11 +1884,11 @@ export const api = {
   /** Вход в звонок через E-kMesh: Hub регистрирует участника на kMesh audio gateway и выдаёт ключ голоса. */
   callMeshLora: (callId: string, seconds: number) =>
     req<{ ok: true; leftSec: number }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/lora`, { method: 'POST', body: JSON.stringify({ seconds }) }),
-  callMeshJoin: (callId: string, bitrate: 3200 | 1200 | 700 = 700, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
+  callMeshJoin: (callId: string, bitrate: 3200 | 1300 | 1200 | 700 = 1300, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
     req<{
       ok: true;
       callId: string;
-      mesh: { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
+      mesh: { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1300 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
     }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/join`, { method: 'POST', body: JSON.stringify({ bitrate, channel, sessionKey }) }),
   callMeshLeave: (callId: string) =>
     req<{ ok: true }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/leave`, { method: 'POST', body: '{}' }),

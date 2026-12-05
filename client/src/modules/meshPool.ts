@@ -5,6 +5,7 @@
  * подключены и принимают ответы: если рабочий пропал или потерял шлюз, его сразу заменяет лучший из запасных.
  */
 import { useSyncExternalStore } from 'react';
+import { AppState } from 'react-native';
 import { kv } from '../crypto/storage';
 import { KMeshV1Client } from '../kmesh/v1/client';
 import { emitKmeshAudio, emitKmeshDataPayload, emitKmeshDataSegment } from '../kmesh/v1/events';
@@ -45,6 +46,10 @@ function changed(): void {
 }
 
 export const getPool = () => snapshot;
+export function subscribePool(l: () => void): () => void {
+  listeners.add(l);
+  return () => { listeners.delete(l); };
+}
 export function useMeshPool() {
   return useSyncExternalStore((l) => { listeners.add(l); return () => { listeners.delete(l); }; }, getPool, getPool);
 }
@@ -81,7 +86,69 @@ export async function classifyNearby(found: ScannedModuleInfo[], myPrefix: strin
     return [{ ...d, mod6, kind }];
   });
   changed();
+  void rememberKnown(nearby);
+  void askOwners(nearby);
   return nearby;
+}
+
+/* ------------------------------------------- известные модули и запросы ---- */
+
+type Known = Record<string, { id: string; name: string; kind: ModuleKind; at: number }>;
+const KNOWN_KEY = 'kl:mesh-known';
+const ASKED_KEY = 'kl:mesh-asked';
+const KNOWN_MS = 7 * 24 * 3600_000;
+const ASK_AGAIN_MS = 6 * 3600_000;
+
+async function readJson<T>(key: string, empty: T): Promise<T> {
+  try {
+    return (JSON.parse(String((await kv.get(key)) ?? 'null')) as T | null) ?? empty;
+  } catch {
+    return empty;
+  }
+}
+
+/** Адреса виденных модулей: в фоне часть телефонов не находит их сканированием, а напрямую подключается. */
+async function rememberKnown(list: NearbyModule[]): Promise<void> {
+  const usable = list.filter((d) => d.kind in WEIGHT);
+  if (!usable.length) return;
+  const known = await readJson<Known>(KNOWN_KEY, {});
+  for (const d of usable) known[d.mod6] = { id: d.id, name: d.name, kind: d.kind as ModuleKind, at: Date.now() };
+  await kv.set(KNOWN_KEY, JSON.stringify(known));
+}
+
+async function knownCandidates(exclude: Set<string>): Promise<Array<NearbyModule & { kind: ModuleKind }>> {
+  const known = await readJson<Known>(KNOWN_KEY, {});
+  return autoCandidates(
+    Object.entries(known)
+      .filter(([, k]) => Date.now() - k.at < KNOWN_MS)
+      .map(([mod6, k]) => ({ id: k.id, name: k.name, rssi: -100, mod6, kind: k.kind })),
+    exclude,
+  );
+}
+
+/** Рядом личный модуль, владелец которого разрешил его находить и принимает запросы: просим доступ сами —
+ * владелец получает уведомление. Повтор не чаще раза в шесть часов. */
+async function askOwners(list: NearbyModule[]): Promise<void> {
+  if (settings.mode !== 'auto') return;
+  const closed = list.filter((d) => d.kind === 'private' && d.adv?.guests && d.adv.requests && d.adv.free > 0);
+  if (!closed.length) return;
+  const asked = await readJson<Record<string, number>>(ASKED_KEY, {});
+  const state = useStore.getState();
+  const reachable = state.transportOnline || (Boolean(state.transportModule) && state.transportGateway);
+  for (const d of closed) {
+    const parsed = parseModuleBleName(d.name);
+    if (!parsed || Date.now() - (asked[d.mod6] ?? 0) < ASK_AGAIN_MS) continue;
+    // Без Hub и без своего модуля запрос уходит через сам закрытый модуль; второй такой запрос подождёт.
+    if (!reachable && (waiting || state.transportModule)) continue;
+    asked[d.mod6] = Date.now();
+    await kv.set(ASKED_KEY, JSON.stringify(asked));
+    try {
+      if (reachable) await api.kmeshAccessRequest(parsed.ownerPrefix, parsed.mod6);
+      else await askOwner(d);
+    } catch {
+      /* владелец не принимает запросы или связь пропала */
+    }
+  }
 }
 
 /** Осмотреться: все модули рядом (для страницы подключения). Уже подключённые в результат не входят. */
@@ -203,7 +270,9 @@ export async function fillPool(primary: string, myPrefix: string | null, owned: 
   try {
     const found = await classifyNearby(await scanner.scanAll(3000), myPrefix, owned);
     const taken = new Set([primary, ...links.map((l) => l.mod6)]);
-    for (const d of autoCandidates(found, taken)) {
+    let candidates = autoCandidates(found, taken);
+    if (!candidates.length && AppState.currentState !== 'active') candidates = (await knownCandidates(taken)).slice(0, 2);
+    for (const d of candidates) {
       if (links.length + 1 >= limit || (settings.mode as PoolMode) === 'manual') break;
       const transport = createBleTransport();
       if (!transport?.openDevice) break;

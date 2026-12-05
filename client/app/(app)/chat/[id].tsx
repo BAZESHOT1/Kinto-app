@@ -785,23 +785,14 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // Экран приватности удалён вместе со специальным видом секретного чата:
   // он выглядит и ведёт себя как обычный личный чат.
 
-  const channel: ChatChannel = useMemo(() => {
-    if (transportOnline) return 'internet';
-    if (transportDirect) return 'directLink';
-    // Любой подключённый модуль — валидный mesh-канал (с шлюзом или
-    // peer-to-peer). Раньше требовался именно gateway, и UI вечно висел
-    // в «соединении», даже когда сообщения могли идти через mesh.
-    if (transportModule) return 'module';
-    return 'waiting';
-  }, [transportOnline, transportDirect, transportModule]);
-
-  const linkMode: 'internet' | 'gateway' | 'mesh' | undefined = transportOnline
+  // «kMesh» — Hub достижим через шлюз модулей; «kMesh offline» — через модуль или соседа без выхода к Hub.
+  const channel: ChatChannel = transportOnline
     ? 'internet'
-    : transportGateway
-      ? 'gateway'
-      : transportModule
-        ? 'mesh'
-        : undefined;
+    : transportModule && transportGateway
+      ? 'kmesh'
+      : transportModule || transportDirect
+        ? 'kmeshOffline'
+        : 'waiting';
 
   // Счётчик попыток переподключения больше не нужен: статус показывает
   // ConnectionIndicator («Соединение»/«Обновление») без лишних подробностей.
@@ -2025,7 +2016,6 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         <ChatHeader
           title={title || 'Диалог'}
           channel={channel}
-          linkMode={linkMode}
           statusPhase={connectionPhase}
           typingUsername={typingUsername}
           scrollY={scrollY}

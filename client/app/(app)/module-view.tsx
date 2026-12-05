@@ -160,7 +160,7 @@ export default function ModuleViewScreen() {
         <SettingsSection title="Карта покрытия">
           <GlassCard>
             <SettingsToggle icon="map-outline" title="Показывать на карте"
-              subtitle={d.gateway ? 'Шлюзы видны всем участникам' : 'Все увидят место модуля. Не включайте, если носите его с собой.'}
+              subtitle={d.gateway ? 'Шлюзы видны всем участникам' : 'Все видят место модуля. Выключите, если носите его с собой и не хотите это показывать.'}
               value={d.gateway || Boolean(a.mapVisible)}
               onValueChange={(mapVisible) => {
                 if (d.gateway) return;

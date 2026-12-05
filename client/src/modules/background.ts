@@ -11,6 +11,7 @@ export const MESH_CHANNEL_ID = 'klinto-mesh';
 export interface MeshServiceInfo {
   publicId?: string;
   role?: string;
+  searching?: boolean;
 }
 
 export function ensureForegroundHandler(): void {

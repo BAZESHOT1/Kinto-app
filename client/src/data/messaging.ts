@@ -452,7 +452,7 @@ export async function sendMessage(
     // В E2E-чате голосовое уходит только шифротекстом: открытую запись Hub получать не должен.
     const voice = encryption === 'server' && payload.file?.mime === MESH_VOICE_MIME ? payload.file : undefined;
     const viaMesh = voice?.data
-      ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1), clientId)
+      ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1, voice.name), clientId)
       : await sendViaMesh(chatId, item);
     console.log('[msg]', 'http failed, via mesh', { viaMesh, chatId });
     if (viaMesh) {
@@ -1175,7 +1175,7 @@ export async function attachAndSend(
 export async function openMessageFile(vm: ViewMessage): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
   if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
-    return { bytes: await meshVoiceToWav(vm.file.data), mime: 'audio/wav', name: vm.file.name };
+    return { bytes: await meshVoiceToWav(vm.file.data, vm.file.name), mime: 'audio/wav', name: vm.file.name };
   }
   const bytes = await downloadObject(vm.file.id);
   if (!bytes) return null;

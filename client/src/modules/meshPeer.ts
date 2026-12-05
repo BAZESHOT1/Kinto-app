@@ -15,7 +15,7 @@ import { kv } from '../crypto/storage';
 import { getSession, type Chat, type SearchUser } from '../data/api';
 import { getCachedChats, getCachedMe } from '../data/cache';
 import { loadChatKey, peekServerChatKey, type MessagePayload } from '../data/chatkit';
-import { MESH_VOICE_MARK, MESH_VOICE_MIME } from '../data/voiceMesh';
+import { MESH_VOICE_MARK, MESH_VOICE_MIME, parseMeshVoiceText } from '../data/voiceMesh';
 import { queueRelay, signRelay } from '../kmesh/v1/relay';
 import { encodeEnvelope, type DataEnvelope } from '../kmesh/v2/envelope';
 import { sendKmeshPeerPayload } from '../kmesh/v1/runtime';
@@ -115,17 +115,16 @@ const acked = new Map<string, () => void>();
 const packedMessages = new Map<string, Uint8Array[]>();
 
 function textToPayload(text: string): MessagePayload {
-  if (!text.startsWith(MESH_VOICE_MARK)) return { text };
-  const rest = text.slice(MESH_VOICE_MARK.length);
-  const at = rest.indexOf(':');
-  const data = rest.slice(at + 1);
+  const voice = parseMeshVoiceText(text);
+  if (!voice) return { text };
+  const { data } = voice;
   const file = {
     id: 'inline',
     key: '',
-    name: 'voice-kmesh.c2',
+    name: voice.name,
     mime: MESH_VOICE_MIME,
     size: fromB64u(data).length,
-    duration: Number(rest.slice(0, at)) || 1,
+    duration: voice.seconds,
     data,
   };
   return { text: '', file, files: [file] };

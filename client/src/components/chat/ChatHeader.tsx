@@ -12,12 +12,13 @@ import { motion } from '../../theme/motion';
 import { plural } from './roles';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
-export type ChatChannel = 'internet' | 'directLink' | 'module' | 'waiting';
+export type ChatChannel = 'internet' | 'kmesh' | 'kmeshOffline' | 'waiting';
 
 const STATUS_LABEL: Record<ChatChannel, string> = {
-  internet: 'Интернет',
-  directLink: 'Прямая связь',
-  module: 'Через модуль',
+  // С интернетом канал не подписывается.
+  internet: '',
+  kmesh: 'kMesh',
+  kmeshOffline: 'kMesh offline',
   waiting: 'Ожидание сети',
 };
 
@@ -93,7 +94,6 @@ export function ChatHeader({
   avatar,
   chatType,
   membersCount,
-  linkMode,
   statusText,
   statusPhase,
 }: {
@@ -123,8 +123,6 @@ export function ChatHeader({
   statusText?: string | null;
   /** Количество участников/подписчиков. */
   membersCount?: number;
-  /** Текущий канал доставки (для бейджа в шапке). */
-  linkMode?: 'internet' | 'gateway' | 'mesh';
   /** Анимированный статус вместо имени: «Соединение» / «Обновление». */
   statusPhase?: ConnectionPhase;
 }) {
@@ -160,9 +158,9 @@ export function ChatHeader({
   const dotColor =
     typingUsername
       ? theme.accent
-      : channel === 'internet' || channel === 'directLink'
+      : channel === 'internet'
         ? theme.success
-        : channel === 'module'
+        : channel === 'kmesh'
           ? theme.accent
           : theme.warning;
 
@@ -175,6 +173,10 @@ export function ChatHeader({
           : chatType === 'group' && membersCount
             ? `${membersCount} ${plural(membersCount, 'участник', 'участника', 'участников')}`
             : STATUS_LABEL[channel];
+  // Канал kMesh виден и там, где подпись занята участниками или статусом собеседника.
+  const viaMesh = channel === 'kmesh' || channel === 'kmeshOffline' ? STATUS_LABEL[channel] : '';
+  const showMesh = !typingUsername && Boolean(viaMesh) && subtitle !== viaMesh;
+  const meshColor = channel === 'kmeshOffline' ? theme.danger : theme.textSecondary;
 
   // Шапка по макету: стеклянная «назад», капсула с названием и статусом, квадратный аватар справа.
   const titleSize = wide ? 17 : 20;
@@ -242,10 +244,10 @@ export function ChatHeader({
               {!typingUsername && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
               <Text
                 numberOfLines={1}
-                style={{ color: typingUsername ? theme.accent : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
+                style={{ color: typingUsername ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
               >
                 {subtitle}
-                {linkMode && linkMode !== 'internet' ? (linkMode === 'gateway' ? ' · через шлюз' : ' · модульная сеть') : ''}
+                {showMesh ? <Text style={{ color: meshColor }}>{`${subtitle ? ' · ' : ''}${viaMesh}`}</Text> : null}
               </Text>
             </MotiView>
           </Glass>

@@ -12,7 +12,7 @@ type NativeCodec2 = {
   destroy(handle: number): void;
 };
 
-const MODES: Record<Codec2Bitrate, number> = { 3200: 0, 1200: 5, 700: 8 };
+const MODES: Record<Codec2Bitrate, number> = { 3200: 0, 1300: 4, 1200: 5, 700: 8 };
 const native = requireOptionalNativeModule<NativeCodec2>('KlintoCodec2');
 
 function createNative(mod: NativeCodec2, bitrate: Codec2Bitrate): Codec2Instance {

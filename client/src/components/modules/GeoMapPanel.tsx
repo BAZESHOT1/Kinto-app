@@ -184,6 +184,7 @@ export function GeoMapPanel() {
           </View>
           <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
           <Row label="Место на карте" value={`${sel.placed ? 'указано владельцем' : 'примерное'}, ±${sel.accuracyM} м`} />
+          {sel.coverage?.espnow?.length || sel.coverage?.lora?.length ? null : <Row label="Зона покрытия" value="мало замеров: нужно 3 разных места" />}
           {details ? (
             <>
               <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' и ') || 'нет данных'} />
@@ -223,7 +224,7 @@ export function GeoMapPanel() {
             ))}
           </View>
           <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
-            Цвет зоны — уровень сигнала. Сплошная заливка — ESP-NOW, сетка — LoRa. Зоны и положения приблизительные.
+            Цвет зоны — уровень сигнала. Сплошная заливка — ESP-NOW, сетка — LoRa. Зона строится только по замерам минимум из трёх разных мест; пока замеров меньше, зоны нет.
           </Text>
         </View>
       ) : (

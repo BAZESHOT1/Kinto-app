@@ -30,7 +30,11 @@ const SERVICE_NOTIFICATION_ID = 'klinto-mesh-service';
 export interface MeshServiceInfo {
   publicId?: string;
   role?: string;
+  /** Модуль потерян, идёт поиск: служба остаётся, чтобы подключиться в фоне. */
+  searching?: boolean;
 }
+
+let shownBody = '';
 
 let channelPromise: Promise<void> | null = null;
 let serviceRegistered = false;
@@ -103,13 +107,15 @@ export async function startMeshForegroundService(info?: MeshServiceInfo): Promis
   try {
     await ensureMeshChannel();
     ensureServiceHandler();
-    if (running) return;
-    running = true;
     const suffix = info?.publicId ? ` · ${info.publicId}` : info?.role ? ` · ${info.role}` : '';
+    const body = info?.searching ? 'Ищу модуль kMesh…' : `Mesh-соединение активно${suffix}`;
+    if (running && shownBody === body) return;
+    running = true;
+    shownBody = body;
     await notifee.displayNotification({
       id: SERVICE_NOTIFICATION_ID,
       title: 'Kinto',
-      body: `Mesh-соединение активно${suffix}`,
+      body,
       android: {
         channelId: MESH_CHANNEL_ID,
         asForegroundService: true,

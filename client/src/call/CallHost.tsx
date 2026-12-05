@@ -265,7 +265,7 @@ function ActiveCall({ session }: { session: CallSession }) {
         useCallStore.getState().setIncoming(null);
         if (meshMode) {
           // E-kMesh: голос идёт Codec2 через модуль, комната LiveKit подключается шлюзом на сервере.
-          const m = await api.callMeshJoin(res.callId, 700, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
+          const m = await api.callMeshJoin(res.callId, 1300, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
           meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' }, () => {
             // Через kMesh нет списка комнаты: услышали голос — значит собеседник в звонке.
             showRemoteRef.current();

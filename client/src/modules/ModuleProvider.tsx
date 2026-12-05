@@ -35,6 +35,7 @@ import { emitKmeshFeed, emitKmeshHistory, emitKmeshSearch, emitKmeshAudio, emitK
 import { setActiveKMeshV1 } from '../kmesh/v1/runtime';
 import { startMobileGateway, type MobileGatewayHandle } from '../kmesh/v1/mobileGateway';
 import { startMeshForegroundService, stopMeshForegroundService } from './background';
+import { watchModuleLinks } from './linkNotice';
 import { classifyModuleName, decodeOwnerClaimToken, parseModuleBleName } from './identity';
 import { loadCachedIdentity, refreshCachedIdentity, saveCachedIdentity } from '../kmesh/v1/identity';
 import {
@@ -163,6 +164,9 @@ function withConnectTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]);
 }
 
+/** Сколько служба ждёт замену потерянному модулю. */
+const SEARCH_SERVICE_MS = 30 * 60_000;
+
 export function ModuleProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   void pathname;
@@ -216,6 +220,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   const mobileGatewayRef = useRef<MobileGatewayHandle | null>(null);
   const v1UnsubRef = useRef<(() => void) | null>(null);
   const unsubInfoRef = useRef<(() => void) | null>(null);
+  useEffect(() => watchModuleLinks(), []);
   const presenceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const outboxTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const deliveredUuidsRef = useRef<Set<string>>(new Set());
@@ -340,7 +345,11 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         if (connectionRef.current !== transport) return;
         mobileGatewayRef.current?.stop();
         mobileGatewayRef.current = null;
-        void stopMeshForegroundService();
+        // Службу не останавливаем: без неё Android замораживает приложение в фоне и замену модулю никто не найдёт.
+        void startMeshForegroundService({ searching: true });
+        setTimeout(() => {
+          if (!connectionRef.current && !getPool().links.length) void stopMeshForegroundService();
+        }, SEARCH_SERVICE_MS);
         const last = lastRecordRef.current;
         connectionRef.current = null;
         infoRef.current = null;
@@ -1751,7 +1760,6 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!session || Platform.OS === 'web') return undefined;
     const timer = setInterval(() => {
-      if (AppState.currentState !== 'active') return;
       if (connectionRef.current || inFlightRef.current) return;
       void restore();
     }, 30_000);
@@ -1772,12 +1780,20 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     /* Пропуск нужен и браузеру: без входа личный модуль отключает клиента. */
     if (!session) return undefined;
     void refreshAccess();
+    let ticks = 0;
     const timer = setInterval(() => {
-      if (AppState.currentState !== 'active' || inFlightRef.current) return;
+      if (inFlightRef.current) return;
+      const active = AppState.currentState === 'active';
+      // В фоне (идёт служба с подключённым модулем) ищем соседние реже: раз в 50 секунд.
+      ticks += 1;
+      if (!active && (Platform.OS === 'web' || ticks % 2)) return;
       if (useStore.getState().transportOnline) void refreshAccess();
       if (Platform.OS === 'web') return; /* несколько модулей сразу браузер не держит */
       const current = connectionRef.current?.isOpen ? connectionRef.current.info : null;
       if (current) void fillPool(String(current.bleMod6 ?? ''), ownedRef.current.prefix, ownedRef.current.mod6);
+      else if (!active) {
+        void fillPool('', ownedRef.current.prefix, ownedRef.current.mod6).then(() => restoreRef.current?.());
+      }
     }, 25_000);
     return () => clearInterval(timer);
   }, [session?.userId, session]);
