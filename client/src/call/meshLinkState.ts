@@ -4,7 +4,7 @@
  *  ld — нагрузка эфира за 10 с в процентах: [LoRa, ESP-NOW]. Считается прошивкой пассивно (время в эфире
  *       переданных и услышанных кадров), в эфир ничего не добавляет.
  * Приоритет канала звонка: Интернет → E-kMesh (есть путь до Hub по ESP-NOW) → L-kMesh (есть путь до Hub
- * и нагрузка LoRa-канала кластера ниже 60 %).
+ * и нагрузка LoRa-канала кластера ниже 75 %).
  */
 export type MeshLinkState = {
   at: number;
@@ -17,7 +17,7 @@ export type MeshLinkState = {
 export type CallChannel = 'internet' | 'e-kmesh' | 'l-kmesh';
 export type ChannelChoice = { channel: CallChannel | null; reason: string };
 
-export const LORA_LOAD_LIMIT = 60;
+export const LORA_LOAD_LIMIT = 75;
 const FRESH_MS = 60_000;
 
 let state: MeshLinkState | null = null;

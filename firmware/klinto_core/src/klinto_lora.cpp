@@ -1,3 +1,4 @@
+#include "klinto_packet.h"
 #include "klinto_load.h"
 #include "klinto_lora.h"
 #include "klinto_channel_plan.h"
@@ -25,8 +26,7 @@ LoraInterface::LoraInterface()
       last_quality_(0),
       cad_busy_(0),
       cad_total_(0),
-      airtime_window_ms_(0),
-      airtime_used_ms_(0),
+      air_budget_(),
       channel_pending_(false),
       pending_channel_(1),
       module_(nullptr),
@@ -271,13 +271,10 @@ bool LoraInterface::cadClear() {
 }
 
 bool LoraInterface::trySendNow(const TxItem &item, uint32_t air_ms) {
-  /* Duty-cycle accounting over a one-minute sliding window. */
+  /* Бюджет эфира в среднем за час; байт 37 кадра — приоритет доставки (голос). */
   const uint32_t now = millis();
-  if (now - airtime_window_ms_ >= 60000) {
-    airtime_window_ms_ = now;
-    airtime_used_ms_ = 0;
-  }
-  if (airtime_used_ms_ + air_ms > cfg_.lora.max_airtime_ms_per_min) {
+  const bool voice = item.len > 37 && KL_QOS_IS_VOICE(item.data[37]);
+  if (!kl_air_allow(&air_budget_, air_ms, cfg_.lora.max_airtime_ms_per_min, voice, now)) {
     ++airtime_holds_;
     tx_hold_until_ = now + 500;
     return false;
@@ -301,7 +298,7 @@ bool LoraInterface::trySendNow(const TxItem &item, uint32_t air_ms) {
     tx_hold_until_ = millis() + 50;
     return false;
   }
-  airtime_used_ms_ += air_ms;
+  kl_air_spend(&air_budget_, air_ms);
   kl_load_note(kl_load_meter(), KL_IFACE_LORA, air_ms * 1000u, millis());
   tx_packets_++;
   return true;
@@ -446,7 +443,7 @@ int8_t LoraInterface::getLinkQuality() const { return last_quality_; }
 LoraInterface::LoraInterface() : cb_(nullptr), cb_ctx_(nullptr), count_(0), seq_(0), inited_(false),
                                  transmitting_(false), self_id_(0), self_gateway_(false),
                                  last_quality_(0), cad_busy_(0), cad_total_(0),
-                                 airtime_window_ms_(0), airtime_used_ms_(0),
+                                 air_budget_(),
                                  channel_pending_(false), pending_channel_(1), module_(nullptr),
                                  phys_(nullptr) {
   memset(&cfg_, 0, sizeof(cfg_));

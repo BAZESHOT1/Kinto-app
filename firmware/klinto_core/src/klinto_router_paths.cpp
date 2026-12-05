@@ -282,14 +282,32 @@ bool KlintoRouter::dispatch(const kl_packet_t *pkt, uint32_t came_from, uint32_t
     if (used_iface) *used_iface = iface;
     return true;
   };
+  /* Поток: вверх — по модулю-источнику, вниз — по получателю и метке телефона в uuid. */
+  const bool up = pkt->dst_id == KL_ANY_GATEWAY_ID || (pkt->flags & KL_FLAG_TO_INTERNET);
+  const uint32_t flow = up ? pkt->src_id : pkt->dst_id ^ ((uint32_t)(pkt->msg_uuid >> 52) * 2654435761u);
+  const bool heavy = pkt->type == KL_TYPE_DATA_PAYLOAD &&
+                     flow_.note(flow, KL_PACKET_HEADER_SIZE + pkt->payload_len, now_ms);
   const kl_route_entry_t *r = pkt->dst_id == KL_ANY_GATEWAY_ID ? nullptr : find_route(pkt->dst_id);
   if (r) {
+    /* Плотному потоку — быстрый канал, если он есть; не получилось — обычный путь. */
+    if (heavy && r->iface == KL_IFACE_LORA && r->alt_valid && r->alt_iface == KL_IFACE_ESPNOW &&
+        r->alt_next_hop_id != came_from && r->alt_cost <= r->cost + KL_FLOW_ESPNOW_SLACK &&
+        attempt(r->alt_next_hop_id, r->alt_iface))
+      return true;
     const bool back = came_from != KL_INVALID_ID && came_from != pkt->dst_id && r->next_hop_id == came_from;
     if (!back && attempt(r->next_hop_id, r->iface)) return true;
     return r->alt_valid && r->alt_next_hop_id != came_from && attempt(r->alt_next_hop_id, r->alt_iface);
   }
   if (pkt->dst_id != KL_ANY_GATEWAY_ID && !(pkt->flags & KL_FLAG_TO_INTERNET)) return false;
   if (!gw_.valid) return false;
+  if (heavy && gw_.iface == KL_IFACE_LORA) {
+    for (uint8_t i = 0; i < KL_GW_CANDIDATES; ++i) {
+      const kl_gw_candidate_t &c = gwc_[i];
+      if (c.used && now_ms <= c.expires_ms && c.iface == KL_IFACE_ESPNOW && c.next_hop_id != came_from &&
+          candidate_cost(c, now_ms) <= (uint32_t)gw_.cost + KL_FLOW_ESPNOW_SLACK && attempt(c.next_hop_id, c.iface))
+        return true;
+    }
+  }
   const bool back = came_from != KL_INVALID_ID && gw_.next_hop_id == came_from;
   if (!back && attempt(gw_.next_hop_id, gw_.iface)) return true;
   const kl_gw_candidate_t *other = gateway_avoiding(back ? came_from : gw_.next_hop_id, now_ms);

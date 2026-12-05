@@ -34,6 +34,7 @@ const ERRORS: Record<string, string> = {
   calls_not_allowed_in_channels: 'Звонки в каналах недоступны',
   call_ended: 'Звонок уже завершён',
   call_full: 'В звонке нет свободных мест',
+  lora_busy: 'Канал занят: по LoRa через этот шлюз уже идут два разговора',
   call_forbidden: 'У вас нет доступа к этому звонку',
   call_not_allowed: 'Пользователю нельзя позвонить, лучше напишите сообщение',
 };
@@ -117,6 +118,7 @@ function ActiveCall({ session }: { session: CallSession }) {
     return () => { alive = false; };
   }, [chatId, chatType]);
   const [error, setError] = React.useState('');
+  const loraCallRef = React.useRef(false);
   const roomRef = React.useRef<CallRoomHandle | null>(null);
   const meshRef = React.useRef<MeshVoiceHandle | null>(null);
   const callIdRef = React.useRef('');
@@ -273,6 +275,7 @@ function ActiveCall({ session }: { session: CallSession }) {
             remoteShown = true;
             setParticipants((cur) => [...cur.filter((x) => x.id !== 'remote'), { id: 'remote', name: 'Собеседник', local: false, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]);
           });
+          loraCallRef.current = meshChannel === 'l-kmesh';
           connectedAtRef.current = Date.now();
           useCallStore.getState().setConnectedAt(connectedAtRef.current);
           playCallConnect();
@@ -337,6 +340,16 @@ function ActiveCall({ session }: { session: CallSession }) {
   React.useEffect(() => {
     if (callIdRef.current && activeCallId === null && !closedRef.current && phase !== 'starting') void leave(false);
   }, [activeCallId, leave, phase]);
+
+  // Разговор по LoRa ограничен 10 минутами: канал общий, его ждут другие.
+  React.useEffect(() => {
+    if (phase !== 'connected' || !loraCallRef.current) return undefined;
+    const timer = setTimeout(() => {
+      useStore.getState().pushToast({ kind: 'info', message: 'Разговор по LoRa ограничен 10 минутами: канал нужен другим' });
+      void leave(true);
+    }, Math.max(0, connectedAtRef.current + 10 * 60_000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [phase, leave]);
 
   React.useEffect(() => {
     if (phase !== 'connected') return undefined;

@@ -18,7 +18,7 @@ export type MeshParams = {
   bitrate: 3200 | 1200 | 700;
   frameMs: number;
   batch: number;
-  /** Канал звонка: от него зависит транспорт голоса (строго LoRa или строго ESP-NOW). */
+  /** Какой путь до Hub был при входе: от него зависят размер пакетов и ограничения. */
   channel?: 'e-kmesh' | 'l-kmesh';
 };
 
@@ -58,7 +58,8 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     stat.tx += 1;
     const payload = packAudio(params.bitrate, pendingIdx, pending);
     pending = [];
-    sendKmeshDataPayload(sealCallAudio(key, params.keyId, payload), true, params.channel === 'l-kmesh' ? 'lora' : 'espnow');
+    // Радио выбирает сеть: быстрый канал, пока он есть, иначе LoRa.
+    sendKmeshDataPayload(sealCallAudio(key, params.keyId, payload), true);
   };
   await io.start((chunk) => {
     const merged = new Int16Array(acc.length + chunk.length);

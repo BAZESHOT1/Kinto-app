@@ -15,6 +15,7 @@
 #include "klinto_dedup.h"
 #include "klinto_metric.h"
 #include "klinto_net.h"
+#include "klinto_flow.h"
 
 #if defined(ESP_PLATFORM)
 #include <sdkconfig.h> /* цель чипа должна быть известна во всех единицах трансляции */
@@ -432,7 +433,7 @@ class KlintoRouter {
   uint32_t boot_ms_;
   kl_router_stats_t stats_;
   uint8_t last_tx_iface_ = KL_IFACE_ESPNOW;
-  uint32_t pick_hop_on_iface(uint8_t iface, const kl_packet_t *pkt, uint32_t current) const;
+  KlintoFlowMeter flow_;
   KlintoLock lock_;
 };
 

@@ -6,6 +6,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include "klinto_air.h"
+#include "klinto_flow.h"
 #include "klinto_util.h"
 #include "klinto_config.h"
 #include "klinto_packet.h"
@@ -1618,32 +1620,25 @@ static void test_load_and_voice_iface(void) {
   for (uint32_t t = 0; t < 10; ++t) kl_load_note(&m, KL_IFACE_ESPNOW, 5000000u, 40000u + 1000u * t);
   CHECK(kl_load_percent(&m, KL_IFACE_ESPNOW, 49500) == 100);
 
-  /* Голос со строгим транспортом: маршрут выучен по ESP-NOW, но L-kMesh-пакет уходит по LoRa. */
-  kl_config_t cfg;
-  kl_config_defaults(&cfg);
-  cfg.node_id = 11;
-  cfg.role = KL_ROLE_CLIENT;
-  cfg.espnow_enabled = true;
-  cfg.lora_present = true;
-  FakeWorld world;
-  memset(&world, 0, sizeof(world));
-  kl_router_sink_t sink = {&world, fake_send, fake_deliver, fake_status, fake_archive, NULL, NULL};
-  KlintoRouter r;
-  r.init(&cfg, &sink);
-  CHECK(r.interface_mask() == (KL_IFACE_MASK_ESPNOW | KL_IFACE_MASK_LORA));
-
-  kl_packet_t voice;
-  kl_packet_init(&voice, KL_TYPE_DATA_PAYLOAD, 0, KL_BROADCAST_ID, 0, 0);
-  voice.qos = KL_QOS_VOICE_LORA;
-  const char body[] = "v";
-  kl_packet_set_payload(&voice, body, sizeof(body));
-  CHECK(r.send(&voice, 1000));
-  bool lora_only = world.sent_count > 0;
-  for (int i = 0; i < world.sent_count; ++i) {
-    if (world.sent[i].type == KL_TYPE_DATA_PAYLOAD && world.sent_iface[i] != KL_IFACE_LORA) lora_only = false;
-  }
-  CHECK(lora_only);
   CHECK(KL_QOS_IS_VOICE(KL_QOS_VOICE_LORA) && KL_QOS_IS_VOICE(KL_QOS_VOICE_ESPNOW) && !KL_QOS_IS_VOICE(0));
+
+  /* Редкие пакеты — не плотный поток; частые — плотный; после паузы забывается. */
+  KlintoFlowMeter flow;
+  CHECK(!flow.note(1, 200, 1000));
+  CHECK(!flow.note(1, 200, 11000));
+  bool heavy = false;
+  for (uint32_t i = 0; i < 12; ++i) heavy = flow.note(1, 200, 12000 + i * 100);
+  CHECK(heavy);
+  CHECK(!flow.note(2, 200, 13200));
+  CHECK(!flow.note(1, 200, 60000));
+
+  /* Бюджет эфира: за час 360 с, голосу из них 300 с; восстанавливается по 6 с в минуту. */
+  kl_air_budget_t air_b = {0, 0};
+  CHECK(kl_air_allow(&air_b, 300000u, 6000u, true, 0));
+  kl_air_spend(&air_b, 300000u);
+  CHECK(!kl_air_allow(&air_b, 200u, 6000u, true, 0));
+  CHECK(kl_air_allow(&air_b, 200u, 6000u, false, 0));
+  CHECK(kl_air_allow(&air_b, 200u, 6000u, true, 60000u));
 }
 
 #include "test_mesh.inc"

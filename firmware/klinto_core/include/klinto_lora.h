@@ -8,6 +8,7 @@
 #ifndef KLINTO_LORA_H
 #define KLINTO_LORA_H
 
+#include "klinto_air.h"
 #include "klinto_net.h"
 
 #if defined(ESP32)
@@ -83,8 +84,7 @@ class LoraInterface : public INetInterface {
   volatile int8_t last_quality_;
   uint32_t cad_busy_;
   uint32_t cad_total_;
-  uint32_t airtime_window_ms_;
-  uint32_t airtime_used_ms_;
+  kl_air_budget_t air_budget_;
   KlintoLock queue_lock_;
   volatile bool channel_pending_;
   volatile uint8_t pending_channel_;
