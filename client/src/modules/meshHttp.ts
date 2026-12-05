@@ -35,6 +35,7 @@ let segSeq = Math.floor(Math.random() * 60000);
 
 const SEGMENT_MAX = 192;
 const REQUEST_TIMEOUT_MS = 45_000;
+const JOIN_ATTEMPT_MS = 12_000;
 /** Чтение повторяется один раз: потеря любого пакета ответа губит ответ целиком. */
 const GET_ATTEMPT_MS = 25_000;
 /** Канал узкий (несколько пакетов в секунду): одновременно в эфире не больше двух запросов. */
@@ -171,6 +172,16 @@ function handleEnvelope(bytes: Uint8Array): void {
         const ev = res as unknown as Record<string, unknown>;
         void import('../call/callStore').then((m) => m.handleCallIncomingEvent({ ...ev, type: 'call_incoming' }, session.userId));
       }
+      if (res.e === 'call_end' || res.e === 'call_peer') {
+        const ev = res as unknown as { e: string; callId?: unknown };
+        if (typeof ev.callId !== 'string') return;
+        const callId = ev.callId;
+        void import('../call/callStore').then((m) => {
+          const calls = m.useCallStore.getState();
+          if (ev.e === 'call_end') calls.onCallEnded(callId);
+          else calls.onPeerJoined(callId);
+        });
+      }
       return;
     }
     const item = pending.get(Number(res.i));
@@ -237,7 +248,15 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   const urgent = !/^\/v1\/(calls\/active|chats(\?|$))/.test(path);
   // Звонки не ждут очереди: за большим ответом команда звонка могла стоять десятки секунд.
   const bypass = /^\/v1\/calls\/(?!active)/.test(path);
-  if (bypass) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
+  if (bypass) {
+    // Вход в голосовой канал повторять безопасно: потерянный пакет не должен превращаться в минуту «Соединение…».
+    if (!/\/mesh\/join$/.test(path)) return sendOnce(path, init, REQUEST_TIMEOUT_MS);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await sendOnce(path, init, JOIN_ATTEMPT_MS);
+      if (res) return res;
+    }
+    return null;
+  }
   if (method !== 'GET') {
     if (SILENT_WRITES.test(path) || (/\/read$/.test(path) && !dueNow(`read ${path}`, READ_MARK_EVERY_MS))) {
       return { status: 200, body: { ok: true } };

@@ -458,8 +458,9 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }
 
-  const startCall = (mesh: boolean) =>
-    useCallStore.getState().openCall({ chatId, chatType: String(type), joinId: '', title: '', mesh });
+  // Канал (интернет или kMesh) выбирается сам: для пользователя это один и тот же звонок.
+  const startCall = () =>
+    useCallStore.getState().openCall({ chatId, chatType: String(type), joinId: '', title: '', mesh: false });
 
   async function shareProfile() {
     if (!peer) return;
@@ -489,7 +490,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
         ]
       : []),
     ...(callAllowed
-      ? [{ key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => startCall(false) }]
+      ? [{ key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => startCall() }]
       : []),
     {
       key: 'mute',
@@ -508,14 +509,6 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   ];
 
   const more: SheetAction[] = [];
-  if (callAllowed && Platform.OS !== 'web') {
-    more.push({
-      key: 'mesh-call',
-      icon: 'radio-outline',
-      label: 'Звонок через E-kMesh (Codec2)',
-      onPress: () => startCall(true),
-    });
-  }
   if (isDirect && peer) {
     if (encryption === 'server') {
       more.push({

@@ -44,6 +44,9 @@ type CallStoreState = {
   /** Звонок завершён сервером: убираем приглашение и активный звонок. */
   onCallAnswered: (callId: string) => void;
   onCallEnded: (callId: string) => void;
+  /** Собеседник вошёл в личный звонок (событие по kMesh: без интернета списка комнаты нет). */
+  peerJoinedCallId: string | null;
+  onPeerJoined: (callId: string) => void;
   /** Звонок перехвачен другим устройством аккаунта: закрываем его у себя без обращения к серверу. */
   replacedCallId: string | null;
   onCallReplaced: (callId: string, exceptKey: string) => void;
@@ -70,6 +73,8 @@ export const useCallStore = create<CallStoreState>((set, get) => ({
   activeCallId: null,
   setIncoming: (incoming) => set({ incoming }),
   setActiveCallId: (activeCallId) => set({ activeCallId }),
+  peerJoinedCallId: null,
+  onPeerJoined: (peerJoinedCallId) => set({ peerJoinedCallId }),
   replacedCallId: null,
   onCallReplaced: (callId, exceptKey) => {
     const s = get();

@@ -75,11 +75,7 @@ export function CallHost() {
 
 function ActiveCall({ session }: { session: CallSession }) {
   // Приоритет канала: Интернет → E-kMesh (путь до Hub по ESP-NOW) → L-kMesh (путь по LoRa и нагрузка LoRa < 60 %).
-  const [choice] = React.useState<ChannelChoice>(() =>
-    Platform.OS === 'web'
-      ? { channel: 'internet', reason: 'Интернет' }
-      : chooseCallChannel(useStore.getState().transportOnline !== false, session.mesh),
-  );
+  const [choice] = React.useState<ChannelChoice>(() => chooseCallChannel(useStore.getState().transportOnline !== false, session.mesh));
   const meshChannel = choice.channel === 'e-kmesh' || choice.channel === 'l-kmesh' ? choice.channel : null;
   const meshMode = meshChannel !== null;
   const theme = useTheme();
@@ -248,10 +244,10 @@ function ActiveCall({ session }: { session: CallSession }) {
         let res: StartRes | null = null as StartRes | null;
         if (session.topicId) {
           // Голосовой топик группы: пустой канал, телефон никому не звонит, комната создаётся при первом входе.
-          const t = await api.topicVoiceJoin(session.topicId, { sessionKey: session.key, serverId: callFlag('nopick') ? undefined : await pickReachableServer() });
+          const t = await api.topicVoiceJoin(session.topicId, { sessionKey: session.key, serverId: meshMode || callFlag('nopick') ? undefined : await pickReachableServer() });
           if (t.callId) {
             // Автоматический топик группового звонка — обычный звонок.
-            res = (await api.callJoin(t.callId, session.key)) as unknown as StartRes;
+            res = (meshMode ? { callId: t.callId } : await api.callJoin(t.callId, session.key)) as unknown as StartRes;
           } else if (t.server && t.token) {
             topicRef.current = session.topicId;
             res = { ok: true, callId: `topic:${session.topicId}`, server: t.server, roomName: t.roomName ?? '', token: t.token, members: [] } as unknown as StartRes;
@@ -259,29 +255,29 @@ function ActiveCall({ session }: { session: CallSession }) {
             throw new Error('topic_unavailable');
           }
         } else {
-          res = (joinId ? await api.callJoin(joinId, session.key) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key })) as unknown as StartRes;
+          // Без интернета вход в чужой звонок — один запрос по радио: callMeshJoin делает всё сразу.
+          res = (joinId ? (meshMode ? { callId: joinId } : await api.callJoin(joinId, session.key)) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key })) as unknown as StartRes;
         }
 
         if (cancelled || !res) return;
         callIdRef.current = res.callId;
         setActiveCallId(res.callId);
         useCallStore.getState().setIncoming(null);
-        if (meshMode && Platform.OS !== 'web') {
+        if (meshMode) {
           // E-kMesh: голос идёт Codec2 через модуль, комната LiveKit подключается шлюзом на сервере.
           const m = await api.callMeshJoin(res.callId, 700, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
-          let remoteShown = false;
           meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' }, () => {
             // Через kMesh нет списка комнаты: услышали голос — значит собеседник в звонке.
-            if (remoteShown) return;
-            remoteShown = true;
-            setParticipants((cur) => [...cur.filter((x) => x.id !== 'remote'), { id: 'remote', name: 'Собеседник', local: false, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]);
+            showRemoteRef.current();
           });
           loraCallRef.current = meshChannel === 'l-kmesh';
           connectedAtRef.current = Date.now();
           useCallStore.getState().setConnectedAt(connectedAtRef.current);
           playCallConnect();
           setPhase('connected');
-          setParticipants([{ id: 'me', name: 'Вы', local: true, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]);
+          setParticipants((cur) => [{ id: 'me', name: 'Вы', local: true, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }, ...cur.filter((x) => !x.local)]);
+          // Отвечаем на личный звонок: звонящий уже в нём.
+          if (isDirect && joinId) showRemoteRef.current();
           return;
         }
         const room = await joinWith(res.server.url, res.token);
@@ -392,6 +388,15 @@ function ActiveCall({ session }: { session: CallSession }) {
   }, [isDirect, joinId, phase, participants]);
   React.useEffect(() => () => stopLoop('ringback'), []);
 
+  const showRemoteRef = React.useRef<() => void>(() => undefined);
+  showRemoteRef.current = () => {
+    setParticipants((cur) => (cur.some((x) => x.id === 'remote') ? cur : [...cur, { id: 'remote', name: (isDirect && session.title) || 'Собеседник', local: false, speaking: false, muted: false, level: 0, volume: 1, modMuted: false }]));
+  };
+  const peerJoinedCallId = useCallStore((st) => st.peerJoinedCallId);
+  React.useEffect(() => {
+    if (meshMode && phase === 'connected' && peerJoinedCallId && peerJoinedCallId === callIdRef.current) showRemoteRef.current();
+  }, [meshMode, phase, peerJoinedCallId]);
+
   const toggleMuteRef = React.useRef<() => Promise<void>>(async () => undefined);
   const toggleMute = async () => {
     const next = !muted;
@@ -463,7 +468,6 @@ function ActiveCall({ session }: { session: CallSession }) {
       <View style={styles.header}>
         <Text style={{ color: theme.textPrimary, fontSize: 22, fontWeight: '800' }} numberOfLines={1}>{title}</Text>
         <Text style={{ color: phase === 'reconnecting' || error ? theme.warning : theme.accent, fontSize: 16, marginTop: 6 }}>{status}</Text>
-        <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4 }}>{meshChannel === 'l-kmesh' ? 'L-kMesh · LoRa · Codec2 700C' : meshChannel === 'e-kmesh' ? 'E-kMesh · ESP-NOW · Codec2 700C' : 'Интернет · WebRTC · Opus'}</Text>
       </View>
 
       <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
