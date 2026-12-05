@@ -59,6 +59,9 @@ const READ_EVERY_MS: Array<[RegExp, number]> = [
   [/^\/v1\/calls\/(?!active)/, 0],
   [/^\/v1\/calls\/active/, 120_000],
   [/\/mesh-part\?/, 0],
+  // Ключ чата нужен сразу: без него не прочитать и не отправить сообщение в чате, которого ещё нет на телефоне.
+  [/^\/v1\/chats\/[^/?]+\/(key|keys|account-keys)(\?|$)/, 0],
+  [/^\/v1\/users\//, 15_000],
   [/^\/v1\/chats\/[^/?]+\/messages/, 180_000],
   [/^\/v1\/chats(\?|$)/, 300_000],
   [/.*/, 300_000],
@@ -137,9 +140,13 @@ function seenBefore(nonce: Uint8Array): boolean {
 
 function handleEnvelope(bytes: Uint8Array): void {
   const session = getSession();
-  if (!session?.meshRelayKey) return;
   const env = decodeEnvelope(bytes);
-  if (!env || env.scheme !== SCHEME_SESSION) return;
+  // Кадры от других телефонов (переписка без Hub) разбирает отдельный модуль.
+  if (env && (env.scheme === 4 || env.scheme === 5)) {
+    void import('./meshPeer').then((m) => m.handlePeerEnvelope(env));
+    return;
+  }
+  if (!session?.meshRelayKey || !env || env.scheme !== SCHEME_SESSION) return;
   try {
     const plain = gcm(fromB64(session.meshRelayKey), env.nonce).decrypt(env.ciphertext);
     if (seenBefore(env.nonce)) return;
@@ -257,6 +264,8 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
       let res = await sendOnce(path, init, GET_ATTEMPT_MS);
       if (!res && urgent) res = await sendOnce(path, init, GET_ATTEMPT_MS);
       if (res && res.status >= 200 && res.status < 300) cache.set(key, { at: Date.now(), res });
+      // Не дошедший запрос ключа, поиска или профиля можно повторить сразу.
+      if (!res && /\/(key|keys|account-keys|users)\b/.test(path)) askedAt.delete(key);
       // Опрос не удался — лучше прежние данные, чем пустой экран.
       return res ?? hit?.res ?? null;
     } finally {

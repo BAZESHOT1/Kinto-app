@@ -1382,7 +1382,11 @@ export const api = {
   },
 
   searchUsers: (q: string) =>
-    req<SearchUser[]>(`/v1/users/search?q=${encodeURIComponent(q)}`),
+    req<SearchUser[]>(`/v1/users/search?q=${encodeURIComponent(q)}`).catch(async (error) => {
+      // Hub недоступен ни напрямую, ни через шлюз: спрашиваем телефоны кластера.
+      if (useStore.getState().transportOnline || !useStore.getState().transportModule) throw error;
+      return (await import('../modules/meshPeer')).peerSearch(q);
+    }),
 
   proxyObject: (id: string) => `${BASE}/v1/objects/${id}/proxy`,
 
@@ -1876,6 +1880,8 @@ export const api = {
       channel: string;
     }>(`/v1/calls/${encodeURIComponent(callId)}/join`, { method: 'POST', body: JSON.stringify({ sessionKey }) }),
   /** Вход в звонок через E-kMesh: Hub регистрирует участника на kMesh audio gateway и выдаёт ключ голоса. */
+  callMeshLora: (callId: string, seconds: number) =>
+    req<{ ok: true; leftSec: number }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/lora`, { method: 'POST', body: JSON.stringify({ seconds }) }),
   callMeshJoin: (callId: string, bitrate: 3200 | 1200 | 700 = 700, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
     req<{
       ok: true;
@@ -1988,6 +1994,7 @@ export const api = {
 
   /** Копия чужого KMesh-сообщения с подписью автора (выгружает любой участник чата). */
   kmeshV1RelaySync: (body: {
+    client_id?: string;
     msg_uuid: string;
     chat_id: string;
     timestamp: number;
@@ -2169,6 +2176,7 @@ export const api = {
     req<{
       ok: true;
       releases: Array<{ chip: string; variant: number; build_number: number; full_size: number; created_at: string }>;
+      patches?: Array<{ chip: string; variant: number; base_build: number; target_build: number; patch_size: number }>;
       rollouts: Array<{ id: string; gateways: number[] | null; ifc_mask: number; target_build: number; status: string;
         created_at: string; stopped_at: string | null; chips?: string[] | null }>;
       gateways: Array<{ gatewayId: number; lastSeenAt: string; nodes: number; name: string }>;

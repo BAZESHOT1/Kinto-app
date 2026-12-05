@@ -1754,9 +1754,12 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
         /* OTA открывает своё TLS-соединение: на два сразу памяти C3 не хватает. */
         self->http_gateway_.release();
         /* 1) Сначала обновляется сам шлюз (админ включил раздачу для его кластера). */
+        /* Сборка, патч до которой не наложился: для неё берём полный образ. */
+        static uint16_t patch_failed = 0;
+        static uint16_t patch_tried = 0;
         if (kl_ota_esp32_query(url, token, my_chip, my_arch, 1, (uint16_t)KL_FIRMWARE_BUILD,
-                               self->cfg_.node_id, true, &m, path, sizeof(path), &full) &&
-            full && m.target_build > (uint16_t)KL_FIRMWARE_BUILD && m.target_build != kl_ota_esp32_bad_build()) {
+                               self->cfg_.node_id, true, &m, path, sizeof(path), &full, patch_failed == 0) &&
+            m.target_build > (uint16_t)KL_FIRMWARE_BUILD && m.target_build != kl_ota_esp32_bad_build()) {
           Serial.printf("[ota] gateway self-update %u -> %u (%lu bytes)\n", (unsigned)KL_FIRMWARE_BUILD,
                         (unsigned)m.target_build, (unsigned long)m.patch_size);
           uint8_t need = 0;
@@ -1766,7 +1769,19 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
           }
           kl_ota_esp32_set_need_ifc(need);
           kl_config_save_nvs(&self->cfg_);
-          if (!kl_ota_esp32_install_full(url, token, path, &m)) Serial.println("[ota] gateway self-update failed");
+          if (full) {
+            if (!kl_ota_esp32_install_full(url, token, path, &m)) Serial.println("[ota] gateway self-update failed");
+          } else if (patch_tried == m.target_build) {
+            /* Патч уже накладывали, а модуль остался на прежней сборке: в следующий раз берём полный образ. */
+            patch_failed = m.target_build;
+            next_ota_check = now + 5000u;
+          } else {
+            patch_tried = m.target_build;
+            if (!kl_ota_esp32_fetch_patch(url, token, path, m.patch_size) || !self->ota_.apply_local(m, kl_uptime_ms())) {
+              Serial.println("[ota] gateway patch rejected, full image next");
+              patch_failed = m.target_build;
+            }
+          }
         } else {
           /* 2) Затем узлы кластера: какие (чип, вариант, сборка) нужно обновить. */
           char plan[512];

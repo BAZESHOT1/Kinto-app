@@ -214,7 +214,13 @@ export function OtaPanel() {
             <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontFamily: 'monospace' }}>{data.job.log.slice(-5).join('\n')}</Text>
           </View>
         ) : null}
-        {(data?.releases ?? []).length ? <Label text="Готовые образы" /> : null}
+        {(data?.patches ?? []).length ? <Label text="Частичные обновления (основной способ)" /> : null}
+        {(data?.patches ?? []).slice(0, 8).map((p) => (
+          <Text key={`${p.chip}-${p.variant}-${p.base_build}-${p.target_build}`} style={{ color: theme.textSecondary, fontSize: 12 }}>
+            {p.chip} · {p.variant ? 'шлюз' : 'узел'} · #{p.base_build} → #{p.target_build} · {Math.round(p.patch_size / 1024)} КБ
+          </Text>
+        ))}
+        {(data?.releases ?? []).length ? <Label text="Полные образы (когда патч невозможен)" /> : null}
         <View style={{ gap: 6 }}>
           {(data?.releases ?? []).slice(0, 10).map((r) => (
             <View
@@ -237,7 +243,7 @@ export function OtaPanel() {
       <Card
         step="2"
         title="Запустить раскатку"
-        hint="Шлюз кластера обновляется по Wi‑Fi и раздаёт образ модулям; каждый обновившийся модуль раздаёт его соседям. Не вернувшийся в кластер модуль сам откатывается на прошлую прошивку."
+        hint="Модули получают частичное обновление — только разницу прошивок; полный образ идёт лишь тем, для чьей сборки патч невозможен, и только по ESP-NOW. По LoRa передаются патчи до 400 КБ, это занимает часы. Не вернувшийся в кластер модуль сам откатывается на прошлую прошивку."
       >
         <Label text="Кластеры" />
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>

@@ -193,6 +193,29 @@ static void test_mesh_mixed_path(void) {
   CHECK(net.n(g).confirmed.count(d) == 1);
 }
 
+/* Телефоны без Hub и шлюза: широковещательные данные проходят несколько прыжков (и по LoRa), по разу каждому. */
+static void test_mesh_peer_broadcast(void) {
+  mesh::Net net;
+  const int a = net.add(11, KL_ROLE_ROUTER, false);
+  const int b = net.add(12, KL_ROLE_ROUTER, true);
+  const int c = net.add(13, KL_ROLE_ROUTER, true);
+  const int d = net.add(14, KL_ROLE_ROUTER, false);
+  net.link(a, b);
+  net.link(b, c, KL_IFACE_LORA, -95);
+  net.link(c, d);
+  net.link(a, d, KL_IFACE_ESPNOW, -88);
+  net.run(2000);
+  kl_packet_t p;
+  kl_packet_init(&p, KL_TYPE_DATA_PAYLOAD, 0, KL_BROADCAST_ID, 0, 0);
+  p.msg_uuid = 0x777;
+  kl_packet_set_payload(&p, "peer", 4);
+  CHECK(net.r(a).send(&p, net.now, 0xFF, true));
+  net.run(6000);
+  CHECK(net.n(b).got.count(0x777) == 1 && net.n(c).got.count(0x777) == 1 && net.n(d).got.count(0x777) == 1);
+  CHECK(net.n(b).deliveries == 1 && net.n(c).deliveries == 1 && net.n(d).deliveries == 1);
+  CHECK(net.n(a).deliveries == 0);
+}
+
 /* Рабочий ESP-NOW предпочтительнее LoRa; при его потере — LoRa; после восстановления — обратно. */
 static void test_mesh_transport_failover(void) {
   mesh::Net net;
@@ -581,6 +604,7 @@ static void test_mesh(void) {
   kl_load_reset(kl_load_meter());
   test_mesh_signed_relay_beacon();
   test_mesh_mixed_path();
+  test_mesh_peer_broadcast();
   test_mesh_transport_failover();
   test_mesh_node_failure();
   test_mesh_lost_ack_and_lost_hop();

@@ -26,6 +26,8 @@ export interface RelayItem {
   text: string;
   ts: number;
   sig: string;
+  /** Номер сообщения у автора: Hub не примет вторую копию того же сообщения. */
+  clientId?: string;
 }
 
 export function relayCanonical(msgUuid: string, chatId: string, ts: number, text: string): Uint8Array {
@@ -80,6 +82,7 @@ export async function flushRelayQueue(): Promise<number> {
         timestamp: item.ts,
         text_sha256: bytesToHex(sha256(new TextEncoder().encode(item.text))),
         sender_sig: item.sig,
+        ...(item.clientId ? { client_id: item.clientId } : {}),
         ciphertext_b64: sealed.ciphertext,
         nonce: sealed.nonce,
         key_version: version,

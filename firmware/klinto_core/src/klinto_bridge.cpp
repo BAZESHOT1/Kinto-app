@@ -247,6 +247,8 @@ void KlintoClientBridge::handle_rpc_up(uint8_t client, const uint8_t *payload, s
     kl_packet_t pkt;
     const bool owner = client_level(client) == KL_ACCESS_OWNER; /* гость пишет только в сторону Hub */
     kl_packet_init(&pkt, KL_TYPE_DATA_PAYLOAD, cfg_.node_id, owner ? dst : KL_ANY_GATEWAY_ID, KL_BROADCAST_ID, 0);
+    const bool peer = rpc_len > 1 && (rpc[1] & KL_RPC_DP_FLAG_PEER);
+    if (peer) pkt.dst_id = KL_BROADCAST_ID;
     pkt.qos = KL_QOS_NORMAL;
     if (rpc_len > 1 && (rpc[1] & KL_RPC_DP_FLAG_VOICE)) {
       pkt.qos = (rpc[1] & KL_RPC_DP_FLAG_LORA) ? KL_QOS_VOICE_LORA
@@ -265,6 +267,13 @@ void KlintoClientBridge::handle_rpc_up(uint8_t client, const uint8_t *payload, s
     if (!sched_.push(client, owner, &pkt, kl_uptime_ms())) {
       client_status(client, pkt.msg_uuid, KL_STATUS_FAILED);
       return;
+    }
+    if (peer) {
+      /* Телефоны этого же модуля получают копию сразу: по радио она к нам не вернётся. */
+      const uint8_t others = (uint8_t)(mask_level(KL_ACCESS_GUEST) & ~(1u << client));
+      uint8_t wire[KL_MAX_PACKET_SIZE];
+      const size_t wire_len = others ? kl_packet_serialize(&pkt, wire, sizeof(wire)) : 0;
+      if (wire_len) send_mask(others, KL_CF_RPC_DOWN, wire, wire_len);
     }
     pump_clients(kl_uptime_ms());
     return;
@@ -403,7 +412,9 @@ void KlintoClientBridge::deliver_mesh_reassembled(const kl_packet_t *pkt) {
   const size_t wire_len = kl_packet_serialize(&out, wire, sizeof(wire));
   if (!wire_len) return;
 
-  const uint8_t mask = mask_for(out.msg_uuid);
+  /* Широковещательные данные телефонов получают все, кому модуль разрешил доступ. */
+  const uint8_t mask = out.dst_id == KL_BROADCAST_ID && out.type == KL_TYPE_DATA_PAYLOAD ? mask_level(KL_ACCESS_GUEST)
+                                                                                       : mask_for(out.msg_uuid);
   if (mask && send_mask(mask, KL_CF_RPC_DOWN, wire, wire_len)) {
     down_++;
     log_line("[TRACE 4/4] HUB->GW->NODE->BLE: delivered msg_uuid=%08lx%08lx src=%lu",

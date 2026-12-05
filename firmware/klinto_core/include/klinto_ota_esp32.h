@@ -46,7 +46,8 @@ bool kl_ota_esp32_load_manifest(kl_ota_manifest_t *out);
  */
 bool kl_ota_esp32_query(const char *hub_url, const char *token, const char *chip_name, uint8_t chip_arch,
                         uint8_t variant, uint16_t base_build, uint32_t gw_id, bool self_update,
-                        kl_ota_manifest_t *out, char *path, size_t path_cap, bool *is_full);
+                        kl_ota_manifest_t *out, char *path, size_t path_cap, bool *is_full,
+                        bool allow_patch = false);
 /** Шлюз: полный образ по Wi-Fi прямо в свой слот и перезагрузка. */
 bool kl_ota_esp32_install_full(const char *hub_url, const char *token, const char *path,
                                const kl_ota_manifest_t *m);

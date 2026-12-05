@@ -154,6 +154,8 @@ class KlintoOta {
   void tick(uint32_t now_ms);
   /** Пометить текущую прошивку рабочей после 30 секунд стабильной работы. */
   void mark_boot_valid();
+  /** Шлюз: патч для себя уже скачан в /ota/patch.bin — проверить подпись и наложить (на следующем tick). */
+  bool apply_local(const kl_ota_manifest_t &m, uint32_t now_ms);
   /** Источник: начать раздачу (патч уже записан в /ota/patch.bin). */
   bool start_source(const kl_ota_manifest_t &m, uint8_t mode = KL_OTA_SRC_FILE);
   void stop_source() {

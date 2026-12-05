@@ -75,6 +75,7 @@ import { motion } from '../../src/theme/motion';
 import { useHaptics } from '../../src/components/useHaptics';
 import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { useStore } from '../../src/state/useStore';
+import { invalidateMeshCache } from '../../src/modules/meshHttp';
 import { onKmeshFeed, onKmeshHistory } from '../../src/kmesh/v1/events';
 import { requestKmeshFeed, requestKmeshHistory } from '../../src/kmesh/v1/runtime';
 import { crc16 } from '../../src/kmesh/v1/protocol';
@@ -1672,33 +1673,11 @@ export default function ChatsScreen() {
       // Без интернета обновляем через kMesh: шлюз кластера отдаёт свежие сообщения (лента),
       // HTTP-запросы не делаем — они только ждут таймаут и показывают ошибку.
       if (!useStore.getState().transportOnline) {
-        const since = Math.floor((Date.now() - 24 * 3600_000) / 1000);
         setMeshRefreshing(true);
-        // Ждём ответ ленты от Hub (через шлюз), чтобы индикатор обновления был честным.
-        const answered = new Promise<boolean>((resolve) => {
-          let answeredFlag = false;
-          const finish = (v: boolean) => {
-            if (answeredFlag) return;
-            answeredFlag = true;
-            clearTimeout(timer);
-            un();
-            resolve(v);
-          };
-          const timer = setTimeout(() => finish(false), 45_000);
-          const un = onKmeshFeed(() => finish(true));
-        });
-        // Повтор при отсутствии ответа: gateway может слить ответ в следующие вызовы.
-        let ok = false;
-        let attempts = 0;
-        while (attempts < 2 && !ok) {
-          attempts += 1;
-          const sent = await requestKmeshFeed(since).catch(() => false);
-          ok = sent ? (await answered) : false;
-          if (!ok) await new Promise((resolve) => setTimeout(resolve, 1_500));
-        }
+        // Обновление по просьбе пользователя: по радио идут пять последних чатов, прочие остаются сохранёнными.
+        invalidateMeshCache();
+        await chats.refetch().catch(() => undefined);
         setMeshRefreshing(false);
-        // Статус соединения/обновления показываем ТОЛЬКО в шапке списка чатов.
-        // Всплывающие тосты при открытии чата убраны.
         return;
       }
       await Promise.allSettled([

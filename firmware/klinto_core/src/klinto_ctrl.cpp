@@ -16,6 +16,8 @@
 
 #include "klinto_platform_esp32.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <mbedtls/ecdsa.h>
 #include <mbedtls/ecp.h>
 
@@ -158,6 +160,7 @@ bool sign_digest(const uint8_t digest[32], uint8_t *sig, size_t *sig_len) {
   mbedtls_mpi_free(&r);
   mbedtls_mpi_free(&s);
   mbedtls_ecp_group_free(&grp);
+  vTaskDelay(1); /* см. kl_ctrl_verify_descriptor */
   return ok;
 }
 
@@ -227,6 +230,9 @@ bool kl_ctrl_verify_descriptor(const uint8_t digest[32], const uint8_t *desc, si
   } while (false);
   mbedtls_ecp_point_free(&q);
   mbedtls_ecp_group_free(&grp);
+  /* Подпись P-256 на ESP32 считается долго. Очередь подписанных кадров подряд не давала работать простаивающей
+   * задаче ядра, и сторожевой таймер перезагружал модуль: после каждой операции уступаем один тик. */
+  vTaskDelay(1);
   return ok;
 }
 

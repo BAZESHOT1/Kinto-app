@@ -282,8 +282,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       setMeshSender((chatId, envelope) => transport.sendEnvelope(chatId, envelope));
       // Сообщения без интернета идут универсальным DATA (kMesh App Protocol), а не пакетами прошивки.
       setMeshV1Sender(async (chatId, text, clientId) => {
-        const m = await import('./meshHttp');
-        return m.sendTextViaData(chatId, text, clientId);
+        const m = await import('./meshPeer');
+        return m.deliverMeshText(chatId, text, clientId);
       });
       console.log('[module]', 'senders ready', kind);
       if (mountedRef.current) {
@@ -805,8 +805,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         // Раздавать интернет кластеру через чужой модуль нельзя: модуль принимает это только от владельца.
         mobileGatewayRef.current = guest ? null : startMobileGateway(v1);
         setMeshV1Sender(async (chatId, text, clientId) => {
-          const m = await import('./meshHttp');
-          return m.sendTextViaData(chatId, text, clientId);
+          const m = await import('./meshPeer');
+          return m.deliverMeshText(chatId, text, clientId);
         });
         void v1.hello();
         void v1.syncOutbox().catch(() => undefined);

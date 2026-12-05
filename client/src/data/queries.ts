@@ -10,6 +10,7 @@ import { loadChatMessages, sendMessage, type ViewMessage } from './messaging';
 import { kmeshV1List } from './db';
 import { storage } from '../crypto/core';
 import { useStore } from '../state/useStore';
+import { getServerChatKey, peekServerChatKey } from './chatkit';
 import {
   getCachedChats,
   getCachedChannelSubs,
@@ -82,6 +83,18 @@ async function onlyChatsWithLocalKeys<T extends { id: string; encryption?: strin
   return list.filter((c) => c.encryption !== 'e2e' || allowed.has(c.id));
 }
 
+/** Пока есть интернет, ключи чатов сохраняются на телефоне: без них сообщение по kMesh не прочитать и не отправить. */
+const keysFetched = new Set<string>();
+async function prefetchChatKeys(chats: Array<{ id: string; encryption?: string }>): Promise<void> {
+  if (!useStore.getState().transportOnline) return;
+  for (const chat of chats.slice(0, 60)) {
+    if (chat.encryption === 'e2e' || keysFetched.has(chat.id)) continue;
+    keysFetched.add(chat.id);
+    if (await peekServerChatKey(chat.id).catch(() => null)) continue;
+    await getServerChatKey(chat.id).catch(() => keysFetched.delete(chat.id));
+  }
+}
+
 export function useChats() {
   const me = useStore((s) => s.me);
   const username = me?.username;
@@ -89,7 +102,11 @@ export function useChats() {
     queryKey: [CHATS_KEY, username],
     queryFn: async () => {
       try {
-        return await onlyChatsWithLocalKeys(await api.api.listChats());
+        const fresh = await api.api.listChats();
+        // Без интернета ответ идёт по kMesh и содержит только последние чаты: остальные берём сохранённые.
+        const saved = !useStore.getState().transportOnline && username ? getCachedChats(username) : null;
+        const known = new Set(fresh.map((c) => c.id));
+        return await onlyChatsWithLocalKeys(saved ? [...fresh, ...saved.filter((c) => !known.has(c.id))] : fresh);
       } catch (error) {
         const cached = username ? getCachedChats(username) : null;
         if (cached) return onlyChatsWithLocalKeys(cached);
@@ -111,6 +128,7 @@ export function useChats() {
   const data = query.data;
   useEffect(() => {
     if (username && data) saveChats(username, data);
+    if (data) void prefetchChatKeys(data);
   }, [username, data]);
 
   return query;

@@ -357,6 +357,7 @@ export function MessageBubble({
   const kmeshTotal = (item as { kmeshTotal?: number }).kmeshTotal;
   const kmeshSent = (item as { kmeshSent?: number }).kmeshSent;
   const kmeshLabel = (item as { kmeshLabel?: string }).kmeshLabel;
+  const unsynced = Boolean((item as { unsynced?: boolean }).unsynced);
   const viaModule = useStore((s) => !s.transportOnline && Boolean(s.transportModule || s.transportDirectPeer));
   const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel || viaModule));
   const mesh = meshSending ? kmeshStage(kmeshLabel, kmeshSent, kmeshTotal) : null;
@@ -524,6 +525,8 @@ export function MessageBubble({
               backgroundColor: pressed ? theme.surfacePressed : bubbleColor,
               borderColor: highlightActive ? theme.accent : theme.dark ? 'rgba(255,255,255,0.07)' : item.mine ? 'transparent' : theme.line,
               borderWidth: highlightActive ? 1.5 : 1,
+              // Пришло или ушло напрямую по kMesh: сервер ещё не видел — пунктирная рамка.
+              ...(unsynced && !highlightActive ? { borderStyle: 'dashed' as const, borderColor: theme.warning, borderWidth: 1.5 } : null),
               ...(Platform.OS === 'web'
                 ? ({ backdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)', WebkitBackdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)' } as object)
                 : null),
@@ -661,6 +664,12 @@ export function MessageBubble({
           ) : null}
 
           <View style={styles.metaRow}>
+            {unsynced ? (
+              <>
+                <Ionicons name="cloud-offline-outline" size={11} color={theme.warning} />
+                <Text style={[styles.meta, { color: theme.warning }]}>только kMesh</Text>
+              </>
+            ) : null}
             {mesh ? <KmeshCaption text={mesh.caption} color={item.mine ? tickSent : theme.textSecondary} /> : null}
             {!mesh && item.mine && kmeshLabel ? <Ionicons name="radio-outline" size={10} color={tickSent} accessibilityLabel="Отправлено через kMesh" /> : null}
             {viewsCount != null ? (

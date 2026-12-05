@@ -64,6 +64,13 @@ export function sendKmeshDataPayload(envelope: Uint8Array, voice = false, iface:
   return true;
 }
 
+/** Кадр переписки без Hub: всем телефонам кластера. */
+export function sendKmeshPeerPayload(envelope: Uint8Array): boolean {
+  if (!active) return false;
+  void active.sendDataPayload(envelope, 0xffffffff, { peer: true }).catch(() => false);
+  return true;
+}
+
 /** Opus-кадр звонка по E-kMesh (только при отсутствии интернета). */
 export function sendKmeshAudio(roomId: string, seq: number, opus: Uint8Array): boolean {
   if (!active) return false;

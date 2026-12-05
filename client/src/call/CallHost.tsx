@@ -19,7 +19,7 @@ import { startCallKeepAlive } from './callBackground';
 import { ParticipantSheet } from './ParticipantSheet';
 import { CallAudioSheet } from './CallAudioSheet';
 import { callFlag } from './callFlags';
-import { chooseCallChannel, type ChannelChoice } from './meshLinkState';
+import { chooseCallChannel, getMeshLinkState, type ChannelChoice } from './meshLinkState';
 import {
   joinCallRoom,
   type CallParticipantView,
@@ -34,6 +34,7 @@ const ERRORS: Record<string, string> = {
   calls_not_allowed_in_channels: 'Звонки в каналах недоступны',
   call_ended: 'Звонок уже завершён',
   call_full: 'В звонке нет свободных мест',
+  lora_quota: 'Лимит звонков по LoRa — 20 минут в час — исчерпан',
   lora_busy: 'Канал занят: по LoRa через этот шлюз уже идут два разговора',
   call_forbidden: 'У вас нет доступа к этому звонку',
   call_not_allowed: 'Пользователю нельзя позвонить, лучше напишите сообщение',
@@ -341,15 +342,30 @@ function ActiveCall({ session }: { session: CallSession }) {
     if (callIdRef.current && activeCallId === null && !closedRef.current && phase !== 'starting') void leave(false);
   }, [activeCallId, leave, phase]);
 
-  // Разговор по LoRa ограничен 10 минутами: канал общий, его ждут другие.
+  // LoRa — не больше 20 минут в час на человека. Считается только время, пока путь до шлюза действительно идёт через
+  // LoRa: модули сами уводят голос на ESP-NOW, когда такой путь появляется.
   React.useEffect(() => {
-    if (phase !== 'connected' || !loraCallRef.current) return undefined;
-    const timer = setTimeout(() => {
-      useStore.getState().pushToast({ kind: 'info', message: 'Разговор по LoRa ограничен 10 минутами: канал нужен другим' });
-      void leave(true);
-    }, Math.max(0, connectedAtRef.current + 10 * 60_000 - Date.now()));
-    return () => clearTimeout(timer);
-  }, [phase, leave]);
+    if (phase !== 'connected' || !meshMode) return undefined;
+    let pending = 0;
+    const timer = setInterval(() => {
+      const iface = getMeshLinkState()?.gwIface;
+      if (iface === 1 || (iface !== 0 && loraCallRef.current)) pending += 5;
+      if (pending < 15) return;
+      const seconds = pending;
+      pending = 0;
+      void api
+        .callMeshLora(callIdRef.current, seconds)
+        .then((r) => {
+          if (r.leftSec > 0) return;
+          useStore.getState().pushToast({ kind: 'info', message: 'Лимит звонков по LoRa — 20 минут в час — исчерпан' });
+          void leave(true);
+        })
+        .catch(() => {
+          pending += seconds;
+        });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [phase, leave, meshMode]);
 
   React.useEffect(() => {
     if (phase !== 'connected') return undefined;

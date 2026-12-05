@@ -57,6 +57,8 @@ enum kl_search_type_t : uint8_t {
 /** Только LoRa (L-kMesh) / только ESP-NOW (E-kMesh); вместе с VOICE. */
 #define KL_RPC_DP_FLAG_LORA 0x02
 #define KL_RPC_DP_FLAG_ESPNOW 0x04
+/** Телефоны друг другу без Hub: пакет расходится по кластеру всем подключённым телефонам. */
+#define KL_RPC_DP_FLAG_PEER 0x08
 
 #define KL_SEARCH_MAX_RESULTS 5
 #define KL_FEED_MAX_ENTRIES 5

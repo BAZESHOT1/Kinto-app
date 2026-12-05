@@ -534,6 +534,23 @@ void KlintoOta::maybe_finish_download(uint32_t now_ms) {
   reboot_at_ms_ = now_ms + 3000;
 }
 
+bool KlintoOta::apply_local(const kl_ota_manifest_t &m, uint32_t now_ms) {
+  if (!has_platform_ || !platform_.verify_signature || state_ != KL_OTA_IDLE || source_) return false;
+  if (m.chip != chip_arch_ || m.variant != variant_ || m.base_build != current_build_ ||
+      m.target_build <= current_build_ || m.target_build == bad_build_ || kl_ota_manifest_is_full(&m)) {
+    return false;
+  }
+  uint8_t digest[32];
+  kl_ota_manifest_digest(&m, digest);
+  if (!platform_.verify_signature(platform_.ctx, digest, m.sig, m.sig_len)) return false;
+  manifest_ = m;
+  has_manifest_ = true;
+  full_ = false;
+  finish_at_ms_ = now_ms;
+  set_state(KL_OTA_VERIFYING);
+  return true;
+}
+
 bool KlintoOta::apply_patch() {
   if (!has_platform_ || !platform_.begin_target || !platform_.write_target ||
       !platform_.commit_target || !platform_.read_running) {

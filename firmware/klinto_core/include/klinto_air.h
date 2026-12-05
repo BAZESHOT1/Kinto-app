@@ -20,7 +20,8 @@ inline bool kl_air_allow(kl_air_budget_t *b, uint32_t air_ms, uint32_t per_min, 
     b->at_ms = back >= b->spent_ms ? now_ms : b->at_ms + (uint32_t)((uint64_t)back * 60000u / per_min);
     b->spent_ms = back >= b->spent_ms ? 0u : b->spent_ms - back;
   }
-  const uint32_t limit = per_min * (voice ? 50u : 60u); /* голосу — пять шестых часового запаса */
+  /* Голосу — до 12 минут эфира в час (два звонка по 20 минут через шлюз), остальному трафику — ещё минута сверху. */
+  const uint32_t limit = per_min * (voice ? 120u : 130u);
   return b->spent_ms + air_ms <= limit;
 }
 

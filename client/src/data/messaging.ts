@@ -78,6 +78,8 @@ export interface ViewMessage {
   longRef?: LongRef;
   /** Получено по kMesh и ещё не перечитано с сервера. */
   viaMesh?: boolean;
+  /** Передано напрямую по kMesh без Hub: сервер этого сообщения ещё не видел. */
+  unsynced?: boolean;
   kmeshLabel?: string;
   /** KMesh msg_uuid: по нему приходят квитанции. */
   msgUuid?: string;
@@ -842,7 +844,7 @@ export async function loadChatMessages(chat: Chat, myUsername: string, limit = 6
   if (Array.isArray(cached)) {
     for (const m of cached) {
       // Пришедшее по kMesh новее всего, что вернул сервер (ответ мог быть старым): не выбрасываем.
-      const freshMesh = Boolean(m?.viaMesh && m.seq > newestSeq);
+      const freshMesh = Boolean(m?.unsynced || (m?.viaMesh && m.seq > newestSeq));
       if (!m || (!freshMesh && !m.pending && !m.failed && m.seq > 0)) continue;
       if (m.clientId && confirmedClients.has(m.clientId)) continue;
       if (m.id && serverIds.has(m.id)) continue;

@@ -86,7 +86,7 @@ async function flushV1Queue(): Promise<void> {
         const ok = await Promise.race([
           v1Sender(item.chatId, item.text, item.clientId),
           // Длинный текст идёт частями несколько минут.
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_SEND_TIMEOUT_MS)),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_SEND_TIMEOUT_MS * 3)),
         ]);
         if (!ok) {
           item.attempts += 1;

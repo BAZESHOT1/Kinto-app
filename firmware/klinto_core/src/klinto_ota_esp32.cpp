@@ -861,13 +861,14 @@ void kl_ota_esp32_remote_service() {
 
 bool kl_ota_esp32_query(const char *hub_url, const char *token, const char *chip_name, uint8_t chip_arch,
                         uint8_t variant, uint16_t base_build, uint32_t gw_id, bool self_update,
-                        kl_ota_manifest_t *out, char *path, size_t path_cap, bool *is_full) {
+                        kl_ota_manifest_t *out, char *path, size_t path_cap, bool *is_full, bool allow_patch) {
   if (!hub_url || !token || !chip_name || !out || !path || !is_full) return false;
   HttpUrl url;
   if (!parseHttpUrl(hub_url, &url)) return false;
   char q[192];
-  snprintf(q, sizeof(q), "/v1/kmesh/v1/ota/latest?chip=%s&base_build=%u&variant=%u&gw=%lu&self=%u",
-           chip_name, (unsigned)base_build, (unsigned)variant, (unsigned long)gw_id, self_update ? 1u : 0u);
+  snprintf(q, sizeof(q), "/v1/kmesh/v1/ota/latest?chip=%s&base_build=%u&variant=%u&gw=%lu&self=%u&patch=%u",
+           chip_name, (unsigned)base_build, (unsigned)variant, (unsigned long)gw_id, self_update ? 1u : 0u,
+           self_update && allow_patch ? 1u : 0u);
   strncpy(url.path, q, sizeof(url.path) - 1);
   char body[1024];
   if (httpGet(url, token, body, sizeof(body)) <= 0) return false;
@@ -1025,7 +1026,7 @@ bool kl_ota_esp32_sync_chip(const char *, const char *, const char *, uint8_t, u
 int kl_ota_esp32_plan(const char *, const char *, uint32_t, char *, size_t) { return -1; }
 void kl_ota_esp32_remote_service() {}
 bool kl_ota_esp32_query(const char *, const char *, const char *, uint8_t, uint8_t, uint16_t, uint32_t, bool,
-                        kl_ota_manifest_t *, char *, size_t, bool *) {
+                        kl_ota_manifest_t *, char *, size_t, bool *, bool) {
   return false;
 }
 bool kl_ota_esp32_install_full(const char *, const char *, const char *, const kl_ota_manifest_t *) { return false; }

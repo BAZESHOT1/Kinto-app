@@ -33,6 +33,7 @@ import { onMeshEnvelope } from '../src/modules/meshLink';
 import { decryptEnvelopeAuto, flushOutbox, postReceiptsInBackground, sendMessage } from '../src/data/messaging';
 import { takeUnsentMeshTexts, queueMeshTextForServer } from '../src/modules/meshLink';
 import { onLongMessage } from '../src/data/longText';
+import { flushPeerPending, onPeerEvent } from '../src/modules/meshPeer';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 void loadSeenNonces();
@@ -338,6 +339,15 @@ function RealtimeBridge() {
      * (Hub дедуплицирует по clientId) и обновляем их в ленте — без «вечной» отправки.
      */
     const deliverStrandedMeshTexts = async () => {
+      // Доставленное напрямую без Hub: досылаем на сервер и снимаем пометку «не на сервере».
+      const author = useStore.getState().me?.username ?? getSession()?.username ?? '';
+      await flushPeerPending(async (item) => {
+        const saved = await sendMessage(item.chatId, { text: item.text }, 'text', author, { clientId: item.clientId, httpOnly: true });
+        qc.setQueryData<any[]>(['messages', item.chatId], (prev) =>
+          Array.isArray(prev) ? prev.map((m) => (m?.clientId === item.clientId ? { ...m, ...saved, unsynced: false, viaMesh: false, kmeshLabel: undefined } : m)) : prev,
+        );
+        return saved.delivered;
+      }).catch(() => undefined);
       const items = takeUnsentMeshTexts();
       if (!items.length) return;
       const me = useStore.getState().me?.username ?? getSession()?.username ?? '';
@@ -796,6 +806,55 @@ function RealtimeBridge() {
       })();
     });
 
+    /* Переписка напрямую между телефонами, без Hub. */
+    const patchFeed = async (chatId: string, change: (list: any[]) => any[]) => {
+      const cached = ((await loadCachedMessages(chatId).catch(() => null)) ?? []) as any[];
+      queryClient.setQueryData<any[]>(['messages', chatId], (prev) => {
+        const next = change(Array.isArray(prev) && prev.length ? prev : cached);
+        saveMessages(chatId, next);
+        return next;
+      });
+    };
+    const unsubPeer = onPeerEvent((event) => {
+      if (event.type === 'delivered') {
+        void patchFeed(event.chatId, (list) =>
+          list.map((m) => (m?.clientId === event.clientId ? { ...m, unsynced: true, viaMesh: true, pending: false, delivered: true, kmeshLabel: undefined } : m)),
+        );
+        return;
+      }
+      const p = event.message;
+      const message = {
+        id: `peer-${p.clientId}`,
+        clientId: p.clientId,
+        seq: 0,
+        senderUsername: p.senderUsername,
+        mine: false,
+        createdAt: p.createdAt,
+        kind: p.payload.file ? 'media' : 'text',
+        text: p.payload.text ?? '',
+        file: p.payload.file,
+        files: p.payload.files,
+        replyTo: p.replyTo,
+        scheme: p.scheme,
+        reactions: [],
+        delivered: true,
+        failed: false,
+        pending: false,
+        viaMesh: true,
+        unsynced: true,
+      };
+      void patchFeed(p.chatId, (list) =>
+        list.some((m) => m?.clientId === p.clientId)
+          ? list
+          : [...list, message].sort((a, b) => new Date(a?.createdAt ?? 0).getTime() - new Date(b?.createdAt ?? 0).getTime()),
+      );
+      bumpChatInList(queryClient, p.chatId, p.createdAt, false);
+      useStore.getState().setChatPreview(p.chatId, { id: message.id, text: message.text, kind: message.kind as never, mine: false, at: p.createdAt });
+      if (AppState.currentState !== 'active' && !useStore.getState().mutedChats.includes(p.chatId)) {
+        void showMeshLocalNotification({ chatId: p.chatId, messageId: message.id, title: p.senderUsername, body: message.text || 'Голосовое сообщение', kind: message.kind as never });
+      }
+    });
+
     const unsubMesh = onMeshEnvelope((raw) => {
       if (useStore.getState().transportOnline) return;
       const item = raw as unknown as Record<string, any>;
@@ -895,6 +954,7 @@ function RealtimeBridge() {
       disposed = true;
       stopPolling();
       unsubMesh();
+      unsubPeer();
       unsubLong();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);

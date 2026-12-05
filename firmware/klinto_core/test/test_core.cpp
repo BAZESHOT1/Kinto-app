@@ -1386,6 +1386,19 @@ static void test_ota(void) {
   ota.tick(9000);
   CHECK(f.rebooted);
 
+  /* Шлюз накладывает уже скачанный патч на себя; чужая база отклоняется. */
+  KlintoOta self_ota;
+  self_ota.init(&plat, KL_CHIP_ESP32C3, 120, 120);
+  kl_ota_manifest_t wrong = m;
+  wrong.base_build = 119;
+  CHECK(!self_ota.apply_local(wrong, 100));
+  f.target_len = 0;
+  f.patch_len = make_test_patch(f.base, f.base_len, target, sizeof(target), add, sizeof(add), split, f.patch, sizeof(f.patch));
+  CHECK(self_ota.apply_local(m, 100));
+  self_ota.tick(200);
+  CHECK(self_ota.state() == KL_OTA_PENDING_REBOOT);
+  CHECK(f.target_len == sizeof(target) && !memcmp(f.target, target, sizeof(target)));
+
   /* Анти-откат: старый build игнорируется. */
   KlintoOta ota2;
   ota2.init(&plat, KL_CHIP_ESP32C3, 130, 130);
@@ -1632,10 +1645,10 @@ static void test_load_and_voice_iface(void) {
   CHECK(!flow.note(2, 200, 13200));
   CHECK(!flow.note(1, 200, 60000));
 
-  /* Бюджет эфира: за час 360 с, голосу из них 300 с; восстанавливается по 6 с в минуту. */
+  /* Бюджет эфира: запас 780 с, голосу из них 720 с; восстанавливается по 6 с в минуту. */
   kl_air_budget_t air_b = {0, 0};
-  CHECK(kl_air_allow(&air_b, 300000u, 6000u, true, 0));
-  kl_air_spend(&air_b, 300000u);
+  CHECK(kl_air_allow(&air_b, 720000u, 6000u, true, 0));
+  kl_air_spend(&air_b, 720000u);
   CHECK(!kl_air_allow(&air_b, 200u, 6000u, true, 0));
   CHECK(kl_air_allow(&air_b, 200u, 6000u, false, 0));
   CHECK(kl_air_allow(&air_b, 200u, 6000u, true, 60000u));

@@ -375,7 +375,8 @@ bool KlintoRouter::send(kl_packet_t *pkt, uint32_t now_ms, uint8_t iface_hint, b
                                       : find_route(pkt->dst_id);
   pkt->ttl = hop_limit(known ? known->hops : pkt->dst_id == KL_ANY_GATEWAY_ID && gw_.valid ? gw_.hops : 0xFF);
   pkt->hop_count = 0;
-  if (need_ack) pkt->flags |= KL_FLAG_NEED_ACK;
+  /* Широковещательный пакет не подтверждают: ответили бы все соседи разом. */
+  if (need_ack && pkt->dst_id != KL_BROADCAST_ID) pkt->flags |= KL_FLAG_NEED_ACK;
   uint32_t hop = KL_INVALID_ID;
   uint8_t iface = KL_IFACE_ESPNOW;
 
@@ -795,6 +796,11 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
         stats_.delivered++;
         if (pkt->flags & KL_FLAG_NEED_ACK) send_ack(pkt, iface, now_ms);
         if (sink_.deliver) sink_.deliver(sink_.ctx, pkt, rssi, iface);
+        /* Широковещательные данные телефонов идут дальше по кластеру. */
+        if (pkt->type == KL_TYPE_DATA_PAYLOAD && pkt->dst_id == KL_BROADCAST_ID && relay_enabled() &&
+            (uint8_t)(pkt->hop_count + 1) < (pkt->ttl > KL_HOP_LIMIT_MAX ? KL_HOP_LIMIT_MAX : pkt->ttl)) {
+          schedule_broadcast(pkt, rssi, now_ms, iface);
+        }
         return;
       default:
         if (sink_.deliver) sink_.deliver(sink_.ctx, pkt, rssi, iface);
