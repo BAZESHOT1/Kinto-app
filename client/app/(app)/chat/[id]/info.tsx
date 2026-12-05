@@ -149,6 +149,17 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     // перерисовывать весь экран.
     if (!loadedOnce.current) setLoading(true);
     setLoadError('');
+    const fromList = () =>
+      qc.getQueryData<Chat>(['chat', chatId]) ?? qc.getQueryData<Chat[]>(['chats', myUsername])?.find((c) => c.id === chatId) ?? null;
+    // Без интернета ответ по радио идёт десятки секунд: сначала показываем сохранённое.
+    const saved = !loadedOnce.current && !useStore.getState().transportOnline ? fromList() : null;
+    if (saved) {
+      setChat(saved);
+      setFromCache(true);
+      setSubscribed(saved.members.some((m) => m.username === myUsername));
+      setLoading(false);
+      loadedOnce.current = true;
+    }
     try {
       const fresh = await api.api.getChat(chatId);
       setChat(fresh);
@@ -159,10 +170,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     } catch (e: unknown) {
       // Без интернета (KMesh) показываем данные чата из локального кэша:
       // шапка и вкладки должны открываться, а не упираться в ошибку сети.
-      const cached =
-        qc.getQueryData<Chat>(['chat', chatId]) ??
-        (useStore.getState() as unknown as { chats?: Chat[] }).chats?.find((c) => c.id === chatId) ??
-        null;
+      const cached = fromList();
       if (cached) {
         setChat(cached);
         setFromCache(true);

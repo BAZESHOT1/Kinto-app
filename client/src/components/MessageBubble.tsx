@@ -1,4 +1,5 @@
 import { Plate, plateFill, PLATE_BLUR } from './chat/Plate';
+import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
 import React from 'react';
 import { Alert, Animated, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
@@ -356,7 +357,8 @@ export function MessageBubble({
   const kmeshTotal = (item as { kmeshTotal?: number }).kmeshTotal;
   const kmeshSent = (item as { kmeshSent?: number }).kmeshSent;
   const kmeshLabel = (item as { kmeshLabel?: string }).kmeshLabel;
-  const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel));
+  const viaModule = useStore((s) => !s.transportOnline && Boolean(s.transportModule || s.transportDirectPeer));
+  const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel || viaModule));
   const mesh = meshSending ? kmeshStage(kmeshLabel, kmeshSent, kmeshTotal) : null;
   const uploading = item.mine && item.pending && (uploadStage != null || (uploadProgress != null && uploadProgress < 1));
   const progressPct = Math.round(Math.max(0, Math.min(1, uploadProgress ?? 0)) * 100);

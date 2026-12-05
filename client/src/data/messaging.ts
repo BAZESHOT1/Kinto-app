@@ -71,6 +71,8 @@ export interface ViewMessage {
   delivered: boolean;
   /** Получатель открыл чат: две галочки. */
   read?: boolean;
+  /** Состояние отправки через kMesh. */
+  kmeshLabel?: string;
   /** KMesh msg_uuid: по нему приходят квитанции. */
   msgUuid?: string;
   failed: boolean;
@@ -268,6 +270,7 @@ export async function sendMessage(
         delivered: false,
         failed: false,
         pending: true,
+        kmeshLabel: 'Передано в mesh',
         asChannel: opts.asChannel,
       };
     }
@@ -445,7 +448,7 @@ export async function sendMessage(
       // но Hub ещё не знает о нём. При появлении интернета оно уйдёт на сервер
       // (идемпотентно по clientId), и история не потеряется после перезапуска.
       await enqueueOutbox(item).catch(() => undefined);
-      return { ...draft, delivered: false, pending: true, clientId };
+      return { ...draft, delivered: false, pending: true, clientId, kmeshLabel: 'Передано в mesh' };
     }
     // связь недоступна (нет интернета и модуля): держим шифротекст в очереди
     item.objectId = '';

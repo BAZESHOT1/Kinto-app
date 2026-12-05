@@ -1982,7 +1982,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       }}
       // Один контроллер клавиатуры: KAV. KeyboardProvider отключает системный resize, поэтому на Android тоже отступ.
       behavior={Platform.OS === 'web' ? undefined : 'padding'}
-      keyboardVerticalOffset={0}
+      // Avoider лежит ниже верхнего отступа оболочки и сам этого не видит: без поправки поле ввода наполовину под клавиатурой.
+      keyboardVerticalOffset={Platform.OS === 'web' ? 0 : shell.paddingTop}
     >
       <View
         ref={dragRootRef}

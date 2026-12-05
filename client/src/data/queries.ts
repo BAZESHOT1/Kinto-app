@@ -1,3 +1,4 @@
+import * as React from 'react';
 /**
  * Серверные данные (react-query). Все вызовы — реальные, без кеширования моков.
  */
@@ -173,6 +174,16 @@ export function useSetChatArchived() {
 }
 
 export function useChatMessages(chat: Chat | null) {
+  const qc = useQueryClient();
+  const chatId = chat?.id;
+  React.useEffect(() => {
+    if (!chatId || useStore.getState().transportOnline || qc.getQueryData<ViewMessage[]>(['messages', chatId])?.length) return;
+    void loadCachedMessages(chatId).then((cached) => {
+      if (cached?.length && !qc.getQueryData<ViewMessage[]>(['messages', chatId])?.length) {
+        qc.setQueryData(['messages', chatId], cached as ViewMessage[], { updatedAt: 0 });
+      }
+    });
+  }, [chatId, qc]);
   return useQuery<ViewMessage[]>({
     queryKey: ['messages', chat?.id],
     enabled: Boolean(chat),
