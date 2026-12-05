@@ -410,7 +410,10 @@ bool KlintoNode::begin() {
     /* C3/C6: BLE и ESP-NOW делят радио. Modem sleep приводил к пропуску
      * GW_BEACON и RREP, из-за чего узел не видел шлюз. Держим радио
      * активным (для носимого модуля важнее стабильность, чем микро-экономия). */
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+    /* Только C3 Super Mini: на полной мощности его антенна и питание не держат связь. */
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
+#endif
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
     /* Wi-Fi mesh: только b/g/n, без LR-PHY. LR на паре C3+ESP32-классик

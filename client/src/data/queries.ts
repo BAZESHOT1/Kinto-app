@@ -1208,5 +1208,6 @@ export function humanError(err: unknown): string {
       default: return err.message || 'Ошибка сети.';
     }
   }
+  if (err instanceof Error && err.name === 'ModuleTransportError') return err.message;
   return 'Что-то пошло не так. Попробуйте ещё раз.';
 }

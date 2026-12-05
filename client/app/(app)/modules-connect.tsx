@@ -49,6 +49,7 @@ export default function ModulesConnectScreen() {
           await refreshNearby(identity?.blePrefix ?? null, new Set(ownedKey.split(',').filter(Boolean)));
           if (alive) setScanNote('');
         } catch (e) {
+          console.log('[ble] nearby failed:', e instanceof Error ? `${e.name}: ${e.message}` : String(e));
           if (alive) setScanNote(humanError(e));
         }
         if (alive) timer = setTimeout(() => void look(), 7000);
@@ -73,7 +74,7 @@ export default function ModulesConnectScreen() {
       /* Без интернета запрос уходит через сам модуль. */
       await askOwner(d);
       setAsked((v) => [...v, d.mod6]);
-      toast('success', 'Запрос отправлен владельцу');
+      toast('success', 'Запрос получен: ждём решения владельца');
     } catch (e) {
       toast('error', humanError(e));
     }

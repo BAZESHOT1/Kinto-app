@@ -37,7 +37,7 @@ export function ModuleAutoBanner() {
   const failed = data.phase === 'failed';
   const asked = data.phase === 'asked';
   const request = data.phase === 'request';
-  const title = asked ? 'Запрос отправлен' : request ? 'Рядом личный модуль kMesh' : connected ? 'Модуль подключён' : failed ? 'Не удалось подключить' : connecting ? 'Подключение модуля' : 'Найден модуль Kinto';
+  const title = asked ? 'Запрос получен' : request ? 'Отправить запрос на использование частного модуля?' : connected ? 'Модуль подключён' : failed ? 'Не удалось подключить' : connecting ? 'Подключение модуля' : 'Найден модуль Kinto';
 
   return (
     <MotiView
@@ -92,7 +92,7 @@ export function ModuleAutoBanner() {
             )}
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '800' }} numberOfLines={1}>
+            <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '800' }} numberOfLines={2}>
               {title}
             </Text>
             <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
@@ -129,7 +129,7 @@ export function ModuleAutoBanner() {
               <Pressable
                 onPress={() => void connection.acceptAutoModule()}
                 accessibilityRole="button"
-                accessibilityLabel={failed ? 'Повторить' : request ? 'Запросить доступ' : 'Подключить модуль'}
+                accessibilityLabel={failed ? 'Повторить' : request ? 'Отправить запрос' : 'Подключить модуль'}
                 style={({ pressed }) => ({
                   flex: 1,
                   minHeight: 38,
@@ -141,7 +141,7 @@ export function ModuleAutoBanner() {
                 })}
               >
                 <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '800' }}>
-                  {failed ? 'Повторить' : request ? 'Запросить' : 'Подключить'}
+                  {failed ? 'Повторить' : request ? 'Отправить' : 'Подключить'}
                 </Text>
               </Pressable>
             ) : null}

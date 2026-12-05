@@ -16,7 +16,7 @@ import { grantedModules, refreshAccess } from './access';
 import { meshFetchVia } from './meshHttp';
 import { classifyModuleName, parseModuleBleName } from './identity';
 import { createBleTransport, type ScannedModuleInfo } from './transport';
-import type { ModuleConnection, ModuleInfo } from './types';
+import { ModuleTransportError, type ModuleConnection, type ModuleInfo } from './types';
 
 export type PoolMode = 'auto' | 'selected' | 'manual';
 export type ModuleKind = 'own' | 'granted' | 'public';
@@ -99,7 +99,7 @@ export async function connectNearby(device: { id: string; mod6: string }): Promi
   try {
     const info = await transport.openDevice(device.id);
     if (info.access === 'none') {
-      throw new Error((transport as { loginProblem?: string }).loginProblem || 'Модуль не дал доступ.');
+      throw new ModuleTransportError((transport as { loginProblem?: string }).loginProblem || 'Модуль не дал доступ.', 'handshake');
     }
     if (!onGranted) throw new Error('Приложение ещё запускается, повторите.');
     onGranted(transport, info);
@@ -302,7 +302,7 @@ async function checkGranted(): Promise<void> {
 
 /** Событие доступа от Hub — через интернет или kMesh. */
 export async function onAccessEvent(event: string): Promise<void> {
-  const text: Record<string, string> = { request: 'Новый запрос доступа к вашему модулю', denied: 'Владелец отклонил запрос доступа', revoked: 'Доступ к модулю отозван' };
+  const text: Record<string, string> = { request: 'Запрос получен: пользователь просит доступ к вашему модулю', denied: 'Запрос отклонён: владелец не разрешил доступ к модулю', revoked: 'Доступ к модулю отозван' };
   if (text[event]) useStore.getState().pushToast({ kind: 'info', message: text[event] });
   if (event === 'denied') stopWaiting();
   else await checkGranted();
