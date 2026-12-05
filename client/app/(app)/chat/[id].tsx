@@ -10,6 +10,7 @@ import {
   Keyboard,
   Modal,
   KeyboardAvoidingView as RNKeyboardAvoidingView,
+  StatusBar,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Platform,
@@ -1983,7 +1984,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       // Один контроллер клавиатуры: KAV. KeyboardProvider отключает системный resize, поэтому на Android тоже отступ.
       behavior={Platform.OS === 'web' ? undefined : 'padding'}
       // Avoider лежит ниже верхнего отступа оболочки и сам этого не видит: без поправки поле ввода наполовину под клавиатурой.
-      keyboardVerticalOffset={Platform.OS === 'web' ? 0 : shell.paddingTop}
+      // На Android окно может начинаться под статус-баром (insets.top = 0): тогда поправка — вся его высота.
+      keyboardVerticalOffset={Platform.OS === 'web' ? 0 : Platform.OS === 'android' ? Math.max(shell.paddingTop, StatusBar.currentHeight ?? 0) : shell.paddingTop}
     >
       <View
         ref={dragRootRef}
