@@ -422,6 +422,7 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
   const mine = Boolean(item.mine);
   const [playing, setPlaying] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
+  const [broken, setBroken] = React.useState(false);
   // Длительность сохраняется при отправке — показываем сразу, а не 0:00.
   const [duration, setDuration] = React.useState<number | null>(item.file?.duration ?? null);
   React.useEffect(() => {
@@ -444,9 +445,13 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
       return;
     }
     setLoading(true);
+    setBroken(false);
     try {
       const opened = await openMessageFile(item);
-      if (!opened) return;
+      if (!opened) {
+        setBroken(true);
+        return;
+      }
       playerRef.current = await createVoicePlayer(opened.bytes, opened.mime || item.file?.mime || 'audio/webm', {
         duration: (d) => setDuration(d),
         position: (p) => setPosition(p),
@@ -457,8 +462,10 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
       });
       await playerRef.current.play();
       setPlaying(true);
-    } catch {
-      /* воспроизведение недоступно */
+    } catch (e) {
+      console.warn('[voice] playback failed', e);
+      // Плеер создан, но запуск отклонён (iOS требует нового касания) — следующее нажатие сыграет.
+      if (!playerRef.current) setBroken(true);
     } finally {
       setLoading(false);
     }
@@ -503,6 +510,7 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
         </View>
         <Text style={{ color: timeColor, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
           {formatDuration(shown ?? 0) || '0:00'}
+          {broken ? ' · не удалось воспроизвести' : ''}
           {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
         </Text>
       </View>
