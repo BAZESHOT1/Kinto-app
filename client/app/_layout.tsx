@@ -32,6 +32,7 @@ import { useHaptics } from '../src/components/useHaptics';
 import { onMeshEnvelope } from '../src/modules/meshLink';
 import { decryptEnvelopeAuto, flushOutbox, postReceiptsInBackground, sendMessage } from '../src/data/messaging';
 import { takeUnsentMeshTexts, queueMeshTextForServer } from '../src/modules/meshLink';
+import { onLongMessage } from '../src/data/longText';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 void loadSeenNonces();
@@ -782,12 +783,25 @@ function RealtimeBridge() {
 
     // Входящие через модуль: обрабатываем как WS-событие только когда
     // интернета нет, иначе сервер доставит их сам (и будет дубль).
+    // Догрузилось длинное сообщение: подставляем текст вместо заглушки.
+    const unsubLong = onLongMessage((ref, body) => {
+      void (async () => {
+        const cached = ((await loadCachedMessages(ref.chatId).catch(() => null)) ?? []) as any[];
+        queryClient.setQueryData<any[]>(['messages', ref.chatId], (prev) => {
+          const list = Array.isArray(prev) && prev.length ? prev : cached;
+          const next = list.map((m) => (m?.id === ref.id ? { ...m, ...body, longRef: undefined } : m));
+          saveMessages(ref.chatId, next);
+          return next;
+        });
+      })();
+    });
+
     const unsubMesh = onMeshEnvelope((raw) => {
       if (useStore.getState().transportOnline) return;
       const item = raw as unknown as Record<string, any>;
       const chatId = typeof item.chatId === 'string' ? item.chatId : '';
       const ciphertext = typeof item.envelopeB64 === 'string' ? item.envelopeB64 : '';
-      if (!chatId || !ciphertext) return;
+      if (!chatId || (!ciphertext && !item.long)) return;
       if (item.senderUserId && item.senderUserId === getSession()?.userId) return;
       // Это сообщение уже показано (пришло по сети или раньше через kMesh) — не дублируем.
       if (isNonceSeen(item.nonce)) return;
@@ -809,7 +823,8 @@ function RealtimeBridge() {
             nonce: item.nonce,
             header: item.header,
             // Именно envelopeB64: конверт без него и без objectId читается как пустое системное сообщение.
-            envelopeB64: ciphertext,
+            envelopeB64: ciphertext || undefined,
+            long: item.long === true,
             scheme: item.scheme,
             keyVersion: item.keyVersion,
             replyTo: item.replyTo,
@@ -880,6 +895,7 @@ function RealtimeBridge() {
       disposed = true;
       stopPolling();
       unsubMesh();
+      unsubLong();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);

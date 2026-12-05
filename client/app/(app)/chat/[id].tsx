@@ -56,6 +56,7 @@ import { ChatSearchBar } from '../../../src/components/chat/ChatSearchBar';
 import { PinnedBanner } from '../../../src/components/chat/PinnedBanner';
 import { ReplyBar } from '../../../src/components/chat/ReplyBar';
 import { ScrollToBottom } from '../../../src/components/chat/ScrollToBottom';
+import { ensureLong } from '../../../src/data/longText';
 import { findCachedChat, getCachedMessages, loadCachedMessages, saveMessages } from '../../../src/data/cache';
 import { kmeshV1List, kmeshV1Remove } from '../../../src/data/db';
 import { cancelMeshText } from '../../../src/modules/meshLink';
@@ -373,6 +374,11 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (chatQuery.isFetchedAfterMount && queryMessages) return [];
     return cachedMessages;
   }, [queryMessages, cachedMessages, chatQuery.isFetchedAfterMount]);
+
+  // Недогруженные по kMesh длинные сообщения (например, после перезапуска) забираем снова.
+  useEffect(() => {
+    for (const m of data) if (m.longRef) ensureLong(m.longRef, null);
+  }, [data]);
 
   /* ---------------------------------------------- оптимистичные сообщения */
   const upsertOptimistic = useCallback((message: ViewMessage) => {

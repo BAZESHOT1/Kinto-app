@@ -14,7 +14,7 @@ import { deflateSync, inflateSync } from 'fflate';
 import { gcm } from '@noble/ciphers/aes';
 import { sha256 } from '@noble/hashes/sha2';
 import { ApiError, getSession } from '../data/api';
-import { fromB64, utf8Decode, utf8Encode } from '../crypto/core';
+import { fromB64, toB64, utf8Decode, utf8Encode } from '../crypto/core';
 import { randomBytes } from '../crypto/random';
 import { decodeEnvelope, encodeEnvelope, SCHEME_SESSION } from '../kmesh/v2/envelope';
 import { onKmeshDataPayload, onKmeshDataSegment } from '../kmesh/v1/events';
@@ -58,6 +58,7 @@ const READ_EVERY_MS: Array<[RegExp, number]> = [
   [/^\/v1\/kmesh\/v1\/access\/here/, 0],
   [/^\/v1\/calls\/(?!active)/, 0],
   [/^\/v1\/calls\/active/, 120_000],
+  [/\/mesh-part\?/, 0],
   [/^\/v1\/chats\/[^/?]+\/messages/, 180_000],
   [/^\/v1\/chats(\?|$)/, 300_000],
   [/.*/, 300_000],
@@ -238,7 +239,7 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
       return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
     } finally {
       // Служебные отметки (прочитано/просмотрено/печатает) данные не меняют и кэш не сбрасывают.
-      if (!/\/(read|mesh-text|mesh-envelope)$/.test(path)) invalidateMeshCache();
+      if (!/\/(read|mesh-text|mesh-envelope|mesh-part)$/.test(path)) invalidateMeshCache();
       release();
     }
   }
@@ -334,6 +335,7 @@ export function throwIfMeshError(response: MeshHttpResponse): void {
  * true — Hub подтвердил сохранение.
  */
 export async function sendTextViaData(chatId: string, text: string, clientId?: string): Promise<boolean> {
+  if (text.length > LONG_TEXT_CHARS) return sendLongText(chatId, text, clientId ?? `long-${Date.now().toString(36)}`);
   const res = await meshHttpFetch(`/v1/chats/${encodeURIComponent(chatId)}/mesh-text`, {
     method: 'POST',
     body: JSON.stringify({ text, clientId }),
@@ -341,6 +343,39 @@ export async function sendTextViaData(chatId: string, text: string, clientId?: s
   if (!res) return false;
   if (res.status >= 200 && res.status < 300) return true;
   // E2E-чат: Hub не шифрует за клиента — шифротекст собирает messaging.ts и отправляет sendEnvelopeViaData.
+  return false;
+}
+
+/** Тексты длиннее идут сжатыми и по частям. */
+export const LONG_TEXT_CHARS = 500;
+const PART_BYTES = 900;
+/** Какие части Hub уже подтвердил: повторная попытка продолжает с места обрыва. */
+const sentParts = new Map<string, Set<number>>();
+
+async function sendLongText(chatId: string, text: string, clientId: string): Promise<boolean> {
+  const packed = deflateSync(utf8Encode(text), { level: 9 });
+  const total = Math.ceil(packed.length / PART_BYTES);
+  if (total > 80 || text.length > 30_000) return false;
+  const acked = sentParts.get(clientId) ?? new Set<number>();
+  sentParts.set(clientId, acked);
+  for (let i = 0; i < total; i += 1) {
+    // Последнюю часть отправляем всегда: в ответ на неё Hub сообщает, что сообщение собрано.
+    if (acked.has(i) && i !== total - 1) continue;
+    const body = JSON.stringify({ clientId, i, total, data: toB64(packed.subarray(i * PART_BYTES, (i + 1) * PART_BYTES)) });
+    let res: MeshHttpResponse | null = null;
+    for (let attempt = 0; attempt < 4 && !res; attempt += 1) {
+      res = await meshHttpFetch(`/v1/chats/${encodeURIComponent(chatId)}/mesh-part`, { method: 'POST', body }).catch(() => null);
+    }
+    if (!res || res.status < 200 || res.status >= 300) return false;
+    if ((res.body as { done?: boolean } | null)?.done) {
+      sentParts.delete(clientId);
+      return true;
+    }
+    acked.add(i);
+    console.log('[kmesh]', 'long text part', `${i + 1}/${total}`);
+  }
+  // Все части отправлены, а Hub сообщение не собрал (части устарели): следующая попытка — заново.
+  sentParts.delete(clientId);
   return false;
 }
 

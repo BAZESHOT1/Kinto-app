@@ -828,6 +828,8 @@ export interface Envelope {
   header: unknown;
   /** Шифротекст inline для mesh-доставки без интернета (base64url). */
   envelopeB64?: string;
+  /** Длинное сообщение по kMesh: тело забирается частями. */
+  long?: boolean;
   replyTo: string | null;
   scheme?: 'server' | 'e2e';
   keyVersion?: number;

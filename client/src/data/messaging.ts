@@ -32,6 +32,7 @@ import { compressImage, uploadBytesWithProgress, type UploadStage } from './uplo
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
 import { loadCachedMessages } from './cache';
 import { markNonce } from './seenNonces';
+import { ensureLong, LONG_PLACEHOLDER, readLong, type LongRef } from './longText';
 import { useStore } from '../state/useStore';
 
 /**
@@ -72,6 +73,8 @@ export interface ViewMessage {
   /** Получатель открыл чат: две галочки. */
   read?: boolean;
   /** Состояние отправки через kMesh. */
+  /** Длинное сообщение, тело которого ещё идёт по kMesh. */
+  longRef?: LongRef;
   /** Получено по kMesh и ещё не перечитано с сервера. */
   viaMesh?: boolean;
   kmeshLabel?: string;
@@ -658,7 +661,7 @@ async function decryptWithKey(env: Envelope, rawKey: Uint8Array | null, myUserna
   // header. Но KMesh-сообщения тоже приходят без objectId — у них шифртекст
   // лежит в header.ciphertextB64. Их обязательно расшифровываем, иначе в
   // ленте появляется «Зашифрованное сообщение» вместо текста.
-  if (env.kind === 'system' || (!env.objectId && !env.envelopeB64)) {
+  if (env.kind === 'system' || (!env.objectId && !env.envelopeB64 && !env.long)) {
     const systemText = typeof envHeader.systemText === 'string' ? envHeader.systemText : '';
     return {
       ...common,
@@ -667,6 +670,19 @@ async function decryptWithKey(env: Envelope, rawKey: Uint8Array | null, myUserna
       systemActor: typeof envHeader.actorUsername === 'string' ? envHeader.actorUsername : undefined,
       systemTarget: typeof envHeader.targetUsername === 'string' ? envHeader.targetUsername : undefined,
       systemEvent: typeof envHeader.event === 'string' ? envHeader.event : undefined,
+      delivered: true,
+      failed: false,
+      pending: false,
+    };
+  }
+  if (env.long && !env.envelopeB64) {
+    // Длинное сообщение по kMesh: берём уже загруженное или показываем заглушку и забираем частями.
+    const ref: LongRef = { chatId: env.chatId, id: env.id, nonce: env.nonce };
+    const ready = await readLong(ref, rawKey);
+    if (!ready) ensureLong(ref, rawKey);
+    return {
+      ...common,
+      ...(ready ?? { text: LONG_PLACEHOLDER, longRef: ref }),
       delivered: true,
       failed: false,
       pending: false,
@@ -812,6 +828,11 @@ export async function loadChatMessages(chat: Chat, myUsername: string, limit = 6
   // Плюс оптимистичные сообщения из локального кэша, которых уже нет в
   // очереди (например, отправленные через mesh и ожидающие синхронизации).
   const cached = (await loadCachedMessages(chat.id).catch(() => null)) as ViewMessage[] | null;
+  // Без интернета Hub отдаёт по радио лишь несколько последних сообщений: более старые берём из сохранённых.
+  if (!useStore.getState().transportOnline && Array.isArray(cached) && envs.length) {
+    const oldestSeq = envs.reduce((min, env) => Math.min(min, env.seq || min), Number.MAX_SAFE_INTEGER);
+    out.unshift(...cached.filter((m) => m && !m.pending && !m.failed && m.seq > 0 && m.seq < oldestSeq));
+  }
   const newestSeq = envs.reduce((max, env) => Math.max(max, env.seq || 0), 0);
   if (Array.isArray(cached)) {
     for (const m of cached) {
