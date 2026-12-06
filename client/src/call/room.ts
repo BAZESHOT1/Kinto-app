@@ -46,6 +46,20 @@ export type JoinOptions = {
 
 const volumes = new Map<string, number>();
 
+/**
+ * Safari и PWA на iPhone/iPad: AudioContext, созданный после подключения к комнате, остаётся приостановленным —
+ * обработанный микрофон отдаёт тишину, а звук через WebAudio не слышен. Поэтому там звонок идёт без WebAudio.
+ */
+const iosWeb = (): boolean =>
+  Platform.OS === 'web' &&
+  typeof navigator !== 'undefined' &&
+  (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+
+/** Без WebAudio громкость ставится самому элементу audio, а он не принимает больше 100 %. */
+function applyVolume(p: unknown, v: number): void {
+  (p as { setVolume: (x: number) => void }).setVolume(iosWeb() ? Math.min(1, v) : v);
+}
+
 const view = (p: Participant, local: boolean): CallParticipantView => ({
   id: p.identity,
   name: p.name || p.identity,
@@ -76,7 +90,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   const room = new Room({
     adaptiveStream: false,
     // Web: громкость собеседников через WebAudio (GainNode) — доступно усиление выше 100 %.
-    webAudioMix: Platform.OS === 'web',
+    webAudioMix: Platform.OS === 'web' && !iosWeb(),
     dynacast: true,
     stopLocalTrackOnUnpublish: true,
     // Эквивалент getUserMedia({ audio: { noiseSuppression: true } }): web/Windows — браузерный движок,
@@ -122,12 +136,12 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     .on(RoomEvent.ParticipantConnected, (p) => {
       // Громкость, выставленная ранее, действует и после переподключения собеседника.
       const v = volumes.get(p.identity) ?? getSavedVolume(p.identity);
-      if (v !== undefined) (p as unknown as { setVolume: (x: number) => void }).setVolume(v);
+      if (v !== undefined) applyVolume(p, v);
       emit();
     })
     .on(RoomEvent.TrackSubscribed, (track, _pub, p) => {
       const v = volumes.get(p.identity) ?? getSavedVolume(p.identity);
-      if (v !== undefined && track.kind === Track.Kind.Audio) (p as unknown as { setVolume: (x: number) => void }).setVolume(v);
+      if (v !== undefined && track.kind === Track.Kind.Audio) applyVolume(p, v);
     })
     .on(RoomEvent.ParticipantPermissionsChanged, (_prev, p) => {
       if (callFlag('nph')) return;
@@ -212,7 +226,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       await room.startAudio().catch(() => undefined);
       // Локальное шумоподавление RNNoise (web и Windows). Ошибка не должна ломать звонок.
       try {
-        const proc = createNoiseProcessor();
+        const proc = iosWeb() ? null : createNoiseProcessor();
         const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
         const track = pub?.audioTrack;
         if (proc && track) await track.setProcessor(proc);
@@ -238,7 +252,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       volumes.set(id, v);
       saveVolume(id, v);
       const p = room.remoteParticipants.get(id);
-      if (p) (p as unknown as { setVolume: (x: number) => void }).setVolume(v);
+      if (p) applyVolume(p, v);
       emit();
     },
     setSpeaker: async (on) => {

@@ -32,6 +32,14 @@ function probeWebInsets(): LayoutInsets | null {
 }
 
 /**
+ * Установленная после 1.20.16 PWA открывается по адресу с shell=t: у неё прозрачный статус-бар и приложение рисуется
+ * под ним. Прежние установки iOS держит с непрозрачным (стиль запоминается при добавлении на экран «Домой»).
+ */
+function translucentShell(): boolean {
+  return typeof window !== 'undefined' && (window as unknown as { __sgShell?: boolean }).__sgShell === true;
+}
+
+/**
  * Баг iOS 26.x в PWA: env(safe-area-inset-top) = 0, а окно короче экрана на высоту статус-бара (~59 px),
  * из-за чего шапки уезжают под статус-бар. Тогда верхний отступ берём из этой разницы.
  */
@@ -41,6 +49,15 @@ function iosPwaTopFallback(): number {
   if (!standalone || !/iPhone|iPad/.test(navigator.userAgent)) return 0;
   const gap = Math.max(window.screen?.height ?? 0, window.screen?.width ?? 0) - window.innerHeight;
   return gap >= 40 && gap <= 90 ? Math.round(gap) : 0;
+}
+
+/** Окно уже начинается под непрозрачным статус-баром, а env(top) всё равно больше нуля: второй отступ не нужен. */
+function iosPwaDoubleCount(envTop: number): boolean {
+  if (envTop <= 0 || typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const standalone = (navigator as unknown as { standalone?: boolean }).standalone === true;
+  if (!standalone || !/iPhone|iPad/.test(navigator.userAgent)) return false;
+  const gap = Math.max(window.screen?.height ?? 0, window.screen?.width ?? 0) - window.innerHeight;
+  return gap >= envTop - 8;
 }
 
 function useWebInsets(): LayoutInsets {
@@ -69,11 +86,11 @@ export function useLayoutInsets(): LayoutInsets {
   const native = useSafeAreaInsets();
   const web = useWebInsets();
   if (Platform.OS !== 'web') return native;
-  // Берём большее из двух источников: любой из них может оказаться нулевым. Статус-бар в PWA прозрачный
-  // (black-translucent): приложение рисуется под ним, и шапкам нужен отступ.
-  const top = Math.max(web.top, native.top);
+  // Берём большее из двух источников: любой из них может оказаться нулевым.
+  const env = Math.max(web.top, native.top);
+  const top = translucentShell() ? env || iosPwaTopFallback() : iosPwaDoubleCount(web.top) ? 0 : env;
   return {
-    top: top || iosPwaTopFallback(),
+    top,
     right: Math.max(web.right, native.right),
     bottom: Math.max(web.bottom, native.bottom),
     left: Math.max(web.left, native.left),
