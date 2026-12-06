@@ -386,6 +386,7 @@ void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {
   started_ms_ = now_ms;
   last_progress_ms_ = now_ms;
   last_saved_count_ = received_count_;
+  write_fail_ = 0;
   set_state(KL_OTA_DOWNLOADING);
   send_nack(now_ms);
 }
@@ -400,7 +401,12 @@ void KlintoOta::handle_chunk(uint16_t patch_id, uint16_t index, const uint8_t *d
   if (full_) {
     if (!platform_.slot_write || !platform_.slot_write(platform_.ctx, offset, data, len)) return;
   } else {
-    if (!platform_.patch_write || !platform_.patch_write(platform_.ctx, offset, data, len)) return;
+    if (!platform_.patch_write || !platform_.patch_write(platform_.ctx, offset, data, len)) {
+      /* Запись патча не прошла (обычно LittleFS переполнена): молча ждать нельзя — после нескольких отказов раздача отменяется. */
+      if (++write_fail_ >= 6) abort_update("patch write failed (flash full?)");
+      return;
+    }
+    write_fail_ = 0;
   }
   set_chunk(index);
   received_count_++;

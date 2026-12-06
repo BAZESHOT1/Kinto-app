@@ -220,6 +220,7 @@ class KlintoOta {
   uint8_t chip_arch_;
   uint8_t variant_ = 0;
   uint8_t last_reject_ = 0;
+  uint8_t write_fail_ = 0;
   uint16_t last_reject_target_ = 0;
   uint16_t bad_build_ = 0;
   uint8_t src_mode_ = KL_OTA_SRC_FILE;

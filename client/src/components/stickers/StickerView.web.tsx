@@ -23,18 +23,24 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
   }, []);
   React.useEffect(() => { applyState(); }, [animate, applyState]);
   const [url, setUrl] = React.useState<string | null>(null);
+  /** Lottie-данные передаём плееру напрямую: blob:-адрес запрещён CSP сайта (connect-src), fetch по нему падает. */
+  const [animData, setAnimData] = React.useState<string | ArrayBuffer | null>(null);
   const [failed, setFailed] = React.useState(false);
 
   React.useEffect(() => {
     let alive = true;
     let created: string | null = null;
     setUrl(null);
+    setAnimData(null);
     setFailed(false);
     void (bytes ? Promise.resolve(bytes) : loadStickerBytes(sticker.objectId, sticker.key))
       .then((b) => {
-        const mime = sticker.format === 'webp' ? 'image/webp' : sticker.format === 'lottie' ? 'application/json' : 'application/zip';
-        created = URL.createObjectURL(new Blob([b as BlobPart], { type: mime }));
-        if (alive) setUrl(created);
+        if (sticker.format === 'webp') {
+          created = URL.createObjectURL(new Blob([b as BlobPart], { type: 'image/webp' }));
+          if (alive) setUrl(created);
+        } else if (alive) {
+          setAnimData(sticker.format === 'lottie' ? new TextDecoder().decode(b) : (b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer));
+        }
       })
       .catch(() => alive && setFailed(true));
     return () => {
@@ -43,7 +49,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
     };
   }, [sticker, bytes]);
 
-  if (failed || !url) {
+  if (failed || (!url && !animData)) {
     return (
       <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }} accessibilityLabel={`Стикер ${sticker.emoji}`}>
         <Text style={{ fontSize: size * 0.45, opacity: failed ? 1 : 0.5 }}>{sticker.emoji}</Text>
@@ -51,11 +57,11 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
     );
   }
   if (sticker.format === 'webp') {
-    return React.createElement('img', { src: url, alt: `Стикер ${sticker.emoji}`, style: { width: size, height: size, objectFit: 'contain' } });
+    return React.createElement('img', { src: url ?? undefined, alt: `Стикер ${sticker.emoji}`, style: { width: size, height: size, objectFit: 'contain' } });
   }
   return (
     <View style={{ width: size, height: size }}>
-      <DotLottieReact src={url} autoplay={animate} loop dotLottieRefCallback={(d) => {
+      <DotLottieReact data={animData ?? undefined} autoplay={animate} loop dotLottieRefCallback={(d) => {
         player.current = d as never;
         const pl = d as unknown as Player | null;
         if (pl?.isLoaded) applyState();
