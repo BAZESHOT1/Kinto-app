@@ -1,5 +1,5 @@
 /**
- * Голос звонка через kMesh (Opus 12/6 по ESP-NOW, Codec2 3200/1300 с LoRa на пути; режим меняется по нагрузке).
+ * Голос звонка через kMesh (Opus 6 по ESP-NOW, Codec2 3200 с LoRa на пути, Codec2 1400 при перегрузе; режим меняется на ходу).
  * Ключ звонка выдаёт Hub (POST /v1/calls/:id/mesh/join); голос шифруется AES-128-GCM и едет как
  * универсальный DATA_PAYLOAD kMesh v2 — прошивка модулей и шлюза о звонках ничего не знает.
  * На сервере kMesh audio gateway перекодирует Codec2 <-> Opus, поэтому участники из интернета и из mesh слышат друг друга.
@@ -35,8 +35,8 @@ const HANGOVER_MS = 300;
 export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => void): Promise<MeshVoiceHandle> {
   const key = fromB64(params.key);
   // Все режимы готовы заранее: кодек меняется прямо во время разговора, а в пакете указано, чем он сжат.
-  const RATES: CallRate[] = [12000, 6000, 3200, 1300];
-  const start: CallRate = RATES.includes(params.bitrate as CallRate) ? (params.bitrate as CallRate) : 1300;
+  const RATES: CallRate[] = [6000, 3200, 1400];
+  const start: CallRate = RATES.includes(params.bitrate as CallRate) ? (params.bitrate as CallRate) : 3200;
   const make = () => Promise.all(RATES.map(async (r) => [r, await createMeshCodec(r)] as const));
   const [encList, decList] = [await make(), await make()];
   const encoders = Object.fromEntries(encList) as Record<CallRate, MeshCodec>;
@@ -44,8 +44,8 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
   const chooseMode = createCallMode(start);
   let bitrate = start;
   let enc = encoders[bitrate];
-  // Opus 12 — 80 мс в пакете (120 байт), Opus 6 — 160 мс; Codec2 3200 — 320 мс, 1300 — до 600 мс.
-  const batchOf = (br: CallRate) => (br === 12000 ? 2 : br === 6000 ? 4 : br === 3200 ? 16 : params.channel === 'l-kmesh' ? 15 : 12);
+  // Opus 6 — 160 мс в пакете (120 байт); Codec2 3200 — 320 мс; 1400 — 600 мс (105 байт).
+  const batchOf = (br: CallRate) => (br === 6000 ? 4 : br === 3200 ? 16 : 15);
   const io = createMeshAudioIO();
 
   // --- голос из микрофона -> Codec2 -> конверт -> модуль ---
@@ -76,7 +76,8 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     sendKmeshDataPayload(sealCallAudio(key, params.keyId, packAudio(bitrate, frameIdx++, [])), true);
   };
   const modeTimer = setInterval(() => {
-    const next = chooseMode();
+    const next = chooseMode(playout.cushion);
+    playout.relax();
     if (next === bitrate) return;
     flush();
     bitrate = next;

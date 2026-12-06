@@ -177,6 +177,7 @@ export function SettingsPage({
   right,
   scroll = true,
   fullBleed = false,
+  wide = false,
 }: {
   title: string;
   subtitle?: string;
@@ -185,10 +186,12 @@ export function SettingsPage({
   scroll?: boolean;
   /** Содержимое на всю область под шапкой, без отступов и прокрутки (карта). */
   fullBleed?: boolean;
+  /** Широкая раскладка для дашбордов (админка). */
+  wide?: boolean;
 }) {
   const theme = useTheme();
   const body = (
-    <View style={{ width: '100%', maxWidth: contentWidth.settings, alignSelf: 'center', paddingHorizontal: spacing.md, paddingBottom: CONTENT_BOTTOM_PAD }}>
+    <View style={{ width: '100%', maxWidth: wide ? 1480 : contentWidth.settings, alignSelf: 'center', paddingHorizontal: spacing.md, paddingBottom: CONTENT_BOTTOM_PAD }}>
       {children}
     </View>
   );

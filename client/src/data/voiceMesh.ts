@@ -15,17 +15,17 @@ export const MESH_VOICE_MIME = 'audio/codec2';
 export const MESH_VOICE_MARK = '\u0001c2v';
 
 /** Режим кодека записан в имени вложения; без пометки — старые записи 700C. */
-const voiceRate = (name?: string): 700 | 1300 | 3200 | 12000 =>
-  /-12000\.c2$/.test(name ?? '') ? 12000 : /-3200\.c2$/.test(name ?? '') ? 3200 : /-1300\.c2$/.test(name ?? '') ? 1300 : 700;
-const MARK_OF = { 700: 1, 1300: 2, 3200: 3, 12000: 4 } as const;
-const NAME_OF: Record<string, string> = { '1': 'voice-kmesh.c2', '2': 'voice-kmesh-1300.c2', '3': 'voice-kmesh-3200.c2', '4': 'voice-kmesh-12000.c2' };
+const voiceRate = (name?: string): 700 | 1300 | 3200 | 6000 | 12000 =>
+  /-12000\.c2$/.test(name ?? '') ? 12000 : /-6000\.c2$/.test(name ?? '') ? 6000 : /-3200\.c2$/.test(name ?? '') ? 3200 : /-1300\.c2$/.test(name ?? '') ? 1300 : 700;
+const MARK_OF = { 700: 1, 1300: 2, 3200: 3, 12000: 4, 6000: 5 } as const;
+const NAME_OF: Record<string, string> = { '1': 'voice-kmesh.c2', '2': 'voice-kmesh-1300.c2', '3': 'voice-kmesh-3200.c2', '4': 'voice-kmesh-12000.c2', '5': 'voice-kmesh-6000.c2' };
 
 export const meshVoiceText = (data: string, seconds: number, name?: string): string =>
   `${MESH_VOICE_MARK}${MARK_OF[voiceRate(name)]}:${seconds}:${data}`;
 
 /** Строка очереди kMesh → части голосового сообщения. null — это обычный текст. */
 export function parseMeshVoiceText(text: string): { name: string; seconds: number; data: string } | null {
-  const m = /^\u0001c2v([1234]):(\d{1,2}):([A-Za-z0-9_-]+)$/.exec(text);
+  const m = /^\u0001c2v([12345]):(\d{1,2}):([A-Za-z0-9_-]+)$/.exec(text);
   return m ? { name: NAME_OF[m[1]!]!, seconds: Number(m[2]) || 1, data: m[3]! } : null;
 }
 

@@ -1,65 +1,60 @@
 /**
- * Качество голоса через kMesh по пути до Hub:
- *   весь путь по ESP-NOW — Opus 12 кбит/с, при загруженной сети Opus 6;
- *   на пути есть LoRa — Codec2 1300, при свободном эфире 3200. Нагрузка LoRa неизвестна — считаем эфир занятым.
+ * Качество звонка через kMesh по пути до Hub:
+ *   весь путь по ESP-NOW — Opus 6;
+ *   на пути есть прыжок LoRa — Codec2 3200;
+ *   канал сильно загружен или клиент видит большую задержку — Codec2 1400 (самый экономный режим).
+ * Голосовые сообщения: весь путь по ESP-NOW — Opus 12, есть LoRa — Opus 6.
  */
 import { getMeshLinkState, type MeshLinkState } from './meshLinkState';
 
-export type CallRate = 12000 | 6000 | 3200 | 1300;
+export type CallRate = 6000 | 3200 | 1400;
 
-/** LoRa: ниже первого порога эфир свободен; включённое высокое качество снимается выше второго (свой голос тоже в эфире). */
-export const LORA_FREE_LOAD = 20;
-const LORA_BUSY_LOAD = 45;
-/** ESP-NOW: выше первого порога сеть загружена; обратно — ниже второго. */
-export const ESPNOW_BUSY_LOAD = 50;
-const ESPNOW_FREE_LOAD = 30;
-/** После снижения качества не повышаем его сразу снова. */
-const UPGRADE_HOLD_MS = 60_000;
+/** Загрузка канала, после которой звонок переходит на самый экономный режим. */
+export const LORA_CONGESTED_LOAD = 60;
+export const ESPNOW_CONGESTED_LOAD = 75;
+/** Задержка воспроизведения, при которой считаем, что канал не успевает (сек). */
+export const DELAY_CONGESTED_SEC = 1.2;
+/** Вернуться на обычный режим можно, когда перегруз не виден столько времени. */
+const RECOVER_MS = 45_000;
 
 const espNowOnly = (s: MeshLinkState) => (s.gwIface === 0 && !s.loraPath) || s.gwIface === 254;
 
-function freshRate(s: MeshLinkState): CallRate {
-  if (espNowOnly(s)) return s.espnowLoad < ESPNOW_BUSY_LOAD ? 12000 : 6000;
-  return s.loraKnown && s.loraLoad < LORA_FREE_LOAD ? 3200 : 1300;
-}
+/** Обычный режим по пути: без LoRa — Opus 6, с LoRa — Codec2 3200. */
+const normalRate = (s: MeshLinkState | null, channel?: 'e-kmesh' | 'l-kmesh'): 6000 | 3200 =>
+  s ? (espNowOnly(s) ? 6000 : 3200) : channel === 'e-kmesh' ? 6000 : 3200;
 
-/** Режим для начала звонка: канал уже выбран, нагрузка — из последних данных модуля. */
+const congestedByLoad = (s: MeshLinkState | null) =>
+  Boolean(s && (espNowOnly(s) ? s.espnowLoad >= ESPNOW_CONGESTED_LOAD : s.loraKnown && s.loraLoad >= LORA_CONGESTED_LOAD));
+
+/** Режим для начала звонка. */
 export function callBitrate(channel: 'e-kmesh' | 'l-kmesh'): CallRate {
   const s = getMeshLinkState();
-  if (channel === 'e-kmesh') return s && s.espnowLoad >= ESPNOW_BUSY_LOAD ? 6000 : 12000;
-  return s?.loraKnown && s.loraLoad < LORA_FREE_LOAD ? 3200 : 1300;
+  return congestedByLoad(s) ? 1400 : normalRate(s, channel);
 }
 
-/** Голосовое сообщение: режим берётся в начале записи. Нет данных модуля — самый экономный. */
-export function voiceBitrate(): 12000 | 3200 | 1300 {
+/** Голосовое сообщение: режим берётся в начале записи. Нет данных модуля — самый экономный (Opus 6). */
+export function voiceBitrate(): 12000 | 6000 {
   const s = getMeshLinkState();
-  if (!s) return 1300;
-  if (espNowOnly(s)) return 12000;
-  const rate = freshRate(s);
-  return rate === 3200 ? 3200 : 1300;
+  return s && espNowOnly(s) ? 12000 : 6000;
 }
 
 /**
- * Режим идущего звонка: пересчитывается по свежим данным модуля. Путь тоже может смениться во время разговора
- * (появилась или пропала связь по ESP-NOW). Нет свежих данных — режим не меняется.
+ * Режим идущего звонка. Пересчитывается по свежим данным модуля и по задержке, которую видит сам клиент
+ * (delay — текущий запас воспроизведения, сек). Путь тоже может смениться во время разговора.
+ * Нет свежих данных модуля — путь не меняем.
  */
-export function createCallMode(initial: CallRate): (now?: number) => CallRate {
+export function createCallMode(initial: CallRate): (delay: number, now?: number) => CallRate {
   let current = initial;
-  let loweredAt = 0;
-  return (now = Date.now()) => {
+  let lastCongested = initial === 1400 ? Date.now() : 0;
+  return (delay, now = Date.now()) => {
     const s = getMeshLinkState();
-    if (!s) return current;
-    let next = freshRate(s);
-    const sameFamily = espNowOnly(s) ? current >= 6000 : current < 6000;
-    if (sameFamily) {
-      // Гистерезис: уже включённое качество держится до «занято», повышение — после паузы.
-      if (current === 12000) next = s.espnowLoad < ESPNOW_BUSY_LOAD ? 12000 : 6000;
-      else if (current === 6000) next = s.espnowLoad < ESPNOW_FREE_LOAD && now - loweredAt >= UPGRADE_HOLD_MS ? 12000 : 6000;
-      else if (current === 3200) next = s.loraKnown && s.loraLoad < LORA_BUSY_LOAD ? 3200 : 1300;
-      else next = s.loraKnown && s.loraLoad < LORA_FREE_LOAD && now - loweredAt >= UPGRADE_HOLD_MS ? 3200 : 1300;
-      if (next < current) loweredAt = now;
+    if (delay >= DELAY_CONGESTED_SEC || congestedByLoad(s)) lastCongested = now;
+    if (lastCongested && now - lastCongested < RECOVER_MS) {
+      current = 1400;
+    } else {
+      lastCongested = 0;
+      current = s ? normalRate(s) : current === 1400 ? 3200 : current;
     }
-    current = next;
     return current;
   };
 }

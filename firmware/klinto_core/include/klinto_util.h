@@ -43,17 +43,17 @@ class KlintoLock {
  public:
   KlintoLock() : flag_(false) {
 #if defined(ESP_PLATFORM)
-    /* Рекурсивные мьютексы и встроенный priority inheritance в FreeRTOS помогают
-     * на одноядерном C3: пока мьютекс скачан, ожидающий поднимается, держатель
-     * успевает сделать свой короткий критический участок и отпустить. */
-    mutex_ = xSemaphoreCreateMutex();
+    /* Рекурсивный мьютекс (с priority inheritance): роутер вызывает приёмник пакетов под замком, а тот
+     * (пересылка чужого OTA-анонса, ответ на пакет) снова входит в роутер. Обычный мьютекс тут зависал
+     * навсегда, и watchdog перезагружал ретранслятор каждую минуту. */
+    mutex_ = xSemaphoreCreateRecursiveMutex();
 #endif
   }
 
   void lock() {
 #if defined(ESP_PLATFORM)
     if (mutex_) {
-      while (xSemaphoreTake(mutex_, portMAX_DELAY) != pdTRUE) {
+      while (xSemaphoreTakeRecursive(mutex_, portMAX_DELAY) != pdTRUE) {
         /* Только ради успокоения компилятора: при корректном использовании падать тут нельзя. */
       }
       return;
@@ -76,7 +76,7 @@ class KlintoLock {
   void unlock() {
 #if defined(ESP_PLATFORM)
     if (mutex_) {
-      xSemaphoreGive(mutex_);
+      xSemaphoreGiveRecursive(mutex_);
       return;
     }
 #endif
@@ -86,7 +86,7 @@ class KlintoLock {
   bool try_lock() {
 #if defined(ESP_PLATFORM)
     if (mutex_) {
-      return xSemaphoreTake(mutex_, 0) == pdTRUE;
+      return xSemaphoreTakeRecursive(mutex_, 0) == pdTRUE;
     }
 #endif
     return !flag_.exchange(true, std::memory_order_acquire);

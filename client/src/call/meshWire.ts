@@ -1,15 +1,15 @@
 /**
  * Формат аудио E-kMesh (внутри конверта kMesh v2, шифруется ключом звонка; прошивка его не читает).
  * Совпадает с services/kmesh-audio/src/wire.js:
- *   [ver=1][codec u8: 0=3200, 1=1200, 2=700C, 3=1300, 4=Opus 12, 5=Opus 6][frameIdx u32 LE][n u8][n * bytesPerFrame]
+ *   [ver=1][codec u8: 0=3200, 1=1200, 2=700C, 3=1300, 4=Opus 12, 5=Opus 6, 6=1400][frameIdx u32 LE][n u8][n * bytesPerFrame]
  */
 import { gcm } from '@noble/ciphers/aes';
 import { randomBytes } from '../crypto/random';
 import { encodeEnvelope, decodeEnvelope, ENVELOPE_FLAG_VOICE } from '../kmesh/v2/envelope';
 
 export const SCHEME_CALL_AUDIO = 0x10;
-const CODEC_ID: Record<number, number> = { 3200: 0, 1200: 1, 700: 2, 1300: 3, 12000: 4, 6000: 5 };
-const CODEC_BITRATE: Record<number, number> = { 0: 3200, 1: 1200, 2: 700, 3: 1300, 4: 12000, 5: 6000 };
+const CODEC_ID: Record<number, number> = { 3200: 0, 1200: 1, 700: 2, 1300: 3, 12000: 4, 6000: 5, 1400: 6 };
+const CODEC_BITRATE: Record<number, number> = { 0: 3200, 1: 1200, 2: 700, 3: 1300, 4: 12000, 5: 6000, 6: 1400 };
 
 export function packAudio(bitrate: number, frameIdx: number, frames: Uint8Array[]): Uint8Array {
   // Без кадров — сообщение о режиме: собеседник (мост) переходит на этот кодек, даже пока мы молчим.

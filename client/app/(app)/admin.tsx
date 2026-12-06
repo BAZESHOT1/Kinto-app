@@ -3,7 +3,7 @@
  * Сохранены прежние API-вызовы и права; интерфейс приведён к стеклянному стилю.
  */
 import React, { useEffect, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -41,8 +41,9 @@ import { fromB64, toB64 } from '../../src/crypto/core';
 import { ModuleDebugPanel } from '../../src/components/admin/ModuleDebugPanel';
 import { DocsPanel } from '../../src/components/admin/DocsPanel';
 import { OtaPanel } from '../../src/components/admin/OtaPanel';
+import { OverviewPanel } from '../../src/components/admin/OverviewPanel';
 
-type Tab = 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs';
+type Tab = 'overview' | 'audit' | 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs';
 
 type PendingAction = {
   title: string;
@@ -52,15 +53,17 @@ type PendingAction = {
   run: () => Promise<void>;
 };
 
-const TABS: { id: Tab; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-  { id: 'users', label: 'Аккаунты', icon: 'people-outline' },
-  { id: 'nodes', label: 'Узлы', icon: 'server-outline' },
-  { id: 'modules', label: 'Модули', icon: 'hardware-chip-outline' },
-  { id: 'chats', label: 'Чаты', icon: 'chatbubbles-outline' },
-  { id: 'reports', label: 'Жалобы', icon: 'flag-outline' },
-  { id: 'debug', label: 'Отладка', icon: 'terminal-outline' },
-  { id: 'ota', label: 'OTA', icon: 'cloud-download-outline' },
-  { id: 'docs', label: 'База данных', icon: 'library-outline' },
+const TABS: { id: Tab; label: string; icon: keyof typeof Ionicons.glyphMap; group: string }[] = [
+  { id: 'overview', label: 'Обзор', icon: 'speedometer-outline', group: 'Главное' },
+  { id: 'users', label: 'Аккаунты', icon: 'people-outline', group: 'Модерация' },
+  { id: 'nodes', label: 'Узлы', icon: 'server-outline', group: 'kMesh' },
+  { id: 'modules', label: 'Модули', icon: 'hardware-chip-outline', group: 'kMesh' },
+  { id: 'chats', label: 'Чаты', icon: 'chatbubbles-outline', group: 'Модерация' },
+  { id: 'reports', label: 'Жалобы', icon: 'flag-outline', group: 'Модерация' },
+  { id: 'debug', label: 'Отладка', icon: 'terminal-outline', group: 'Система' },
+  { id: 'ota', label: 'OTA', icon: 'cloud-download-outline', group: 'kMesh' },
+  { id: 'audit', label: 'Журнал', icon: 'time-outline', group: 'Система' },
+  { id: 'docs', label: 'База данных', icon: 'library-outline', group: 'Система' },
 ];
 
 function userStatusLabel(status: string): string {
@@ -79,7 +82,10 @@ export default function AdminScreen() {
   const meRole = useStore((s) => s.me?.role);
   const isAdmin = meRole === 'admin';
 
-  const [tab, setTab] = useState<Tab>('users');
+  const { width: screenW } = useWindowDimensions();
+  const wide = screenW >= 900;
+  const cardW = screenW >= 1500 ? '33.33%' : screenW >= 900 ? '50%' : '100%';
+  const [tab, setTab] = useState<Tab>('overview');
   const [search, setSearch] = useState('');
   const [reason, setReason] = useState('');
   const [err, setErr] = useState('');
@@ -212,7 +218,7 @@ export default function AdminScreen() {
 
   if (!isAdmin) {
     return (
-      <SettingsPage title="Админ-панель" subtitle="Модерация аккаунтов, узлов, модулей, чатов и жалоб">
+      <SettingsPage title="Админ-панель" subtitle="Дашборд: пользователи, сеть kMesh, прошивки, звонки, модерация">
         <View style={{ minHeight: 420, justifyContent: 'center' }}>
           <EmptyState
             icon="shield-outline"
@@ -243,41 +249,16 @@ export default function AdminScreen() {
 
   return (
     <SettingsPage
+      wide
       title="Админ-панель"
-      subtitle="Модерация аккаунтов, узлов, модулей, чатов и жалоб"
+      subtitle="Дашборд: пользователи, сеть kMesh, прошивки, звонки, модерация"
       right={<HeaderIconButton icon="refresh-outline" label="Обновить данные" onPress={refresh} />}
     >
-      <SettingsSection title="Сводка">
-        <SummaryGrid>
-          <SummaryTile
-            icon="people-outline"
-            label="Аккаунты"
-            value={users.data ? String(users.data.length) : '—'}
-            sub={tab === 'users' ? 'в текущем поиске' : 'откройте вкладку'}
-            tone="accent"
-          />
-          <SummaryTile
-            icon="server-outline"
-            label="Узлы"
-            value={nodes.data ? String(nodes.data.length) : '—'}
-            sub="в сети и заблокированные"
-            tone="warning"
-          />
-          <SummaryTile
-            icon="hardware-chip-outline"
-            label="Модули"
-            value={modules.data ? String(modules.data.length) : '—'}
-            sub="все привязанные"
-            tone="success"
-          />
-        </SummaryGrid>
-      </SettingsSection>
-
       {/* Вкладки: прокручиваемые «таблетки» — на телефоне все 8 разделов читаемы и легко нажимаются. */}
       <ScrollView
-        horizontal
+        horizontal={!wide}
         showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: 8 }}
+        contentContainerStyle={wide ? { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 2 } : { gap: 8, paddingVertical: 2, paddingRight: 8 }}
         style={{ marginBottom: 14, flexGrow: 0 }}
       >
         {TABS.map((item) => {
@@ -333,6 +314,7 @@ export default function AdminScreen() {
         </View>
       ) : null}
 
+      {['users', 'nodes', 'modules', 'chats'].includes(tab) ? (
       <SettingsSection title="Причина действия">
         <GlassCard>
           <View style={{ padding: 10 }}>
@@ -353,6 +335,7 @@ export default function AdminScreen() {
           </View>
         </GlassCard>
       </SettingsSection>
+      ) : null}
 
       {tab === 'users' ? (
         <SettingsSection
@@ -376,11 +359,11 @@ export default function AdminScreen() {
           ) : count === 0 ? (
             <GlassCard><View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Аккаунты не найдены.</Text></View></GlassCard>
           ) : (
-            (users.data ?? []).map((user) => {
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 }}>{(users.data ?? []).map((user) => {
               const used = Number(user.used_bytes ?? 0);
               const blocked = user.status !== 'active';
               return (
-                <GlassCard key={user.id} style={{ marginBottom: 8 }}>
+                <View key={user.id} style={{ width: cardW as never, padding: 4 }}><GlassCard style={{ marginBottom: 0, flex: 1 }}>
                   <View style={{ padding: 12, gap: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9 }}>
                       <View style={{ width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.accentSoft }}>
@@ -416,9 +399,9 @@ export default function AdminScreen() {
                       />
                     </View>
                   </View>
-                </GlassCard>
+                </GlassCard></View>
               );
-            })
+            })}</View>
           )}
         </SettingsSection>
       ) : null}
@@ -433,13 +416,13 @@ export default function AdminScreen() {
           ) : count === 0 ? (
             <GlassCard><View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Узлов нет.</Text></View></GlassCard>
           ) : (
-            (nodes.data ?? []).map((node) => {
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 }}>{(nodes.data ?? []).map((node) => {
               const used = Number(node.used_bytes ?? 0);
               const cap = Number(node.capacity_bytes ?? 0);
               const pct = cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
               const blocked = node.status === 'banned';
               return (
-                <GlassCard key={node.id} style={{ marginBottom: 8 }}>
+                <View key={node.id} style={{ width: cardW as never, padding: 4 }}><GlassCard style={{ marginBottom: 0, flex: 1 }}>
                   <View style={{ padding: 12, gap: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9 }}>
                       <View style={{ width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.warningSoft }}>
@@ -486,9 +469,9 @@ export default function AdminScreen() {
                       />
                     </View>
                   </View>
-                </GlassCard>
+                </GlassCard></View>
               );
-            })
+            })}</View>
           )}
         </SettingsSection>
       ) : null}
@@ -503,11 +486,11 @@ export default function AdminScreen() {
           ) : count === 0 ? (
             <GlassCard><View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Модулей нет.</Text></View></GlassCard>
           ) : (
-            (modules.data ?? []).map((module) => {
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 }}>{(modules.data ?? []).map((module) => {
               const battery = Math.max(0, Math.min(100, Number(module.battery ?? 0)));
               const blocked = Boolean(module.blocked_reason);
               return (
-                <GlassCard key={module.id} style={{ marginBottom: 8 }}>
+                <View key={module.id} style={{ width: cardW as never, padding: 4 }}><GlassCard style={{ marginBottom: 0, flex: 1 }}>
                   <View style={{ padding: 12, gap: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9 }}>
                       <View style={{ width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.successSoft }}>
@@ -552,9 +535,9 @@ export default function AdminScreen() {
                       />
                     </View>
                   </View>
-                </GlassCard>
+                </GlassCard></View>
               );
-            })
+            })}</View>
           )}
         </SettingsSection>
       ) : null}
@@ -569,10 +552,10 @@ export default function AdminScreen() {
           ) : count === 0 ? (
             <GlassCard><View style={{ padding: 14 }}><Text style={{ color: theme.textSecondary, fontSize: 13 }}>Чатов нет.</Text></View></GlassCard>
           ) : (
-            (chats.data ?? []).map((chat) => {
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 }}>{(chats.data ?? []).map((chat) => {
               const blocked = Boolean(chat.blocked_reason);
               return (
-                <GlassCard key={chat.id} style={{ marginBottom: 8 }}>
+                <View key={chat.id} style={{ width: cardW as never, padding: 4 }}><GlassCard style={{ marginBottom: 0, flex: 1 }}>
                   <View style={{ padding: 12, gap: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9 }}>
                       <View style={{ width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.accentSoft }}>
@@ -609,12 +592,16 @@ export default function AdminScreen() {
                       />
                     </View>
                   </View>
-                </GlassCard>
+                </GlassCard></View>
               );
-            })
+            })}</View>
           )}
         </SettingsSection>
       ) : null}
+
+      {tab === 'overview' ? <OverviewPanel onOpen={(t) => setTab(t as Tab)} /> : null}
+
+      {tab === 'audit' ? <AuditTab /> : null}
 
       {tab === 'reports' ? <ReportsTab /> : null}
 
@@ -1066,5 +1053,28 @@ function ReportModal({
         onConfirm={() => void runConfirm()}
       />
     </>
+  );
+}
+
+/* --------------------------------------------------------------- журнал --- */
+
+function AuditTab() {
+  const theme = useTheme();
+  const q = useQuery({ queryKey: ['admin', 'audit'], queryFn: () => api.api.adminAudit() });
+  return (
+    <SettingsSection title="Журнал действий администраторов">
+      <GlassCard>
+        <View style={{ padding: 12, gap: 10 }}>
+          {q.isLoading ? <Text style={{ color: theme.textSecondary }}>Загрузка…</Text> : null}
+          {(q.data ?? []).map((a) => (
+            <View key={a.id}>
+              <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>{a.actor ?? 'токен'} · {a.action}</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={2}>{a.target}</Text>
+              <Text style={{ color: theme.textDisabled, fontSize: 11 }}>{formatDateTime(a.created_at)}</Text>
+            </View>
+          ))}
+        </View>
+      </GlassCard>
+    </SettingsSection>
   );
 }

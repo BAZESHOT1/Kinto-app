@@ -694,6 +694,23 @@ export interface UserProfile {
   sharedChats: SharedChatRef[];
 }
 
+/** Сводка для дашборда админки (GET /v1/admin/overview). */
+export interface AdminOverview {
+  ok: true;
+  time: string;
+  users: { total: number; active24: number; active7: number; new24: number; suspended: number };
+  chats: { total: number; blocked: number };
+  messages: { h24: number; h1: number };
+  calls: { active: number; d24: number };
+  kmesh: { gateways: { total: number; online: number }; nodes: { total: number; online: number } };
+  reports: { open: number };
+  storage: { usedBytes: number; quotaBytes: number };
+  callServers: Array<{ id: string; domain: string; region: string; enabled: boolean; healthy: boolean; capacity: number; fail_count: number; last_check_at: string | null; active: number }>;
+  firmware: Array<{ chip: string; build: number; n: number }>;
+  messageSeries: Array<{ day: string; messages: number }>;
+  audit: Array<{ id: number; actor: string | null; action: string; target: string; created_at: string }>;
+}
+
 /** Жалоба на пользователя в админ-панели (GET /v1/admin/reports). */
 export interface AdminReport {
   id: number;
@@ -1777,6 +1794,8 @@ export const api = {
     ),
   adminAudit: () =>
     req<{ id: number; actor_id: string; actor: string; action: string; target: string; meta: unknown; created_at: string }[]>('/v1/admin/audit'),
+  adminOverview: () =>
+    req<AdminOverview>('/v1/admin/overview'),
   adminUserStatus: (id: string, status: string, reason: string) =>
     req(`/v1/admin/users/${id}/status`, { method: 'POST', body: JSON.stringify({ status, reason }) }),
   adminNodeBlock: (id: string, reason: string) =>

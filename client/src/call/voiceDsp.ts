@@ -95,6 +95,10 @@ export function createPlayout(frameSec: number, startCushion = 0.4) {
     get cushion() {
       return cushion;
     },
+    /** Запас медленно возвращается к начальному, пока поток не опаздывает. */
+    relax() {
+      cushion = Math.max(startCushion, cushion - 0.1);
+    },
     /** Отправитель сменил кодек: длина кадра другая, отсчёт начинается заново — после уже поставленного в очередь. */
     setFrameSec(sec: number) {
       if (sec === frameSec) return;

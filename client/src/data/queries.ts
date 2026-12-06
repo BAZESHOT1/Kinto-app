@@ -11,7 +11,7 @@ import { loadChatMessages, sendMessage, type ViewMessage } from './messaging';
 import { kmeshV1List } from './db';
 import { storage } from '../crypto/core';
 import { useStore } from '../state/useStore';
-import { getServerChatKey, peekServerChatKey } from './chatkit';
+import { getServerChatKey, loadChatKey, peekServerChatKey } from './chatkit';
 import {
   getCachedChats,
   getCachedChannelSubs,
@@ -81,7 +81,18 @@ async function onlyChatsWithLocalKeys<T extends { id: string; encryption?: strin
   let keys: Record<string, unknown> = {};
   try { keys = (await storage.loadChatKeys()) ?? {}; } catch { keys = {}; }
   const allowed = new Set(Object.keys(keys).filter((k) => Boolean(keys[k])));
-  return list.filter((c) => c.encryption !== 'e2e' || allowed.has(c.id));
+  // Ключа нет на этом устройстве (вход с нового браузера): пробуем достать его ключом аккаунта, а не прячем чат —
+  // иначе список пустой, хотя диалог открывается из поиска.
+  const missing = list.filter((c) => c.encryption === 'e2e' && !allowed.has(c.id));
+  if (missing.length && useStore.getState().transportOnline) {
+    const device = await storage.loadKeys().catch(() => null);
+    if (device) {
+      await Promise.all(missing.slice(0, 40).map(async (c) => {
+        if (await loadChatKey(c.id, device).catch(() => null)) allowed.add(c.id);
+      }));
+    }
+  }
+  return list.filter((c) => c.encryption !== 'e2e' || allowed.has(c.id) || useStore.getState().transportOnline);
 }
 
 /** Пока есть интернет, ключи чатов сохраняются на телефоне: без них сообщение по kMesh не прочитать и не отправить. */

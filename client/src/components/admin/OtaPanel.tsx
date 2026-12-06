@@ -92,6 +92,10 @@ export function OtaPanel() {
     const progress = nodes.filter((n) => !(target && n.fwBuild >= target) && n.otaState > 0).length;
     return { done, progress, pending: nodes.length - done - progress };
   }, [nodes, target]);
+  // Размер патча от текущей сборки модуля до целевой (180 байт на чанк).
+  const patchFor = (n: { chip: string; variant: number; fwBuild: number }) =>
+    (data?.patches ?? []).find((p) => p.chip === n.chip && p.variant === n.variant && p.base_build === n.fwBuild && p.target_build === target);
+  const fmtSize = (b: number) => (b < 1024 ? `${b} Б` : `${(b / 1024).toFixed(b < 10240 ? 1 : 0)} КБ`);
   const shown = nodes.filter((n) => {
     const done = Boolean(target && n.fwBuild >= target);
     if (filter === 'done') return done;
@@ -215,9 +219,10 @@ export function OtaPanel() {
           </View>
         ) : null}
         {(data?.patches ?? []).length ? <Label text="Частичные обновления (основной способ)" /> : null}
-        {(data?.patches ?? []).slice(0, 8).map((p) => (
+        {(data?.patches ?? []).slice(0, 16).map((p) => (
           <Text key={`${p.chip}-${p.variant}-${p.base_build}-${p.target_build}`} style={{ color: theme.textSecondary, fontSize: 12 }}>
-            {p.chip} · {p.variant ? 'шлюз' : 'узел'} · #{p.base_build} → #{p.target_build} · {Math.round(p.patch_size / 1024)} КБ
+            {p.chip} · {p.variant ? 'шлюз' : 'узел'} · #{p.base_build} → #{p.target_build} · {fmtSize(p.patch_size)} · {Math.ceil(p.patch_size / 180)} чанков
+            {p.patch_size <= 12 * 1024 ? ' · подходит для LoRa' : p.patch_size <= 100 * 1024 ? ' · LoRa долго' : ' · только ESP-NOW'}
           </Text>
         ))}
         {(data?.releases ?? []).length ? <Label text="Полные образы (когда патч невозможен)" /> : null}
@@ -318,6 +323,7 @@ export function OtaPanel() {
                 </Text>
                 <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>
                   {n.chip} · {n.variant ? 'шлюз' : 'узел'} · сборка #{n.fwBuild}
+                  {!done && patchFor(n) ? ` · патч ${fmtSize(patchFor(n)!.patch_size)}` : ''}
                 </Text>
               </View>
               <Text style={{ color, fontSize: 12, fontWeight: '700' }}>{done ? 'обновлён' : OTA_STATE[n.otaState] ?? `сост. ${n.otaState}`}</Text>
