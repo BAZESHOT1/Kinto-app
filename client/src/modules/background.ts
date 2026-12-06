@@ -14,14 +14,6 @@ export interface MeshServiceInfo {
   searching?: boolean;
 }
 
-export function ensureForegroundHandler(): void {
-  /* на web не нужен */
-}
-
-export function markMeshServiceStopped(): void {
-  /* на web не нужен */
-}
-
 export async function startMeshForegroundService(_info?: MeshServiceInfo): Promise<void> {
   /* на web фонового BLE-сервиса нет */
 }
@@ -30,8 +22,12 @@ export async function stopMeshForegroundService(): Promise<void> {
   /* на web фонового BLE-сервиса нет */
 }
 
-export async function isMeshForegroundServiceRunning(): Promise<boolean> {
-  return false;
+export async function startCallForeground(_title: string): Promise<void> {
+  /* на web не нужен */
+}
+
+export async function stopCallForeground(): Promise<void> {
+  /* на web не нужен */
 }
 
 export default { startMeshForegroundService, stopMeshForegroundService };
