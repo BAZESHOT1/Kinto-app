@@ -24,7 +24,7 @@ export type ShellMetrics = {
   rightPaneWidth: number;
 };
 
-const ShellMetricsContext = React.createContext<ShellMetrics | null>(null);
+export const ShellMetricsContext = React.createContext<ShellMetrics | null>(null);
 
 /** Метрики оболочки — единственный источник для экранов, которым нужен full bleed. */
 export function useShellMetrics(): ShellMetrics {

@@ -321,6 +321,28 @@ bool HttpGatewayTransport::enroll(uint32_t node_id, const uint8_t *request, size
   return true;
 }
 
+bool HttpGatewayTransport::fetch_bans(uint32_t since, kl_ban_event_t *out, uint8_t max, uint8_t *n, bool *more) {
+  if (!connected() || !out || !n) return false;
+  String url = String(base_) + "/v1/kmesh/v1/bans?gateway_id=" + String((unsigned long)cfg_.gateway_id) +
+               "&since=" + String((unsigned long)since);
+  if (!open_request(url)) return false;
+  add_auth_headers();
+  const int code = http_.GET();
+  if (code < 200 || code >= 300) {
+    http_.end();
+    if (code < 0) release();
+    return false;
+  }
+  size_t len = 0;
+  const bool complete = read_body(ban_body_, sizeof(ban_body_), &len);
+  http_.end();
+  if (!complete) {
+    release();
+    return false;
+  }
+  return kl_ban_parse_events(ban_body_, len, out, max, n, more);
+}
+
 bool HttpGatewayTransport::publish(const char *topic, const uint8_t *data, size_t len) {
   const bool presence = topic && strstr(topic, "presence") != nullptr;
   const bool batch = topic && strstr(topic, "batch") != nullptr;

@@ -5,6 +5,7 @@
  * транспорт (интернет, kMesh, e2e), а там, где стикер показать нельзя (уведомление, старый клиент, нет сети),
  * виден его эмодзи — та самая ассоциация, указанная автором пака.
  */
+import React from 'react';
 import { decryptFileBytes, encryptFileBytes, fromB64u, toB64, toB64u } from '../crypto/core';
 import * as api from './api';
 import type { StickerInfo } from './api';
@@ -59,16 +60,76 @@ export async function loadStickerDataUri(s: Pick<StickerInfo, 'objectId' | 'key'
   return `data:${mimeOf(s.format)};base64,${toB64(bytes)}`;
 }
 
-const meta = new Map<string, Promise<StickerInfo>>();
-/** Данные стикера по id (для показа входящего сообщения). */
+const META_TTL_MS = 60_000;
+const meta = new Map<string, { p: Promise<StickerInfo>; at: number }>();
+let metaEpoch = 0;
+const metaListeners = new Set<() => void>();
+/** Данные стикера по id (для показа входящего сообщения). Кэш живёт ~60 с и сбрасывается при блокировке/разблокировке. */
 export function loadStickerInfo(id: string): Promise<StickerInfo> {
-  let p = meta.get(id);
-  if (!p) {
-    p = api.api.stickerGet(id);
-    p.catch(() => meta.delete(id));
-    meta.set(id, p);
-  }
+  const hit = meta.get(id);
+  if (hit && Date.now() - hit.at < META_TTL_MS) return hit.p;
+  const p = api.api.stickerGet(id);
+  p.catch(() => { if (meta.get(id)?.p === p) meta.delete(id); });
+  meta.set(id, { p, at: Date.now() });
   return p;
+}
+const gifBlockCache = new Map<string, { reason: string | null; at: number }>();
+/**
+ * Блокировка GIF по файлу (id объекта и/или ключ). Блокировка хранится на Hub и действует на файл целиком,
+ * поэтому получатель пересланного/полученного GIF узнаёт о ней только запросом. Кэш ~60 с, сбрасывается invalidateStickerInfo.
+ * Возвращает причину ('' если не указана) или null, если файл не заблокирован. Сбой сети = не заблокирован.
+ */
+export async function checkGifBlocked(file: { id?: string; key?: string } | null | undefined): Promise<string | null> {
+  const id = file?.id ?? '';
+  const key = file?.key ?? '';
+  if (!id && !key) return null;
+  const ck = `${id}|${key}`;
+  const hit = gifBlockCache.get(ck);
+  if (hit && Date.now() - hit.at < META_TTL_MS) return hit.reason;
+  try {
+    const r = await api.api.gifCheck({ ...(id ? { objectIds: [id] } : {}), ...(key ? { keys: [key] } : {}) });
+    const reason = r.blocked[id] ?? r.blocked[key] ?? null;
+    gifBlockCache.set(ck, { reason, at: Date.now() });
+    return reason;
+  } catch {
+    return null;
+  }
+}
+/** Хук: заблокирован ли GIF-файл сообщения (перепроверяется при смене поколения кэша). */
+export function useGifBlocked(file: { id?: string; key?: string } | null | undefined, enabled: boolean): boolean {
+  const [blocked, setBlocked] = React.useState(false);
+  const epoch = useStickerEpoch();
+  const id = file?.id;
+  const key = file?.key;
+  React.useEffect(() => {
+    if (!enabled || (!id && !key)) {
+      setBlocked(false);
+      return undefined;
+    }
+    let alive = true;
+    void checkGifBlocked({ id, key }).then((r) => alive && setBlocked(r !== null));
+    return () => {
+      alive = false;
+    };
+  }, [enabled, id, key, epoch]);
+  return blocked;
+}
+/** Сбросить кэш данных стикеров и заставить уже показанные стикеры перечитаться. */
+export function invalidateStickerInfo(): void {
+  meta.clear();
+  gifBlockCache.clear();
+  metaEpoch++;
+  metaListeners.forEach((l) => l());
+}
+/** Номер «поколения» кэша: меняется при invalidateStickerInfo — добавлять в зависимости эффектов загрузки. */
+export function useStickerEpoch(): number {
+  const [, force] = React.useState(0);
+  React.useEffect(() => {
+    const l = () => force((n) => n + 1);
+    metaListeners.add(l);
+    return () => { metaListeners.delete(l); };
+  }, []);
+  return metaEpoch;
 }
 
 export function stickerFormatOf(name: string, mime: string): StickerInfo['format'] | null {

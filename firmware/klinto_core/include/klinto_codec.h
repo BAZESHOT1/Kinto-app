@@ -42,7 +42,11 @@ enum kl_rpc_op_t : uint8_t {
    * функции (файлы, уведомления и т.д.) не требуют перепрошивки.
    * [0x33][flags u8][envelope bytes...]; flags bit0 = VOICE_PRIORITY.
    */
-  KL_RPC_DATA_PAYLOAD = 0x33
+  KL_RPC_DATA_PAYLOAD = 0x33,
+  /** Устарело: полный список банов (прошивки до 1.15.3); больше не шлётся и не разбирается. */
+  KL_RPC_BAN_LIST = 0x34,
+  /** Событие бан/разбан модуля в кластере с TTL (NODE_CONFIG, подпись Hub): см. klinto_ban.h. */
+  KL_RPC_BAN_EVENT = 0x35
 };
 
 enum kl_search_type_t : uint8_t {
@@ -143,6 +147,12 @@ size_t kl_codec_encode_presence_ex(uint8_t *out, size_t cap, uint8_t battery, in
                                    const kl_presence_telemetry_t *telemetry);
 bool kl_codec_decode_presence_telemetry(const uint8_t *payload, size_t len,
                                         kl_presence_telemetry_t *out);
+
+/**
+ * Нагрузка из хвоста NODE_PRESENCE (тег 0xA2 после блока соседей и LoRa-хвоста 0xA1): ESP-NOW и LoRa, шкала 0..255.
+ * false — хвоста нет (старая прошивка или не поместился).
+ */
+bool kl_codec_presence_load(const uint8_t *payload, size_t len, uint8_t *espnow, uint8_t *lora);
 
 /* --------------------------------------------------- поиск/лента/история -- */
 

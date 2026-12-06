@@ -40,6 +40,7 @@ export function MessageActionSheet({
   pinned,
   onClose,
   onReply,
+  onForward,
   onCopy,
   onSaveGif,
   onEdit,
@@ -58,6 +59,8 @@ export function MessageActionSheet({
   pinned: boolean;
   onClose: () => void;
   onReply: () => void;
+  /** Переслать сообщение (нет — пункт скрыт). */
+  onForward?: () => void;
   onCopy: () => void;
   /** Для GIF во вложении: добавить в личную коллекцию. */
   onSaveGif?: () => void;
@@ -100,6 +103,7 @@ export function MessageActionSheet({
   const items: Item[] = [];
   if (canRetry) items.push({ key: 'retry', icon: 'refresh-circle-outline', label: 'Повторить отправку', onPress: onRetry!, accent: true });
   items.push({ key: 'reply', icon: 'arrow-undo-outline', label: 'Ответить', onPress: onReply });
+  if (onForward && !failed && !message?.pending) items.push({ key: 'forward', icon: 'arrow-redo-outline', label: 'Переслать', onPress: onForward });
   if (onSaveGif) items.push({ key: 'gif', icon: 'add-circle-outline', label: 'В мои GIF', onPress: onSaveGif });
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });

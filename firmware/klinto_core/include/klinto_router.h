@@ -12,6 +12,7 @@
 
 #include "klinto_config.h"
 #include "klinto_packet.h"
+#include "klinto_ban.h"
 #include "klinto_dedup.h"
 #include "klinto_metric.h"
 #include "klinto_net.h"
@@ -33,6 +34,10 @@
 #endif
 #ifndef KL_NEIGHBOR_TABLE
 #define KL_NEIGHBOR_TABLE 64
+#endif
+/** Как часто шлюз повторяет соте очередное событие бана (по одному, по кругу), мс; новые события уходят сразу. */
+#ifndef KL_BAN_ANNOUNCE_MS
+#define KL_BAN_ANNOUNCE_MS 30000u
 #endif
 #ifndef KL_PENDING_QUEUE
 #define KL_PENDING_QUEUE 12
@@ -92,6 +97,10 @@ struct kl_neighbor_t {
   uint8_t lora_jitter;
   bool portable;
   bool low_power;
+  /* Нагрузка эфира у соседа, % (из маяка, который он повторил, и из его присутствия); 0 — неизвестно. */
+  uint8_t load_pct;
+  uint32_t load_ms;
+  bool overloaded; /* с гистерезисом 80/65 %: путь не «дребезжит» около порога */
 };
 
 struct kl_gw_route_t {
@@ -186,6 +195,8 @@ struct kl_router_stats_t {
   uint32_t rate_limited;
   /** Повторы отправителя, пропущенные дальше (потерялись за этим узлом) или подтверждённые заново. */
   uint32_t resent;
+  /** Кадры бан-источников, отброшенные на входе (бан по MAC на уровне радио). */
+  uint32_t dropped_banned;
 };
 
 struct kl_router_sink_t {
@@ -202,6 +213,8 @@ struct kl_router_sink_t {
   void (*presence)(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
   /** Принят GW_BEACON: менеджер соты обновляет RSSI и запускает хэндовер. */
   void (*beacon)(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
+  /** Таблица банов кластера изменилась (событие, истечение TTL) или пора пересохранить остатки сроков: записать в NVS. */
+  void (*ban_changed)(void *ctx, const kl_ban_entry_t *entries, uint8_t count);
 };
 
 class KlintoRouter {
@@ -291,6 +304,22 @@ class KlintoRouter {
     upsert_route(dst_id, next_hop_id, iface, hops, rssi, now_ms, false, 0);
   }
 
+  /** Проверка подписи Hub под событиями бана (на хосте — подставной, на ESP32 — ECDSA ключом OTA). */
+  void set_ban_verifier(kl_ban_verify_fn fn, void *ctx) {
+    KlintoGuard guard(lock_);
+    ban_.set_verifier(fn, ctx);
+  }
+  /** Событие бана/разбана от Hub (шлюз, по TLS без проверки подписи). Шлюз разошлёт его соте в ближайшем tick. true — таблица изменилась. */
+  bool apply_ban_event(const kl_ban_event_t *ev);
+  /** Таблица, сохранённая в NVS до перезагрузки (сроки — «осталось секунд» на момент сохранения). */
+  void restore_bans(const kl_ban_entry_t *entries, uint8_t count);
+  uint8_t ban_count() const { return ban_.count(); }
+  bool is_banned(uint32_t node_id) const { return ban_.banned(node_id); }
+  /** Сводная нагрузка интерфейса 0..255 (эфир, очередь, потери; сглаженная). */
+  uint8_t load_score(uint8_t iface) const { return iface < KL_IFACE_COUNT ? load_score_[iface] : 0; }
+  /** Нагрузка соседа, % (из его маяка или присутствия): учитывается в стоимости пути и в обходе перегруженных. */
+  void note_neighbor_load(uint32_t node_id, uint8_t pct, uint32_t now_ms);
+
   /** Gateway only: broadcast a fresh gradient beacon now. */
   void emit_gateway_beacon(uint32_t now_ms);
 
@@ -375,6 +404,15 @@ class KlintoRouter {
   uint32_t espnow_repeat_ms_ = 0;
   uint32_t last_probe_reply_ms_ = 0;
   void maybe_presence(uint32_t now_ms);
+  void update_load(uint32_t now_ms);
+  void handle_ban_frame(const kl_packet_t *pkt, uint32_t now_ms, uint8_t iface, int16_t rssi);
+  void emit_ban_events(uint32_t now_ms);
+  void ban_tick(uint32_t now_ms);
+  KlintoBanStore ban_;
+  uint32_t ban_announce_ms_ = 0;
+  uint32_t ban_persist_ms_ = 0;
+  uint8_t load_score_[KL_IFACE_COUNT] = {0};
+  uint32_t load_update_ms_ = 0;
 
   kl_config_t cfg_;
   kl_router_sink_t sink_;

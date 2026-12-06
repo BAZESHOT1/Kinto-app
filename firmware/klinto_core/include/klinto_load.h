@@ -115,6 +115,34 @@ inline uint8_t kl_load_up_decode(uint8_t field) {
   return (uint8_t)((field & 0x78) << 1 | (espnow ? espnow * 2u - 1u : 0u));
 }
 
+/**
+ * Сводная нагрузка интерфейса 0..255 (255 = эфир забит): занятость эфира (60 %), заполнение очереди отправки (25 %)
+ * и потери (15 %), все три в процентах. Эфир — главный показатель; очередь и потери поднимают оценку, когда эфир ещё
+ * не насыщен, но узел уже не справляется (повторы, ожидание подтверждений).
+ */
+inline uint8_t kl_load_raw(uint8_t airtime_pct, uint8_t queue_pct, uint8_t loss_pct) {
+  const uint32_t a = airtime_pct > 100u ? 100u : airtime_pct;
+  const uint32_t q = queue_pct > 100u ? 100u : queue_pct;
+  const uint32_t l = loss_pct > 100u ? 100u : loss_pct;
+  return (uint8_t)((a * 60u + q * 25u + l * 15u) * 255u / 10000u);
+}
+
+/** Скользящее сглаживание (шаг 1/4 к цели): одиночный всплеск не раскачивает значение, 255 и 0 достижимы. */
+inline uint8_t kl_load_smooth(uint8_t prev, uint8_t raw) {
+  if (raw > prev) return (uint8_t)(prev + (raw - prev + 3u) / 4u);
+  return (uint8_t)(prev - (prev - raw + 3u) / 4u);
+}
+
+/** Из шкалы 0..255 в проценты 0..100. */
+inline uint8_t kl_load_score_pct(uint8_t score) { return (uint8_t)(((uint32_t)score * 100u + 127u) / 255u); }
+
+/** Перегруженным сосед считается с 80 %, а перестаёт им быть только ниже 65 % (гистерезис против флапов маршрута). */
+#define KL_LOAD_OVERLOAD_ON_PCT 80u
+#define KL_LOAD_OVERLOAD_OFF_PCT 65u
+inline bool kl_load_overloaded(bool was, uint8_t pct) {
+  return was ? pct >= KL_LOAD_OVERLOAD_OFF_PCT : pct > KL_LOAD_OVERLOAD_ON_PCT;
+}
+
 /** Общий счётчик узла (радиодрайверы, роутер и мост используют один). */
 inline kl_load_meter_t *kl_load_meter() {
   static kl_load_meter_t m;

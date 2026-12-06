@@ -34,6 +34,7 @@ export function ChatContextMenu({
   onArchive,
   onSelect,
   onDelete,
+  canDelete = true,
 }: {
   visible: boolean;
   title: string;
@@ -49,6 +50,8 @@ export function ChatContextMenu({
   onArchive: () => void;
   onSelect: () => void;
   onDelete: () => void;
+  /** false — пункт «Удалить» скрыт (чат «Поддержка»). */
+  canDelete?: boolean;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -89,13 +92,17 @@ export function ChatContextMenu({
       icon: 'checkmark-circle-outline',
       onPress: onSelect,
     },
-    {
-      key: 'delete',
-      label: 'Удалить',
-      icon: 'trash-outline',
-      onPress: onDelete,
-      destructive: true,
-    },
+    ...(canDelete
+      ? [
+          {
+            key: 'delete',
+            label: 'Удалить',
+            icon: 'trash-outline' as const,
+            onPress: onDelete,
+            destructive: true,
+          },
+        ]
+      : []),
   ];
 
   return (

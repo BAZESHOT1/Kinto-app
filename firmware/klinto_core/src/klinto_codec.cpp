@@ -149,6 +149,17 @@ bool kl_codec_decode_presence_telemetry(const uint8_t *payload, size_t len,
   return true;
 }
 
+bool kl_codec_presence_load(const uint8_t *p, size_t len, uint8_t *espnow, uint8_t *lora) {
+  if (!p || len < KL_RPC_HEADER_SIZE + 17 || p[0] != KL_RPC_PRESENCE) return false;
+  size_t pos = KL_RPC_HEADER_SIZE + 16 + (size_t)p[KL_RPC_HEADER_SIZE + 15] * 6; /* после блока соседей */
+  if (pos + 4 > len || p[pos] != 0xA1) return false;
+  pos += 4 + (size_t)p[pos + 3] * 5;
+  if (pos + 3 > len || p[pos] != 0xA2) return false;
+  if (espnow) *espnow = p[pos + 1];
+  if (lora) *lora = p[pos + 2];
+  return true;
+}
+
 bool kl_codec_peek(const uint8_t *payload, size_t len, uint8_t *op, uint8_t *rpc_flags,
                    uint16_t *chat_ref) {
   if (!payload || len < KL_RPC_HEADER_SIZE) return false;

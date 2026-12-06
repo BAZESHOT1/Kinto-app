@@ -111,6 +111,10 @@ class KlintoNode {
   static void cellProbe(void *ctx);
   static void onBleHook(void *ctx, bool connected, uint8_t client);
   static void sinkBeacon(void *ctx, const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
+  /* Бан по MAC: сохранение списка в NVS, список от Hub (шлюз), проверка подписи Hub. */
+  static void sinkBanChanged(void *ctx, const kl_ban_entry_t *entries, uint8_t count);
+  static void sinkBanEvent(void *ctx, const kl_ban_event_t *ev);
+  static bool banVerify(void *ctx, const uint8_t digest[32], const uint8_t *sig, size_t sig_len);
 
   kl_config_t cfg_;
   KlintoRouter router_;

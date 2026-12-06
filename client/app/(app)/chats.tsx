@@ -39,7 +39,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
 import * as api from '../../src/data/api';
-import type { Chat } from '../../src/data/api';
+import type { Chat, ChannelSummary } from '../../src/data/api';
 import {
   useArchivedChats,
   useChats,
@@ -63,6 +63,7 @@ import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
 import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
+import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
 import { SelectionToolbar } from '../../src/components/chat/SelectionToolbar';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
@@ -451,6 +452,8 @@ function SwipeChatRow(props: {
   };
 
   const leave = (chat.type === 'group' || chat.type === 'channel') && chat.myRole !== 'owner';
+  // Чат «Поддержка» нельзя удалить или покинуть.
+  const canRemove = chat.type !== 'support';
   const dangerLabel = leave ? 'Выйти' : 'Удалить';
   const dangerA11y = leave ? `Выйти из чата ${title}` : `Удалить чат ${title}`;
 
@@ -461,7 +464,7 @@ function SwipeChatRow(props: {
       rightThreshold={ACTIONS_WIDTH * 0.3}
       overshootRight={false}
       renderRightActions={() => (
-        <View style={styles.swipeActions}>
+        <View style={[styles.swipeActions, canRemove ? null : { width: ACTION_WIDTH * 2 }]}>
           <Pressable
             onPress={() => runAction(onTogglePin)}
             accessibilityRole="button"
@@ -484,15 +487,17 @@ function SwipeChatRow(props: {
               {muted ? 'Со звуком' : 'Без звука'}
             </Text>
           </Pressable>
-          <Pressable
-            onPress={() => runAction(onDelete)}
-            accessibilityRole="button"
-            accessibilityLabel={dangerA11y}
-            style={({ pressed }) => [styles.swipeAction, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
-          >
-            <Ionicons name={leave ? 'exit-outline' : 'trash-outline'} size={18} color={theme.danger} />
-            <Text style={{ color: theme.danger, fontSize: 10.5, fontWeight: '600', marginTop: 3 }}>{dangerLabel}</Text>
-          </Pressable>
+          {canRemove ? (
+            <Pressable
+              onPress={() => runAction(onDelete)}
+              accessibilityRole="button"
+              accessibilityLabel={dangerA11y}
+              style={({ pressed }) => [styles.swipeAction, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
+            >
+              <Ionicons name={leave ? 'exit-outline' : 'trash-outline'} size={18} color={theme.danger} />
+              <Text style={{ color: theme.danger, fontSize: 10.5, fontWeight: '600', marginTop: 3 }}>{dangerLabel}</Text>
+            </Pressable>
+          ) : null}
         </View>
       )}
       onSwipeableWillOpen={() => {
@@ -945,7 +950,7 @@ export function ChatsList() {
     groupsSafe.groups
       .filter((g) => g.type === 'channel' && g.title.toLowerCase().includes(q) && !localIds.has(g.id))
       .forEach((g) => map.set(g.id, g));
-    (asArray<Chat>(channelsQ.data))
+    (asArray<ChannelSummary>(channelsQ.data))
       .filter((c) => c.title.toLowerCase().includes(q) && !localIds.has(c.id) && !map.has(c.id))
       .forEach((c) =>
         map.set(c.id, {
@@ -1206,7 +1211,9 @@ export function ChatsList() {
     [everyChat, qc],
   );
 
-  const requestDelete = useCallback((chats: Chat[], fallbackTitle: string) => {
+  const requestDelete = useCallback((allChats: Chat[], fallbackTitle: string) => {
+    // «Поддержка» не удаляется и не покидается.
+    const chats = allChats.filter((c) => c.type !== 'support');
     const ids = chats.map((c) => c.id);
     if (!ids.length) return;
     const mode: 'delete' | 'leave' | 'mixed' = chats.every(
@@ -2079,6 +2086,7 @@ export function ChatsList() {
         onMarkRead={() => menuChat && void markRead(menuChat)}
         onArchive={() => menuChat && void setArchived(menuChat, !menuChat.archived)}
         onSelect={() => menuChat && startSelect(menuChat)}
+        canDelete={menuChat?.type !== 'support'}
         onDelete={() => {
           if (!menuChat) return;
           requestDelete([menuChat], titleOf(menuChat, myUsername));
@@ -2633,7 +2641,7 @@ function SearchSkeleton({ theme }: { theme: ReturnType<typeof useTheme> }) {
 
 /* ---------------------------------------------------------------- ряды */
 
-function ChatRow({
+export function ChatRow({
   chat,
   title,
   myUsername,
@@ -2642,6 +2650,7 @@ function ChatRow({
   muted,
   selecting = false,
   selected = false,
+  noWarmUp = false,
   onToggleSelect,
   onMenu,
   onOpen,
@@ -2654,6 +2663,8 @@ function ChatRow({
   muted: boolean;
   selecting?: boolean;
   selected?: boolean;
+  /** Не подгружать чат при наведении (админка поддержки: наведение не должно вводить администратора в чат). */
+  noWarmUp?: boolean;
   onToggleSelect?: () => void;
   onMenu?: () => void;
   onOpen: () => void;
@@ -2666,8 +2677,9 @@ function ChatRow({
   const active = !selecting && Boolean(pathname) && (pathname === href || pathname.startsWith(`${href}/`));
   // Тёплый старт: наведение/нажатие заранее подтягивает метаданные и историю.
   const warmUp = React.useCallback(() => {
+    if (noWarmUp) return;
     void prefetchChat(qc, chat);
-  }, [qc, chat]);
+  }, [qc, chat, noWarmUp]);
   const peer = peerOf(chat, myUsername);
   const localPreview = useStore((s) => s.chatPreviews[chat.id]);
   const last = chat.lastMessage as
@@ -2693,7 +2705,9 @@ function ChatRow({
         : 'Медиа'
       : chat.type === 'channel'
         ? 'нет постов'
-        : 'нет сообщений';
+        : chat.type === 'support'
+          ? 'Напишите нам, если у вас есть вопросы'
+          : 'нет сообщений';
   const preview = `${who}${body}`;
   const timeStr = last ? timeAgo(last.createdAt) : '';
   const pendingRequests = chat.pendingRequests ?? 0;
@@ -2760,17 +2774,21 @@ function ChatRow({
       ) : null}
 
       <View style={{ width: 54, height: 54 }}>
-        <Avatar
-          name={title}
-          size={54}
-          radius={14}
-          hasModule={false}
-          hasNode={false}
-          nodeOnline={peer?.nodeOnline}
-          moduleOnline={peer?.moduleOnline}
-          avatar={peer?.avatar ?? chat.avatar ?? null}
-        />
-        {chat.type !== 'direct' ? (
+        {chat.type === 'support' ? (
+          <SupportAvatar size={54} radius={14} />
+        ) : (
+          <Avatar
+            name={title}
+            size={54}
+            radius={14}
+            hasModule={false}
+            hasNode={false}
+            nodeOnline={peer?.nodeOnline}
+            moduleOnline={peer?.moduleOnline}
+            avatar={peer?.avatar ?? chat.avatar ?? null}
+          />
+        )}
+        {chat.type === 'support' ? null : chat.type !== 'direct' ? (
           <View style={[styles.typeBadge, { backgroundColor: theme.surfacePressed, borderColor: theme.background }]}>
             <Ionicons name={chat.type === 'channel' ? 'megaphone' : 'people'} size={12} color={theme.textPrimary} />
           </View>

@@ -22,8 +22,21 @@ import {
   type DeviceKeys,
 } from '../crypto/core';
 
+/** Пересылка: исходный отправитель (внутри шифруемой части сообщения). */
+export interface ForwardMeta {
+  /** Имя автора (для канала — название канала). */
+  from_name: string;
+  from_id?: string;
+  /** Отправитель скрыт: шапка «Переслано от…» не показывается. */
+  hidden?: boolean;
+}
+
 export interface MessagePayload {
   text?: string;
+  /** Это пересланное сообщение. */
+  forward?: ForwardMeta;
+  /** Подпись пользователя к пересылке: `text`/файлы остаются от оригинала, `caption` — от пересылающего. */
+  caption?: string;
   /** Первое вложение (обратная совместимость) + полный набор до 10 файлов. */
   file?: {
     id: string;
@@ -40,6 +53,8 @@ export interface MessagePayload {
     data?: string;
     /** Это начало длинной записи: целиком она загрузится при интернете. */
     truncated?: boolean;
+    /** Явный признак GIF (из панели GIF): рисуется как стикер, без пузыря. */
+    gif?: boolean;
   };
   files?: Array<{
     id: string;
@@ -53,6 +68,7 @@ export interface MessagePayload {
     height?: number;
     data?: string;
     truncated?: boolean;
+    gif?: boolean;
   }>;
 }
 

@@ -19,6 +19,8 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { saveToDevice } from '../../data/files';
+import { useGifBlocked } from '../../data/stickers';
+import { BlockedMark } from '../stickers/BlockedMark';
 import { toggleVoice, useVoiceState } from './voicePlayback';
 
 /** Размеры медиа-пузыря: крупное фото, но не на весь экран. */
@@ -49,6 +51,16 @@ export function formatDuration(sec?: number | null): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/**
+ * GIF — это только файл с явным признаком gif (панель GIF) или настоящий image/gif.
+ * Обычное фото (в т.ч. сжатое в webp) GIF не считается и рисуется как фото с пузырём.
+ */
+export function isGifFile(f: { mime?: string; gif?: boolean } | null | undefined): boolean {
+  if (!f) return false;
+  const mime = (f.mime ?? '').toLowerCase();
+  return f.gif === true ? mime.startsWith('image/') : mime === 'image/gif';
 }
 
 export function isImageMessage(m: ViewMessage): boolean {
@@ -506,6 +518,20 @@ export function MediaMessage({
     setViewerUri(null);
   }, [item.id]);
 
+  // GIF, заблокированный администрацией (в том числе позже, уже после получения/пересылки): значок вместо файла.
+  const gifBlocked = useGifBlocked(
+    item.file as { id?: string; key?: string } | undefined,
+    !previewUri && isGifFile(item.file),
+  );
+
+  if (gifBlocked) {
+    return (
+      <View style={{ width: mediaW, alignItems: 'center', justifyContent: 'center', paddingVertical: 6 }}>
+        <BlockedMark size={140} />
+      </View>
+    );
+  }
+
   if (!item.file && !previewUri) {
     return (
       <View style={[styles.mediaFrame, { width: mediaW, height: 90, backgroundColor: theme.surface }]}>
@@ -526,7 +552,7 @@ export function MediaMessage({
           stageLabel={stageLabel}
           onPress={(uri) => {
             // GIF/анимированный WebP открываем так же, как стикер: по центру, с добавлением в коллекцию.
-            if (/^image\/(gif|webp)$/.test(mime)) {
+            if (isGifFile(item.file)) {
               const f = item.file as { id?: string; key?: string } | undefined;
               openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
             } else setViewerUri(uri);

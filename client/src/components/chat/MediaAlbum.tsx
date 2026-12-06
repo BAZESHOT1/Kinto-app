@@ -9,6 +9,7 @@ import { Avatar } from '../Avatar';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { bytesToDataUri, MediaLightbox } from './MediaMessage';
 import { roleColor } from './roles';
+import { ReactionRow } from './ReactionRow';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -19,12 +20,14 @@ function AlbumTile({
   radius,
   onLoaded,
   onOpen,
+  onLongPress,
 }: {
   message: ViewMessage;
   size: number;
   radius: number;
   onLoaded: (id: string, uri: string) => void;
   onOpen: (id: string, uri: string) => void;
+  onLongPress?: () => void;
 }) {
   const theme = useTheme();
   const [uri, setUri] = React.useState<string | null>(message.localPreview ?? null);
@@ -62,6 +65,8 @@ function AlbumTile({
   return (
     <Pressable
       onPress={() => uri && onOpen(message.id, uri)}
+      onLongPress={onLongPress}
+      delayLongPress={400}
       accessibilityRole="imagebutton"
       accessibilityLabel="Открыть фотографию из альбома"
       style={({ pressed }) => [
@@ -115,6 +120,7 @@ export function MediaAlbum({
   nodeOnline,
   moduleOnline,
   post = false,
+  onOpenMenu,
 }: {
   messages: ViewMessage[];
   mine: boolean;
@@ -130,7 +136,10 @@ export function MediaAlbum({
   moduleOnline?: boolean;
   /** Канал: пост по центру экрана, скругление со всех сторон. */
   post?: boolean;
+  /** Долгое нажатие по плитке: меню сообщения (анкер — рамка сетки). */
+  onOpenMenu?: (frame: { x: number; y: number; width: number; height: number }) => void;
 }) {
+  const gridRef = React.useRef<View>(null);
   const theme = useTheme();
   const { width: screenW } = useWindowDimensions();
   const reduced = useReducedMotion();
@@ -206,7 +215,7 @@ export function MediaAlbum({
           </View>
         ) : null}
 
-        <View style={[styles.grid, { width: albumW, gap }]}>
+        <View ref={gridRef} style={[styles.grid, { width: albumW, gap }]}>
           {messages.map((m) => (
             <AlbumTile
               key={m.id}
@@ -217,6 +226,14 @@ export function MediaAlbum({
                 setUris((prev) => (prev[id] === uri ? prev : { ...prev, [id]: uri }))
               }
               onOpen={(id) => setViewer({ id })}
+              onLongPress={
+                onOpenMenu
+                  ? () => {
+                      if (gridRef.current) gridRef.current.measureInWindow((x, y, width, height) => onOpenMenu({ x, y, width, height }));
+                      else onOpenMenu({ x: 0, y: 120, width: albumW, height: albumW });
+                    }
+                  : undefined
+              }
             />
           ))}
         </View>
@@ -233,32 +250,12 @@ export function MediaAlbum({
           </Text>
           {last?.pending ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
           {!last?.pending && last?.mine ? (
-            <Ionicons name={last.delivered ? 'checkmark-done' : 'checkmark'} size={14} color={last.delivered ? theme.accent : theme.textSecondary} />
+            <Ionicons name={last.read ? 'checkmark-done' : 'checkmark'} size={14} color={last.read ? theme.accent : theme.textSecondary} />
           ) : null}
         </View>
 
         {reactions.length ? (
-          <View style={[styles.reactRow, mine ? { justifyContent: 'flex-end' } : null]}>
-            {reactions.map((r) => (
-              <Pressable
-                key={r.emoji}
-                onPress={() => onReactionPress?.(r.emoji, first)}
-                disabled={!onReactionPress}
-                accessibilityRole="button"
-                accessibilityLabel={`Реакция ${r.emoji}, ${r.count}`}
-                style={[
-                  styles.reaction,
-                  {
-                    backgroundColor: r.mine ? theme.accentSoft : theme.surface,
-                    borderColor: r.mine ? theme.accent : theme.line,
-                  },
-                ]}
-              >
-                <Text style={{ fontSize: 12.5 }}>{r.emoji}</Text>
-                <Text style={{ fontSize: 11.5, fontWeight: '700', color: r.mine ? theme.accent : theme.textSecondary }}>{r.count}</Text>
-              </Pressable>
-            ))}
-          </View>
+          <ReactionRow reactions={reactions} align={mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress ? (e) => onReactionPress(e, first) : undefined} />
         ) : null}
 
         {onOpenComments ? (

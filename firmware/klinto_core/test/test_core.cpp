@@ -26,6 +26,7 @@
 #include "klinto_ota_patcher.h"
 #include "klinto_owner.h"
 #include "klinto_load.h"
+#include "klinto_ban.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -1698,6 +1699,7 @@ static void test_load_and_voice_iface(void) {
 }
 
 #include "test_mesh.inc"
+#include "test_extra.inc"
 
 int main(void) {
   setbuf(stdout, NULL);
@@ -1728,6 +1730,7 @@ int main(void) {
   test_multi_transport_bridge();
   test_load_and_voice_iface();
   test_mesh();
+  test_extra();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

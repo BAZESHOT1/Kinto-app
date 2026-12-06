@@ -121,7 +121,7 @@ export function ChatHeader({
   moduleOnline?: boolean;
   avatar?: { objectId: string; key: string; mime: string } | null;
   /** Тип чата — определяет подпись «участники/подписчики». */
-  chatType?: 'direct' | 'group' | 'channel';
+  chatType?: 'direct' | 'group' | 'channel' | 'support';
   /** Временный статус соединения вместо метода доставки. */
   statusText?: string | null;
   /** Количество участников/подписчиков. */

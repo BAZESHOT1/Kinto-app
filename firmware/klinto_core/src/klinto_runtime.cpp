@@ -446,8 +446,20 @@ bool KlintoNode::begin() {
 
   kl_router_sink_t sink = {this, &KlintoNode::sinkSend,       &KlintoNode::sinkDeliver,
                            &KlintoNode::sinkStatus,          &KlintoNode::sinkArchive,
-                           &KlintoNode::sinkPresence,        &KlintoNode::sinkBeacon};
+                           &KlintoNode::sinkPresence,        &KlintoNode::sinkBeacon,
+                           &KlintoNode::sinkBanChanged};
   router_.init(&cfg_, &sink);
+  router_.set_ban_verifier(&KlintoNode::banVerify, this);
+  {
+    /* Баны кластера (TTL 72 ч), сохранённые до перезагрузки: действуют сразу, не дожидаясь шлюза.
+     * Сроки — «осталось секунд» на момент сохранения: время выключения неизвестно, оценка идёт в большую сторону. */
+    static char ban_hex[KL_BAN_HEX_MAX];
+    static kl_ban_entry_t saved[KL_BAN_MAX];
+    if (kl_nvs_get_str("klinto3", "bans", ban_hex, sizeof(ban_hex))) {
+      const uint8_t n = kl_ban_from_hex(ban_hex, saved, KL_BAN_MAX);
+      if (n) router_.restore_bans(saved, n);
+    }
+  }
 
   /* OTA: телеметрия версии и каскадный приём дельта-патчей. */
   kl_ota_esp32_begin();
@@ -580,7 +592,7 @@ bool KlintoNode::begin() {
      * от наличия брокера. Очередь uplink та же. */
     http_gateway_.init(&cfg_);
     kl_gateway_sink_t gsink = {this, &KlintoNode::sinkInjectDownlink,
-                               &KlintoNode::sinkGatewayStatus};
+                               &KlintoNode::sinkGatewayStatus, &KlintoNode::sinkBanEvent};
     gateway_.init(&cfg_, &http_gateway_, &up_queue_, &gsink);
     Serial.printf("[klinto] gateway uplink=http hub=%s\n", cfg_.hub_url);
     startGatewayTask();
@@ -1041,6 +1053,26 @@ void KlintoNode::otaState(void *ctx, uint8_t state) {
   self->router_.set_ota_state(state);
   Serial.printf("[klinto] ota_state=%u build=%u\n", (unsigned)state,
                 (unsigned)self->ota_.current_build());
+}
+
+void KlintoNode::sinkBanChanged(void *ctx, const kl_ban_entry_t *entries, uint8_t count) {
+  (void)ctx;
+  char hex[KL_BAN_HEX_MAX];
+  if (!count) {
+    kl_nvs_set_str("klinto3", "bans", "");
+  } else if (kl_ban_to_hex(entries, count, hex, sizeof(hex))) {
+    kl_nvs_set_str("klinto3", "bans", hex);
+  }
+  Serial.printf("[klinto] cluster bans: %u entries\n", (unsigned)count);
+}
+
+void KlintoNode::sinkBanEvent(void *ctx, const kl_ban_event_t *ev) {
+  ((KlintoNode *)ctx)->router_.apply_ban_event(ev);
+}
+
+bool KlintoNode::banVerify(void *ctx, const uint8_t digest[32], const uint8_t *sig, size_t sig_len) {
+  (void)ctx;
+  return kl_ota_esp32_verify_pubkey(digest, sig, sig_len);
 }
 
 bool KlintoNode::onVerifyOwnerClaim(void *ctx, const uint8_t digest[32], const uint8_t *sig,

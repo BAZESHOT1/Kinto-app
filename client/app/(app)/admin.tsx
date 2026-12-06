@@ -42,9 +42,11 @@ import { ModuleDebugPanel } from '../../src/components/admin/ModuleDebugPanel';
 import { DocsPanel } from '../../src/components/admin/DocsPanel';
 import { OtaPanel } from '../../src/components/admin/OtaPanel';
 import { MiniPanel } from '../../src/components/admin/MiniPanel';
+import { StickersPanel } from '../../src/components/admin/StickersPanel';
+import { SupportPanel } from '../../src/components/admin/SupportPanel';
 import { OverviewPanel } from '../../src/components/admin/OverviewPanel';
 
-type Tab = 'overview' | 'audit' | 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs' | 'mini';
+type Tab = 'overview' | 'audit' | 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs' | 'mini' | 'stickers' | 'support';
 
 type PendingAction = {
   title: string;
@@ -64,6 +66,8 @@ const TABS: { id: Tab; label: string; icon: keyof typeof Ionicons.glyphMap; grou
   { id: 'debug', label: 'Отладка', icon: 'terminal-outline', group: 'Система' },
   { id: 'ota', label: 'OTA', icon: 'cloud-download-outline', group: 'kMesh' },
   { id: 'mini', label: 'Mini', icon: 'grid-outline', group: 'Модерация' },
+  { id: 'stickers', label: 'Стикеры и GIF', icon: 'happy-outline', group: 'Модерация' },
+  { id: 'support', label: 'Поддержка', icon: 'headset-outline', group: 'Модерация' },
   { id: 'audit', label: 'Журнал', icon: 'time-outline', group: 'Система' },
   { id: 'docs', label: 'База данных', icon: 'library-outline', group: 'Система' },
 ];
@@ -612,6 +616,10 @@ export default function AdminScreen() {
       {tab === 'ota' ? <OtaPanel /> : null}
 
       {tab === 'mini' ? <MiniPanel /> : null}
+
+      {tab === 'stickers' ? <StickersPanel /> : null}
+
+      {tab === 'support' ? <SupportPanel /> : null}
 
       {tab === 'docs' ? <DocsPanel /> : null}
 

@@ -34,6 +34,7 @@ import { onMeshEnvelope } from '../src/modules/meshLink';
 import { decryptEnvelopeAuto, flushOutbox, postReceiptsInBackground, sendMessage } from '../src/data/messaging';
 import { takeUnsentMeshTexts, queueMeshTextForServer } from '../src/modules/meshLink';
 import { onLongMessage } from '../src/data/longText';
+import { invalidateStickerInfo } from '../src/data/stickers';
 import { flushPeerPending, onPeerEvent } from '../src/modules/meshPeer';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
@@ -508,7 +509,14 @@ function RealtimeBridge() {
         lastInboundAt = Date.now();
         try {
           const event = JSON.parse(String(raw.data));
-          if (event.type === 'message') void onEnvelope(event.message as Envelope);
+          if (event.type === 'notice' && typeof event.body === 'string') {
+            // Служебное уведомление от администрации (например, блокировка стикера).
+            useStore.getState().pushToast({ kind: 'info', message: event.body });
+            invalidateStickerInfo();
+          } else if (event.type === 'support_updated') {
+            // Админка поддержки: список обращений изменился (новое сообщение, закрытие/открытие).
+            void qc.invalidateQueries({ queryKey: ['admin', 'support'] });
+          } else if (event.type === 'message') void onEnvelope(event.message as Envelope);
           else if (event.type === 'message_delivered') {
             qc.setQueriesData<any>({ queryKey: ['messages', event.chatId] }, (prev: any) =>
               Array.isArray(prev) ? prev.map((m: any) => (m.id === event.messageId ? { ...m, delivered: true, pending: false, failed: false } : m)) : prev,

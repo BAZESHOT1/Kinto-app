@@ -10,6 +10,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
+import { useQuery } from '@tanstack/react-query';
+import * as api from '../../data/api';
+import { StickerView } from '../stickers/StickerView';
 import { PressableScale } from './PressableScale';
 import { motion } from '../../theme/motion';
 
@@ -56,6 +59,8 @@ export function ReactionPicker({
   const reduced = useReducedMotion();
   const { width: screenW, height: screenH } = useWindowDimensions();
   const [expanded, setExpanded] = React.useState(false);
+  // Стикеры, которые администрация разрешила для реакций.
+  const stickerReactions = useQuery({ queryKey: ['stickers', 'reactions'], queryFn: () => api.api.stickerReactions(), enabled: visible && expanded, staleTime: 60_000 });
   React.useEffect(() => {
     if (!visible) setExpanded(false);
   }, [visible]);
@@ -111,6 +116,23 @@ export function ReactionPicker({
                 <Text style={styles.emoji}>{emoji}</Text>
               </PressableScale>
             ))}
+            {stickerReactions.data?.stickers.length ? (
+              <>
+                <Text style={[styles.section, { color: theme.textSecondary }]}>Стикеры</Text>
+                {stickerReactions.data.stickers.map((st) => (
+                  <PressableScale
+                    key={st.id}
+                    pressedScale={0.86}
+                    onPress={() => onPick(`${api.REACTION_STICKER_PREFIX}${st.id}`)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Реакция-стикер ${st.emoji}`}
+                    style={styles.gridCell}
+                  >
+                    <StickerView sticker={st} size={38} />
+                  </PressableScale>
+                ))}
+              </>
+            ) : null}
           </ScrollView>
         ) : (
           <View style={styles.row}>
@@ -165,5 +187,6 @@ const styles = StyleSheet.create({
   gridCell: { width: '12.5%', height: 44, alignItems: 'center', justifyContent: 'center' },
   emojiBtn: { width: 40, height: 44, alignItems: 'center', justifyContent: 'center' },
   emoji: { fontSize: 28 },
+  section: { width: '100%', fontSize: 12, fontWeight: '700', paddingHorizontal: 6, paddingTop: 10, paddingBottom: 4 },
   moreBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
 });

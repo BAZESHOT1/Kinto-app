@@ -295,6 +295,8 @@ export type GeoNode = {
   observers: number;
   /** Зоны слышимости по уровням сигнала (3 зелёный … 0 коричневый), для каждого радио. */
   coverage: Record<'espnow' | 'lora', Array<{ level: 0 | 1 | 2 | 3; polygon: Array<[number, number]>; samples: number }>>;
+  /** Радиус покрытия по радио, м (90-й перцентиль удаления замеров от узла); null — данных мало. */
+  coverageRadiusM?: Record<'espnow' | 'lora', number | null>;
   battery: number | null;
   externalPower: boolean;
   hasLora: boolean;
@@ -530,7 +532,29 @@ export interface User {
   nodes: { id: string; name: string; status: string; free_bytes: number; capacity_bytes: number; reputation: number }[];
 }
 
-export type ChatKind = 'direct' | 'group' | 'channel';
+/** 'support' — служебный чат поддержки Kinto (один на пользователя, нельзя удалить/покинуть). */
+export type ChatKind = 'direct' | 'group' | 'channel' | 'support';
+
+/** Обращение в поддержку в админке. */
+export interface SupportTicket {
+  chatId: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatar: AvatarInfo | null;
+  status: 'open' | 'closed';
+  closedAt: string | null;
+  updatedAt: string;
+  unread: number;
+  lastMessage:
+    | (Pick<Envelope, 'id' | 'seq' | 'kind' | 'objectId' | 'nonce' | 'header' | 'envelopeB64' | 'scheme' | 'createdAt'> & {
+        fromUser: boolean;
+        keyVersion: number | null;
+        systemText?: string;
+      })
+    | null;
+}
+export type SupportFilter = 'all' | 'open' | 'closed';
 export type ChatEncryption = 'server' | 'e2e';
 
 /* --------------------------------------------------- группы и каналы ------ */
@@ -1143,10 +1167,16 @@ export interface FirmwareBuilderStatus {
 /* ---------------------------------------------------------------- API ---- */
 
 export type CallMeshInfo = { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1300 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
-export interface StickerInfo { id: string; packId: string; objectId: string; key: string; format: 'webp' | 'lottie' | 'dotlottie'; emoji: string; width: number; height: number }
-export interface StickerPackInfo { id: string; slug: string; title: string; description: string; ownerUsername: string; count: number }
+export interface StickerInfo { id: string; packId: string; objectId: string; key: string; format: 'webp' | 'lottie' | 'dotlottie'; emoji: string; width: number; height: number; blocked?: boolean; blockedReason?: string }
+export interface StickerPackInfo { id: string; slug: string; title: string; description: string; ownerUsername: string; count: number; blocked?: boolean; blockedReason?: string }
 export interface StickerPack extends StickerPackInfo { stickers: StickerInfo[] }
-export interface GifInfo { id: string; objectId: string; key: string; mime: string; width: number; height: number; tags: string }
+export interface GifInfo { id: string; objectId: string; key: string; mime: string; width: number; height: number; tags: string; blocked?: boolean; blockedReason?: string }
+export interface AdminSticker extends StickerInfo { blocked: boolean; blockedReason: string; packBlocked: boolean; reactionAllowed: boolean }
+export interface AdminStickerPack extends StickerPackInfo { createdAt: string; blocked: boolean; blockedReason: string; stickers: AdminSticker[] }
+export interface AdminStickerPackRow extends StickerPackInfo { createdAt: string; blocked: boolean; blockedReason: string; preview: AdminSticker | null }
+export interface AdminGif extends GifInfo { ownerUsername: string; blocked: boolean; blockedReason: string; createdAt: string }
+/** Реакция-стикер хранится как «sticker:<id>», обычные реакции — эмодзи. */
+export const REACTION_STICKER_PREFIX = 'sticker:';
 
 export interface MiniApp {
   id: string;
@@ -1285,7 +1315,9 @@ export const api = {
     }),
   pushHistory: () => req<any[]>('/v1/notifications'),
   pendingNotifications: (platform: string, deviceId?: string) =>
-    req<any[]>(`/v1/notifications/pending?platform=${encodeURIComponent(platform)}${deviceId ? `&deviceId=${encodeURIComponent(deviceId)}` : ''}`),
+    req<any[]>(
+      `/v1/notifications/pending?platform=${encodeURIComponent(platform)}${deviceId ? `&deviceId=${encodeURIComponent(deviceId)}` : ''}`,
+    ),
   markNotificationDelivered: (id: string) =>
     req<{ ok: true }>(`/v1/notifications/${encodeURIComponent(id)}/delivered`, { method: 'POST' }),
 
@@ -1347,8 +1379,7 @@ export const api = {
     }),
   recentPresence: () =>
     req<{ users: { username: string; online: boolean; lastSeenAt: string | null }[] }>('/v1/presence/recent'),
-  userProfile: (username: string) =>
-    req<UserProfile>('/v1/users/' + encodeURIComponent(username) + '/profile'),
+  userProfile: (username: string) => req<UserProfile>('/v1/users/' + encodeURIComponent(username) + '/profile'),
   setBlock: (username: string, blocked: boolean) =>
     req<{ blocked: boolean }>(`/v1/users/${encodeURIComponent(username)}/block`, {
       method: blocked ? 'POST' : 'DELETE',
@@ -1362,8 +1393,15 @@ export const api = {
   changePassword: (oldPassword: string, newPassword: string) =>
     req<{ ok: boolean }>('/v1/auth/password', { method: 'POST', body: JSON.stringify({ oldPassword, newPassword }) }),
   changeUsername: (username: string) =>
-    req<{ username: string; canChangeAt: string }>('/v1/me/username', { method: 'POST', body: JSON.stringify({ username }) }),
-  listDevices: (token: string) => req<{ id: string; name: string; platform: string; created_at: string }[]>('/v1/me/devices', { method: 'GET', headers: { authorization: `Bearer ${token}` } }),
+    req<{ username: string; canChangeAt: string }>('/v1/me/username', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    }),
+  listDevices: (token: string) =>
+    req<{ id: string; name: string; platform: string; created_at: string }[]>('/v1/me/devices', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}` },
+    }),
   revokeDevice: (id: string) => req(`/v1/me/devices/${id}`, { method: 'DELETE' }),
   /** Удаление аккаунта; пароль подтверждает необратимое действие. */
   deleteAccount: (password: string) =>
@@ -1371,7 +1409,9 @@ export const api = {
 
   /* ---- ключевой материал ---- */
   getBundle: (username: string) =>
-    req<{ userId: string; username: string; accountPub?: string; devices: BundleDevice[] }>(`/v1/users/${encodeURIComponent(username)}/bundle`),
+    req<{ userId: string; username: string; accountPub?: string; devices: BundleDevice[] }>(
+      `/v1/users/${encodeURIComponent(username)}/bundle`,
+    ),
   myChatKeys: (chatId: string) => req<DeviceKeyRow[]>(`/v1/chats/${chatId}/keys`),
   missingKeys: (chatId: string) => req<MissingKeyDevice[]>(`/v1/chats/${chatId}/missing-keys`),
   uploadChatKeys: (chatId: string, keys: { deviceId: string; wrappedKey: string }[]) =>
@@ -1398,24 +1438,32 @@ export const api = {
   putAccountKey: (accountPub: string) =>
     req<{ ok: true }>('/v1/me/account-key', { method: 'PUT', body: JSON.stringify({ accountPub }) }),
   userAccountKey: (username: string) =>
-    req<{ userId: string; username: string; accountPub: string }>(`/v1/users/${encodeURIComponent(username)}/account-key`),
+    req<{ userId: string; username: string; accountPub: string }>(
+      `/v1/users/${encodeURIComponent(username)}/account-key`,
+    ),
   myAccountChatKeys: (chatId: string) => req<AccountKeyRow[]>(`/v1/chats/${chatId}/account-keys`),
   accountMissing: (chatId: string) => req<AccountMissingUser[]>(`/v1/chats/${chatId}/account-missing`),
   uploadAccountChatKeys: (chatId: string, keys: { userId: string; wrappedKey: string }[]) =>
     req(`/v1/chats/${chatId}/account-keys`, { method: 'POST', body: JSON.stringify({ keys }) }),
 
   /* ---- объекты: 2-фазная загрузка прямо на узлы ---- */
-  async objectInit(size: number, sha256: string): Promise<{
+  async objectInit(
+    size: number,
+    sha256: string,
+  ): Promise<{
     id: string;
     sizeBytes: number;
     sha256: string;
     replicasDesired: number;
     replicas: { index: number; nodeId: string; url: string; ticket: string }[];
   }> {
-    return req<{ id: string; sizeBytes: number; sha256: string; replicasDesired: number; replicas: { index: number; nodeId: string; url: string; ticket: string }[] }>(
-      '/v1/objects/init',
-      { method: 'POST', body: JSON.stringify({ size, sha256 }) },
-    );
+    return req<{
+      id: string;
+      sizeBytes: number;
+      sha256: string;
+      replicasDesired: number;
+      replicas: { index: number; nodeId: string; url: string; ticket: string }[];
+    }>('/v1/objects/init', { method: 'POST', body: JSON.stringify({ size, sha256 }) });
   },
 
   objectCommit: (id: string, replicas: { index: number; nodeId: string; size: number; sha256: string }[]) =>
@@ -1428,7 +1476,8 @@ export const api = {
 
   async putFragment(url: string, ticket: string, bytes: Uint8Array): Promise<{ size: number; sha256: string } | null> {
     // RN (Hermes) принимает ArrayBuffer, web — и Uint8Array
-    const body: BodyInit = Platform.OS === 'web' ? (bytes as unknown as BodyInit) : (bytes.slice().buffer as unknown as BodyInit);
+    const body: BodyInit =
+      Platform.OS === 'web' ? (bytes as unknown as BodyInit) : (bytes.slice().buffer as unknown as BodyInit);
     beginRequest();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 25_000) : null;
@@ -1453,7 +1502,8 @@ export const api = {
   async uploadObjectRelay(bytes: Uint8Array): Promise<UploadedObject> {
     // Резервный путь: Hub сам раскладывает объект на узлы. Нужен на native,
     // где прямое HTTP-подключение к узлам блокируется ATS/cleartext-политикой.
-    const body: BodyInit = Platform.OS === 'web' ? (bytes as unknown as BodyInit) : (bytes.slice().buffer as unknown as BodyInit);
+    const body: BodyInit =
+      Platform.OS === 'web' ? (bytes as unknown as BodyInit) : (bytes.slice().buffer as unknown as BodyInit);
     beginRequest();
     try {
       const res = await fetch(`${apiBase}/v1/objects`, {
@@ -1464,9 +1514,14 @@ export const api = {
         },
         body,
       });
-      const data = (await res.json().catch(() => null)) as (UploadedObject & { error?: string; message?: string }) | null;
+      const data = (await res.json().catch(() => null)) as
+        (UploadedObject & { error?: string; message?: string }) | null;
       if (!res.ok || !data?.id) {
-        throw new ApiError(res.status, data?.error ?? 'upload_failed', data?.message ?? 'Не удалось загрузить объект на сервер.');
+        throw new ApiError(
+          res.status,
+          data?.error ?? 'upload_failed',
+          data?.message ?? 'Не удалось загрузить объект на сервер.',
+        );
       }
       return data;
     } finally {
@@ -1514,8 +1569,7 @@ export const api = {
   }) => req<Chat>('/v1/chats', { method: 'POST', body: JSON.stringify(input) }),
   joinChat: (id: string) =>
     req<{ status: 'joined' | 'requested'; chatId: string }>(`/v1/chats/${id}/join`, { method: 'POST' }),
-  leaveChat: (id: string) =>
-    req<{ ok: true }>(`/v1/chats/${id}/leave`, { method: 'POST' }),
+  leaveChat: (id: string) => req<{ ok: true }>(`/v1/chats/${id}/leave`, { method: 'POST' }),
   /** scope: 'all' — удалить у всех (хранится на сервере 7 дней), 'me' — только у себя (на сервере сохраняется). */
   deleteChat: (id: string, scope: 'all' | 'me' = 'all') =>
     req<{ ok: true }>(`/v1/chats/${id}?scope=${scope}`, { method: 'DELETE' }),
@@ -1523,8 +1577,7 @@ export const api = {
   /* ---- группы/каналы: настройки, права, роли ---- */
   patchChat: (id: string, input: { title?: string; description?: string; visibility?: ChatVisibility }) =>
     req<Chat>(`/v1/chats/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
-  getChatPermissions: (id: string) =>
-    req<ChatPermissions & { myRole: ChatRole }>(`/v1/chats/${id}/permissions`),
+  getChatPermissions: (id: string) => req<ChatPermissions & { myRole: ChatRole }>(`/v1/chats/${id}/permissions`),
   setChatPermissions: (
     id: string,
     input: { admin?: Partial<ChatPermissionSet>; moderator?: Partial<ChatPermissionSet> },
@@ -1565,21 +1618,26 @@ export const api = {
   /** Сохранить аватар чата (объект уже загружен на узлы). */
   setChatAvatar: (id: string, input: { objectId: string; key: string; mime: string }) =>
     req<Chat>(`/v1/chats/${id}/avatar`, { method: 'POST', body: JSON.stringify(input) }),
-  deleteChatAvatar: (id: string) =>
-    req<Chat>(`/v1/chats/${id}/avatar`, { method: 'DELETE' }),
+  deleteChatAvatar: (id: string) => req<Chat>(`/v1/chats/${id}/avatar`, { method: 'DELETE' }),
   /* ---- фон чата ---- */
   setChatBackground: (id: string, input: { objectId: string; key: string; mime: string }) =>
     req<Chat>(`/v1/chats/${id}/background`, { method: 'PUT', body: JSON.stringify(input) }),
-  deleteChatBackground: (id: string) =>
-    req<Chat>(`/v1/chats/${id}/background`, { method: 'DELETE' }),
+  deleteChatBackground: (id: string) => req<Chat>(`/v1/chats/${id}/background`, { method: 'DELETE' }),
 
   /** Постоянная ссылка-приглашение публичной группы/канала (доступна участникам). */
   chatShareLink: (id: string) => req<{ token: string }>(`/v1/chats/${id}/share-link`),
   /** Кандидаты на приглашение: собеседники или поиск, с учётом их приватности. */
   inviteCandidates: (id: string, q = '') =>
-    req<Array<{ userId: string; username: string; displayName: string; avatar: AvatarInfo | null; invitable: boolean; reason: string }>>(
-      `/v1/chats/${id}/invite-candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`,
-    ),
+    req<
+      Array<{
+        userId: string;
+        username: string;
+        displayName: string;
+        avatar: AvatarInfo | null;
+        invitable: boolean;
+        reason: string;
+      }>
+    >(`/v1/chats/${id}/invite-candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   directInvite: (id: string, username: string) =>
     req<{ ok: true; chatId: string; added: boolean }>(`/v1/chats/${id}/invite`, {
       method: 'POST',
@@ -1615,8 +1673,7 @@ export const api = {
     qs.set('limit', String(params.limit ?? 50));
     return req<Envelope[]>(`/v1/chats/${chatId}/messages?${qs.toString()}`);
   },
-  getMessage: (chatId: string, messageId: string) =>
-    req<Envelope>(`/v1/chats/${chatId}/messages/${messageId}`),
+  getMessage: (chatId: string, messageId: string) => req<Envelope>(`/v1/chats/${chatId}/messages/${messageId}`),
 
   sendMessage: (
     chatId: string,
@@ -1649,10 +1706,8 @@ export const api = {
     req(`/v1/chats/${chatId}/messages/${messageId}?scope=${scope}`, { method: 'DELETE' }),
 
   /* ---- каналы ---- */
-  listChannels: (search = '') =>
-    req<ChannelSummary[]>(`/v1/channels?search=${encodeURIComponent(search)}`),
-  searchGroups: (search = '') =>
-    req<GroupSummary[]>(`/v1/groups?search=${encodeURIComponent(search)}`),
+  listChannels: (search = '') => req<ChannelSummary[]>(`/v1/channels?search=${encodeURIComponent(search)}`),
+  searchGroups: (search = '') => req<GroupSummary[]>(`/v1/groups?search=${encodeURIComponent(search)}`),
   mySubscriptions: () => req<Chat[]>('/v1/channels/subscriptions'),
   createChannel: (title: string) => req<Chat>('/v1/channels', { method: 'POST', body: JSON.stringify({ title }) }),
   subscribe: (id: string) =>
@@ -1681,11 +1736,13 @@ export const api = {
   myNodes: () => req<any[]>('/v1/nodes/mine'),
   networkNodes: () => req<any[]>('/v1/nodes'),
   createClaim: (nodeName?: string) =>
-    req<{ claimToken: string; expiresAt: string }>('/v1/nodes/claim', { method: 'POST', body: JSON.stringify({ nodeName }) }),
+    req<{ claimToken: string; expiresAt: string }>('/v1/nodes/claim', {
+      method: 'POST',
+      body: JSON.stringify({ nodeName }),
+    }),
   setNodeStatus: (id: string, status: string) =>
     req(`/v1/nodes/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
-  drainNode: (id: string) =>
-    req<{ ok: true; status: string }>(`/v1/nodes/${id}/drain`, { method: 'POST' }),
+  drainNode: (id: string) => req<{ ok: true; status: string }>(`/v1/nodes/${id}/drain`, { method: 'POST' }),
 
   /* ---- esp32 модули ---- */
   pairModule: (input: {
@@ -1786,15 +1843,15 @@ export const api = {
       { method: 'POST', body: JSON.stringify({}) },
     ),
   declineModuleTransfer: (id: string) =>
-    req<{ ok: true; transferId: string; status: string }>(
-      `/v1/modules/transfers/${encodeURIComponent(id)}/decline`,
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
+    req<{ ok: true; transferId: string; status: string }>(`/v1/modules/transfers/${encodeURIComponent(id)}/decline`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   cancelModuleTransfer: (id: string) =>
-    req<{ ok: true; transferId: string; status: string }>(
-      `/v1/modules/transfers/${encodeURIComponent(id)}/cancel`,
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
+    req<{ ok: true; transferId: string; status: string }>(`/v1/modules/transfers/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   /** Параметры единой глобальной mesh-сети (только чтение из UI). */
   getModuleMesh: () => req<ModuleMesh>('/v1/modules/mesh'),
   /** Удалить shadow-запись «модуль привязан на другом устройстве». */
@@ -1813,8 +1870,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ transport }),
     }),
-  detachModule: (id: string) =>
-    req<{ ok: boolean; attached: boolean }>(`/v1/modules/${id}/detach`, { method: 'POST' }),
+  detachModule: (id: string) => req<{ ok: boolean; attached: boolean }>(`/v1/modules/${id}/detach`, { method: 'POST' }),
   blockModule: (id: string, reason?: string) =>
     req<{ ok: boolean; blocked: boolean; blockReason: string }>(`/v1/modules/${id}/block`, {
       method: 'POST',
@@ -1829,9 +1885,20 @@ export const api = {
       body: JSON.stringify(buildId ? { buildId } : {}),
     }),
   moduleOtaStatus: (id: string) =>
-    req<{ job: null | { id: string; status: string; progress: number; error: string | null; version: string; sizeBytes: number; sha256: string; url: string; createdAt: string; updatedAt: string } }>(
-      `/v1/modules/${encodeURIComponent(id)}/ota`,
-    ),
+    req<{
+      job: null | {
+        id: string;
+        status: string;
+        progress: number;
+        error: string | null;
+        version: string;
+        sizeBytes: number;
+        sha256: string;
+        url: string;
+        createdAt: string;
+        updatedAt: string;
+      };
+    }>(`/v1/modules/${encodeURIComponent(id)}/ota`),
   moduleFirmwareConfig: (id: string) =>
     req<{ ok: boolean; config: FirmwareConfig | null; board: string }>(
       `/v1/modules/${encodeURIComponent(id)}/firmware-config`,
@@ -1857,43 +1924,136 @@ export const api = {
 
   /* ---- админ (роль admin или x-admin-token) ---- */
   adminUsers: (q: string) =>
-    req<{ id: string; email: string; username: string; role: string; plan: string; status: string; used_bytes: number; quota_bytes: number; created_at: string }[]>(
-      `/v1/admin/users?q=${encodeURIComponent(q)}`,
-    ),
+    req<
+      {
+        id: string;
+        email: string;
+        username: string;
+        role: string;
+        plan: string;
+        status: string;
+        used_bytes: number;
+        quota_bytes: number;
+        created_at: string;
+      }[]
+    >(`/v1/admin/users?q=${encodeURIComponent(q)}`),
   adminNodes: () =>
-    req<{ id: string; name: string; owner_id: string; owner_username: string; status: string; blocked_reason: string | null; public_url: string; subnet: string; last_ip: string; hw_hash: string; region: string; reputation: number; capacity_bytes: number; used_bytes: number; free_bytes: number; last_heartbeat_at: string | null; registered_at: string }[]>(
-      '/v1/admin/nodes',
-    ),
+    req<
+      {
+        id: string;
+        name: string;
+        owner_id: string;
+        owner_username: string;
+        status: string;
+        blocked_reason: string | null;
+        public_url: string;
+        subnet: string;
+        last_ip: string;
+        hw_hash: string;
+        region: string;
+        reputation: number;
+        capacity_bytes: number;
+        used_bytes: number;
+        free_bytes: number;
+        last_heartbeat_at: string | null;
+        registered_at: string;
+      }[]
+    >('/v1/admin/nodes'),
   adminModules: () =>
-    req<{ id: string; board_uuid: string; module_type: string; is_public: boolean; kind: string; owner_id: string; owner_username: string; status: string; blocked_reason: string | null; firmware: string; battery: number; gateway: boolean; neighbors: number; last_seen_at: string | null }[]>(
-      '/v1/admin/modules',
+    req<
+      {
+        id: string;
+        board_uuid: string;
+        module_type: string;
+        is_public: boolean;
+        kind: string;
+        owner_id: string;
+        owner_username: string;
+        status: string;
+        blocked_reason: string | null;
+        firmware: string;
+        battery: number;
+        gateway: boolean;
+        neighbors: number;
+        last_seen_at: string | null;
+      }[]
+    >('/v1/admin/modules'),
+  adminSupportTickets: (status: SupportFilter = 'all') =>
+    req<{ tickets: SupportTicket[] }>(`/v1/admin/support/tickets?status=${status}`),
+  /** Ключ чата обращения (для расшифровки превью без входа в чат). */
+  adminSupportKey: (chatId: string, version?: number) =>
+    req<{ key: string; version: number }>(
+      `/v1/admin/support/tickets/${chatId}/key${version !== undefined ? `?version=${version}` : ''}`,
     ),
+  adminSupportOpen: (chatId: string) => req<Chat>(`/v1/admin/support/tickets/${chatId}/open`, { method: 'POST' }),
+  adminSupportClose: (chatId: string) =>
+    req<{ ok: true; changed: boolean }>(`/v1/admin/support/tickets/${chatId}/close`, { method: 'POST' }),
+  adminSupportReopen: (chatId: string) =>
+    req<{ ok: true; changed: boolean }>(`/v1/admin/support/tickets/${chatId}/reopen`, { method: 'POST' }),
+  /** Чат поддержки текущего пользователя (создаётся при необходимости). */
+  supportChat: () => req<Chat>('/v1/support'),
   adminChats: () =>
-    req<{ id: string; type: string; title: string; is_public: boolean; blocked_reason: string | null; owner_id: string; owner_username: string | null; members: number; messages: number }[]>(
-      '/v1/admin/chats',
-    ),
+    req<
+      {
+        id: string;
+        type: string;
+        title: string;
+        is_public: boolean;
+        blocked_reason: string | null;
+        owner_id: string;
+        owner_username: string | null;
+        members: number;
+        messages: number;
+      }[]
+    >('/v1/admin/chats'),
   adminAudit: () =>
-    req<{ id: number; actor_id: string; actor: string; action: string; target: string; meta: unknown; created_at: string }[]>('/v1/admin/audit'),
-  adminOverview: () =>
-    req<AdminOverview>('/v1/admin/overview'),
+    req<
+      {
+        id: number;
+        actor_id: string;
+        actor: string;
+        action: string;
+        target: string;
+        meta: unknown;
+        created_at: string;
+      }[]
+    >('/v1/admin/audit'),
+  adminOverview: () => req<AdminOverview>('/v1/admin/overview'),
   /* ------------------------------------------------ Магазин прошивок -- */
   fwStoreList: (opts: { chip?: string; q?: string; mine?: boolean } = {}) =>
-    req<FwStoreItem[]>(`/v1/fw-store/items?chip=${encodeURIComponent(opts.chip ?? '')}&q=${encodeURIComponent(opts.q ?? '')}&mine=${opts.mine ? '1' : '0'}`),
-  fwStoreUpload: (body: { title: string; description: string; chip: string; kind: 'source' | 'binary'; version: string; isPublic: boolean; dataB64: string }) =>
-    req<FwStoreItem>('/v1/fw-store/items', { method: 'POST', body: JSON.stringify(body) }),
+    req<FwStoreItem[]>(
+      `/v1/fw-store/items?chip=${encodeURIComponent(opts.chip ?? '')}&q=${encodeURIComponent(opts.q ?? '')}&mine=${opts.mine ? '1' : '0'}`,
+    ),
+  fwStoreUpload: (body: {
+    title: string;
+    description: string;
+    chip: string;
+    kind: 'source' | 'binary';
+    version: string;
+    isPublic: boolean;
+    dataB64: string;
+  }) => req<FwStoreItem>('/v1/fw-store/items', { method: 'POST', body: JSON.stringify(body) }),
   fwStoreDelete: (id: string) => req<{ ok: boolean }>(`/v1/fw-store/items/${id}`, { method: 'DELETE' }),
   fwStoreBuild: (id: string) =>
-    req<{ ok: boolean; appBase64: string; appSha256: string; chip: string }>(`/v1/fw-store/items/${id}/build`, { method: 'POST', signal: AbortSignal.timeout(25 * 60 * 1000) }),
-  fwStoreDownload: (id: string) => req<{ dataB64: string; sha256: string; kind: string; chip: string }>(`/v1/fw-store/items/${id}/download`),
+    req<{ ok: boolean; appBase64: string; appSha256: string; chip: string }>(`/v1/fw-store/items/${id}/build`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(25 * 60 * 1000),
+    }),
+  fwStoreDownload: (id: string) =>
+    req<{ dataB64: string; sha256: string; kind: string; chip: string }>(`/v1/fw-store/items/${id}/download`),
   /* ------------------------------------------------------------- Mini -- */
   miniApps: (q = '', category = '', offset = 0, sort = 'popular') =>
-    req<{ apps: MiniApp[] }>(`/v1/mini/apps?q=${encodeURIComponent(q)}&sort=${sort}${category ? `&category=${category}` : ''}${offset ? `&offset=${offset}` : ''}`),
+    req<{ apps: MiniApp[] }>(
+      `/v1/mini/apps?q=${encodeURIComponent(q)}&sort=${sort}${category ? `&category=${category}` : ''}${offset ? `&offset=${offset}` : ''}`,
+    ),
   miniStore: () => req<MiniStore>('/v1/mini/store'),
   adminMiniCollections: () => req<{ collections: MiniCollectionAdmin[] }>('/v1/admin/mini/collections'),
   adminMiniCollectionCreate: (body: { title: string; subtitle?: string; published?: boolean }) =>
     req<MiniCollectionAdmin>('/v1/admin/mini/collections', { method: 'POST', body: JSON.stringify(body) }),
-  adminMiniCollectionUpdate: (id: string, body: { title?: string; subtitle?: string; published?: boolean; position?: number; appIds?: string[] }) =>
-    req<MiniCollectionAdmin>(`/v1/admin/mini/collections/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  adminMiniCollectionUpdate: (
+    id: string,
+    body: { title?: string; subtitle?: string; published?: boolean; position?: number; appIds?: string[] },
+  ) => req<MiniCollectionAdmin>(`/v1/admin/mini/collections/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   adminMiniCollectionDelete: (id: string) => req(`/v1/admin/mini/collections/${id}`, { method: 'DELETE' }),
   miniMy: () => req<{ apps: MiniApp[] }>('/v1/mini/my'),
   miniCreate: (body: MiniAppInput) =>
@@ -1904,29 +2064,90 @@ export const api = {
   miniDelete: (id: string) => req(`/v1/mini/apps/${id}`, { method: 'DELETE' }),
   miniConsent: (id: string) => req<MiniConsent>(`/v1/mini/apps/${id}/consent`),
   miniConsentSave: (id: string, allow: string[], deny: string[]) =>
-    req<{ granted: string[]; denied: string[] }>(`/v1/mini/apps/${id}/consent`, { method: 'POST', body: JSON.stringify({ allow, deny }) }),
+    req<{ granted: string[]; denied: string[] }>(`/v1/mini/apps/${id}/consent`, {
+      method: 'POST',
+      body: JSON.stringify({ allow, deny }),
+    }),
   miniLaunch: (id: string) => req<MiniLaunch>(`/v1/mini/apps/${id}/launch`, { method: 'POST' }),
   miniCall: <T = Record<string, unknown>>(id: string, method: string, params: Record<string, unknown> = {}) =>
     req<T>(`/v1/mini/apps/${id}/call`, { method: 'POST', body: JSON.stringify({ method, ...params }) }),
   miniGrantChange: (id: string, allow: string[], deny: string[]) =>
-    req<{ granted: string[]; denied: string[] }>(`/v1/mini/grants/${id}`, { method: 'PATCH', body: JSON.stringify({ allow, deny }) }),
-  miniGrants: () => req<{ grants: { id: string; name: string; scopes: string[]; denied: string[]; declared: string[]; granted_at: string }[] }>('/v1/mini/grants'),
+    req<{ granted: string[]; denied: string[] }>(`/v1/mini/grants/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ allow, deny }),
+    }),
+  miniGrants: () =>
+    req<{
+      grants: {
+        id: string;
+        name: string;
+        scopes: string[];
+        denied: string[];
+        declared: string[];
+        granted_at: string;
+      }[];
+    }>('/v1/mini/grants'),
   miniRevoke: (id: string) => req(`/v1/mini/grants/${id}`, { method: 'DELETE' }),
   /* --------------------------------------------------- стикеры и GIF -- */
   stickerMine: () => req<{ packs: StickerPack[] }>('/v1/stickers/mine'),
   stickerPack: (id: string) => req<StickerPack>(`/v1/stickers/packs/${id}`),
   stickerPackBySlug: (slug: string) => req<StickerPack>(`/v1/stickers/packs/by-slug/${encodeURIComponent(slug)}`),
-  stickerSearchPacks: (q: string) => req<{ packs: StickerPackInfo[] }>(`/v1/stickers/search/packs?q=${encodeURIComponent(q)}`),
+  stickerSearchPacks: (q: string) =>
+    req<{ packs: StickerPackInfo[] }>(`/v1/stickers/search/packs?q=${encodeURIComponent(q)}`),
   stickerSearch: (q: string) => req<{ stickers: StickerInfo[] }>(`/v1/stickers/search?q=${encodeURIComponent(q)}`),
   stickerGet: (id: string) => req<StickerInfo>(`/v1/stickers/${id}`),
   stickerAddPack: (id: string) => req(`/v1/stickers/mine/${id}`, { method: 'POST' }),
   stickerRemovePack: (id: string) => req(`/v1/stickers/mine/${id}`, { method: 'DELETE' }),
-  stickerCreatePack: (body: { title: string; description?: string; stickers: { objectId: string; key: string; format: string; emoji: string; width?: number; height?: number }[] }) =>
-    req<StickerPack>('/v1/stickers/packs', { method: 'POST', body: JSON.stringify(body) }),
+  stickerUpdatePack: (id: string, body: { title: string; description?: string }) =>
+    req<StickerPack>(`/v1/stickers/packs/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  stickerDeletePack: (id: string) => req(`/v1/stickers/packs/${id}`, { method: 'DELETE' }),
+  stickerAddStickers: (
+    id: string,
+    stickers: { objectId: string; key: string; format: string; emoji: string; width?: number; height?: number }[],
+  ) => req<StickerPack>(`/v1/stickers/packs/${id}/stickers`, { method: 'POST', body: JSON.stringify({ stickers }) }),
+  stickerSetEmoji: (packId: string, stickerId: string, emoji: string) =>
+    req<StickerPack>(`/v1/stickers/packs/${packId}/stickers/${stickerId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ emoji }),
+    }),
+  stickerDelete: (packId: string, stickerId: string) =>
+    req<StickerPack>(`/v1/stickers/packs/${packId}/stickers/${stickerId}`, { method: 'DELETE' }),
+  stickerCreatePack: (body: {
+    title: string;
+    description?: string;
+    stickers: { objectId: string; key: string; format: string; emoji: string; width?: number; height?: number }[];
+  }) => req<StickerPack>('/v1/stickers/packs', { method: 'POST', body: JSON.stringify(body) }),
   gifMine: (q = '') => req<{ gifs: GifInfo[] }>(`/v1/gifs/mine?q=${encodeURIComponent(q)}`),
   gifAdd: (body: { objectId: string; key: string; mime: string; width?: number; height?: number; tags?: string }) =>
     req<GifInfo>('/v1/gifs', { method: 'POST', body: JSON.stringify(body) }),
+  gifCheck: (body: { objectIds?: string[]; keys?: string[] }) =>
+    req<{ blocked: Record<string, string> }>('/v1/gifs/check', { method: 'POST', body: JSON.stringify(body) }),
   gifRemove: (id: string) => req(`/v1/gifs/${id}`, { method: 'DELETE' }),
+  stickerReactions: () => req<{ stickers: StickerInfo[] }>('/v1/stickers/reactions'),
+  adminStickerPacks: (q = '') =>
+    req<{ packs: AdminStickerPackRow[] }>(`/v1/admin/stickers/packs?q=${encodeURIComponent(q)}`),
+  adminStickerPack: (id: string) => req<AdminStickerPack>(`/v1/admin/stickers/packs/${id}`),
+  adminStickerPackEdit: (id: string, body: { title: string; description: string }) =>
+    req<AdminStickerPack>(`/v1/admin/stickers/packs/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  adminStickerPackBlock: (id: string, blocked: boolean, reason: string) =>
+    req<AdminStickerPack>(`/v1/admin/stickers/packs/${id}/block`, {
+      method: 'POST',
+      body: JSON.stringify({ blocked, reason }),
+    }),
+  adminStickerBlock: (id: string, blocked: boolean, reason: string) =>
+    req<AdminStickerPack>(`/v1/admin/stickers/${id}/block`, {
+      method: 'POST',
+      body: JSON.stringify({ blocked, reason }),
+    }),
+  adminStickerReaction: (id: string, allowed: boolean) =>
+    req<AdminStickerPack>(`/v1/admin/stickers/${id}/reaction`, { method: 'PUT', body: JSON.stringify({ allowed }) }),
+  adminStickerReactions: () => req<{ stickers: AdminSticker[] }>('/v1/admin/stickers/reactions'),
+  adminGifs: (q = '') => req<{ gifs: AdminGif[] }>(`/v1/admin/gifs?q=${encodeURIComponent(q)}`),
+  adminGifBlock: (id: string, blocked: boolean, reason: string) =>
+    req<{ ok: true; blocked: boolean }>(`/v1/admin/gifs/${id}/block`, {
+      method: 'POST',
+      body: JSON.stringify({ blocked, reason }),
+    }),
   adminMiniApps: (status = 'pending') => req<{ apps: MiniApp[] }>(`/v1/admin/mini/apps?status=${status}`),
   adminMiniReview: (id: string, status: string, note = '') =>
     req(`/v1/admin/mini/apps/${id}/review`, { method: 'POST', body: JSON.stringify({ status, note }) }),
@@ -1945,8 +2166,7 @@ export const api = {
     req(`/v1/admin/modules/${id}/unblock`, { method: 'POST', body: JSON.stringify({ reason }) }),
   adminChatBlock: (id: string, reason: string) =>
     req(`/v1/admin/chats/${id}/block`, { method: 'POST', body: JSON.stringify({ reason }) }),
-  adminChatUnblock: (id: string) =>
-    req(`/v1/admin/chats/${id}/unblock`, { method: 'POST', body: JSON.stringify({}) }),
+  adminChatUnblock: (id: string) => req(`/v1/admin/chats/${id}/unblock`, { method: 'POST', body: JSON.stringify({}) }),
   adminChatDelete: (id: string, reason?: string) =>
     req(`/v1/admin/chats/${id}`, { method: 'DELETE', body: JSON.stringify({ reason }) }),
 
@@ -1968,7 +2188,8 @@ export const api = {
 
   /* ---- резерв ключей (шифрованный на сервере) ---- */
   getBackup: () => req<{ kdfSalt: string; blob: string | null; updatedAt: string | null }>('/v1/me/backup'),
-  putBackup: (blob: string) => req<{ ok: true; updatedAt: string }>('/v1/me/backup', { method: 'PUT', body: JSON.stringify({ blob }) }),
+  putBackup: (blob: string) =>
+    req<{ ok: true; updatedAt: string }>('/v1/me/backup', { method: 'PUT', body: JSON.stringify({ blob }) }),
 
   /* ---- статистика ---- */
   stats: () =>
@@ -2006,14 +2227,26 @@ export const api = {
     }>('/v1/calls/start', { method: 'POST', body: JSON.stringify(body) }),
   /* ---- топики групп ---- */
   setInvitePolicy: (chatId: string, policy: 'all' | 'admins') =>
-    req<{ ok: true; invitePolicy: 'all' | 'admins' }>(`/v1/chats/${encodeURIComponent(chatId)}/invite-policy`, { method: 'PATCH', body: JSON.stringify({ policy }) }),
+    req<{ ok: true; invitePolicy: 'all' | 'admins' }>(`/v1/chats/${encodeURIComponent(chatId)}/invite-policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({ policy }),
+    }),
   setInviteOverride: (chatId: string, userId: string, override: 'allow' | 'deny' | null) =>
-    req<{ ok: true }>(`/v1/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}/invite-override`, { method: 'PUT', body: JSON.stringify({ override }) }),
+    req<{ ok: true }>(`/v1/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}/invite-override`, {
+      method: 'PUT',
+      body: JSON.stringify({ override }),
+    }),
   getTopics: (chatId: string) => req<TopicsState>(`/v1/chats/${encodeURIComponent(chatId)}/topics`),
   setTopicsEnabled: (chatId: string, enabled: boolean) =>
-    req<TopicsState>(`/v1/chats/${encodeURIComponent(chatId)}/topics-enabled`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+    req<TopicsState>(`/v1/chats/${encodeURIComponent(chatId)}/topics-enabled`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
   createTopic: (chatId: string, kind: 'text' | 'voice', title: string) =>
-    req<TopicsState>(`/v1/chats/${encodeURIComponent(chatId)}/topics`, { method: 'POST', body: JSON.stringify({ kind, title }) }),
+    req<TopicsState>(`/v1/chats/${encodeURIComponent(chatId)}/topics`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, title }),
+    }),
   renameTopic: (topicId: string, title: string) =>
     req<TopicsState>(`/v1/topics/${encodeURIComponent(topicId)}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteTopic: (topicId: string) => req<TopicsState>(`/v1/topics/${encodeURIComponent(topicId)}`, { method: 'DELETE' }),
@@ -2033,11 +2266,19 @@ export const api = {
     req<{ ok: true }>(`/v1/topics/${encodeURIComponent(topicId)}/voice/leave`, { method: 'POST', body: '{}' }),
   /** Модератор: запретить/вернуть участнику микрофон у всех (групповой звонок). */
   callModerate: (callId: string, userId: string, muted: boolean) =>
-    req<{ ok: true }>(`/v1/calls/${encodeURIComponent(callId)}/moderate`, { method: 'POST', body: JSON.stringify({ userId, muted }) }),
+    req<{ ok: true }>(`/v1/calls/${encodeURIComponent(callId)}/moderate`, {
+      method: 'POST',
+      body: JSON.stringify({ userId, muted }),
+    }),
   topicVoiceModerate: (topicId: string, userId: string, muted: boolean) =>
-    req<{ ok: true }>(`/v1/topics/${encodeURIComponent(topicId)}/voice/moderate`, { method: 'POST', body: JSON.stringify({ userId, muted }) }),
+    req<{ ok: true }>(`/v1/topics/${encodeURIComponent(topicId)}/voice/moderate`, {
+      method: 'POST',
+      body: JSON.stringify({ userId, muted }),
+    }),
   callServers: () =>
-    req<{ ok: true; servers: { id: string; domain: string; region: string; enabled: boolean; healthy: boolean }[] }>('/v1/calls/servers'),
+    req<{ ok: true; servers: { id: string; domain: string; region: string; enabled: boolean; healthy: boolean }[] }>(
+      '/v1/calls/servers',
+    ),
   callJoin: (callId: string, sessionKey?: string) =>
     req<{
       ok: true;
@@ -2049,14 +2290,25 @@ export const api = {
     }>(`/v1/calls/${encodeURIComponent(callId)}/join`, { method: 'POST', body: JSON.stringify({ sessionKey }) }),
   /** Вход в звонок через E-kMesh: Hub регистрирует участника на kMesh audio gateway и выдаёт ключ голоса. */
   callMeshLora: (callId: string, seconds: number) =>
-    req<{ ok: true; leftSec: number }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/lora`, { method: 'POST', body: JSON.stringify({ seconds }) }),
-  callMeshJoin: (callId: string, bitrate: number = 1300, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
+    req<{ ok: true; leftSec: number }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/lora`, {
+      method: 'POST',
+      body: JSON.stringify({ seconds }),
+    }),
+  callMeshJoin: (
+    callId: string,
+    bitrate: number = 1300,
+    channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh',
+    sessionKey?: string,
+  ) =>
     req<{
       ok: true;
       callId: string;
       mesh: CallMeshInfo;
       peers?: number;
-    }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/join`, { method: 'POST', body: JSON.stringify({ bitrate, channel, sessionKey }) }),
+    }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/join`, {
+      method: 'POST',
+      body: JSON.stringify({ bitrate, channel, sessionKey }),
+    }),
   callMeshLeave: (callId: string) =>
     req<{ ok: true }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/leave`, { method: 'POST', body: '{}' }),
   callEnd: (callId: string) =>
@@ -2116,28 +2368,35 @@ export const api = {
     }>('/v1/kmesh/v1/sync', { method: 'POST', body: JSON.stringify(body) }),
 
   kmeshV1Messages: (chatId: string, since = 0, limit = 100) =>
-    req<Array<{
-      msgUuid: string;
-      chatId: string;
-      senderUserId: string;
-      senderNodeId: number;
-      receiverNodeId: number;
-      kind: string;
-      ciphertextB64: string;
-      nonce: string;
-      header: Record<string, unknown>;
-      permanentSignature: string;
-      sigAlg: string;
-      resignMode: string;
-      serverSeq: number;
-      createdAt: string;
-      syncedAt: string;
-    }>>(`/v1/kmesh/v1/messages?chatId=${encodeURIComponent(chatId)}&since=${since}&limit=${limit}`),
+    req<
+      Array<{
+        msgUuid: string;
+        chatId: string;
+        senderUserId: string;
+        senderNodeId: number;
+        receiverNodeId: number;
+        kind: string;
+        ciphertextB64: string;
+        nonce: string;
+        header: Record<string, unknown>;
+        permanentSignature: string;
+        sigAlg: string;
+        resignMode: string;
+        serverSeq: number;
+        createdAt: string;
+        syncedAt: string;
+      }>
+    >(`/v1/kmesh/v1/messages?chatId=${encodeURIComponent(chatId)}&since=${since}&limit=${limit}`),
 
   kmeshV1Presence: (nodeId: number) =>
-    req<{ nodeId: number; online: boolean; gatewayId: number; fallbackGatewayIds?: number[]; rssi?: number; hops?: number }>(
-      `/v1/kmesh/v1/presence/${nodeId}`,
-    ),
+    req<{
+      nodeId: number;
+      online: boolean;
+      gatewayId: number;
+      fallbackGatewayIds?: number[];
+      rssi?: number;
+      hops?: number;
+    }>(`/v1/kmesh/v1/presence/${nodeId}`),
 
   kmeshV1Ack: (messageUuids: string[]) =>
     req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/ack', {
@@ -2146,18 +2405,28 @@ export const api = {
     }),
 
   kmeshV1MeIdentity: () =>
-    req<{ ok: true; userId: string; netId: number; blePrefix: string }>(
-      '/v1/kmesh/v1/me/identity',
-    ),
+    req<{ ok: true; userId: string; netId: number; blePrefix: string }>('/v1/kmesh/v1/me/identity'),
 
   /** Карта кластера вокруг узла пользователя (Hub 1.4.7+). */
   kmeshV1Topology: (nodeId?: number) =>
     req<{
       ok: true;
       root: number;
-      nodes: Array<{ nodeId: number; name: string; gatewayId: number; hub: boolean; online: boolean; rssi: number;
-        battery: number | null; role: number; sameCluster: boolean; lastSeenAt: string;
-        loraState?: number; loraErr?: number; hasLora?: boolean }>;
+      nodes: Array<{
+        nodeId: number;
+        name: string;
+        gatewayId: number;
+        hub: boolean;
+        online: boolean;
+        rssi: number;
+        battery: number | null;
+        role: number;
+        sameCluster: boolean;
+        lastSeenAt: string;
+        loraState?: number;
+        loraErr?: number;
+        hasLora?: boolean;
+      }>;
       links: Array<{ a: number; b: number; rssi: number; flags: number; loraRssi?: number; espnowRssi?: number }>;
     }>(`/v1/kmesh/v1/topology${nodeId ? `?node_id=${nodeId}` : ''}`),
 
@@ -2186,14 +2455,24 @@ export const api = {
     }),
 
   kmeshV1Links: (nodeId: number, nb: number[][], lora?: [number, number]) =>
-    req<{ ok: true }>('/v1/kmesh/v1/links', { method: 'POST', body: JSON.stringify({ node_id: nodeId, nb, ...(lora ? { lora } : {}) }) }),
+    req<{ ok: true }>('/v1/kmesh/v1/links', {
+      method: 'POST',
+      body: JSON.stringify({ node_id: nodeId, nb, ...(lora ? { lora } : {}) }),
+    }),
 
   /* ---- коллективная карта модулей ---- */
-  geoConsent: () => req<{ ok: true; enabled: boolean; consentedAt: string | null; ttlDays: number }>('/v1/kmesh/v1/geo/consent'),
+  geoConsent: () =>
+    req<{ ok: true; enabled: boolean; consentedAt: string | null; ttlDays: number }>('/v1/kmesh/v1/geo/consent'),
   geoSetConsent: (enabled: boolean) =>
-    req<{ ok: true; enabled: boolean }>('/v1/kmesh/v1/geo/consent', { method: 'POST', body: JSON.stringify({ enabled }) }),
+    req<{ ok: true; enabled: boolean }>('/v1/kmesh/v1/geo/consent', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   geoSendMeasurements: (items: GeoMeasurement[]) =>
-    req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', { method: 'POST', body: JSON.stringify({ items }) }),
+    req<{ ok: true; accepted: number; rejected: number }>('/v1/kmesh/v1/geo/measurements', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
   geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
   kmeshBuildConfig: () => req<{ ok: true; hubUrl: string; bootKey: string }>('/v1/kmesh/v1/build-config'),
 
@@ -2278,18 +2557,49 @@ export const api = {
     ),
 
   apiKeysList: () => req<{ ok: true; scopes: Record<string, string>; keys: ApiKeyItem[] }>('/v1/api-keys'),
-  apiKeysCreate: (body: { name: string; scopes: string[]; expiresInDays?: number; chatIds?: string[]; allowedIps?: string[]; allowedOrigins?: string[]; ratePerMin?: number }) =>
+  apiKeysCreate: (body: {
+    name: string;
+    scopes: string[];
+    expiresInDays?: number;
+    chatIds?: string[];
+    allowedIps?: string[];
+    allowedOrigins?: string[];
+    ratePerMin?: number;
+  }) =>
     req<{ ok: true; key: string; item: ApiKeyItem }>('/v1/api-keys', { method: 'POST', body: JSON.stringify(body) }),
-  apiKeysPatch: (id: string, body: { enabled?: boolean; name?: string; scopes?: string[]; chatIds?: string[]; allowedIps?: string[]; allowedOrigins?: string[]; ratePerMin?: number; expiresInDays?: number }) =>
-    req<{ ok: true; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  apiKeysRotate: (id: string) => req<{ ok: true; key: string; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
+  apiKeysPatch: (
+    id: string,
+    body: {
+      enabled?: boolean;
+      name?: string;
+      scopes?: string[];
+      chatIds?: string[];
+      allowedIps?: string[];
+      allowedOrigins?: string[];
+      ratePerMin?: number;
+      expiresInDays?: number;
+    },
+  ) =>
+    req<{ ok: true; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  apiKeysRotate: (id: string) =>
+    req<{ ok: true; key: string; item: ApiKeyItem }>(`/v1/api-keys/${encodeURIComponent(id)}/rotate`, {
+      method: 'POST',
+    }),
   apiKeysDelete: (id: string) => req<{ ok: true }>(`/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   /** Личный ключ модуля: статус (самого ключа Hub не отдаёт). */
   kmeshV1ModuleKeyStatus: (moduleMac: string) =>
-    req<{ ok: true; hasKey: boolean; pending: boolean; expiresAt: string | null; expired: boolean; needsRekey: boolean }>(
-      `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/key-status`,
-    ),
+    req<{
+      ok: true;
+      hasKey: boolean;
+      pending: boolean;
+      expiresAt: string | null;
+      expired: boolean;
+      needsRekey: boolean;
+    }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/key-status`),
 
   /** Новый личный ключ модуля: Hub генерирует его и подписывает команду; модуль применяет её по BLE/USB или по mesh. */
   kmeshV1ModuleRekeyToken: (moduleMac: string) =>
@@ -2314,28 +2624,60 @@ export const api = {
     }>('/v1/kmesh/v1/access/pass', { method: 'POST', body: JSON.stringify({ pub }) }),
   kmeshAccess: () => req<KmeshAccessState>('/v1/kmesh/v1/access'),
   kmeshAccessRequest: (ownerPrefix: string, mod6: string) =>
-    req<{ ok: true; status: string; deduped: boolean }>('/v1/kmesh/v1/access/request', { method: 'POST', body: JSON.stringify({ ownerPrefix, mod6 }) }),
+    req<{ ok: true; status: string; deduped: boolean }>('/v1/kmesh/v1/access/request', {
+      method: 'POST',
+      body: JSON.stringify({ ownerPrefix, mod6 }),
+    }),
   /** minutes: 10, 30, 120 или 0 — до отключения вручную. */
   kmeshAccessResolve: (id: string, allow: boolean, minutes = 30) =>
-    req<{ ok: true; status: string }>(`/v1/kmesh/v1/access/${id}/resolve`, { method: 'POST', body: JSON.stringify({ allow, minutes }) }),
-  kmeshAccessRevoke: (id: string) =>
-    req<{ ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/access/${id}/revoke`, { method: 'POST', body: '{}' }),
-  kmeshModuleAccess: (moduleMac: string, patch: Partial<KmeshModuleAccess>) =>
-    req<Partial<KmeshModuleAccess> & { ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/access`, {
-      method: 'PATCH', body: JSON.stringify(patch),
+    req<{ ok: true; status: string }>(`/v1/kmesh/v1/access/${id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ allow, minutes }),
     }),
+  kmeshAccessRevoke: (id: string) =>
+    req<{ ok: true; config: KmeshSignedConfig | null }>(`/v1/kmesh/v1/access/${id}/revoke`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  kmeshModuleAccess: (moduleMac: string, patch: Partial<KmeshModuleAccess>) =>
+    req<Partial<KmeshModuleAccess> & { ok: true; config: KmeshSignedConfig | null }>(
+      `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}/access`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
 
   /** Прошивка для обновления модуля из приложения. */
   kmeshModuleFirmware: (mac: string, chip: number, build: number) =>
-    req<{ ok: true; upToDate: true } | { ok: true; upToDate: false; id: number; chip: string; build: number; version: string; size: number; chunks: number; announce: string }>(
-      `/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware?chip=${chip}&build=${build}`),
+    req<
+      | { ok: true; upToDate: true }
+      | {
+          ok: true;
+          upToDate: false;
+          id: number;
+          chip: string;
+          build: number;
+          version: string;
+          size: number;
+          chunks: number;
+          announce: string;
+        }
+    >(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware?chip=${chip}&build=${build}`),
   kmeshModuleFirmwarePart: (mac: string, chip: string, build: number, offset: number) =>
-    req<{ ok: true; data: string }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware/${chip}/${build}/${offset}`),
+    req<{ ok: true; data: string }>(
+      `/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/firmware/${chip}/${build}/${offset}`,
+    ),
   /** API-ключ модуля: секрет получает только сам модуль. */
   kmeshModuleApiKey: (mac: string, scopes: string[]) =>
-    req<{ ok: true }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, { method: 'POST', body: JSON.stringify({ scopes }) }),
+    req<{ ok: true }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, {
+      method: 'POST',
+      body: JSON.stringify({ scopes }),
+    }),
   kmeshModuleApiKeyDelete: (mac: string) =>
-    req<{ ok: true; config: KmeshSignedConfig }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, { method: 'DELETE' }),
+    req<{ ok: true; config: KmeshSignedConfig }>(`/v1/kmesh/v1/modules/${encodeURIComponent(mac)}/api-key`, {
+      method: 'DELETE',
+    }),
 
   /** Удалить модуль из аккаунта по MAC (работает и для модулей без данных на сервере). */
   kmeshV1DeleteModule: (moduleMac: string) =>
@@ -2346,16 +2688,37 @@ export const api = {
       ok: true;
       releases: Array<{ chip: string; variant: number; build_number: number; full_size: number; created_at: string }>;
       patches?: Array<{ chip: string; variant: number; base_build: number; target_build: number; patch_size: number }>;
-      rollouts: Array<{ id: string; gateways: number[] | null; ifc_mask: number; target_build: number; status: string;
-        created_at: string; stopped_at: string | null; chips?: string[] | null }>;
+      rollouts: Array<{
+        id: string;
+        gateways: number[] | null;
+        ifc_mask: number;
+        target_build: number;
+        status: string;
+        created_at: string;
+        stopped_at: string | null;
+        chips?: string[] | null;
+      }>;
       gateways: Array<{ gatewayId: number; lastSeenAt: string; nodes: number; name: string }>;
-      nodes: Array<{ nodeId: number; chip: string; variant: number; fwBuild: number; otaState: number; gatewayId: number;
-        lastSeenAt: string; name: string }>;
+      nodes: Array<{
+        nodeId: number;
+        chip: string;
+        variant: number;
+        fwBuild: number;
+        otaState: number;
+        gatewayId: number;
+        lastSeenAt: string;
+        name: string;
+      }>;
       job: { status: 'running' | 'done' | 'failed'; startedAt: string; log: string[]; build?: number } | null;
     }>('/v1/kmesh/v1/admin/ota/rollouts'),
   adminOtaBuildRelease: (chips: string[]) =>
     req<{ ok: true }>('/v1/kmesh/v1/admin/ota/build-release', { method: 'POST', body: JSON.stringify({ chips }) }),
-  adminOtaStartRollout: (input: { gateways: number[] | null; ifc_mask: number; target_build?: number; chips?: string[] | null }) =>
+  adminOtaStartRollout: (input: {
+    gateways: number[] | null;
+    ifc_mask: number;
+    target_build?: number;
+    chips?: string[] | null;
+  }) =>
     req<{ ok: true; id: string; target_build: number }>('/v1/kmesh/v1/admin/ota/rollouts', {
       method: 'POST',
       body: JSON.stringify(input),
@@ -2367,16 +2730,16 @@ export const api = {
   adminDoc: (name: string) => req<{ name: string; content: string }>(`/v1/admin/docs/${encodeURIComponent(name)}`),
 
   kmeshV1RenameModule: (moduleMac: string, customName: string) =>
-    req<{ ok: true; moduleMac: string; customName: string }>(
-      `/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}`,
-      { method: 'PATCH', body: JSON.stringify({ custom_name: customName }) },
-    ),
+    req<{ ok: true; moduleMac: string; customName: string }>(`/v1/kmesh/v1/modules/${encodeURIComponent(moduleMac)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ custom_name: customName }),
+    }),
 
   kmeshV1RequestModuleTransfer: (moduleMac: string) =>
-    req<{ ok: true; id: string; status: string; deduped?: boolean }>(
-      '/v1/kmesh/v1/modules/transfer/request',
-      { method: 'POST', body: JSON.stringify({ module_mac: moduleMac }) },
-    ),
+    req<{ ok: true; id: string; status: string; deduped?: boolean }>('/v1/kmesh/v1/modules/transfer/request', {
+      method: 'POST',
+      body: JSON.stringify({ module_mac: moduleMac }),
+    }),
 
   kmeshV1AcceptModuleTransfer: (id: string) =>
     req<{
@@ -2397,16 +2760,15 @@ export const api = {
       method: 'POST',
     }),
 
-  kmeshV1RejectModuleTransfer: (id: string) =>    req<{ ok: true; id: string; status: string }>(
-      `/v1/kmesh/v1/modules/transfer/${encodeURIComponent(id)}/reject`,
-      { method: 'POST' },
-    ),
+  kmeshV1RejectModuleTransfer: (id: string) =>
+    req<{ ok: true; id: string; status: string }>(`/v1/kmesh/v1/modules/transfer/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+    }),
 
   kmeshV1CancelModuleTransfer: (id: string) =>
-    req<{ ok: true; id: string; status: string }>(
-      `/v1/kmesh/v1/modules/transfer/${encodeURIComponent(id)}/cancel`,
-      { method: 'POST' },
-    ),
+    req<{ ok: true; id: string; status: string }>(`/v1/kmesh/v1/modules/transfer/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
 
   kmeshV1MobileArchive: (body: { gateway_id: number; msg_uuid: string; packet_b64: string }) =>
     req<{ ok: true; msg_uuid: string; status: string }>('/v1/kmesh/v1/mobile/archive', {

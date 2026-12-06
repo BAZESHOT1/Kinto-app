@@ -8,12 +8,15 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import type { GifInfo, StickerInfo } from '../../data/api';
 import { EMOJI_CATEGORIES, searchEmoji } from '../../data/emoji';
-import { loadStickerBytes, loadStickerDataUri, uploadStickerFile } from '../../data/stickers';
+import { invalidateStickerInfo, loadStickerBytes, loadStickerDataUri, uploadStickerFile } from '../../data/stickers';
 import { frequentStickers, recordStickerUse } from '../../state/stickerUse';
 import { useTheme } from '../../theme/useTheme';
+import { useStore } from '../../state/useStore';
 import { StickerView } from './StickerView';
+import { BlockedMark, BLOCKED_TEXT } from './BlockedMark';
 import { pickFiles } from './pickFiles';
 import { ConfirmDialog } from '../chat/ConfirmDialog';
+import { useMe } from '../../data/queries';
 
 type Tab = 'emoji' | 'stickers' | 'gif';
 
@@ -37,6 +40,8 @@ export function EmojiPanel({
   const [tab, setTab] = React.useState<Tab>('emoji');
   const [q, setQ] = React.useState('');
   const [debounced, setDebounced] = React.useState('');
+  // При открытии пикера кэш данных стикеров сбрасывается: свежие блокировки видны сразу.
+  React.useEffect(() => { invalidateStickerInfo(); }, []);
   React.useEffect(() => {
     const t = setTimeout(() => setDebounced(q.trim()), 250);
     return () => clearTimeout(t);
@@ -119,6 +124,10 @@ export function EmojiPanel({
 
   const [hold, setHold] = React.useState<StickerInfo | null>(null);
   const pickSticker = React.useCallback((s: StickerInfo) => {
+    if (s.blocked) {
+      useStore.getState().pushToast({ kind: 'error', message: BLOCKED_TEXT });
+      return;
+    }
     recordStickerUse(s);
     onSticker(s);
   }, [onSticker]);
@@ -189,7 +198,7 @@ function StickerCell({ s, onPick, onHold }: { s: StickerInfo; onPick: (s: Sticke
   return (
     <Pressable
       onPress={() => onPick(s)}
-      onLongPress={() => onHold(s)}
+      onLongPress={() => (s.blocked ? undefined : onHold(s))}
       onPressOut={() => onHold(null)}
       delayLongPress={220}
       style={{ width: '25%', alignItems: 'center', padding: 4 }}
@@ -220,6 +229,7 @@ function StickersTab({ q, onPick, onHold, onScroll, scrollEnabled }: { q: string
   const theme = useTheme();
   const qc = useQueryClient();
   const mine = useQuery({ queryKey: ['stickers', 'mine'], queryFn: () => api.api.stickerMine() });
+  const myName = useMe().data?.username;
   const popular = useQuery({ queryKey: ['stickers', 'popular'], queryFn: () => api.api.stickerSearchPacks(''), staleTime: 5 * 60_000 });
   const found = useQuery({ queryKey: ['stickers', 'search', q], queryFn: () => api.api.stickerSearch(q), enabled: Boolean(q) });
   const packs = useQuery({ queryKey: ['stickers', 'packs', q], queryFn: () => api.api.stickerSearchPacks(q), enabled: Boolean(q) });
@@ -282,6 +292,11 @@ function StickersTab({ q, onPick, onHold, onScroll, scrollEnabled }: { q: string
           <View key={p.id} onLayout={(e) => { sectionY.current[p.id] = e.nativeEvent.layout.y; }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}>
               <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700', flex: 1 }} numberOfLines={1}>{p.title}</Text>
+              {myName && p.ownerUsername === myName ? (
+                <Pressable onPress={() => router.push(`/sticker/${p.slug}` as never)} hitSlop={8} accessibilityLabel="Управлять набором" style={{ marginRight: 12 }}>
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>Управлять</Text>
+                </Pressable>
+              ) : null}
               <Pressable onPress={() => setRemoving(p)} hitSlop={8} accessibilityLabel="Убрать набор">
                 <Ionicons name="close" size={16} color={theme.textDisabled} />
               </Pressable>
@@ -340,13 +355,14 @@ function HoldPreview({ sticker }: { sticker: StickerInfo | null }) {
 function GifThumb({ g, onPress }: { g: GifInfo; onPress: () => void }) {
   const [uri, setUri] = React.useState<string | null>(null);
   React.useEffect(() => {
+    if (g.blocked) return;
     let alive = true;
     void loadStickerDataUri({ objectId: g.objectId, key: g.key, format: 'webp' }).then((u) => alive && setUri(u.replace('image/webp', g.mime.startsWith('image/') ? g.mime : 'image/gif'))).catch(() => undefined);
     return () => { alive = false; };
   }, [g]);
   return (
-    <Pressable onPress={onPress} style={{ width: '33.33%', padding: 3 }}>
-      {uri ? <Image source={{ uri }} style={{ width: '100%', aspectRatio: 1, borderRadius: 10 }} contentFit="cover" /> : <View style={{ width: '100%', aspectRatio: 1, borderRadius: 10, backgroundColor: '#1C1C1E' }} />}
+    <Pressable onPress={g.blocked ? () => useStore.getState().pushToast({ kind: 'error', message: BLOCKED_TEXT }) : onPress} style={{ width: '33.33%', padding: 3 }}>
+      {g.blocked ? <BlockedMark size={90} hint={false} /> : uri ? <Image source={{ uri }} style={{ width: '100%', aspectRatio: 1, borderRadius: 10 }} contentFit="cover" /> : <View style={{ width: '100%', aspectRatio: 1, borderRadius: 10, backgroundColor: '#1C1C1E' }} />}
     </Pressable>
   );
 }

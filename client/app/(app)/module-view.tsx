@@ -78,6 +78,8 @@ export default function ModuleViewScreen() {
   const granted = (k.access.data?.incoming ?? []).filter((g) => g.status === 'granted' && g.mod6 === d.mod6);
   const online = d.live?.clientList ?? [];
   const battery = d.live && d.live.battery > 0 ? `${Math.round(d.live.battery)}%` : null;
+  /** Нагрузка эфира с Hub (из присутствия узла): процент самого занятого радио. */
+  const airLoad = (k.modules.data?.modules.find((m) => m.moduleMac === d.mac) as { load?: { pct: number } | null } | undefined)?.load?.pct;
 
   return (
     <SettingsPage title={d.gateway ? 'Шлюз' : 'Модуль сети'}>
@@ -94,6 +96,7 @@ export default function ModuleViewScreen() {
         <Tile label="LoRa" value={d.lora ? 'Работает' : 'Нет сигнала'} />
         {battery ? <Tile label="Заряд" value={battery} /> : <Tile label="Прошивка" value={d.firmware || 'Неизвестна'} />}
       </View>
+      {airLoad != null ? <Text style={{ color: theme.textSecondary, fontSize: 13.5, marginBottom: 12 }}>Нагрузка эфира: {airLoad}%</Text> : null}
 
       {!d.gateway && a ? (
         <>

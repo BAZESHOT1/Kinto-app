@@ -66,6 +66,10 @@ export interface ViewMessage {
   file?: MessagePayload['file'];
   /** Несколько вложений в одном сообщении (до 10). */
   files?: MessagePayload['files'];
+  /** Пересланное сообщение: исходный отправитель. */
+  forward?: MessagePayload['forward'];
+  /** Подпись пользователя к пересылке (показывается под контентом оригинала). */
+  caption?: MessagePayload['caption'];
   imageUri?: string;
   replyTo?: string | null;
   edited?: boolean;
@@ -357,6 +361,8 @@ export async function sendMessage(
     text: payload.text,
     file: payload.file,
     files: payload.files,
+    forward: payload.forward,
+    caption: payload.caption,
     replyTo: opts.replyTo ?? null,
     scheme: header.scheme,
     reactions: [],
@@ -722,6 +728,8 @@ async function decryptWithKey(env: Envelope, rawKey: Uint8Array | null, myUserna
     text: payload?.text ?? '',
     file: payload?.file,
     files: payload?.files,
+    forward: payload?.forward,
+    caption: payload?.caption,
     delivered: true,
     failed: !payload,
     pending: false,
@@ -959,6 +967,8 @@ export function envelopeToView(
     text: payload?.text ?? '',
     file: payload?.file,
     files: payload?.files,
+    forward: payload?.forward,
+    caption: payload?.caption,
     delivered: env.delivered ?? true,
     read: env.read ?? false,
     msgUuid: env.msgUuid,
@@ -1011,7 +1021,7 @@ export async function attachAndSendWithProgress(
  */
 export async function attachManyAndSendWithProgress(
   chatId: string,
-  files: Array<{ bytes: Uint8Array; name: string; mime: string; duration?: number }>,
+  files: Array<{ bytes: Uint8Array; name: string; mime: string; duration?: number; gif?: boolean }>,
   text: string,
   myUsername: string,
   opts: AttachSendOptions = {},
@@ -1031,7 +1041,8 @@ export async function attachManyAndSendWithProgress(
       if (preview && i === 0) callbacks.onPreview?.(preview);
 
       let compressed: { bytes: Uint8Array; mime: string } = { bytes: file.bytes, mime: file.mime };
-      if (file.mime.toLowerCase().startsWith('image/')) {
+      // GIF из панели не сжимаем: пережатие убило бы анимацию.
+      if (file.mime.toLowerCase().startsWith('image/') && !file.gif) {
         try {
           const res = await compressImage(file.bytes, file.mime, { avatar: opts.avatar });
           compressed = { bytes: res.bytes, mime: res.mime };
@@ -1063,6 +1074,7 @@ export async function attachManyAndSendWithProgress(
         mime: compressed.mime,
         size: compressed.bytes.length,
         duration: file.duration,
+        ...(file.gif ? { gif: true } : {}),
         ...sketch,
       });
     }

@@ -4,6 +4,7 @@ import { Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import LottieView from 'lottie-react-native';
 import type { StickerInfo } from '../../data/api';
+import { BlockedMark } from './BlockedMark';
 import { loadStickerBytes, loadStickerDataUri } from '../../data/stickers';
 import { utf8Decode } from '../../crypto/core';
 
@@ -11,7 +12,7 @@ import { utf8Decode } from '../../crypto/core';
  * animate: Lottie играет зацикленно только при animate=true (видимый стикер в диалоге или удержание в панели);
  * иначе показывается первый кадр.
  */
-export function StickerView({ sticker, size = 160, animate = false, bytes }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array }) {
+export function StickerView({ sticker, size = 160, animate = false, bytes, playOnce = false }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array; playOnce?: boolean }) {
   const lottie = React.useRef<LottieView | null>(null);
   const [uri, setUri] = React.useState<string | null>(null);
   const [json, setJson] = React.useState<object | null>(null);
@@ -22,6 +23,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
     setUri(null);
     setJson(null);
     setFailed(false);
+    if (sticker.blocked) return () => undefined;
     void (async () => {
       try {
         if (sticker.format === 'webp') {
@@ -49,10 +51,15 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
   }, [sticker, bytes]);
 
   React.useEffect(() => {
-    if (animate) lottie.current?.play();
+    // playOnce: один проход анимации с начала, остановка на последнем кадре; иначе — как раньше.
+    if (playOnce) {
+      lottie.current?.reset();
+      lottie.current?.play();
+    } else if (animate) lottie.current?.play();
     else lottie.current?.pause();
-  }, [animate, json, uri]);
+  }, [animate, playOnce, json, uri]);
 
+  if (sticker.blocked) return <BlockedMark size={size} />;
   const box = { width: size, height: size, alignItems: 'center' as const, justifyContent: 'center' as const };
   if (failed || (!uri && !json)) {
     return (
@@ -66,7 +73,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
   }
   return (
     <View style={box} accessibilityLabel={`Стикер ${sticker.emoji}`}>
-      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={animate} loop progress={animate ? undefined : 0.4} style={{ width: size, height: size }} />
+      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={animate || playOnce} loop={!playOnce} progress={animate || playOnce ? undefined : 0.4} style={{ width: size, height: size }} />
     </View>
   );
 }

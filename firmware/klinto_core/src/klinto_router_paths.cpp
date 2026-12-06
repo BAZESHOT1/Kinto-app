@@ -34,6 +34,11 @@ uint8_t KlintoRouter::link_cost(uint32_t node_id, uint8_t iface, int16_t rssi, u
     q.jitter = iface == KL_IFACE_LORA ? n->lora_jitter : n->espnow_jitter;
     q.portable = n->portable;
     q.low_power = n->low_power;
+    /* Нагрузка самого соседа: данные старше минуты не берём, иначе давно прошедший пик держал бы путь закрытым. */
+    if (n->load_ms && now_ms - n->load_ms < 60000u) {
+      q.nbr_load_pct = n->load_pct;
+      q.nbr_overloaded = n->overloaded;
+    }
   }
   return kl_link_cost(q);
 }

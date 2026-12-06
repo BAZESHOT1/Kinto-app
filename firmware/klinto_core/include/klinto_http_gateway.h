@@ -34,6 +34,7 @@ class HttpGatewayTransport : public IGatewayTransport {
   bool publish(const char *topic, const uint8_t *data, size_t len) override;
   bool batching() const override { return true; }
   int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) override;
+  bool fetch_bans(uint32_t since, kl_ban_event_t *out, uint8_t max, uint8_t *n, bool *more) override;
   void loop() override;
   /** Закрыть постоянное соединение с Hub (освободить память TLS перед OTA-запросами). */
   void release();
@@ -76,6 +77,7 @@ class HttpGatewayTransport : public IGatewayTransport {
   uint32_t poll_interval_ms_ = 700;
   uint32_t busy_until_ms_ = 0; /* до этого времени опрос частый */
   char body_[4096];
+  char ban_body_[1100]; /* события бана (до 4 по ~230 байт): отдельный буфер, чтобы не затереть неразобранные пакеты downlink */
   size_t body_len_;
   size_t parse_pos_;
 };

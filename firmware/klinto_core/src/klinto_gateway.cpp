@@ -221,20 +221,27 @@ bool KlintoGateway::publish_presence_locked(const kl_packet_t *pkt, int16_t rssi
       used += (size_t)w;
     }
   }
+  /* Нагрузка эфира узла (хвост 0xA2): передаём Hub в телеметрию, поля только если узел их прислал. */
+  char loadj[48] = {0};
+  {
+    uint8_t le = 0, ll = 0;
+    if (kl_codec_presence_load(pkt->payload, pkt->payload_len, &le, &ll))
+      snprintf(loadj, sizeof(loadj), ",\"load_e\":%u,\"load_l\":%u", (unsigned)le, (unsigned)ll);
+  }
   if (!ensure_connected(now_ms)) return false;
-  char json[768];
+  char json[800];
   const int n = snprintf(
       json, sizeof(json),
       "{\"v\":3,\"kind\":\"presence\",\"gateway_id\":%lu,\"node_id\":%lu,"
       "\"rssi\":%d,\"hops\":%u,\"iface\":%u,\"battery\":%u,\"role\":%u,\"ts\":%llu,"
       "\"routing_op\":%u,\"fw_build\":%u,\"chip_arch\":%u,\"node_role\":%u,"
       "\"radio_caps\":%u,\"ota_state\":%u,\"battery_pct\":%u,\"owner_net_id\":%lu,\"nb\":\"%s\","
-      "\"lora_state\":%u,\"lora_err\":%d,\"lnb\":\"%s\"}",
+      "\"lora_state\":%u,\"lora_err\":%d,\"lnb\":\"%s\"%s}",
       (unsigned long)cfg_.gateway_id, (unsigned long)pkt->src_id, (int)rssi,
       (unsigned)pkt->hop_count, (unsigned)iface, (unsigned)battery, (unsigned)role,
       (unsigned long long)kl_epoch_ms(), (unsigned)op, (unsigned)fw_build, (unsigned)chip_arch,
       (unsigned)node_role, (unsigned)radio_caps, (unsigned)ota_state, (unsigned)battery_pct,
-      (unsigned long)owner_net_id, nb, (unsigned)lora_state, lora_err, lnb);
+      (unsigned long)owner_net_id, nb, (unsigned)lora_state, lora_err, lnb, loadj);
   if (n <= 0 || (size_t)n >= sizeof(json)) return false;
   return publish_json("presence", json, (size_t)n);
 }
@@ -288,5 +295,19 @@ void KlintoGateway::loop(uint32_t now_ms) {
     const int n = transport_->read(topic, sizeof(topic), buf, sizeof(buf));
     if (n <= 0) break;
     handle_downlink(buf, (size_t)n);
+  }
+  /* События бана модулей нашего кластера: раз в KL_BAN_POLL_MS спрашиваем Hub по курсору since (пустой ответ короткий). */
+  if (sink_.ban_event && (ban_poll_ms_ == 0 || now_ms - ban_poll_ms_ >= KL_BAN_POLL_MS)) {
+    ban_poll_ms_ = now_ms ? now_ms : 1;
+    kl_ban_event_t evs[4];
+    uint8_t n = 0;
+    bool more = false;
+    if (transport_->fetch_bans(ban_since_, evs, 4, &n, &more)) {
+      for (uint8_t i = 0; i < n; ++i) {
+        if (evs[i].seq > ban_since_) ban_since_ = evs[i].seq;
+        sink_.ban_event(sink_.ctx, &evs[i]);
+      }
+      if (more && n) ban_poll_ms_ = 0; /* Hub отдал не всё: следующий опрос сразу */
+    }
   }
 }

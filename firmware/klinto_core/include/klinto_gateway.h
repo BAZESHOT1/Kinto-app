@@ -10,6 +10,7 @@
 #ifndef KLINTO_GATEWAY_H
 #define KLINTO_GATEWAY_H
 
+#include "klinto_ban.h"
 #include "klinto_config.h"
 #include "klinto_packet.h"
 #include "klinto_flash_queue.h"
@@ -23,6 +24,19 @@ class IGatewayTransport {
   virtual bool publish(const char *topic, const uint8_t *data, size_t len) = 0;
   /** Умеет принять несколько пакетов одним запросом (тема «batch»). */
   virtual bool batching() const { return false; }
+  /**
+   * События бана/разбана модулей ЭТОГО кластера от Hub. since — курсор: наибольший seq, уже полученный шлюзом
+   * (0 — ничего не знает, Hub вернёт действующие баны). До max событий в out, *n — сколько, *more — есть ещё.
+   * true — ответ получен. По умолчанию (MQTT, тесты) событий нет.
+   */
+  virtual bool fetch_bans(uint32_t since, kl_ban_event_t *out, uint8_t max, uint8_t *n, bool *more) {
+    (void)since;
+    (void)out;
+    (void)max;
+    (void)n;
+    (void)more;
+    return false;
+  }
   /** @return bytes read, 0 when no message, -1 on transport error. */
   virtual int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) = 0;
   virtual void loop() = 0;
@@ -34,7 +48,14 @@ struct kl_gateway_sink_t {
   bool (*inject_downlink)(void *ctx, const kl_packet_t *pkt);
   /** Delivery/sync status for the client bridge (optional). */
   void (*status)(void *ctx, uint64_t msg_uuid, uint32_t packet_id, uint8_t status);
+  /** Hub прислал событие бана/разбана для кластера шлюза (с подписью): применить и разослать соте. */
+  void (*ban_event)(void *ctx, const kl_ban_event_t *ev);
 };
+
+/** Период опроса событий бана у Hub, мс (если Hub сказал «есть ещё» — следующий опрос сразу). */
+#ifndef KL_BAN_POLL_MS
+#define KL_BAN_POLL_MS 30000u
+#endif
 
 struct kl_gateway_stats_t {
   uint32_t uplink_ok;
@@ -90,6 +111,8 @@ class KlintoGateway {
   uint32_t backoff_ms_;
   uint32_t next_attempt_ms_;
   uint32_t last_ok_ms_;
+  uint32_t ban_poll_ms_ = 0;
+  uint32_t ban_since_ = 0;
   char topic_up_[64];
   char topic_down_[64];
   char topic_presence_[64];

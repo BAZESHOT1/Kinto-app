@@ -47,10 +47,14 @@ import { ScreenTransition } from '../../../src/components/transitions/ScreenTran
 import { captureOrigin } from '../../../src/components/transitions/transitionState';
 import { setComposerHandlers } from '../../../src/state/composerBus';
 import { EmojiPanel } from '../../../src/components/stickers/EmojiPanel';
-import { makeStickerText } from '../../../src/data/stickers';
+import { makeStickerText, parseStickerText, loadStickerInfo, checkGifBlocked } from '../../../src/data/stickers';
+import { BLOCKED_TEXT } from '../../../src/components/stickers/BlockedMark';
+import { ForwardPicker, type ForwardTarget } from '../../../src/components/chat/ForwardPicker';
+import { ForwardBar } from '../../../src/components/chat/ForwardBar';
+import { useForwardDraft } from '../../../src/state/forwardDraft';
 import { useTheme } from '../../../src/theme/useTheme';
 import { copyText } from '../../../src/utils/clipboard';
-import { bytesToDataUri } from '../../../src/components/chat/MediaMessage';
+import { bytesToDataUri, isGifFile } from '../../../src/components/chat/MediaMessage';
 import { useIsWide } from '../../../src/theme/useIsWide';
 import { MessageBubble, SystemMessage, type BubbleGroup, type QuotedMessage } from '../../../src/components/MessageBubble';
 import type { PickedFile } from '../../../src/components/file';
@@ -127,7 +131,7 @@ type ViewMessageExt = ViewMessage & {
 };
 
 /** Строка ленты: одиночное сообщение или альбом из подряд идущих фото. */
-type Row = { m: ViewMessage; group: BubbleGroup; album?: ViewMessage[]; divider?: boolean };
+type Row = { m: ViewMessage; group: BubbleGroup; album?: ViewMessage[]; /** Фото одного сообщения (общий альбом), плитки — виртуальные копии. */ albumFiles?: ViewMessage[]; divider?: boolean };
 
 /** Активная/неудачная загрузка медиа: отмена и повтор из состояния экрана. */
 type UploadHandle = { controller: AbortController; retry: () => void };
@@ -159,7 +163,8 @@ export default function ChatScreenRoute() {
   );
 }
 
-function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
+/** Экспортируется для встраивания диалога в админку поддержки (SupportPanel). */
+export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const router = useRouter();
   const theme = useTheme();
   const wide = useIsWide();
@@ -218,6 +223,9 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [text, setText] = useState(() => (chatId ? getDraft(chatId) : ''));
   const [inputHeight, setInputHeight] = useState(INPUT_MIN);
   const [replyTo, setReplyTo] = useState<ViewMessage | null>(null);
+  /** Пересылка: исходное сообщение в окне выбора получателя и черновик для этого чата. */
+  const [forwardSource, setForwardSource] = useState<ViewMessage | null>(null);
+  const fwdDraft = useForwardDraft((s) => (s.draft && s.draft.targetChatId === chatId ? s.draft : null));
   const [editing, setEditing] = useState<ViewMessage | null>(null);
   const [deleteChoice, setDeleteChoice] = useState<{ message: ViewMessage; buttons: Array<{ text: string; onPress: () => void }> } | null>(null);
   const [sheetMessage, setSheetMessage] = useState<ViewMessage | null>(null);
@@ -269,7 +277,6 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [typingVisible, setTypingVisible] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [dropBusy, setDropBusy] = useState(false);
-  const [asChannel, setAsChannel] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   /** Вложения прикрепляются к черновику и уходят одним сообщением при Send. */
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
@@ -577,7 +584,6 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     uploadsRef.current.clear();
     viewMarkedRef.current.clear();
     setViewCounts({});
-    setAsChannel(false);
     setPendingFiles([]);
     // Лента из кэша для нового чата: память + постоянное хранилище.
     setCachedMessages((getCachedMessages(chatId) as ViewMessage[] | null) ?? []);
@@ -685,6 +691,12 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       alive = false;
     };
   }, [chatId]);
+
+  // Подписка на кэш чата: realtime 'chat_updated' (смена фона, названия, прав) обновляет открытый экран без перезахода.
+  const liveChat = useQuery({ queryKey: ['chat', chatId], queryFn: () => api.api.getChat(chatId), staleTime: 30_000, enabled: Boolean(chatId) });
+  useEffect(() => {
+    if (liveChat.data && liveChat.dataUpdatedAt) setChat(liveChat.data as ChatExt);
+  }, [liveChat.data, liveChat.dataUpdatedAt]);
 
   const peer = chat?.members.find((m) => m.username !== myUsername);
   const title = chat
@@ -887,32 +899,31 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       b.kind !== 'system' &&
       a.senderUsername === b.senderUsername &&
       Math.abs(new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) < 5 * 60_000;
-    const isImage = (m: ViewMessage) => {
-      if (m.kind !== 'media') return false;
-      const mime = (m.file?.mime ?? '').toLowerCase();
-      return Boolean(m.localPreview) || mime.startsWith('image/');
+    // Альбом — ТОЛЬКО фото, отправленные одним сообщением (≥2 изображений в message.files).
+    // Соседние одиночные сообщения (по времени/отправителю) не склеиваются.
+    const albumFilesOf = (m: ViewMessage): ViewMessage[] | null => {
+      if (m.kind !== 'media' || m.text || m.forward) return null;
+      const files = m.files ?? [];
+      if (files.length < 2) return null;
+      if (!files.every((f) => (f.mime ?? '').toLowerCase().startsWith('image/') && !isGifFile(f))) return null;
+      return files.map((f, idx) => ({
+        ...m,
+        id: `${m.id}#${idx}`,
+        file: f,
+        files: undefined,
+        localPreview: idx === 0 ? m.localPreview : undefined,
+        reactions: idx === 0 ? m.reactions : [],
+      }));
     };
     const out: Row[] = [];
     let i = 0;
     while (i < topicMessages.length) {
       const m = topicMessages[i];
-      // Альбом: ≥2 подряд идущих фото одного отправителя в окне 5 минут.
-      if (isImage(m)) {
-        const album: ViewMessage[] = [m];
-        let j = i + 1;
-        while (j < topicMessages.length) {
-          const next = topicMessages[j];
-          if (!isImage(next)) break;
-          if (next.senderUsername !== m.senderUsername) break;
-          if (Math.abs(new Date(next.createdAt).getTime() - new Date(m.createdAt).getTime()) >= 5 * 60_000) break;
-          album.push(next);
-          j += 1;
-        }
-        if (album.length >= 2) {
-          out.push({ m, group: 'single', album });
-          i = j;
-          continue;
-        }
+      const albumFiles = albumFilesOf(m);
+      if (albumFiles) {
+        out.push({ m, group: 'single', albumFiles });
+        i += 1;
+        continue;
       }
       const first = !near(topicMessages[i - 1], m);
       const last = !near(topicMessages[i + 1], m);
@@ -1277,7 +1288,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const body = text.trim();
     // Текст не блокируем на время чужой медиа-загрузки: оптимистичное
     // сообщение уходит в кэш сразу, а транспорт решает HTTP/mesh.
-    if (!body && pendingFiles.length === 0) return;
+    if (!body && pendingFiles.length === 0 && !fwdDraft) return;
     if (!canCompose) {
       setError(
         !chat
@@ -1312,10 +1323,27 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return;
     }
 
+    // Пересылка уходит первым сообщением. Набранный текст — подпись внутри этого же сообщения (caption).
+    // Если к черновику прикреплены свои файлы, текст остаётся подписью к ним (как обычно), а пересылка идёт
+    // отдельным сообщением без подписи: свои вложения с пересылкой не смешиваем.
+    if (fwdDraft) {
+      const withFiles = pendingFiles.length > 0;
+      void sendForward(fwdDraft, replyTo?.id, withFiles ? '' : body);
+      if (!withFiles) {
+        hardClearInput();
+        setReplyTo(null);
+        return;
+      }
+    }
+    if (!body && pendingFiles.length === 0) {
+      setReplyTo(null);
+      return;
+    }
+
     /* --- текст: optimistic update через useMutation --- */
     const clientId = makeClientId();
     const replyId = replyTo?.id;
-    const postAsChannel = isChannel ? true : asChannel && canPostAsChannel;
+    const postAsChannel = isChannel;
     hardClearInput();
     setReplyTo(null);
     atBottomRef.current = true;
@@ -1378,7 +1406,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   function sendPlain(body: string) {
     if (!canCompose) return;
     const clientId = makeClientId();
-    const postAsChannel = isChannel ? true : asChannel && canPostAsChannel;
+    const postAsChannel = isChannel;
     const replyId = replyTo?.id;
     setReplyTo(null);
     atBottomRef.current = true;
@@ -1387,7 +1415,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     sendMutation.mutate({ body, clientId, myUsername, replyId, asChannel: postAsChannel, scheme: isE2e ? 'e2e' : 'server' });
   }
 
-  const fieldEmpty = !text.trim() && !editing && pendingFiles.length === 0;
+  const fieldEmpty = !text.trim() && !editing && pendingFiles.length === 0 && !fwdDraft;
   panelRef.current = {
     // Эмодзи: в пустом поле уходит сразу, иначе встаёт в текст одним символом.
     emoji: (e) => (fieldEmpty ? sendPlain(e) : setText((t) => t + e)),
@@ -1396,17 +1424,29 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // GIF: в пустом поле уходит сразу, иначе прикрепляется к набранному тексту подписью.
     gif: (g, bytes) => {
       const ext = g.mime === 'image/webp' ? 'webp' : 'gif';
-      const file = { name: `kinto-gif.${ext}`, mime: g.mime, bytes };
-      if (fieldEmpty) {
-        if (!canCompose) return;
-        startMediaUpload([file], replyTo?.id);
-        setReplyTo(null);
-        setPanelOpen(false);
-      } else {
-        setPendingFiles((cur) => [...cur, file].slice(0, 10));
+      const file = { name: `kinto-gif.${ext}`, mime: g.mime, bytes, gif: true };
+      // Перед отправкой сверяем с Hub: GIF могли заблокировать после того, как список панели был загружен.
+      const gi = g as { objectId?: string; key?: string };
+      if (gi.objectId || gi.key) {
+        void checkGifBlocked({ id: gi.objectId, key: gi.key }).then((reason) => {
+          if (reason !== null) pushToast({ kind: 'error', message: BLOCKED_TEXT });
+          else sendGifFile(file);
+        });
+        return;
       }
+      sendGifFile(file);
     },
   };
+  function sendGifFile(file: PickedFile) {
+    if (fieldEmpty) {
+      if (!canCompose) return;
+      startMediaUpload([file], replyTo?.id);
+      setReplyTo(null);
+      setPanelOpen(false);
+    } else {
+      setPendingFiles((cur) => [...cur, file].slice(0, 10));
+    }
+  }
 
   /* --- медиа: превью → сжатие → шифрование → загрузка с прогрессом --- */
   function performMediaUpload(
@@ -1478,7 +1518,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const files = (Array.isArray(input) ? input : [input]).slice(0, 10);
     if (!files.length) return;
     const clientId = makeClientId();
-    const postAsChannel = isChannel ? true : asChannel && canPostAsChannel;
+    const postAsChannel = isChannel;
     const attachments = files.map((f) => ({
       id: f.id ?? '',
       key: '',
@@ -1486,6 +1526,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       mime: f.mime,
       size: f.bytes.length,
       duration: f.duration,
+      ...(f.gif ? { gif: true } : {}),
     }));
     const optimisticMessage: ViewMessage = {
       id: clientId,
@@ -1670,6 +1711,132 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setEditing(null);
     setReplyTo(m);
     setTimeout(() => inputRef.current?.focus(), 60);
+  }
+
+  /** Проверка и подготовка пересылки: открывает выбор получателя. */
+  async function startForward(m: ViewMessage) {
+    setSheetMessage(null);
+    if (m.kind === 'system') return void pushToast({ kind: 'error', message: 'Системные сообщения пересылать нельзя' });
+    if (m.failed || m.pending || String(m.id).startsWith('loc-')) {
+      return void pushToast({ kind: 'error', message: 'Это сообщение ещё не доставлено или не расшифровано — переслать нельзя' });
+    }
+    if (m.longRef) return void pushToast({ kind: 'error', message: 'Длинное сообщение ещё загружается — переслать нельзя' });
+    if (m.kind !== 'text' && m.kind !== 'media') {
+      return void pushToast({ kind: 'error', message: 'Этот тип сообщений пересылать нельзя' });
+    }
+    if (m.kind === 'media' && !(m.file ?? m.files?.[0])) {
+      return void pushToast({ kind: 'error', message: 'Вложение недоступно — переслать нельзя' });
+    }
+    const st = m.kind === 'text' ? parseStickerText(m.text) : null;
+    if (st) {
+      try {
+        const info = await loadStickerInfo(st.id);
+        if (info.blocked) return void pushToast({ kind: 'error', message: BLOCKED_TEXT });
+      } catch {
+        return void pushToast({ kind: 'error', message: 'Не удалось проверить стикер — переслать нельзя' });
+      }
+    }
+    // GIF: блокировка хранится на Hub по файлу — проверяем перед пересылкой.
+    if (m.kind === 'media') {
+      const f = m.file ?? m.files?.[0];
+      if (isGifFile(f) && (await checkGifBlocked(f as { id?: string; key?: string })) !== null) {
+        return void pushToast({ kind: 'error', message: BLOCKED_TEXT });
+      }
+    }
+    setForwardSource(m);
+  }
+
+  async function onForwardPick(target: ForwardTarget) {
+    const m = forwardSource;
+    if (!m) return;
+    try {
+      let targetChat: api.Chat;
+      if (target.kind === 'chat') targetChat = target.chat;
+      else targetChat = await api.api.createChat({ type: 'direct', username: target.user.username } as never);
+      const e = m as ViewMessageExt;
+      const inChannel = chat?.type === 'channel';
+      // Канал: только название канала, автор поста (админ/модератор) не раскрывается.
+      const orig = m.forward;
+      const fromName = inChannel ? chat?.title ?? 'Канал' : orig?.from_name || m.senderUsername || myUsername;
+      const fromId = inChannel ? chatId : orig?.from_id;
+      const file = m.file ?? m.files?.[0];
+      const st = m.kind === 'text' ? parseStickerText(m.text) : null;
+      const preview = st
+        ? `${st.emoji} Стикер`
+        : m.kind === 'media'
+          ? m.text || (isGifFile(file) ? 'GIF' : (file?.mime ?? '').startsWith('image/') ? 'Фото' : file?.name || 'Вложение')
+          : m.text || '';
+      void e;
+      useForwardDraft.getState().setDraft({
+        targetChatId: targetChat.id,
+        kind: m.kind === 'media' ? 'media' : 'text',
+        payload: { text: m.text, file: m.file, files: m.files },
+        fromName,
+        fromId,
+        hidden: inChannel ? false : Boolean(orig?.hidden),
+        preview: preview.slice(0, 120),
+      });
+      setForwardSource(null);
+      if (targetChat.id !== chatId) router.push(chatHref(targetChat, myUsername) as never);
+      else setTimeout(() => inputRef.current?.focus(), 60);
+    } catch (err: unknown) {
+      pushToast({ kind: 'error', message: humanError(err) });
+    }
+  }
+
+  /** Отправка пересланного сообщения: контент оригинала (те же файлы и ключи) + шапка forward. */
+  async function sendForward(d: NonNullable<typeof fwdDraft>, replyId?: string, caption = '') {
+    useForwardDraft.getState().setDraft(null);
+    const clientId = makeClientId();
+    const postAsChannel = isChannel;
+    const forward = { from_name: d.fromName, ...(d.fromId ? { from_id: d.fromId } : {}), hidden: d.hidden };
+    const cap = caption.trim();
+    const payload = {
+      text: d.payload.text,
+      file: d.payload.file,
+      files: d.payload.files,
+      forward,
+      ...(cap ? { caption: cap } : {}),
+    };
+    upsertOptimistic({
+      id: clientId,
+      clientId,
+      seq: Number.MAX_SAFE_INTEGER,
+      senderUsername: myUsername,
+      mine: true,
+      createdAt: new Date().toISOString(),
+      kind: d.kind,
+      text: payload.text,
+      file: payload.file,
+      files: payload.files,
+      forward,
+      caption: payload.caption,
+      replyTo: replyId ?? null,
+      scheme: isE2e ? 'e2e' : 'server',
+      reactions: [],
+      delivered: false,
+      failed: false,
+      pending: true,
+      asChannel: postAsChannel,
+    } as ViewMessage);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    pendingScrollRef.current = true;
+    try {
+      const vm = await sendMessage(chatId, payload, d.kind, myUsername, {
+        clientId,
+        replyTo: replyId,
+        asChannel: postAsChannel,
+        scheme: isE2e ? 'e2e' : 'server',
+      });
+      upsertOptimistic({ ...vm, clientId: vm.clientId ?? clientId });
+      if (vm.delivered && !String(vm.id).startsWith('loc-')) commitToCache({ ...vm, clientId: vm.clientId ?? clientId });
+      await chatQuery.refetch().catch(() => undefined);
+      if (vm.delivered) scheduleOptimisticCleanup(clientId);
+    } catch (err: unknown) {
+      patchOptimistic(clientId, { pending: false, failed: true });
+      pushToast({ kind: 'error', message: humanError(err) });
+    }
   }
 
   function startEdit(m: ViewMessage) {
@@ -1924,8 +2091,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // Стабильные renderItem/keyExtractor: FlatList не пересоздаёт все ячейки
   // на каждый рендер экрана. Свежие значения читаются через ref.
   const listExtraData = useMemo(
-    () => ({ flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, asChannel, canPostAsChannel, isChannel, chatTitle: chat?.title ?? '', myRole, rolesByUsername, memberPresence, theme }),
-    [flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, asChannel, canPostAsChannel, isChannel, chat?.title, myRole, rolesByUsername, memberPresence, theme],
+    () => ({ flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, canPostAsChannel, isChannel, chatTitle: chat?.title ?? '', myRole, rolesByUsername, memberPresence, theme }),
+    [flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, canPostAsChannel, isChannel, chat?.title, myRole, rolesByUsername, memberPresence, theme],
   );
   const renderRowRef = useRef<(info: { item: Row; index: number }) => React.ReactElement | null>(() => null);
   renderRowRef.current = ({ item: row, index }) => {
@@ -1955,47 +2122,45 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onOpenMenu={() => setSheetMessage(row.m)}
                       onUsernamePress={(username) => void captureOrigin(avatarRef as never).then(() => router.push(`/user/${username}` as never))}
                     />
-                  ) : row.album ? (
+                  ) : row.albumFiles ? (
                     <MediaAlbum
-                      messages={row.album}
+                      messages={row.albumFiles}
+                      onOpenMenu={(frame) => {
+                        setMenuAnchor(frame);
+                        setReactionTarget(row.m);
+                        setSheetMessage(row.m);
+                      }}
                       mine={row.m.mine}
                       post={isChannel}
                       role={row.m.mine ? myRole : rolesByUsername.get(row.m.senderUsername)}
                       channelTitle={
-                        (row.m as ViewMessageExt).asChannel || (row.m.mine && asChannel && canPostAsChannel)
+                        (row.m as ViewMessageExt).asChannel || (row.m.mine && isChannel && canPostAsChannel)
                           ? chat?.title ?? null
                           : null
                       }
                       viewsCount={
-                        isChannel
-                          ? Math.max(
-                              ...row.album.map(
-                                (m) => viewCounts[m.id] ?? (m as ViewMessageExt).viewsCount ?? 0,
-                              ),
-                            )
-                          : undefined
+                        isChannel ? viewCounts[row.m.id] ?? (row.m as ViewMessageExt).viewsCount ?? 0 : undefined
                       }
-                      onReactionPress={(emoji, m) => void reactTo(m, emoji)}
+                      onReactionPress={(emoji) => void reactTo(row.m, emoji)}
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
                       nodeOnline={memberPresence.get(row.m.senderUsername)?.nodeOnline}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
                       onOpenComments={
                         isChannel
                           ? () => {
-                              const last = row.album![row.album!.length - 1];
                               setCommentsPost({
-                                id: last.id,
-                                text: last.text,
-                                senderUsername: last.senderUsername,
-                                createdAt: last.createdAt,
-                                kind: last.kind,
+                                id: row.m.id,
+                                text: row.m.text,
+                                senderUsername: row.m.senderUsername,
+                                createdAt: row.m.createdAt,
+                                kind: row.m.kind,
                               });
                             }
                           : undefined
                       }
                       commentsCount={
                         isChannel
-                          ? row.album.reduce((sum, m) => sum + ((m as ViewMessageExt).commentsCount ?? 0), 0)
+                          ? (row.m as ViewMessageExt).commentsCount ?? 0
                           : undefined
                       }
                     />
@@ -2031,7 +2196,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
                       role={row.m.mine ? myRole : rolesByUsername.get(row.m.senderUsername)}
                       asChannelTitle={
-                        (row.m as ViewMessageExt).asChannel || (row.m.mine && asChannel && canPostAsChannel)
+                        (row.m as ViewMessageExt).asChannel || (row.m.mine && isChannel && canPostAsChannel)
                           ? chat?.title ?? null
                           : null
                       }
@@ -2126,6 +2291,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           titleRef={titleRef}
           onOpenInfo={() => {
             setMenuOpen(false);
+            if (chat?.type === 'support') return; // у чата поддержки нет страницы информации
             void captureOrigin(titleRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
           onSearch={() => {
@@ -2134,6 +2300,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           }}
           onAvatarPress={() => {
             setMenuOpen(false);
+            if (chat?.type === 'support') return;
             void captureOrigin(avatarRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
           avatarRef={avatarRef}
@@ -2258,9 +2425,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 // Историю не прячем: сверху/снизу резерв под оверлеи (новейшее сообщение не оказывается под полем ввода).
                 paddingTop: topH + 12,
                 paddingBottom: bottomH + 12,
-                maxWidth: contentWidth.chat,
-                width: '100%',
-                alignSelf: 'center',
+                ...({ maxWidth: contentWidth.chat, width: '100%', alignSelf: 'center' } as object),
               }}
               extraData={listExtraData}
               renderItem={renderRow}
@@ -2298,7 +2463,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 }
                 initialScrollToRead();
               }}
-              onScrollToIndexFailed={(info) => {
+              {...({ onScrollToIndexFailed: (info: { index: number; averageItemLength: number }) => {
                 listRef.current?.scrollToOffset({
                   offset: Math.max(0, info.averageItemLength * info.index),
                   animated: true,
@@ -2310,7 +2475,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                     viewPosition: 0.45,
                   });
                 }, 160);
-              }}
+              } } as object)}
             />
             </View>
           )}
@@ -2352,37 +2517,17 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         ) : null}
 
         {replyTo ? <ReplyBar mode="reply" username={replyTo.senderUsername} text={replyTo.text || replyTo.file?.name || 'Вложение'} onClose={cancelReplyOrEdit} /> : null}
+        {fwdDraft ? (
+          <ForwardBar
+            fromName={fwdDraft.fromName}
+            preview={fwdDraft.preview}
+            hidden={fwdDraft.hidden}
+            onSetHidden={(h) => useForwardDraft.getState().setHidden(h)}
+            onClose={() => useForwardDraft.getState().setDraft(null)}
+          />
+        ) : null}
         {editing ? <ReplyBar mode="edit" text={editing.text || ''} onClose={cancelReplyOrEdit} /> : null}
 
-        {canPostAsChannel ? (
-          <MotiView
-            from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 6 }}
-            animate={{ opacity: 1, translateY: 0 }}
-            transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-            style={styles.channelRow}
-          >
-            <Pressable
-              onPress={() => setAsChannel((v) => !v)}
-              accessibilityRole="switch"
-              accessibilityState={{ checked: asChannel }}
-              accessibilityLabel="Публиковать от имени канала"
-              style={({ pressed }) => [
-                styles.channelChip,
-                {
-                  backgroundColor: asChannel ? theme.accent : theme.surface,
-                  borderColor: asChannel ? theme.accent : theme.line,
-                  opacity: pressed ? 0.85 : 1,
-                },
-              ]}
-            >
-              <Ionicons name="megaphone" size={13} color={asChannel ? theme.onAccent : theme.textSecondary} />
-              <Text style={{ color: asChannel ? theme.onAccent : theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
-                От имени канала
-              </Text>
-              {asChannel ? <Ionicons name="checkmark-circle" size={14} color={theme.onAccent} /> : null}
-            </Pressable>
-          </MotiView>
-        ) : null}
 
         {pendingFiles.length ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingBottom: 6 }}>
@@ -2505,7 +2650,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             </Pressable>
           )}
           </Glass>
-          {!text.trim() && !editing && pendingFiles.length === 0 ? (
+          {!text.trim() && !editing && pendingFiles.length === 0 && !fwdDraft ? (
             <VoiceRecorder
               onSend={(file) => sendVoice(file)}
               onError={(message) => pushToast({ kind: 'error', message })}
@@ -2514,18 +2659,18 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               maxSeconds={channel === 'internet' ? 3600 : 60}
             />
           ) : null}
-          {text.trim() || editing || pendingFiles.length ? (
+          {text.trim() || editing || pendingFiles.length || fwdDraft ? (
           <Animated.View style={{ transform: [{ scale: sendScale }] }}>
             <Pressable
               onPress={() => void onSend()}
               onPressIn={() => pressSend(true)}
               onPressOut={() => pressSend(false)}
-              disabled={(!text.trim() && pendingFiles.length === 0) || (sending && Boolean(editing))}
+              disabled={(!text.trim() && pendingFiles.length === 0 && !fwdDraft) || (sending && Boolean(editing))}
               accessibilityRole="button"
               accessibilityLabel={editing ? 'Сохранить изменения' : 'Отправить'}
               style={({ pressed }) => [
                 {
-                  opacity: !canCompose || (!text.trim() && pendingFiles.length === 0) || (sending && Boolean(editing)) ? 0.45 : pressed ? 0.85 : 1,
+                  opacity: !canCompose || (!text.trim() && pendingFiles.length === 0 && !fwdDraft) || (sending && Boolean(editing)) ? 0.45 : pressed ? 0.85 : 1,
                 },
               ]}
             >
@@ -2550,6 +2695,13 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : null}
         </View>
+
+        <ForwardPicker
+          visible={Boolean(forwardSource)}
+          myUsername={myUsername}
+          onClose={() => setForwardSource(null)}
+          onPick={(t) => void onForwardPick(t)}
+        />
 
         <AttachmentMenu
           visible={attachOpen}
@@ -2627,6 +2779,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 pinned={Boolean(sheetMessage && pinned?.id === sheetMessage.id)}
                 allowCopy={true}
                 onReply={() => { if (sheetMessage) startReply(sheetMessage); closeHoldMenu(); }}
+                onForward={secret ? undefined : () => { if (sheetMessage) void startForward(sheetMessage); closeHoldMenu(); }}
                 onCopy={() => { if (sheetMessage) void copyMessageText(sheetMessage.text ?? ''); closeHoldMenu(); }}
                 onSaveGif={(() => {
                   const f = sheetMessage?.kind === 'media' ? (sheetMessage.file ?? sheetMessage.files?.[0]) : null;

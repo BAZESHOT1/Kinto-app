@@ -19,13 +19,14 @@ import Reanimated, {
   withSpring,
 } from 'react-native-reanimated';
 import type { ViewMessage } from '../data/messaging';
-import { MediaMessage } from './chat/MediaMessage';
+import { MediaMessage, isGifFile } from './chat/MediaMessage';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
+import { ReactionRow } from './chat/ReactionRow';
 import { useMessageVisible } from '../state/visibleMessages';
 import { openPreview } from '../state/previewBus';
 import type { StickerInfo } from '../data/api';
-import { isEmojiOnly, loadStickerInfo, parseStickerText } from '../data/stickers';
+import { isEmojiOnly, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -391,8 +392,12 @@ function MessageBubbleBase({
   const tickRead = theme.dark || lightPlate ? theme.accent : theme.onAccent;
   // Тёмная тема: полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете).
   // GIF без подписи: без фона и обводки (как стикер).
+  // Без пузыря рисуются ТОЛЬКО GIF-файлы (явный признак gif или настоящий image/gif), а не любое одиночное фото.
   const gifFile = item.kind === 'media' ? item.file ?? item.files?.[0] : null;
-  const bare = Boolean(item.kind === 'media' && !item.text && gifFile && /^image\/(gif|webp)$/.test(gifFile.mime));
+  const forwardShown = item.forward && !item.forward.hidden ? item.forward : null;
+  const bare = Boolean(
+    item.kind === 'media' && !item.text && !item.caption && !forwardShown && gifFile && isGifFile(gifFile) && (item.files?.length ?? 1) <= 1,
+  );
   const bubbleColor = plate && item.mine
     ? plateFill(theme.dark)
     : theme.dark
@@ -571,6 +576,8 @@ function MessageBubbleBase({
             </View>
           ) : null}
 
+          {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={item.mine ? onMine : theme.accent} /> : null}
+
           {quoted || ext.replyTo ? (
             <Pressable
               onPress={onQuotePress}
@@ -633,6 +640,26 @@ function MessageBubbleBase({
             <Text style={[styles.text, { color: item.mine ? onMine : theme.textSecondary, fontStyle: 'italic' }]}>🔒 Зашифрованное сообщение</Text>
           )}
 
+          {/* Подпись пользователя к пересылке: отдельным блоком под содержимым оригинала (его текстом/подписью). */}
+          {item.caption ? (
+            <View
+              style={{
+                marginTop: 6,
+                ...(item.text ? { paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: item.mine ? 'rgba(255,255,255,0.3)' : theme.line } : null),
+              }}
+            >
+              {richText(
+                item.caption,
+                highlight,
+                item.mine ? onMine : theme.textPrimary,
+                item.mine ? onMine : theme.accent,
+                item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
+                item.mine,
+                overlay,
+              )}
+            </View>
+          ) : null}
+
           {/* Тонкий прогресс-бар внизу пузыря во время загрузки */}
           {item.mine && item.pending && uploadProgress != null && uploadProgress < 1 ? (
             <View style={[styles.progressTrack, { backgroundColor: item.mine ? 'rgba(0,0,0,0.18)' : theme.line }]}>
@@ -671,6 +698,9 @@ function MessageBubbleBase({
             </View>
           ) : null}
 
+          {bare ? (
+            <MetaPill item={item} viewsCount={viewsCount} style={{ right: 11, bottom: 11 }} />
+          ) : (
           <View style={styles.metaRow}>
             {unsynced ? (
               <>
@@ -702,41 +732,11 @@ function MessageBubbleBase({
             ) : null}
             {secret ? <Ionicons name="lock-closed" size={9} color={item.mine ? mineSub : theme.accent} /> : null}
           </View>
+          )}
         </Pressable>
 
         {reactions.length ? (
-          <View style={[styles.reactRow, item.mine ? { justifyContent: 'flex-end' } : { justifyContent: 'flex-start' }]}>
-            {reactions.map((reaction) => (
-              <MotiView
-                key={`${reaction.emoji}-${reaction.count}-${reaction.mine ? 'm' : 'o'}`}
-                from={{ scale: 0.7, opacity: 0.6 }}
-                animate={{ scale: 1, opacity: 1 }}
-                transition={
-                  reduced
-                    ? { type: 'timing', duration: 0 }
-                    : { damping: 14, stiffness: 340, mass: 0.7, type: 'spring' as const }
-                }
-              >
-                <PressableScale
-                  pressedScale={0.92}
-                  onPress={() => onReactionPress?.(reaction.emoji)}
-                  disabled={!onReactionPress}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Реакция ${reaction.emoji}, ${reaction.count}`}
-                  style={[
-                    styles.reaction,
-                    {
-                      backgroundColor: reaction.mine ? theme.accentSoft : theme.surface,
-                      borderColor: reaction.mine ? theme.accent : theme.line,
-                    },
-                  ]}
-                >
-                  <Text style={{ fontSize: 12.5 }}>{reaction.emoji}</Text>
-                  <Text style={{ fontSize: 11.5, fontWeight: '700', color: reaction.mine ? theme.accent : theme.textSecondary }}>{reaction.count}</Text>
-                </PressableScale>
-              </MotiView>
-            ))}
-          </View>
+          <ReactionRow reactions={reactions} align={item.mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress} />
         ) : null}
 
         {/* Пост канала: строка обсуждения под пузырём */}
@@ -847,20 +847,81 @@ const styles = StyleSheet.create({
 
 type BubbleProps = React.ComponentProps<typeof MessageBubbleBase>;
 
+/** Шапка пересланного сообщения: «Переслано от <имя>». */
+function ForwardHeader({ name, color }: { name: string; color: string }) {
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 }}>
+      <Ionicons name="arrow-redo" size={12} color={color} />
+      <Text style={{ color, fontSize: 12.5, fontWeight: '600', flexShrink: 1 }} numberOfLines={1}>
+        Переслано от <Text style={{ fontWeight: '800' }}>{name}</Text>
+      </Text>
+    </View>
+  );
+}
+
+/**
+ * Плашка времени и статуса в углу стикера/GIF (как в мессенджерах): тёмная полупрозрачная,
+ * белый текст — читается на любом фоне. У чужих сообщений только время, у своих — ещё галочки.
+ */
+function MetaPill({ item, viewsCount, style }: { item: ViewMessage; viewsCount?: number; style?: object }) {
+  const theme = useTheme();
+  const white = 'rgba(255,255,255,0.94)';
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        {
+          position: 'absolute',
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 3,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
+          backgroundColor: 'rgba(0,0,0,0.48)',
+        },
+        style,
+      ]}
+    >
+      {viewsCount != null ? (
+        <>
+          <Ionicons name="eye-outline" size={11} color={white} />
+          <Text style={{ color: white, fontSize: 10.5 }}>{viewsCount}</Text>
+        </>
+      ) : null}
+      <Text style={{ color: white, fontSize: 10.5, fontWeight: '600' }}>{fmtTime(item.createdAt)}</Text>
+      {item.pending ? <Ionicons name="time-outline" size={11} color={white} /> : null}
+      {!item.pending && item.failed ? <Ionicons name="close-circle" size={11} color={theme.danger} /> : null}
+      {!item.pending && !item.failed && item.mine ? (
+        <Ionicons
+          name={item.read ? 'checkmark-done' : 'checkmark'}
+          size={14}
+          color={item.read ? '#7FD1FF' : white}
+          accessibilityLabel={item.read ? 'Прочитано' : 'Доставлено'}
+        />
+      ) : null}
+    </View>
+  );
+}
+
 /** Сообщение-стикер: без пузыря, крупно; по долгому нажатию — обычное меню сообщения. */
 function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }) {
-  const { item, stickerId, emoji, onOpenMenu, overlay } = props;
+  const { item, stickerId, emoji, onOpenMenu, overlay, viewsCount } = props;
+  const theme = useTheme();
+  const forwardShown = item.forward && !item.forward.hidden ? item.forward : null;
   const [sticker, setSticker] = React.useState<StickerInfo | null>(null);
   const visible = useMessageVisible(item.id);
+  const epoch = useStickerEpoch();
   React.useEffect(() => {
     let alive = true;
     void loadStickerInfo(stickerId).then((s) => alive && setSticker(s)).catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [stickerId]);
+  }, [stickerId, epoch]);
   return (
     <View style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
+      {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}
       <Pressable
         onPress={overlay ? undefined : () => sticker && openPreview({ kind: 'sticker', sticker })}
         onLongPress={overlay ? undefined : () => onOpenMenu?.({ x: 0, y: 120, width: 160, height: 160 })}
@@ -874,7 +935,14 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
             <Text style={{ fontSize: 72 }}>{emoji}</Text>
           </View>
         )}
+        <MetaPill item={item} viewsCount={viewsCount} style={{ right: 4, bottom: 4 }} />
       </Pressable>
+      {/* Подпись к пересланному стикеру: небольшой пузырь под стикером. */}
+      {item.caption ? (
+        <View style={{ marginTop: 4, maxWidth: 260, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: item.mine ? theme.bubbleMine : theme.bubbleOther }}>
+          <Text style={{ color: item.mine ? theme.onAccent : theme.textPrimary, fontSize: 15 }}>{item.caption}</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -898,6 +966,6 @@ function EmojiBubble(props: BubbleProps) {
 export function MessageBubble(props: BubbleProps) {
   const st = props.item.kind !== 'media' ? parseStickerText(props.item.text) : null;
   if (st) return <StickerBubble {...props} stickerId={st.id} emoji={st.emoji} />;
-  if (props.item.kind !== 'media' && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;
+  if (props.item.kind !== 'media' && !(props.item.forward && !props.item.forward.hidden) && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;
   return <MessageBubbleBase {...props} />;
 }

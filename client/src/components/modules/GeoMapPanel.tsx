@@ -185,6 +185,8 @@ export function GeoMapPanel() {
           <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
           <Row label="Место на карте" value={`${sel.placed ? 'указано владельцем' : 'примерное'}, ±${sel.accuracyM} м`} />
           {sel.coverage?.espnow?.length || sel.coverage?.lora?.length ? null : <Row label="Зона покрытия" value="мало замеров: нужно 3 разных места" />}
+          {sel.coverageRadiusM?.espnow != null ? <Row label="Радиус ESP-NOW" value={`≈ ${sel.coverageRadiusM.espnow} м`} /> : null}
+          {sel.coverageRadiusM?.lora != null ? <Row label="Радиус LoRa" value={`≈ ${sel.coverageRadiusM.lora} м`} /> : null}
           {details ? (
             <>
               <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' и ') || 'нет данных'} />

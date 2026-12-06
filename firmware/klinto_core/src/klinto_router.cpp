@@ -178,6 +178,9 @@ void KlintoRouter::learn_neighbor(uint32_t node_id, uint8_t iface, int16_t rssi,
     slot->espnow_fail = slot->lora_fail = 0;
     slot->espnow_jitter = slot->lora_jitter = 0;
     slot->portable = slot->low_power = false;
+    slot->load_pct = 0;
+    slot->load_ms = 0;
+    slot->overloaded = false;
     slot->espnow_ms = 0;
     slot->lora_ms = 0;
     slot->espnow_rssi = -127;
@@ -583,6 +586,13 @@ void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t 
   if (pkt->hop_count > cfg_.gw_max_hops) return;
 
   learn_neighbor(relay_id, iface, rssi, now_ms, 0, relay_id == gateway_id);
+  {
+    /* Повторив маяк, сосед вписал в него нагрузку своей ветки и пути к шлюзу: для выбора пути это нагрузка соседа. */
+    const bool lora = iface == KL_IFACE_LORA;
+    const uint8_t pct = kl_load_decode(lora ? (uint8_t)(pkt->frag_total >> 4) : (uint8_t)(pkt->frag_total & 0x0F),
+                                       lora ? KL_LOAD_STEP_LORA : KL_LOAD_STEP_ESPNOW);
+    if (pct != 255) note_neighbor_load(relay_id, pct, now_ms);
+  }
   /* Возраст кластерного шлюза (для отчёта пользователю). */
   stats_.gw_age_ms = now_ms - last_beacon_ms_;
   beacons_rx_++;
@@ -709,6 +719,12 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     return;
   }
   stats_.rx_packets++;
+  /* Бан по MAC на уровне радио: кадры бан-источника (и его повторы как передатчика) отбрасываем до всего остального —
+   * без ACK, без обучения маршрутов и без ретрансляции. */
+  if (ban_.banned(pkt->src_id) || (pkt->last_hop_id != KL_INVALID_ID && ban_.banned(pkt->last_hop_id))) {
+    stats_.dropped_banned++;
+    return;
+  }
   if (iface < KL_IFACE_COUNT) last_rx_ms_[iface] = now_ms ? now_ms : 1;
   last_rssi_ = (int8_t)(rssi < -128 ? -128 : rssi > 127 ? 127 : rssi);
 
@@ -763,6 +779,10 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     if (n && kl_codec_decode_presence_telemetry(pkt->payload, pkt->payload_len, &telemetry)) {
       n->portable = telemetry.node_role == KL_NODE_CLIENT || telemetry.node_role == KL_NODE_HYBRID;
       n->low_power = telemetry.battery_pct > 0 && telemetry.battery_pct < 30;
+      uint8_t le = 0, ll = 0;
+      if (kl_codec_presence_load(pkt->payload, pkt->payload_len, &le, &ll)) {
+        note_neighbor_load(pkt->src_id, kl_load_score_pct(iface == KL_IFACE_LORA ? ll : le), now_ms);
+      }
     }
   }
   if (pkt->type == KL_TYPE_GW_BEACON) handle_beacon(pkt, iface, rssi, now_ms);
@@ -793,6 +813,13 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
     } else {
       route_failover(pkt->dst_id, now_ms);
     }
+  }
+
+  /* Событие бана/разбана от шлюза: проверяем подпись Hub, применяем и передаём дальше как обычный broadcast. */
+  if (pkt->type == KL_TYPE_NODE_CONFIG && pkt->dst_id == KL_BROADCAST_ID && pkt->payload_len > 0 &&
+      pkt->payload[0] == KL_RPC_BAN_EVENT) {
+    handle_ban_frame(pkt, now_ms, iface, rssi);
+    return;
   }
 
   /* Шлюз копирует любой услышанный DATA с NEED_CLOUD_ARCHIVE, даже если
@@ -1052,6 +1079,9 @@ void KlintoRouter::run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms) {
 void KlintoRouter::tick(uint32_t now_ms) {
   KlintoGuard guard(lock_);
   expire(now_ms);
+  update_load(now_ms);
+  ban_tick(now_ms);
+  emit_ban_events(now_ms);
 
   /* Broadcast suppression queue. */
   for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) {
@@ -1140,6 +1170,133 @@ void KlintoRouter::tick(uint32_t now_ms) {
       (last_mobile_beacon_ms_ == 0 ||
        now_ms - last_mobile_beacon_ms_ >= cfg_.mobile_gw_beacon_ms)) {
     emit_mobile_beacon(now_ms);
+  }
+}
+
+/* ---------------------------------------------------------------- бан --- */
+
+bool KlintoRouter::apply_ban_event(const kl_ban_event_t *ev) {
+  KlintoGuard guard(lock_);
+  if (!ev) return false;
+  if (ban_.apply_trusted(ev) != KL_BAN_APPLIED) return false;
+  if (sink_.ban_changed) sink_.ban_changed(sink_.ctx, ban_.entries(), ban_.count());
+  return true;
+}
+
+void KlintoRouter::restore_bans(const kl_ban_entry_t *entries, uint8_t count) {
+  KlintoGuard guard(lock_);
+  ban_.restore(entries, count);
+}
+
+/** Учёт TTL по uptime: истёкшие записи удаляются; остатки сроков раз в KL_BAN_PERSIST_S уходят в NVS. */
+void KlintoRouter::ban_tick(uint32_t now_ms) {
+  const bool removed = ban_.expire(now_ms);
+  bool persist = removed;
+  if (ban_.count() && now_ms - ban_persist_ms_ >= KL_BAN_PERSIST_S * 1000u) persist = true;
+  if (!ban_persist_ms_) ban_persist_ms_ = now_ms ? now_ms : 1;
+  if (persist) {
+    ban_persist_ms_ = now_ms ? now_ms : 1;
+    if (sink_.ban_changed) sink_.ban_changed(sink_.ctx, ban_.entries(), ban_.count());
+  }
+}
+
+void KlintoRouter::handle_ban_frame(const kl_packet_t *pkt, uint32_t now_ms, uint8_t iface, int16_t rssi) {
+  kl_ban_event_t ev;
+  if (!kl_ban_decode_event(pkt->payload, pkt->payload_len, &ev)) {
+    stats_.dropped_policy++;
+    return;
+  }
+  const kl_ban_result_t r = ban_.accept(&ev);
+  if (r == KL_BAN_REJECTED || r == KL_BAN_OLD) {
+    stats_.dropped_policy++;
+    return;
+  }
+  if (r == KL_BAN_APPLIED && sink_.ban_changed) sink_.ban_changed(sink_.ctx, ban_.entries(), ban_.count());
+  /* Дальше по соте: событие нужно и тем, кто дальше нас от шлюза. Дубли отсекает dedup, а повтор шлюза идёт с новым packet_id. */
+  if (relay_enabled() && !is_gateway()) schedule_broadcast(pkt, rssi, now_ms, iface);
+}
+
+static void ban_send_entry(KlintoRouter *r, const kl_ban_entry_t *e, uint8_t *payload, size_t cap, size_t *n) {
+  (void)r;
+  kl_ban_event_t ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.kind = e->kind;
+  ev.seq = e->seq;
+  ev.id = e->id;
+  ev.ttl_s = e->ttl_s;
+  ev.elapsed_s = e->ttl_s > e->rem_s ? e->ttl_s - e->rem_s : 0; /* сколько уже прошло по часам шлюза */
+  ev.sig_len = e->sig_len;
+  memcpy(ev.sig, e->sig, e->sig_len);
+  *n = kl_ban_encode_event(&ev, payload, cap);
+}
+
+/** Шлюз: новые события — сразу, остальные по одному раз в KL_BAN_ANNOUNCE_MS (узлы, вошедшие в соту позже, их подхватят). */
+void KlintoRouter::emit_ban_events(uint32_t now_ms) {
+  if (!is_gateway() || !ban_.count()) return;
+  const auto send = [&](kl_ban_entry_t *e) {
+    uint8_t payload[KL_MAX_PAYLOAD];
+    size_t n = 0;
+    ban_send_entry(this, e, payload, sizeof(payload), &n);
+    if (!n) return;
+    kl_packet_t p;
+    kl_packet_init(&p, KL_TYPE_NODE_CONFIG, cfg_.node_id, KL_BROADCAST_ID, KL_BROADCAST_ID, 0);
+    kl_packet_set_payload(&p, payload, n);
+    transmit_on_all(&p, now_ms);
+  };
+  bool any_dirty = false;
+  while (kl_ban_entry_t *e = ban_.next_announce(true)) {
+    e->dirty = 0;
+    send(e);
+    any_dirty = true;
+  }
+  if (any_dirty) {
+    ban_announce_ms_ = now_ms ? now_ms : 1;
+    return;
+  }
+  if (now_ms - ban_announce_ms_ < KL_BAN_ANNOUNCE_MS) return;
+  ban_announce_ms_ = now_ms ? now_ms : 1;
+  if (kl_ban_entry_t *e = ban_.next_announce(false)) send(e);
+}
+
+/* -------------------------------------------------------------- нагрузка --- */
+
+void KlintoRouter::note_neighbor_load(uint32_t node_id, uint8_t pct, uint32_t now_ms) {
+  kl_neighbor_t *n = find_neighbor(node_id);
+  if (!n) return;
+  if (pct > 100) pct = 100;
+  n->load_pct = pct;
+  n->load_ms = now_ms ? now_ms : 1;
+  n->overloaded = kl_load_overloaded(n->overloaded, pct);
+}
+
+void KlintoRouter::update_load(uint32_t now_ms) {
+  if (load_update_ms_ && now_ms - load_update_ms_ < 2000u) return;
+  load_update_ms_ = now_ms ? now_ms : 1;
+  uint32_t queued = 0;
+  for (uint16_t i = 0; i < KL_PENDING_QUEUE; ++i) queued += pending_[i].used ? 1u : 0u;
+  for (uint16_t i = 0; i < KL_ACK_TABLE; ++i) queued += acks_[i].used ? 1u : 0u;
+  uint32_t bq = 0;
+  for (uint16_t i = 0; i < KL_BCAST_QUEUE; ++i) bq += bcasts_[i].used ? 1u : 0u;
+  const uint32_t q1 = queued * 100u / (KL_PENDING_QUEUE + KL_ACK_TABLE);
+  const uint32_t q2 = bq * 100u / KL_BCAST_QUEUE;
+  const uint8_t queue_pct = (uint8_t)(q1 > q2 ? q1 : q2);
+  for (uint8_t iface = 0; iface < KL_IFACE_COUNT; ++iface) {
+    if (!(iface_mask_ & (1u << iface))) {
+      load_score_[iface] = 0;
+      continue;
+    }
+    /* Потери — средние недавние сбои соседей на этом транспорте. */
+    uint32_t sum = 0, cnt = 0;
+    for (uint16_t i = 0; i < KL_NEIGHBOR_TABLE; ++i) {
+      const kl_neighbor_t &n = neighbors_[i];
+      const uint32_t seen = iface == KL_IFACE_LORA ? n.lora_ms : n.espnow_ms;
+      if (!n.used || !seen || now_ms - seen > 120000u) continue;
+      sum += iface == KL_IFACE_LORA ? n.lora_fail : n.espnow_fail;
+      cnt++;
+    }
+    const uint32_t loss = cnt ? sum * 100u / (cnt * KL_LINK_FAIL_MAX) : 0;
+    const uint8_t raw = kl_load_raw(kl_load_percent(kl_load_meter(), iface, now_ms), queue_pct, (uint8_t)(loss > 100u ? 100u : loss));
+    load_score_[iface] = kl_load_smooth(load_score_[iface], raw);
   }
 }
 
@@ -1279,7 +1436,13 @@ void KlintoRouter::maybe_presence(uint32_t now_ms) {
       }
     }
     payload[count_pos] = count;
-    if (plen + 4 + lora_ids * 5 <= sizeof(payload)) {
+    /* Подписанное управление должно уместиться в KL_MAX_PAYLOAD вместе с подписью, иначе её не поставят вовсе: сначала
+     * резервируем 3 байта под нагрузку (тег 0xA2), остальное отдаём LoRa-соседям. */
+    const size_t limit = KL_MAX_PAYLOAD - KL_CTRL_DESC_LEN;
+    const size_t load_tail = 3;
+    const size_t room = plen + 4 + load_tail <= limit ? (limit - plen - 4 - load_tail) / 5 : 0;
+    if (lora_ids > room) lora_ids = (uint8_t)room;
+    if (plen + 4 + lora_ids * 5 + load_tail <= limit) {
       payload[plen++] = 0xA1;
       payload[plen++] = lora_state_;
       payload[plen++] = (uint8_t)(int8_t)(lora_err_ < -127 ? -127 : lora_err_ > 127 ? 127 : lora_err_);
@@ -1289,6 +1452,10 @@ void KlintoRouter::maybe_presence(uint32_t now_ms) {
         payload[plen + 4] = (uint8_t)lora_rs[k];
         plen += 5;
       }
+      /* Тег 0xA2: сводная нагрузка 0..255 — [ESP-NOW][LoRa] (см. update_load). Старые прошивки и Hub хвост пропускают. */
+      payload[plen++] = 0xA2;
+      payload[plen++] = load_score_[KL_IFACE_ESPNOW];
+      payload[plen++] = load_score_[KL_IFACE_LORA];
     }
   }
   kl_packet_t pkt;

@@ -3,25 +3,32 @@ import React from 'react';
 import { Text, View } from 'react-native';
 import { DotLottieReact } from '@lottiefiles/dotlottie-react';
 import type { StickerInfo } from '../../data/api';
+import { BlockedMark } from './BlockedMark';
 import { loadStickerBytes } from '../../data/stickers';
 
 /** animate: анимация играет зацикленно только при animate=true, иначе — первый кадр. */
-export function StickerView({ sticker, size = 160, animate = false, bytes }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array }) {
+export function StickerView({ sticker, size = 160, animate = false, bytes, playOnce = false }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array; playOnce?: boolean }) {
   type Player = { play: () => void; pause: () => void; setFrame?: (n: number) => void; totalFrames?: number; isLoaded?: boolean; addEventListener?: (t: string, f: () => void) => void };
   const player = React.useRef<Player | null>(null);
   const animateRef = React.useRef(animate);
   animateRef.current = animate;
+  const onceRef = React.useRef(playOnce);
+  onceRef.current = playOnce;
   /** Статичный кадр берём из середины: нулевой у многих Lottie пустой (прозрачный). */
   const applyState = React.useCallback(() => {
     const p = player.current;
     if (!p) return;
-    if (animateRef.current) p.play();
+    if (onceRef.current) {
+      // Один проход с начала, остановка на последнем кадре (без loop).
+      p.setFrame?.(0);
+      p.play();
+    } else if (animateRef.current) p.play();
     else {
       p.pause();
       p.setFrame?.(Math.floor((p.totalFrames ?? 0) * 0.4));
     }
   }, []);
-  React.useEffect(() => { applyState(); }, [animate, applyState]);
+  React.useEffect(() => { applyState(); }, [animate, playOnce, applyState]);
   const [url, setUrl] = React.useState<string | null>(null);
   /** Lottie-данные передаём плееру напрямую: blob:-адрес запрещён CSP сайта (connect-src), fetch по нему падает. */
   const [animData, setAnimData] = React.useState<string | ArrayBuffer | null>(null);
@@ -33,6 +40,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
     setUrl(null);
     setAnimData(null);
     setFailed(false);
+    if (sticker.blocked) return () => undefined;
     void (bytes ? Promise.resolve(bytes) : loadStickerBytes(sticker.objectId, sticker.key))
       .then((b) => {
         if (sticker.format === 'webp') {
@@ -49,6 +57,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
     };
   }, [sticker, bytes]);
 
+  if (sticker.blocked) return <BlockedMark size={size} />;
   if (failed || (!url && !animData)) {
     return (
       <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }} accessibilityLabel={`Стикер ${sticker.emoji}`}>
@@ -61,7 +70,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes }: { s
   }
   return (
     <View style={{ width: size, height: size }}>
-      <DotLottieReact data={animData ?? undefined} autoplay={animate} loop dotLottieRefCallback={(d) => {
+      <DotLottieReact data={animData ?? undefined} autoplay={animate || playOnce} loop={!playOnce} dotLottieRefCallback={(d) => {
         player.current = d as never;
         const pl = d as unknown as Player | null;
         if (pl?.isLoaded) applyState();
