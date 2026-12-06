@@ -155,6 +155,17 @@ export const BOARDS: BoardPreset[] = [
 ];
 
 export const DEFAULT_HUB_URL = 'https://hub.kintoapp.xyz';
+
+/** Актуальный адрес Hub для прошивки: берётся из живого соединения клиента, пользователь его не вводит. */
+export function liveHubUrl(): string {
+  try {
+    const base = apiBase;
+    if (/^https?:\/\//i.test(base)) return new URL(base).origin;
+  } catch {
+    /* относительный /api на web — используем основной адрес */
+  }
+  return DEFAULT_HUB_URL;
+}
 export const DRAFT_KEY = 'sg:firmware-draft';
 
 export function boardPreset(board: FirmwareBoard): BoardPreset {
@@ -280,9 +291,6 @@ export function validateConfig(cfg: FirmwareConfig): string | null {
     if (errors.length > 0) return errors[0].message;
   }
   if (!cfg.wifi?.ssid.trim()) return 'Укажите SSID Wi-Fi сети.';
-  if (cfg.hubUrl && !/^https?:\/\/[^\s]+$/i.test(cfg.hubUrl.trim())) {
-    return 'URL Hub должен начинаться с http:// или https://.';
-  }
   if (cfg.battery?.enabled) {
     if (!Number.isInteger(cfg.battery.pin) || cfg.battery.pin < 0 || cfg.battery.pin > 48) {
       return 'Пин батареи должен быть целым числом 0–48.';
@@ -331,7 +339,8 @@ function firmwareCall<T>(name: string, args: unknown[] = []): Promise<T> {
 }
 
 export function buildFirmware(config: FirmwareConfig): Promise<{ id: string; status: FirmwareBuildStatus }> {
-  return firmwareCall('buildFirmware', [config]);
+  // Адрес Hub подставляется автоматически из актуального соединения; токен не нужен — привязка идёт по MAC.
+  return firmwareCall('buildFirmware', [{ ...config, hubUrl: liveHubUrl(), moduleToken: config.moduleToken ?? '' }]);
 }
 
 export async function firmwareBuilds(): Promise<FirmwareBuild[]> {

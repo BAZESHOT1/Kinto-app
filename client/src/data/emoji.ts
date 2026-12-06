@@ -43,3 +43,14 @@ export function searchEmoji(query: string): string[] {
   if (!out.size) for (const [e, words] of Object.entries(KEYWORDS)) if (words.split(' ').some((w) => w.startsWith(q))) out.add(e);
   return [...out];
 }
+
+/** Автоассоциация: подбирает эмодзи по имени файла (слова на рус./англ.), иначе — нейтральный по порядку. */
+export function guessEmoji(fileName: string, index = 0): string {
+  const base = fileName.replace(/\.[^.]+$/, '').toLowerCase();
+  for (const tok of base.split(/[^a-zа-яё0-9]+/i).filter((t) => t.length > 1)) {
+    const hit = searchEmoji(tok)[0];
+    if (hit) return hit;
+  }
+  const fallback = ['😀', '😍', '😂', '😎', '🥳', '😢', '😡', '🤔', '👍', '❤️', '🔥', '🎉'];
+  return fallback[index % fallback.length];
+}

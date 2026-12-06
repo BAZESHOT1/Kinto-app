@@ -1159,6 +1159,9 @@ export interface MiniApp {
   launches: number;
   status?: 'pending' | 'approved' | 'rejected' | 'suspended';
   reviewNote?: string;
+  /** Пути картинок (относительно apiBase) или null, если не загружены. */
+  iconUrl?: string | null;
+  coverUrl?: string | null;
 }
 export interface MiniAppInput {
   name: string;
@@ -1166,7 +1169,29 @@ export interface MiniAppInput {
   category?: string;
   url: string;
   scopes: string[];
+  /** base64 PNG/JPEG/WebP: иконка — квадрат, обложка — 1920x400; null при изменении — удалить. */
+  icon?: string | null;
+  cover?: string | null;
 }
+export interface MiniCategory { id: string; label: string; count: number }
+export interface MiniCollection { id: string; title: string; subtitle: string; apps: MiniApp[] }
+export interface MiniStore { banners: MiniApp[]; collections: MiniCollection[]; categories: MiniCategory[]; top: MiniApp[]; fresh: MiniApp[] }
+export interface MiniCollectionAdmin { id: string; title: string; subtitle: string; position: number; published: boolean; apps: { id: string; name: string }[] }
+/** Категории Mini (совпадают с Hub). */
+export const MINI_CATEGORY_LIST: { id: string; label: string; icon: string }[] = [
+  { id: 'games', label: 'Игры', icon: 'game-controller-outline' },
+  { id: 'social', label: 'Общение', icon: 'chatbubbles-outline' },
+  { id: 'tools', label: 'Инструменты', icon: 'construct-outline' },
+  { id: 'productivity', label: 'Продуктивность', icon: 'checkmark-done-outline' },
+  { id: 'finance', label: 'Финансы', icon: 'wallet-outline' },
+  { id: 'education', label: 'Образование', icon: 'school-outline' },
+  { id: 'entertainment', label: 'Развлечения', icon: 'film-outline' },
+  { id: 'shopping', label: 'Покупки', icon: 'bag-outline' },
+  { id: 'kmesh', label: 'kMesh', icon: 'hardware-chip-outline' },
+  { id: 'other', label: 'Другое', icon: 'apps-outline' },
+];
+/** Полный адрес картинки Mini-приложения. */
+export const miniImageUrl = (path?: string | null): string | null => (path ? `${apiBase}${path}` : null);
 /** Права мини-приложений: locked — пользователь отказать не может (username, почта). */
 export const MINI_SCOPES: { id: string; label: string; hint: string; locked: boolean }[] = [
   { id: 'username', label: 'Username', hint: 'Обязательное право: без него приложение не отличит аккаунт', locked: true },
@@ -1861,7 +1886,15 @@ export const api = {
     req<{ ok: boolean; appBase64: string; appSha256: string; chip: string }>(`/v1/fw-store/items/${id}/build`, { method: 'POST', signal: AbortSignal.timeout(25 * 60 * 1000) }),
   fwStoreDownload: (id: string) => req<{ dataB64: string; sha256: string; kind: string; chip: string }>(`/v1/fw-store/items/${id}/download`),
   /* ------------------------------------------------------------- Mini -- */
-  miniApps: (q = '') => req<{ apps: MiniApp[] }>(`/v1/mini/apps?q=${encodeURIComponent(q)}`),
+  miniApps: (q = '', category = '', offset = 0, sort = 'popular') =>
+    req<{ apps: MiniApp[] }>(`/v1/mini/apps?q=${encodeURIComponent(q)}&sort=${sort}${category ? `&category=${category}` : ''}${offset ? `&offset=${offset}` : ''}`),
+  miniStore: () => req<MiniStore>('/v1/mini/store'),
+  adminMiniCollections: () => req<{ collections: MiniCollectionAdmin[] }>('/v1/admin/mini/collections'),
+  adminMiniCollectionCreate: (body: { title: string; subtitle?: string; published?: boolean }) =>
+    req<MiniCollectionAdmin>('/v1/admin/mini/collections', { method: 'POST', body: JSON.stringify(body) }),
+  adminMiniCollectionUpdate: (id: string, body: { title?: string; subtitle?: string; published?: boolean; position?: number; appIds?: string[] }) =>
+    req<MiniCollectionAdmin>(`/v1/admin/mini/collections/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  adminMiniCollectionDelete: (id: string) => req(`/v1/admin/mini/collections/${id}`, { method: 'DELETE' }),
   miniMy: () => req<{ apps: MiniApp[] }>('/v1/mini/my'),
   miniCreate: (body: MiniAppInput) =>
     req<MiniApp & { secret: string }>('/v1/mini/apps', { method: 'POST', body: JSON.stringify(body) }),

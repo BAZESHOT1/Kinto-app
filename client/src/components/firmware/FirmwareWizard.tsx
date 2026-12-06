@@ -363,11 +363,6 @@ export function FirmwareWizard() {
     }
     if (value === 6) {
       if (!config.wifi?.ssid.trim()) return 'Укажите SSID Wi-Fi сети.';
-      if (!config.hubUrl || !/^https?:\/\/[^\s]+$/i.test(config.hubUrl.trim())) {
-        return 'URL Hub должен начинаться с http:// или https://.';
-      }
-      const token = (config.moduleToken ?? '').trim();
-      if (token && token.length < 8) return 'Токен модуля слишком короткий — минимум 8 символов.';
     }
     return null;
   };
@@ -543,7 +538,7 @@ export function FirmwareWizard() {
     'Связь',
     'LoRa',
     'Батарея',
-    'Hub и привязка',
+    'Подключение',
     'Проверка',
     'Прошивка',
     'Готово',

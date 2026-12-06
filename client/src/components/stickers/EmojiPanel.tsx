@@ -13,6 +13,7 @@ import { frequentStickers, recordStickerUse } from '../../state/stickerUse';
 import { useTheme } from '../../theme/useTheme';
 import { StickerView } from './StickerView';
 import { pickFiles } from './pickFiles';
+import { ConfirmDialog } from '../chat/ConfirmDialog';
 
 type Tab = 'emoji' | 'stickers' | 'gif';
 
@@ -225,6 +226,8 @@ function StickersTab({ q, onPick, onHold, onScroll, scrollEnabled }: { q: string
   const scroller = React.useRef<ScrollView | null>(null);
   const sectionY = React.useRef<Record<string, number>>({});
   const frequent = React.useMemo(() => frequentStickers(8), [mine.data]);
+  const [removing, setRemoving] = React.useState<{ id: string; title: string } | null>(null);
+  const [removeBusy, setRemoveBusy] = React.useState(false);
 
   if (q) {
     const items = found.data?.stickers ?? [];
@@ -279,7 +282,7 @@ function StickersTab({ q, onPick, onHold, onScroll, scrollEnabled }: { q: string
           <View key={p.id} onLayout={(e) => { sectionY.current[p.id] = e.nativeEvent.layout.y; }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}>
               <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700', flex: 1 }} numberOfLines={1}>{p.title}</Text>
-              <Pressable onPress={() => void api.api.stickerRemovePack(p.id).then(() => qc.invalidateQueries({ queryKey: ['stickers', 'mine'] }))} hitSlop={8} accessibilityLabel="Убрать набор">
+              <Pressable onPress={() => setRemoving(p)} hitSlop={8} accessibilityLabel="Убрать набор">
                 <Ionicons name="close" size={16} color={theme.textDisabled} />
               </Pressable>
             </View>
@@ -290,6 +293,21 @@ function StickersTab({ q, onPick, onHold, onScroll, scrollEnabled }: { q: string
         ))}
         {!packsMine.length ? <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 16 }}>У вас пока нет стикерпаков. Выберите популярный набор в ряду сверху или создайте свой.</Text> : null}
       </ScrollView>
+      <ConfirmDialog
+        visible={removing !== null}
+        title="Убрать стикерпак?"
+        message={`«${removing?.title ?? ''}» исчезнет из ваших наборов. Вернуть его можно по ссылке или через поиск.`}
+        confirmLabel="Убрать"
+        busy={removeBusy}
+        onCancel={() => setRemoving(null)}
+        onConfirm={() => {
+          if (!removing) return;
+          setRemoveBusy(true);
+          void api.api.stickerRemovePack(removing.id)
+            .then(() => qc.invalidateQueries({ queryKey: ['stickers', 'mine'] }))
+            .finally(() => { setRemoveBusy(false); setRemoving(null); });
+        }}
+      />
     </View>
   );
 }

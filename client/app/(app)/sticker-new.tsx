@@ -7,8 +7,12 @@ import * as api from '../../src/data/api';
 import { stickerFormatOf, stickerPackLink, uploadStickerFile } from '../../src/data/stickers';
 import { useTheme } from '../../src/theme/useTheme';
 import { pickFiles } from '../../src/components/stickers/pickFiles';
+import { StickerView } from '../../src/components/stickers/StickerView';
+import { EmojiPickerModal } from '../../src/components/stickers/EmojiPickerModal';
+import { guessEmoji } from '../../src/data/emoji';
 
-interface Draft { name: string; bytes: Uint8Array; format: 'webp' | 'lottie' | 'dotlottie'; emoji: string }
+interface Draft { uid: string; name: string; bytes: Uint8Array; format: 'webp' | 'lottie' | 'dotlottie'; emoji: string }
+let draftSeq = 0;
 const MAX_BYTES = 600 * 1024;
 
 /** Создание стикерпака: название, описание, файлы (WebP / Lottie JSON / dotLottie) и эмодзи-ассоциация для каждого. */
@@ -21,6 +25,7 @@ export default function StickerNewScreen() {
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [link, setLink] = React.useState('');
+  const [pickFor, setPickFor] = React.useState<number | null>(null);
 
   const input = { backgroundColor: theme.surface, color: theme.textPrimary, borderColor: theme.line, borderWidth: 1, borderRadius: 14, paddingHorizontal: 14, height: 46, fontSize: 15 } as const;
 
@@ -32,7 +37,8 @@ export default function StickerNewScreen() {
       const format = stickerFormatOf(f.name, f.mime);
       if (!format) { setError(`«${f.name}»: поддерживаются WebP, Lottie JSON и dotLottie`); continue; }
       if (f.bytes.length > MAX_BYTES) { setError(`«${f.name}» больше 600 КБ`); continue; }
-      next.push({ name: f.name, bytes: f.bytes, format, emoji: '' });
+      draftSeq += 1;
+      next.push({ uid: `d${draftSeq}`, name: f.name, bytes: f.bytes, format, emoji: guessEmoji(f.name, items.length + next.length) });
     }
     setItems((cur) => [...cur, ...next].slice(0, 120));
   };
@@ -41,7 +47,6 @@ export default function StickerNewScreen() {
     setError('');
     if (title.trim().length < 2) return setError('Укажите название набора');
     if (!items.length) return setError('Добавьте хотя бы один стикер');
-    if (items.some((i) => !i.emoji.trim())) return setError('Для каждого стикера укажите эмодзи-ассоциацию');
     setBusy(true);
     try {
       const stickers = [];
@@ -80,23 +85,33 @@ export default function StickerNewScreen() {
             <Ionicons name="images-outline" size={20} color={theme.textPrimary} />
             <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Добавить стикеры ({items.length}/120)</Text>
           </Pressable>
-          {items.map((it, i) => (
-            <View key={`${it.name}-${i}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, padding: 10, borderRadius: 14, backgroundColor: theme.surface }}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ color: theme.textPrimary }} numberOfLines={1}>{it.name}</Text>
-                <Text style={{ color: theme.textDisabled, fontSize: 12 }}>{it.format} · {Math.round(it.bytes.length / 1024)} КБ</Text>
-              </View>
-              <TextInput value={it.emoji} onChangeText={(t) => setItems((cur) => cur.map((x, j) => (j === i ? { ...x, emoji: t } : x)))} placeholder="😀" placeholderTextColor={theme.textDisabled} maxLength={16} accessibilityLabel="Эмодзи-ассоциация" style={{ width: 64, height: 40, textAlign: 'center', fontSize: 22, color: theme.textPrimary, borderRadius: 10, borderWidth: 1, borderColor: it.emoji ? theme.line : theme.danger }} />
-              <Pressable onPress={() => setItems((cur) => cur.filter((_, j) => j !== i))} hitSlop={8} accessibilityLabel="Убрать"><Ionicons name="close-circle" size={22} color={theme.textDisabled} /></Pressable>
+          {items.length ? (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 }}>
+              {items.map((it, i) => (
+                <View key={it.uid} style={{ width: '33.33%', padding: 4 }}>
+                  <View style={{ borderRadius: 16, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', paddingVertical: 10, gap: 6 }}>
+                    <StickerView sticker={{ id: it.uid, packId: '', objectId: '', key: '', format: it.format, emoji: it.emoji, width: 512, height: 512 }} bytes={it.bytes} size={88} />
+                    <Text style={{ color: theme.textDisabled, fontSize: 11 }} numberOfLines={1}>{it.name}</Text>
+                    <Pressable onPress={() => setPickFor(i)} accessibilityRole="button" accessibilityLabel="Изменить эмодзи-ассоциацию" style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, height: 30, borderRadius: 15, backgroundColor: theme.accentSoft }}>
+                      <Text style={{ fontSize: 17 }}>{it.emoji}</Text>
+                      <Ionicons name="chevron-down" size={12} color={theme.textSecondary} />
+                    </Pressable>
+                    <Pressable onPress={() => setItems((cur) => cur.filter((_, j) => j !== i))} hitSlop={8} accessibilityLabel="Убрать" style={{ position: 'absolute', top: 6, right: 6 }}>
+                      <Ionicons name="close-circle" size={22} color={theme.textDisabled} />
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
             </View>
-          ))}
-          <Text style={{ color: theme.textDisabled, fontSize: 12 }}>Эмодзи показывается там, где стикер нарисовать нельзя (например, в уведомлении), и участвует в поиске.</Text>
+          ) : null}
+          <Text style={{ color: theme.textDisabled, fontSize: 12 }}>Эмодзи подобраны автоматически по имени файла — нажмите на него, чтобы выбрать другой. Он показывается там, где стикер нарисовать нельзя, и участвует в поиске.</Text>
           {error ? <Text style={{ color: theme.danger }}>{error}</Text> : null}
           <Pressable onPress={() => void create()} disabled={busy} accessibilityRole="button" style={{ height: 48, borderRadius: 14, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}>
             <Text style={{ color: theme.onAccent, fontWeight: '800' }}>{busy ? 'Загрузка на узлы…' : 'Создать набор'}</Text>
           </Pressable>
         </>
       )}
+      <EmojiPickerModal visible={pickFor !== null} current={pickFor !== null ? items[pickFor]?.emoji : undefined} onPick={(e) => setItems((cur) => cur.map((x, j) => (j === pickFor ? { ...x, emoji: e } : x)))} onClose={() => setPickFor(null)} />
     </ScrollView>
   );
 }

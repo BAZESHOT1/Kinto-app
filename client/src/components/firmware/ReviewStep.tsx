@@ -13,14 +13,12 @@ import type { FirmwareBuilderStatus } from '../../data/api';
 import {
   boardPreset,
   firmwareBuilderStatus,
-  getModuleNetwork,
   isReadyStatus,
   isTerminalStatus,
   statusLabel,
   statusTone,
   type FirmwareBuild,
   type FirmwareConfig,
-  type ModuleNetwork,
 } from './types';
 
 const ROLE_LABEL: Record<FirmwareConfig['role'], string> = {
@@ -57,8 +55,6 @@ export function ReviewStep({
 
   // Заранее узнаём, готов ли сборщик: честная плашка лучше ошибки после клика.
   const [builder, setBuilder] = useState<FirmwareBuilderStatus | null>(null);
-  // Сеть модулей нужна только для строки сводки — ошибку молча скрываем.
-  const [network, setNetwork] = useState<ModuleNetwork | null>(null);
   useEffect(() => {
     let alive = true;
     firmwareBuilderStatus()
@@ -68,11 +64,6 @@ export function ReviewStep({
       .catch(() => {
         if (alive) setBuilder(null);
       });
-    getModuleNetwork()
-      .then((value) => {
-        if (alive) setNetwork(value);
-      })
-      .catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -107,22 +98,13 @@ export function ReviewStep({
           onPress={() => onEditStep(5)}
         />
         <SummaryRow
-          label="Hub"
-          value={`${config.wifi?.ssid || 'SSID не указан'} · ${config.hubUrl || 'URL не указан'}`}
-          onPress={() => onEditStep(6)}
-        />
-        <SummaryRow
-          label="Mesh-сеть"
-          value={
-            network
-              ? `скрытая · SSID ${network.ssid} · rev ${network.revision}`
-              : 'скрытая · загружается…'
-          }
+          label="Wi-Fi шлюза"
+          value={config.wifi?.ssid || 'SSID не указан'}
           onPress={() => onEditStep(6)}
         />
         <SummaryRow
           label="Привязка"
-          value={config.moduleToken ? 'токен модуля указан' : 'токен не указан — модуль не сможет отчитываться'}
+          value="автоматически по MAC-адресу после прошивки"
           onPress={() => onEditStep(6)}
         />
       </GlassCard>

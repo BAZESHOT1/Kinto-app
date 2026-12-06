@@ -11,7 +11,7 @@ import { utf8Decode } from '../../crypto/core';
  * animate: Lottie играет зацикленно только при animate=true (видимый стикер в диалоге или удержание в панели);
  * иначе показывается первый кадр.
  */
-export function StickerView({ sticker, size = 160, animate = false }: { sticker: StickerInfo; size?: number; animate?: boolean }) {
+export function StickerView({ sticker, size = 160, animate = false, bytes }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array }) {
   const lottie = React.useRef<LottieView | null>(null);
   const [uri, setUri] = React.useState<string | null>(null);
   const [json, setJson] = React.useState<object | null>(null);
@@ -25,16 +25,16 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
     void (async () => {
       try {
         if (sticker.format === 'webp') {
-          const u = await loadStickerDataUri(sticker);
+          const u = bytes ? `data:image/webp;base64,${(await import('../../crypto/core')).toB64(bytes)}` : await loadStickerDataUri(sticker);
           if (alive) setUri(u);
         } else if (sticker.format === 'lottie') {
-          const b = await loadStickerBytes(sticker.objectId, sticker.key);
+          const b = bytes ?? (await loadStickerBytes(sticker.objectId, sticker.key));
           if (alive) setJson(JSON.parse(utf8Decode(b)));
         } else {
           // dotLottie: на мобильных пишем во временный файл, веб использует StickerView.web.
           const FS = await import('expo-file-system');
           const { toB64 } = await import('../../crypto/core');
-          const b = await loadStickerBytes(sticker.objectId, sticker.key);
+          const b = bytes ?? (await loadStickerBytes(sticker.objectId, sticker.key));
           const path = `${FS.cacheDirectory}stk-${sticker.id}.lottie`;
           await FS.writeAsStringAsync(path, toB64(b), { encoding: FS.EncodingType.Base64 });
           if (alive) setUri(path);
@@ -46,11 +46,11 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
     return () => {
       alive = false;
     };
-  }, [sticker]);
+  }, [sticker, bytes]);
 
   React.useEffect(() => {
     if (animate) lottie.current?.play();
-    else lottie.current?.reset();
+    else lottie.current?.pause();
   }, [animate, json, uri]);
 
   const box = { width: size, height: size, alignItems: 'center' as const, justifyContent: 'center' as const };
@@ -66,7 +66,7 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
   }
   return (
     <View style={box} accessibilityLabel={`Стикер ${sticker.emoji}`}>
-      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={animate} loop progress={animate ? undefined : 0} style={{ width: size, height: size }} />
+      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={animate} loop progress={animate ? undefined : 0.4} style={{ width: size, height: size }} />
     </View>
   );
 }

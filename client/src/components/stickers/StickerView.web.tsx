@@ -6,15 +6,22 @@ import type { StickerInfo } from '../../data/api';
 import { loadStickerBytes } from '../../data/stickers';
 
 /** animate: анимация играет зацикленно только при animate=true, иначе — первый кадр. */
-export function StickerView({ sticker, size = 160, animate = false }: { sticker: StickerInfo; size?: number; animate?: boolean }) {
-  const player = React.useRef<{ play: () => void; pause: () => void; setFrame?: (n: number) => void } | null>(null);
-  React.useEffect(() => {
-    if (animate) player.current?.play();
+export function StickerView({ sticker, size = 160, animate = false, bytes }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array }) {
+  type Player = { play: () => void; pause: () => void; setFrame?: (n: number) => void; totalFrames?: number; isLoaded?: boolean; addEventListener?: (t: string, f: () => void) => void };
+  const player = React.useRef<Player | null>(null);
+  const animateRef = React.useRef(animate);
+  animateRef.current = animate;
+  /** Статичный кадр берём из середины: нулевой у многих Lottie пустой (прозрачный). */
+  const applyState = React.useCallback(() => {
+    const p = player.current;
+    if (!p) return;
+    if (animateRef.current) p.play();
     else {
-      player.current?.pause();
-      player.current?.setFrame?.(0);
+      p.pause();
+      p.setFrame?.(Math.floor((p.totalFrames ?? 0) * 0.4));
     }
-  }, [animate]);
+  }, []);
+  React.useEffect(() => { applyState(); }, [animate, applyState]);
   const [url, setUrl] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState(false);
 
@@ -23,7 +30,7 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
     let created: string | null = null;
     setUrl(null);
     setFailed(false);
-    void loadStickerBytes(sticker.objectId, sticker.key)
+    void (bytes ? Promise.resolve(bytes) : loadStickerBytes(sticker.objectId, sticker.key))
       .then((b) => {
         const mime = sticker.format === 'webp' ? 'image/webp' : sticker.format === 'lottie' ? 'application/json' : 'application/zip';
         created = URL.createObjectURL(new Blob([b as BlobPart], { type: mime }));
@@ -34,7 +41,7 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
       alive = false;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [sticker]);
+  }, [sticker, bytes]);
 
   if (failed || !url) {
     return (
@@ -48,7 +55,12 @@ export function StickerView({ sticker, size = 160, animate = false }: { sticker:
   }
   return (
     <View style={{ width: size, height: size }}>
-      <DotLottieReact src={url} autoplay={animate} loop dotLottieRefCallback={(d) => { player.current = d as never; }} style={{ width: size, height: size }} />
+      <DotLottieReact src={url} autoplay={animate} loop dotLottieRefCallback={(d) => {
+        player.current = d as never;
+        const pl = d as unknown as Player | null;
+        if (pl?.isLoaded) applyState();
+        else pl?.addEventListener?.('load', applyState);
+      }} style={{ width: size, height: size }} />
     </View>
   );
 }
