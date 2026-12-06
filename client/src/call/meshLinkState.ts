@@ -4,7 +4,7 @@
  *  lp — 1, если LoRa есть где-либо на пути до шлюза (прошивка 1.13.9+);
  *  ld — нагрузка эфира за 10 с в процентах: [LoRa, ESP-NOW]. Считается прошивкой пассивно (время в эфире
  *       переданных и услышанных кадров), в эфир ничего не добавляет.
- *  cl — нагрузка кластера [LoRa, ESP-NOW] по пути от шлюза (прошивка 1.14.0+, 255 — неизвестно): есть и у модуля без LoRa.
+ *  kl — нагрузка всего кластера [LoRa, ESP-NOW] (прошивка 1.14.1+, 255 — неизвестно): есть и у модуля без этого радио.
  * Приоритет канала звонка: Интернет → E-kMesh (есть путь до Hub по ESP-NOW) → L-kMesh (есть путь до Hub
  * и нагрузка LoRa-канала кластера ниже 75 %).
  */
@@ -37,16 +37,16 @@ export function getMeshLinkState(): MeshLinkState | null {
   return state && Date.now() - state.at <= FRESH_MS ? state : null;
 }
 
-/** Нагрузка из служебного JSON модуля: наибольшая из своей (ld) и кластерной (cl). */
-export function meshLoads(ld: unknown, cl: unknown): { loraLoad: number; espnowLoad: number; loraKnown: boolean } {
+/** Нагрузка из служебного JSON модуля: наибольшая из своей (ld) и кластерной (kl). */
+export function meshLoads(ld: unknown, kl: unknown): { loraLoad: number; espnowLoad: number; loraKnown: boolean } {
   const at = (list: unknown, i: number): number | null => {
     const n = Array.isArray(list) ? Number(list[i]) : NaN;
     return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
   };
   return {
-    loraLoad: Math.max(at(ld, 0) ?? 0, at(cl, 0) ?? 0),
-    espnowLoad: Math.max(at(ld, 1) ?? 0, at(cl, 1) ?? 0),
-    loraKnown: at(cl, 0) !== null,
+    loraLoad: Math.max(at(ld, 0) ?? 0, at(kl, 0) ?? 0),
+    espnowLoad: Math.max(at(ld, 1) ?? 0, at(kl, 1) ?? 0),
+    loraKnown: at(kl, 0) !== null,
   };
 }
 

@@ -525,16 +525,41 @@ bool KlintoRouter::send_rreq(uint32_t target, uint8_t attempt, uint32_t now_ms) 
   return transmit_on_all(&req, now_ms);
 }
 
-/* Маяк идёт от шлюза к дальним модулям: каждый добавляет свою нагрузку и берёт наибольшую. Только от родителя по
- * действующему пути — поэтому значения не ходят по кругу и устаревают вместе с путём. */
-uint8_t KlintoRouter::cluster_load_byte(uint32_t now_ms) const {
-  uint8_t own = 0;
+/* Нагрузка кластера собирается без служебных пакетов, на повторах маяка. К шлюзу: каждый узел объявляет наибольшую
+ * нагрузку своей ветки и берёт её только у соседей дальше себя. От шлюза: маяк несёт наибольшую по всему кластеру, и
+ * берётся она только у родителя. Поэтому значения не ходят по кругу и устаревают вместе с путём. */
+void KlintoRouter::note_up_load(uint32_t node_id, uint8_t field, uint32_t now_ms) {
+  if (!(field & 0x80) || node_id == cfg_.node_id || node_id == KL_INVALID_ID) return;
+  UpLoad *slot = &up_load_[0];
+  for (UpLoad &u : up_load_) {
+    if (u.node_id == node_id) {
+      slot = &u;
+      break;
+    }
+    /* Новому соседу — место самого старого или самого свободного от нагрузки. */
+    if (!u.ms || now_ms - u.ms > now_ms - slot->ms) slot = &u;
+  }
+  slot->node_id = node_id;
+  slot->ms = now_ms ? now_ms : 1;
+  slot->load = kl_load_up_decode(field);
+}
+
+uint8_t KlintoRouter::branch_load_byte(uint32_t now_ms) const {
+  uint8_t load = 0;
   if (iface_mask_ & (1u << KL_IFACE_LORA))
-    own = (uint8_t)(kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_LORA, now_ms), KL_LOAD_STEP_LORA) << 4);
+    load = (uint8_t)(kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_LORA, now_ms), KL_LOAD_STEP_LORA) << 4);
   if (iface_mask_ & (1u << KL_IFACE_ESPNOW))
-    own |= kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, now_ms), KL_LOAD_STEP_ESPNOW);
+    load |= kl_load_code(kl_load_percent(kl_load_meter(), KL_IFACE_ESPNOW, now_ms), KL_LOAD_STEP_ESPNOW);
+  for (const UpLoad &u : up_load_) {
+    if (u.ms && now_ms - u.ms < 45000u) load = kl_load_merge(load, u.load);
+  }
+  return load;
+}
+
+uint8_t KlintoRouter::cluster_load_byte(uint32_t now_ms) const {
+  const uint8_t load = branch_load_byte(now_ms);
   const bool fresh = !is_gateway() && gw_.valid && parent_load_ms_ && now_ms - parent_load_ms_ < 30000u;
-  return fresh ? kl_load_merge(own, parent_load_) : own;
+  return fresh ? kl_load_merge(load, parent_load_) : load;
 }
 
 uint8_t KlintoRouter::cluster_load(uint8_t iface, uint32_t now_ms) const {
@@ -562,6 +587,9 @@ void KlintoRouter::handle_beacon(const kl_packet_t *pkt, uint8_t iface, int16_t 
   stats_.gw_age_ms = now_ms - last_beacon_ms_;
   beacons_rx_++;
   if (is_gateway()) return;
+  /* Повтор от соседа дальше нас от шлюза: в нём нагрузка его ветки. */
+  if (gw_.valid && gw_.gateway_id == gateway_id && relay_id != gw_.next_hop_id && pkt->hop_count >= gw_.hops + 2)
+    note_up_load(relay_id, pkt->frag_index, now_ms);
 
   const uint8_t advertised = pkt->hop_count ? kl_cost_advertised(pkt->qos, pkt->hop_count) : 0;
   learn_gateway(gateway_id, relay_id, iface, pkt->hop_count, advertised, rssi, mobile, now_ms,
@@ -674,7 +702,12 @@ void KlintoRouter::on_packet(const kl_packet_t *pkt, uint8_t iface, int16_t rssi
                              uint32_t now_ms) {
   if (!pkt) return;
   KlintoGuard guard(lock_);
-  if (pkt->src_id == cfg_.node_id) return;
+  if (pkt->src_id == cfg_.node_id) {
+    /* Свой маяк, повторённый соседом: шлюз берёт из него нагрузку дальней части кластера. */
+    if (pkt->type == KL_TYPE_GW_BEACON && is_gateway() && pkt->hop_count)
+      note_up_load(pkt->last_hop_id, pkt->frag_index, now_ms);
+    return;
+  }
   stats_.rx_packets++;
   if (iface < KL_IFACE_COUNT) last_rx_ms_[iface] = now_ms ? now_ms : 1;
   last_rssi_ = (int8_t)(rssi < -128 ? -128 : rssi > 127 ? 127 : rssi);
@@ -987,8 +1020,9 @@ void KlintoRouter::run_broadcast(kl_bcast_slot_t &slot, uint32_t now_ms) {
   }
   if (!mask || !take_token(&relay_tokens_, &relay_refill_ms_, 40, 50, now_ms)) return;
   if (pkt.type == KL_TYPE_GW_BEACON && pkt.payload_len >= 11) {
-    /* Маяк из другой соты (пришёл по общей LoRa): в неподписанном поле frag_index сообщаем соседям свой канал. */
-    pkt.frag_index = pkt.payload[10] != cfg_.wifi_channel ? cfg_.wifi_channel : 0;
+    /* Маяк из другой соты (пришёл по общей LoRa): в неподписанном поле frag_index сообщаем соседям свой канал,
+     * в своей соте — нагрузку ветки для узлов ближе к шлюзу. */
+    pkt.frag_index = pkt.payload[10] != cfg_.wifi_channel ? cfg_.wifi_channel : kl_load_up_code(branch_load_byte(now_ms));
   }
   if (pkt.type == KL_TYPE_GW_BEACON) pkt.frag_total = cluster_load_byte(now_ms);
 #if !KL_KMESH_V1

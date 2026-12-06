@@ -675,11 +675,40 @@ static void test_mesh_cluster_load(void) {
   CHECK(kl_load_decode(0, KL_LOAD_STEP_LORA) == 255);
   CHECK(kl_load_merge(0x21, 0x13) == 0x23);
   CHECK(kl_load_merge(0x00, 0x52) == 0x52);
+  CHECK(kl_load_up_decode(kl_load_up_code(0x53)) == 0x53);
+  CHECK(kl_load_up_decode(kl_load_up_code(0xF0)) == 0xF0);
+  CHECK(kl_load_up_code(0x00) > 13);
+  CHECK(kl_load_up_decode(5) == 0);
+}
+
+/* Шлюз только с ESP-NOW -- узел с обоими -- узел только с ESP-NOW; за средним по LoRa ещё один. Все знают обе нагрузки. */
+static void test_mesh_cluster_load_spread(void) {
+  mesh::Net net;
+  const int g = net.add(99, KL_ROLE_GATEWAY, false);
+  const int m = net.add(21, KL_ROLE_ROUTER, true);
+  const int e = net.add(31, KL_ROLE_ROUTER, false);
+  const int l = net.add(41, KL_ROLE_ROUTER, true);
+  net.link(g, m);
+  net.link(g, e);
+  net.link(m, l, KL_IFACE_LORA, -95);
+  kl_load_reset(kl_load_meter());
+  net.run(40000);
+  CHECK(net.r(g).cluster_load(KL_IFACE_LORA, net.now) != 255);
+  CHECK(net.r(e).cluster_load(KL_IFACE_LORA, net.now) != 255);
+  CHECK(net.r(m).cluster_load(KL_IFACE_ESPNOW, net.now) != 255);
+  CHECK(net.r(l).cluster_load(KL_IFACE_ESPNOW, net.now) != 255);
+  /* Узел с LoRa пропал — старое значение не остаётся ходить по кругу. */
+  for (auto &link : net.links)
+    if (link.a == m || link.b == m) link.up = false;
+  net.run(120000);
+  CHECK(net.r(g).cluster_load(KL_IFACE_LORA, net.now) == 255);
+  CHECK(net.r(e).cluster_load(KL_IFACE_LORA, net.now) == 255);
 }
 
 static void test_mesh(void) {
   kl_load_reset(kl_load_meter());
   test_mesh_cluster_load();
+  test_mesh_cluster_load_spread();
   test_mesh_signed_relay_beacon();
   test_mesh_mixed_path();
   test_mesh_cross_hop();

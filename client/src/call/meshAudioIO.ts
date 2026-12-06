@@ -1,9 +1,9 @@
 /**
- * Платформенный ввод-вывод PCM 8 кГц для голоса через E-kMesh.
+ * Платформенный ввод-вывод PCM 16 кГц для голоса через E-kMesh.
  * Web и Windows (браузерная оболочка): Web Audio. iOS/Android: см. meshAudioIO.native.ts.
  */
 export interface MeshAudioIO {
-  /** Начать захват микрофона: onPcm получает куски по 160 отсчётов (20 мс, 8 кГц, Int16). */
+  /** Начать захват микрофона: onPcm получает куски по 320 отсчётов (20 мс, 16 кГц, Int16). */
   start(onPcm: (pcm: Int16Array) => void): Promise<void>;
   /** Часы вывода, секунды. */
   now(): number;
@@ -13,7 +13,7 @@ export interface MeshAudioIO {
   stop(): void;
 }
 
-const CHUNK = 160;
+const CHUNK = 320;
 
 export function createMeshAudioIO(): MeshAudioIO {
   let ctx: AudioContext | null = null;
@@ -28,8 +28,8 @@ export function createMeshAudioIO(): MeshAudioIO {
       const AC = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) throw new Error('mesh_audio_unsupported');
-      // Контекст на 8 кГц: браузер сам ресемплирует микрофон и вывод.
-      ctx = new AC({ sampleRate: 8000 });
+      // Контекст на 16 кГц: браузер сам ресемплирует микрофон и вывод.
+      ctx = new AC({ sampleRate: 16000 });
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
@@ -58,7 +58,7 @@ export function createMeshAudioIO(): MeshAudioIO {
     now: () => ctx?.currentTime ?? 0,
     play(pcm, at) {
       if (!ctx) return;
-      const buf = ctx.createBuffer(1, pcm.length, 8000);
+      const buf = ctx.createBuffer(1, pcm.length, 16000);
       const ch = buf.getChannelData(0);
       for (let i = 0; i < pcm.length; i += 1) ch[i] = pcm[i] / 32768;
       const node = ctx.createBufferSource();

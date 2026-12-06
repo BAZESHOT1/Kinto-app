@@ -99,6 +99,22 @@ inline uint8_t kl_load_merge(uint8_t a, uint8_t b) {
   return (uint8_t)(hi | lo);
 }
 
+/**
+ * Нагрузка в обратную сторону, к шлюзу: ретранслятор кладёт в frag_index повторяемого маяка наибольшую нагрузку своей
+ * ветки (свою и услышанную от более дальних узлов). Бит 7 — признак (значения 1..13 там заняты номером канала чужой
+ * соты), биты 3..6 — LoRa, биты 0..2 — ESP-NOW с удвоенным шагом. Старые прошивки переписывают поле сами.
+ */
+inline uint8_t kl_load_up_code(uint8_t load) {
+  const uint8_t espnow = (uint8_t)(((load & 0x0F) + 1u) / 2u);
+  return (uint8_t)(0x80u | (load & 0xF0) >> 1 | (espnow > 7u ? 7u : espnow));
+}
+
+inline uint8_t kl_load_up_decode(uint8_t field) {
+  if (!(field & 0x80)) return 0;
+  const uint8_t espnow = (uint8_t)(field & 0x07);
+  return (uint8_t)((field & 0x78) << 1 | (espnow ? espnow * 2u - 1u : 0u));
+}
+
 /** Общий счётчик узла (радиодрайверы, роутер и мост используют один). */
 inline kl_load_meter_t *kl_load_meter() {
   static kl_load_meter_t m;

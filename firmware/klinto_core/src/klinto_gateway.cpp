@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "klinto_gateway.h"
 #include "klinto_codec.h"
 #include "klinto_util.h"
@@ -33,6 +34,7 @@ void KlintoGateway::init(const kl_config_t *cfg, IGatewayTransport *transport, K
   snprintf(topic_down_, sizeof(topic_down_), "klinto/kmesh/v1/gw/%lu/down", (unsigned long)cfg_.gateway_id);
   snprintf(topic_presence_, sizeof(topic_presence_), "klinto/kmesh/v1/gw/%lu/presence",
            (unsigned long)cfg_.gateway_id);
+  snprintf(topic_batch_, sizeof(topic_batch_), "batch");
 }
 
 bool KlintoGateway::ensure_connected(uint32_t now_ms) {
@@ -52,7 +54,9 @@ bool KlintoGateway::ensure_connected(uint32_t now_ms) {
 
 bool KlintoGateway::publish_json(const char *suffix, const char *json, size_t len) {
   if (!transport_ || !transport_->connected()) return false;
-  const char *topic = suffix && !strcmp(suffix, "presence") ? topic_presence_ : topic_up_;
+  const char *topic = suffix && !strcmp(suffix, "presence") ? topic_presence_
+                      : suffix && !strcmp(suffix, "batch")  ? topic_batch_
+                                                            : topic_up_;
   if (!transport_->publish(topic, (const uint8_t *)json, len)) {
     stats_.uplink_fail++;
     return false;
@@ -63,21 +67,69 @@ bool KlintoGateway::publish_json(const char *suffix, const char *json, size_t le
 }
 
 bool KlintoGateway::send_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t iface) {
-  if (!pkt) return false;
+  char json[768];
+  const size_t n = build_archive(pkt, rssi, iface, json, sizeof(json));
+  return n && publish_json("archive", json, n);
+}
+
+#define KL_BATCH_BYTES 3600u
+
+void KlintoGateway::publish_archives(const Up *list, int count, uint32_t now_ms) {
+  KlintoGuard guard(lock_);
+  if (!list || count <= 0) return;
+  if (count > 1 && !batch_) batch_ = (char *)malloc(KL_BATCH_BYTES);
+  if (count == 1 || !batch_ || !transport_ || !transport_->batching() || !ensure_connected(now_ms)) {
+    for (int i = 0; i < count; ++i) publish_archive_locked(list[i].pkt, list[i].rssi, list[i].iface, now_ms);
+    return;
+  }
+  size_t used = 0;
+  int first = 0;
+  auto flush = [&](int end) {
+    if (end > first) {
+      batch_[used++] = ']';
+      batch_[used++] = '}';
+      if (!publish_json("batch", batch_, used)) {
+        for (int i = first; i < end; ++i) {
+          if (queue_) queue_->push(list[i].pkt);
+          stats_.queued++;
+        }
+      }
+    }
+    used = 0;
+    first = end;
+  };
+  for (int i = 0; i < count; ++i) {
+    char json[768];
+    const size_t n = build_archive(list[i].pkt, list[i].rssi, list[i].iface, json, sizeof(json));
+    if (!n) {
+      flush(i);
+      first = i + 1;
+      continue;
+    }
+    if (used && used + n + 3 > KL_BATCH_BYTES) flush(i);
+    if (!used) used = (size_t)snprintf(batch_, KL_BATCH_BYTES, "{\"gateway_id\":%lu,\"items\":[", (unsigned long)cfg_.gateway_id);
+    else batch_[used++] = ',';
+    memcpy(batch_ + used, json, n);
+    used += n;
+  }
+  flush(count);
+}
+
+size_t KlintoGateway::build_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t iface, char *out, size_t cap) {
+  if (!pkt) return 0;
   uint8_t wire[KL_MAX_PACKET_SIZE];
   const size_t wire_len = kl_packet_serialize(pkt, wire, sizeof(wire));
-  if (!wire_len) return false;
+  if (!wire_len) return 0;
   char b64[((KL_MAX_PACKET_SIZE + 2) / 3) * 4 + 1];
-  if (!kl_base64_encode(wire, wire_len, b64, sizeof(b64))) return false;
+  if (!kl_base64_encode(wire, wire_len, b64, sizeof(b64))) return 0;
   char uuid_hex[17];
   for (int i = 0; i < 8; ++i) {
     const uint8_t byte = (uint8_t)(pkt->msg_uuid >> (56 - i * 8));
     kl_hex_encode(&byte, 1, uuid_hex + i * 2, 3, false);
     uuid_hex[i * 2 + 2] = '\0';
   }
-  char json[768];
   const int n = snprintf(
-      json, sizeof(json),
+      out, cap,
       "{\"v\":3,\"kind\":\"mesh_archive\",\"gateway_id\":%lu,\"msg_uuid\":\"%s\","
       "\"packet_id\":%lu,\"src_id\":%lu,\"dst_id\":%lu,\"type\":%u,\"flags\":%u,"
       "\"ttl\":%u,\"hop_count\":%u,\"rssi\":%d,\"iface\":%u,\"ts\":%llu,"
@@ -87,8 +139,7 @@ bool KlintoGateway::send_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t i
       (unsigned)pkt->flags, (unsigned)pkt->ttl, (unsigned)pkt->hop_count, (int)rssi,
       (unsigned)iface, (unsigned long long)kl_epoch_ms(),
       (pkt->flags & KL_FLAG_NEED_CLOUD_ARCHIVE) ? "true" : "false", b64);
-  if (n <= 0 || (size_t)n >= sizeof(json)) return false;
-  return publish_json("archive", json, (size_t)n);
+  return n <= 0 || (size_t)n >= cap ? 0 : (size_t)n;
 }
 
 bool KlintoGateway::publish_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t iface,

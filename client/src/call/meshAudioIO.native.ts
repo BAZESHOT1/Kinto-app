@@ -1,15 +1,15 @@
 /**
- * Android/iOS: захват микрофона и воспроизведение сырого PCM 8 кГц для голоса через kMesh.
+ * Android/iOS: захват микрофона и воспроизведение сырого PCM 16 кГц для голоса через kMesh.
  * Нативный модуль react-native-audio-api (JSI): AudioRecorder отдаёт Float32-кадры,
  * AudioBufferQueueSourceNode проигрывает очередь буферов. Модуль подгружается лениво — только при mesh-звонке,
  * чтобы не влиять на запуск приложения.
  */
 import type { MeshAudioIO } from './meshAudioIO';
-import { createDecimator48to8 } from './voiceDsp';
+import { createDecimator } from './voiceDsp';
 export type { MeshAudioIO } from './meshAudioIO';
 
-const RATE = 8000;
-const CHUNK = 160; // 20 мс
+const RATE = 16000;
+const CHUNK = 320; // 20 мс
 /** Микрофон берём на родной частоте и понижаем сами: пересчёт внутри системы на части телефонов искажает звук. */
 const CAPTURE_RATE = 48000;
 const CAPTURE_CHUNK = 960; // 20 мс
@@ -38,10 +38,10 @@ export function createMeshAudioIO(): MeshAudioIO {
       } catch {
         /* продолжаем: часть версий настраивает сеанс сама */
       }
-      // Воспроизведение на родной частоте устройства: поток 8 кГц и «очередь буферов» на части Android молчат.
+      // Воспроизведение на родной частоте устройства: поток 16 кГц и «очередь буферов» на части Android молчат.
       ctx = new AudioContext();
 
-      const decimate = createDecimator48to8();
+      const decimate = createDecimator(CAPTURE_RATE / RATE, CAPTURE_RATE, 7200);
       const onReady = (event: any) => {
         const input = decimate(event.buffer.getChannelData(0) as Float32Array);
         const pcm = new Int16Array(input.length);
@@ -80,7 +80,7 @@ export function createMeshAudioIO(): MeshAudioIO {
         const outLen = Math.max(1, Math.round((pcm.length * rate) / RATE));
         const f = new Float32Array(outLen);
         for (let i = 0; i < outLen; i += 1) {
-          // линейная передискретизация 8 кГц -> частота устройства
+          // линейная передискретизация 16 кГц -> частота устройства
           const pos = (i * RATE) / rate;
           const k = Math.floor(pos);
           const a = k < pcm.length ? pcm[k] : 0;

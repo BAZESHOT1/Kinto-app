@@ -391,6 +391,15 @@ class KlintoRouter {
   uint32_t relay_beacon_ms_ = 0;
   uint8_t parent_load_ = 0;
   uint32_t parent_load_ms_ = 0;
+  /** Отчёты дальних соседей о нагрузке их веток (см. kl_load_up_code). */
+  struct UpLoad {
+    uint32_t node_id;
+    uint32_t ms;
+    uint8_t load;
+  } up_load_[4] = {};
+  void note_up_load(uint32_t node_id, uint8_t field, uint32_t now_ms);
+  /** Своя нагрузка и нагрузка веток за нами — без того, что пришло от родителя, чтобы значения не ходили по кругу. */
+  uint8_t branch_load_byte(uint32_t now_ms) const;
   uint8_t cluster_load_byte(uint32_t now_ms) const;
   uint32_t relay_probe_ms_ = 0;
   uint32_t lora_beacon_ms_[4] = {};

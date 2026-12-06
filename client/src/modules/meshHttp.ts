@@ -413,7 +413,7 @@ const sentParts = new Map<string, Set<number>>();
 async function sendLongText(chatId: string, text: string, clientId: string): Promise<boolean> {
   const packed = deflateSync(utf8Encode(text), { level: 9 });
   const total = Math.ceil(packed.length / PART_BYTES);
-  if (total > 80 || text.length > 40_000) return false;
+  if (total > 160 || text.length > 125_000) return false;
   const acked = sentParts.get(clientId) ?? new Set<number>();
   sentParts.set(clientId, acked);
   for (let i = 0; i < total; i += 1) {

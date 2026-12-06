@@ -403,7 +403,7 @@ export function parseModuleInfo(payload: Uint8Array): ModuleInfoPayload | null {
       gateway: source.gateway === true || Number(source.gateway) === 1,
       gwIface: num(source.gi, 255),
       loraPath: Number(source.lp) === 1,
-      ...meshLoads(ldRaw, source.cl),
+      ...meshLoads(ldRaw, source.kl),
     });
   }
   return {

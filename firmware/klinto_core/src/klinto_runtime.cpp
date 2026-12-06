@@ -1750,13 +1750,21 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
     const uint32_t now = kl_uptime_ms();
     {
       /* Пакеты из радио-пути: HTTP-публикация (при отказе — во флеш-очередь) здесь, не под блокировкой роутера. */
-      RamUp item;
+      static RamUp items[KL_HAS_MQTT ? 8 : 1];
+      constexpr int kBatch = (int)(sizeof(items) / sizeof(items[0]));
+      KlintoGateway::Up list[kBatch];
+      int count = 0;
       g_beat_gw = now ? now : 1;
       g_gw_stage = "uplink";
-      for (int budget = 4; budget > 0 && self->ramUpPop(&item); --budget) {
-        if (item.pkt.type == KL_TYPE_NODE_PRESENCE) self->gateway_.publish_presence(&item.pkt, item.rssi, item.iface, now);
-        else self->gateway_.publish_archive(&item.pkt, item.rssi, item.iface, now);
+      for (int budget = kBatch; budget > 0 && self->ramUpPop(&items[count]); --budget) {
+        if (items[count].pkt.type == KL_TYPE_NODE_PRESENCE) {
+          self->gateway_.publish_presence(&items[count].pkt, items[count].rssi, items[count].iface, now);
+        } else {
+          list[count] = {&items[count].pkt, items[count].rssi, items[count].iface};
+          ++count;
+        }
       }
+      if (count) self->gateway_.publish_archives(list, count, now);
     }
     g_gw_stage = "hub-loop";
     self->gateway_.loop(now);

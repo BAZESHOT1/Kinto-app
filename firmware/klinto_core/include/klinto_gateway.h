@@ -21,6 +21,8 @@ class IGatewayTransport {
   virtual void disconnect() = 0;
   virtual bool connected() const = 0;
   virtual bool publish(const char *topic, const uint8_t *data, size_t len) = 0;
+  /** Умеет принять несколько пакетов одним запросом (тема «batch»). */
+  virtual bool batching() const { return false; }
   /** @return bytes read, 0 when no message, -1 on transport error. */
   virtual int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) = 0;
   virtual void loop() = 0;
@@ -44,6 +46,13 @@ struct kl_gateway_stats_t {
 
 class KlintoGateway {
  public:
+  struct Up {
+    const kl_packet_t *pkt;
+    int16_t rssi;
+    uint8_t iface;
+  };
+  /** Несколько накопившихся пакетов сразу: один запрос к Hub вместо запроса на каждый (голос идёт ~12 пакетов/с). */
+  void publish_archives(const Up *list, int count, uint32_t now_ms);
   KlintoGateway();
   void init(const kl_config_t *cfg, IGatewayTransport *transport, KlintoFlashQueue *queue,
             const kl_gateway_sink_t *sink);
@@ -63,6 +72,9 @@ class KlintoGateway {
   bool ensure_connected(uint32_t now_ms);
   bool publish_json(const char *suffix, const char *json, size_t len);
   bool send_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t iface);
+  /** JSON одного пакета; 0 — не поместился. */
+  size_t build_archive(const kl_packet_t *pkt, int16_t rssi, uint8_t iface, char *out, size_t cap);
+  char *batch_ = nullptr;
   bool publish_archive_locked(const kl_packet_t *pkt, int16_t rssi, uint8_t iface,
                               uint32_t now_ms);
   bool publish_presence_locked(const kl_packet_t *pkt, int16_t rssi, uint8_t iface,
@@ -81,6 +93,7 @@ class KlintoGateway {
   char topic_up_[64];
   char topic_down_[64];
   char topic_presence_[64];
+  char topic_batch_[64];
   KlintoLock lock_;
 };
 

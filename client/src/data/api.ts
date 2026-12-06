@@ -1834,7 +1834,7 @@ export const api = {
     /** Ключ сеанса звонка на этом устройстве: другие устройства аккаунта из звонка выводятся. */
     sessionKey?: string;
     /** Без интернета: вход по kMesh тем же запросом (Hub 1.16+). */
-    mesh?: { bitrate: 3200 | 1300 | 1200 | 700; channel: 'e-kmesh' | 'l-kmesh' };
+    mesh?: { bitrate: number; channel: 'e-kmesh' | 'l-kmesh' };
   }) =>
     req<{
       ok: true;
@@ -1894,7 +1894,7 @@ export const api = {
   /** Вход в звонок через E-kMesh: Hub регистрирует участника на kMesh audio gateway и выдаёт ключ голоса. */
   callMeshLora: (callId: string, seconds: number) =>
     req<{ ok: true; leftSec: number }>(`/v1/calls/${encodeURIComponent(callId)}/mesh/lora`, { method: 'POST', body: JSON.stringify({ seconds }) }),
-  callMeshJoin: (callId: string, bitrate: 3200 | 1300 | 1200 | 700 = 1300, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
+  callMeshJoin: (callId: string, bitrate: number = 1300, channel: 'e-kmesh' | 'l-kmesh' = 'e-kmesh', sessionKey?: string) =>
     req<{
       ok: true;
       callId: string;

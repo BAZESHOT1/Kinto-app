@@ -1,5 +1,5 @@
 /**
- * Голос звонка через kMesh (Codec2 1300 бит/с поверх ESP-NOW и LoRa).
+ * Голос звонка через kMesh (Opus 12/6 по ESP-NOW, Codec2 3200/1300 с LoRa на пути; режим меняется по нагрузке).
  * Ключ звонка выдаёт Hub (POST /v1/calls/:id/mesh/join); голос шифруется AES-128-GCM и едет как
  * универсальный DATA_PAYLOAD kMesh v2 — прошивка модулей и шлюза о звонках ничего не знает.
  * На сервере kMesh audio gateway перекодирует Codec2 <-> Opus, поэтому участники из интернета и из mesh слышат друг друга.
@@ -7,16 +7,17 @@
 import { fromB64 } from '../crypto/core';
 import { onKmeshDataPayload } from '../kmesh/v1/events';
 import { sendKmeshDataPayload } from '../kmesh/v1/runtime';
-import { createCodec2, type Codec2Instance } from './codec2';
 import { createMeshAudioIO } from './meshAudioIO';
 import { createPlayout, createVoiceLeveler } from './voiceDsp';
+import { createCallMode, type CallRate } from './meshCodec';
+import { createMeshCodec, MESH_RATE, type MeshCodec } from './meshCodecs';
 import { openCallAudio, packAudio, sealCallAudio, unpackAudio } from './meshWire';
 
 export type MeshParams = {
   callId: string;
   key: string; // base64, 16 байт
   keyId: number;
-  bitrate: 3200 | 1300 | 1200 | 700;
+  bitrate: number;
   frameMs: number;
   batch: number;
   /** Какой путь до Hub был при входе: от него зависят размер пакетов и ограничения. */
@@ -33,9 +34,19 @@ const HANGOVER_MS = 300;
 
 export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => void): Promise<MeshVoiceHandle> {
   const key = fromB64(params.key);
-  const [enc, dec] = await Promise.all([createCodec2(params.bitrate), createCodec2(params.bitrate)]);
+  // Все режимы готовы заранее: кодек меняется прямо во время разговора, а в пакете указано, чем он сжат.
+  const RATES: CallRate[] = [12000, 6000, 3200, 1300];
+  const start: CallRate = RATES.includes(params.bitrate as CallRate) ? (params.bitrate as CallRate) : 1300;
+  const make = () => Promise.all(RATES.map(async (r) => [r, await createMeshCodec(r)] as const));
+  const [encList, decList] = [await make(), await make()];
+  const encoders = Object.fromEntries(encList) as Record<CallRate, MeshCodec>;
+  const decoders = Object.fromEntries(decList) as Record<CallRate, MeshCodec>;
+  const chooseMode = createCallMode(start);
+  let bitrate = start;
+  let enc = encoders[bitrate];
+  // Opus 12 — 80 мс в пакете (120 байт), Opus 6 — 160 мс; Codec2 3200 — 320 мс, 1300 — до 600 мс.
+  const batchOf = (br: CallRate) => (br === 12000 ? 2 : br === 6000 ? 4 : br === 3200 ? 16 : params.channel === 'l-kmesh' ? 15 : 12);
   const io = createMeshAudioIO();
-  const spf = enc.samplesPerFrame;
 
   // --- голос из микрофона -> Codec2 -> конверт -> модуль ---
   let acc = new Int16Array(0);
@@ -54,19 +65,33 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
   const flush = () => {
     if (!pending.length) return;
     stat.tx += 1;
-    const payload = packAudio(params.bitrate, pendingIdx, pending);
+    const payload = packAudio(bitrate, pendingIdx, pending);
     pending = [];
     // Радио выбирает сеть: быстрый канал, пока он есть, иначе LoRa.
     sendKmeshDataPayload(sealCallAudio(key, params.keyId, payload), true);
   };
+  let modeSentAt = 0;
+  const sendMode = () => {
+    modeSentAt = Date.now();
+    sendKmeshDataPayload(sealCallAudio(key, params.keyId, packAudio(bitrate, frameIdx++, [])), true);
+  };
+  const modeTimer = setInterval(() => {
+    const next = chooseMode();
+    if (next === bitrate) return;
+    flush();
+    bitrate = next;
+    enc = encoders[bitrate];
+    console.log('[meshVoice] mode', bitrate);
+    sendMode();
+  }, 3000);
   await io.start((chunk) => {
     const merged = new Int16Array(acc.length + chunk.length);
     merged.set(acc, 0);
     merged.set(chunk, acc.length);
     let off = 0;
-    while (merged.length - off >= spf) {
-      const pcm = merged.slice(off, off + spf);
-      off += spf;
+    while (merged.length - off >= enc.samplesPerFrame) {
+      const pcm = merged.slice(off, off + enc.samplesPerFrame);
+      off += pcm.length;
       let sum = 0;
       for (let i = 0; i < pcm.length; i += 1) sum += pcm[i] * pcm[i];
       const idx = frameIdx++;
@@ -79,31 +104,44 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
       if (rms >= threshold) {
         hang = HANGOVER_MS;
         stat.voiced += 1;
-      } else hang -= params.frameMs;
+      } else hang -= pcm.length / 16;
       level(pcm);
       if (hang <= 0) { flush(); continue; } // тишина: в эфир кадры не отправляем
       if (!pending.length) pendingIdx = idx;
       const t0 = Date.now();
       pending.push(enc.encode(pcm));
       stat.encMs += Date.now() - t0;
-      if (pending.length >= params.batch) flush();
+      if (pending.length >= batchOf(bitrate)) flush();
     }
     acc = merged.slice(off);
   });
 
   // --- голос комнаты: модуль -> конверт -> Codec2 -> динамик ---
-  const playout = createPlayout(params.frameMs / 1000);
+  const frameSec = (br: CallRate) => decoders[br].samplesPerFrame / MESH_RATE;
+  const playout = createPlayout(frameSec(start));
+  let remoteRate = start;
+  let remoteIdx = -1;
   const un = onKmeshDataPayload((env) => {
     const plain = openCallAudio(key, env);
     if (!plain) return;
-    const pkt = unpackAudio(plain, (br) => (br === params.bitrate ? dec.bytesPerFrame : 0));
-    if (!pkt) return;
+    const pkt = unpackAudio(plain, (br) => decoders[br as CallRate]?.bytesPerFrame ?? 0);
+    if (!pkt || !pkt.frames.length) return;
+    const br = pkt.bitrate as CallRate;
+    const newest = pkt.frameIdx > remoteIdx || pkt.frameIdx + 1500 < remoteIdx;
+    if (br !== remoteRate) {
+      if (!newest) return; // опоздавший пакет прежнего режима
+      remoteRate = br;
+      playout.setFrameSec(frameSec(br));
+    }
+    if (newest) remoteIdx = pkt.frameIdx;
+    // Мост отвечает не тем режимом — наше сообщение о смене потерялось.
+    if (br !== bitrate && Date.now() - modeSentAt > 4000) sendMode();
     stat.rx += 1;
     onRemoteAudio?.();
     const at = playout.place(pkt.frameIdx, pkt.frames.length, io.now());
     if (at === null) return;
     const t0 = Date.now();
-    const decoded = pkt.frames.map((bits) => dec.decode(bits));
+    const decoded = pkt.frames.map((bits) => decoders[br].decode(bits));
     stat.decMs += Date.now() - t0;
     // Один буфер воспроизведения на пакет, а не на каждый кадр 40 мс.
     const pcm = new Int16Array(decoded.reduce((n, d) => n + d.length, 0));
@@ -115,13 +153,11 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     setMuted: (m) => io.setMuted(m),
     stop: () => {
       clearInterval(statTimer);
+      clearInterval(modeTimer);
       un();
       flush();
       io.stop();
-      enc.destroy();
-      dec.destroy();
+      [...encList, ...decList].forEach(([, c]) => c.destroy());
     },
   };
 }
-
-export type { Codec2Instance };

@@ -23,5 +23,16 @@ class KlintoCodec2Module : Module() {
     Function("destroy") { handle: Int ->
       Kc2Native.destroy(handle)
     }
+
+    Function("opusCreate") { bitrate: Int -> Kc2Native.opusCreate(bitrate) }
+    Function("opusEncode") { handle: Int, pcm: TypedArray, out: TypedArray ->
+      Kc2Native.opusEncode(handle, pcm.toDirectBuffer(), pcm.byteLength, out.toDirectBuffer(), out.byteLength)
+    }
+    Function("opusDecode") { handle: Int, bits: TypedArray, out: TypedArray ->
+      Kc2Native.opusDecode(handle, bits.toDirectBuffer(), bits.byteLength, out.toDirectBuffer(), out.byteLength)
+    }
+    Function("opusDestroy") { handle: Int ->
+      Kc2Native.opusDestroy(handle)
+    }
   }
 }

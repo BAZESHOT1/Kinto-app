@@ -14,7 +14,7 @@ export function moduleInfoFromV1(payload: Uint8Array, previousBattery?: number):
         gateway: raw.gateway === true,
         gwIface: Number.isFinite(Number(raw.gi)) ? Number(raw.gi) : 255,
         loraPath: Number(raw.lp) === 1,
-        ...meshLoads(raw.ld, raw.cl),
+        ...meshLoads(raw.ld, raw.kl),
       });
     }
     const roleNum = Number(raw.role ?? 0);

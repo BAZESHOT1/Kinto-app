@@ -21,4 +21,12 @@ final class Kc2Native {
   static native int decode(int handle, ByteBuffer bits, int bitsBytes, ByteBuffer out, int outBytes);
 
   static native void destroy(int handle);
+
+  static native int opusCreate(int bitrate);
+
+  static native int opusEncode(int handle, ByteBuffer pcm, int pcmBytes, ByteBuffer out, int outBytes);
+
+  static native int opusDecode(int handle, ByteBuffer bits, int bitsBytes, ByteBuffer out, int outBytes);
+
+  static native void opusDestroy(int handle);
 }

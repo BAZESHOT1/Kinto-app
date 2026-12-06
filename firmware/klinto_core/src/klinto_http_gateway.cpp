@@ -322,9 +322,10 @@ bool HttpGatewayTransport::enroll(uint32_t node_id, const uint8_t *request, size
 }
 
 bool HttpGatewayTransport::publish(const char *topic, const uint8_t *data, size_t len) {
-  if (!connected() || !data || len == 0 || len > 1200) return false;
   const bool presence = topic && strstr(topic, "presence") != nullptr;
-  String url = String(base_) + "/v1/kmesh/v1/relay?kind=" + (presence ? "presence" : "archive");
+  const bool batch = topic && strstr(topic, "batch") != nullptr;
+  if (!connected() || !data || len == 0 || len > (batch ? 4096u : 1200u)) return false;
+  String url = String(base_) + "/v1/kmesh/v1/relay?kind=" + (batch ? "batch" : presence ? "presence" : "archive");
   return post(url, (const char *)data, len);
 }
 

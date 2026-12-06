@@ -21,5 +21,18 @@ public class KlintoCodec2Module: Module {
                      out.rawPointer.assumingMemoryBound(to: Int16.self), Int32(out.byteLength / 2)))
     }
     Function("destroy") { (handle: Int) in kc2_destroy(Int32(handle)) }
+
+    Function("opusCreate") { (bitrate: Int) -> Int in Int(kop_create(Int32(bitrate))) }
+    Function("opusEncode") { (handle: Int, pcm: TypedArray, out: TypedArray) -> Int in
+      Int(kop_encode(Int32(handle),
+                     pcm.rawPointer.assumingMemoryBound(to: Int16.self), Int32(pcm.byteLength / 2),
+                     out.rawPointer.assumingMemoryBound(to: UInt8.self), Int32(out.byteLength)))
+    }
+    Function("opusDecode") { (handle: Int, bits: TypedArray, out: TypedArray) -> Int in
+      Int(kop_decode(Int32(handle),
+                     bits.rawPointer.assumingMemoryBound(to: UInt8.self), Int32(bits.byteLength),
+                     out.rawPointer.assumingMemoryBound(to: Int16.self), Int32(out.byteLength / 2)))
+    }
+    Function("opusDestroy") { (handle: Int) in kop_destroy(Int32(handle)) }
   }
 }

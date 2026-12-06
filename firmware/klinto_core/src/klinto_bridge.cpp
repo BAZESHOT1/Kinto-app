@@ -525,7 +525,7 @@ bool KlintoClientBridge::send_info(uint8_t client) {
       "{\"v\":3,\"kind\":\"info\",\"nodeId\":%lu,\"role\":%u,\"mtu\":%u,\"queue\":%u,"
       "\"gateway\":%s,\"ownerNetId\":%lu,\"ownerPrefix\":\"%s\",\"bleMod6\":\"%s\","
       "\"hardwareId\":\"%s\",\"firmware\":\"" KL_FIRMWARE_VERSION "\",\"build\":%u,\"battery\":%u,\"attached\":true,"
-      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d],\"lp\":%u,\"cl\":[%u,%u]}",
+      "\"bcn\":%lu,\"gwAge\":%ld,\"ch\":%u,\"mobile\":%u,\"gi\":%u,\"ld\":[%u,%u],\"lo\":[%u,%d],\"lp\":%u,\"kl\":[%u,%u]}",
       (unsigned long)cfg_.node_id, (unsigned)cfg_.role,
       (unsigned)(link_ ? link_->client_mtu(client) : 0), (unsigned)(outbox_ ? outbox_->count() : 0),
       gateway ? "true" : "false",
@@ -544,7 +544,7 @@ bool KlintoClientBridge::send_info(uint8_t client) {
       (unsigned)(router_ ? router_->lora_state() : 0), (int)(router_ ? router_->lora_err() : 0),
       /* lp: на всём пути до шлюза есть прыжок LoRa. */
       (unsigned)((router_ && router_->gateway_route()->valid && router_->gateway_route()->via_lora) ? 1 : 0),
-      /* cl: нагрузка кластера % — [LoRa, ESP-NOW], 255 — неизвестно. */
+      /* kl: нагрузка всего кластера % — [LoRa, ESP-NOW], 255 — неизвестно. */
       (unsigned)(router_ ? router_->cluster_load(KL_IFACE_LORA, kl_uptime_ms()) : 255),
       (unsigned)(router_ ? router_->cluster_load(KL_IFACE_ESPNOW, kl_uptime_ms()) : 255));
   if (n <= 0 || (size_t)n >= sizeof(info)) return false;

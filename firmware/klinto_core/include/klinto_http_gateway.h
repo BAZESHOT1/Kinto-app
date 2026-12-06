@@ -32,6 +32,7 @@ class HttpGatewayTransport : public IGatewayTransport {
   void disconnect() override;
   bool connected() const override;
   bool publish(const char *topic, const uint8_t *data, size_t len) override;
+  bool batching() const override { return true; }
   int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) override;
   void loop() override;
   /** Закрыть постоянное соединение с Hub (освободить память TLS перед OTA-запросами). */

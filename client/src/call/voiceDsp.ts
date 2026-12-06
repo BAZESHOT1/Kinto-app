@@ -1,13 +1,13 @@
 /**
- * Обработка голоса для kMesh вокруг Codec2: передискретизация 48 → 8 кГц, срез низкочастотного гула,
+ * Обработка голоса для kMesh вокруг кодеков: понижение частоты, срез низкочастотного гула,
  * усиление без обрезания пиков и расписание воспроизведения пакетов, приходящих по радио неравномерно.
  * Чистые функции без платформенных зависимостей.
  */
 
-/** 48 кГц → 8 кГц: фильтр нижних частот (sinc с окном Хэмминга, срез 3,5 кГц) и каждый шестой отсчёт. */
-export function createDecimator48to8(): (input: Float32Array) => Float32Array {
-  const TAPS = 96;
-  const fc = 3500 / 48000;
+/** Понижение частоты в целое число раз: фильтр нижних частот (sinc с окном Хэмминга) и каждый factor-й отсчёт. */
+export function createDecimator(factor: number, inRate: number, cutoffHz: number): (input: ArrayLike<number>) => Float32Array {
+  const TAPS = 16 * factor;
+  const fc = cutoffHz / inRate;
   const h = new Float32Array(TAPS);
   let sum = 0;
   for (let i = 0; i < TAPS; i += 1) {
@@ -23,10 +23,10 @@ export function createDecimator48to8(): (input: Float32Array) => Float32Array {
     const buf = new Float32Array(hist.length + input.length);
     buf.set(hist, 0);
     buf.set(input, hist.length);
-    const out = new Float32Array(Math.max(0, Math.ceil((input.length - phase) / 6)));
+    const out = new Float32Array(Math.max(0, Math.ceil((input.length - phase) / factor)));
     let n = 0;
     let at = phase;
-    for (; at < input.length; at += 6) {
+    for (; at < input.length; at += factor) {
       let acc = 0;
       for (let k = 0; k < TAPS; k += 1) acc += buf[at + k] * h[k];
       out[n++] = acc;
@@ -44,11 +44,11 @@ const PEAK_LIMIT = 29000;
 const SPEECH_RMS = 120;
 
 /**
- * Подготовка кадра 8 кГц перед кодированием (на месте): срез ниже ~100 Гц и плавное усиление,
+ * Подготовка кадра 16 кГц перед кодированием (на месте): срез ниже ~100 Гц и плавное усиление,
  * которое никогда не обрезает пики (обрезанная речь в Codec2 превращается в хрип и хлопки).
  */
 export function createVoiceLeveler(): (pcm: Int16Array) => void {
-  const R = 0.925;
+  const R = 0.962;
   let x1 = 0;
   let y1 = 0;
   let want = 1;
@@ -95,6 +95,12 @@ export function createPlayout(frameSec: number, startCushion = 0.4) {
     get cushion() {
       return cushion;
     },
+    /** Отправитель сменил кодек: длина кадра другая, отсчёт начинается заново — после уже поставленного в очередь. */
+    setFrameSec(sec: number) {
+      if (sec === frameSec) return;
+      frameSec = sec;
+      anchorIdx = -1;
+    },
     /** Время начала пакета по часам вывода или null — пакет не нужен (повтор или безнадёжно опоздал). */
     place(frameIdx: number, frames: number, now: number): number | null {
       if (seen.includes(frameIdx)) return null;
@@ -110,7 +116,7 @@ export function createPlayout(frameSec: number, startCushion = 0.4) {
         cushion = Math.min(1.6, cushion + 0.2);
       }
       if (pause || at < now + 0.02 || at > now + cushion + 4) {
-        at = Math.max(now + cushion, anchorIdx < 0 ? 0 : endAt);
+        at = Math.max(now + cushion, endAt);
         anchorAt = at;
         anchorIdx = frameIdx;
         endIdx = frameIdx;
