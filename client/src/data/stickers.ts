@@ -39,14 +39,22 @@ export async function uploadStickerFile(bytes: Uint8Array): Promise<{ objectId: 
 }
 
 const files = new Map<string, Promise<Uint8Array>>();
+/** Уже загруженные и расшифрованные байты: позволяет показать стикер сразу, без скелетона. */
+const filesDone = new Map<string, Uint8Array>();
+export function peekStickerBytes(objectId: string): Uint8Array | null {
+  return filesDone.get(objectId) ?? null;
+}
 
 export function loadStickerBytes(objectId: string, key: string): Promise<Uint8Array> {
+  if (!objectId || !key) return Promise.reject(new Error('sticker_unavailable'));
   let p = files.get(objectId);
   if (!p) {
     p = (async () => {
       const enc = await downloadObject(objectId);
       if (!enc || !enc.length) throw new Error('sticker_unavailable');
-      return decryptFileBytes(fromB64u(key), enc);
+      const out = decryptFileBytes(fromB64u(key), enc);
+      filesDone.set(objectId, out);
+      return out;
     })();
     p.catch(() => files.delete(objectId));
     files.set(objectId, p);

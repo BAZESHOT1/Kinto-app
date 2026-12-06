@@ -5,7 +5,8 @@ import { Image } from 'expo-image';
 import LottieView from 'lottie-react-native';
 import type { StickerInfo } from '../../data/api';
 import { BlockedMark } from './BlockedMark';
-import { loadStickerBytes, loadStickerDataUri } from '../../data/stickers';
+import { loadStickerBytes, loadStickerDataUri, peekStickerBytes } from '../../data/stickers';
+import { StickerSkeleton, usePlaySlot } from './stickerRuntime';
 import { utf8Decode } from '../../crypto/core';
 
 /**
@@ -14,6 +15,10 @@ import { utf8Decode } from '../../crypto/core';
  */
 export function StickerView({ sticker, size = 160, animate = false, bytes, playOnce = false }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array; playOnce?: boolean }) {
   const lottie = React.useRef<LottieView | null>(null);
+  // Лимит одновременно играющих анимаций: остальные показывают статичный кадр. Ленивая загрузка — за счёт виртуализации списков (FlatList монтирует только видимое).
+  const slot = usePlaySlot(animate && !playOnce);
+  const play = playOnce || slot;
+  const cached = !!bytes || !!peekStickerBytes(sticker.objectId);
   const [uri, setUri] = React.useState<string | null>(null);
   const [json, setJson] = React.useState<object | null>(null);
   const [failed, setFailed] = React.useState(false);
@@ -55,12 +60,15 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
     if (playOnce) {
       lottie.current?.reset();
       lottie.current?.play();
-    } else if (animate) lottie.current?.play();
+    } else if (play) lottie.current?.play();
     else lottie.current?.pause();
-  }, [animate, playOnce, json, uri]);
+  }, [play, playOnce, json, uri]);
 
   if (sticker.blocked) return <BlockedMark size={size} />;
   const box = { width: size, height: size, alignItems: 'center' as const, justifyContent: 'center' as const };
+  if (!failed && !uri && !json && !sticker.blocked) {
+    return cached ? <View style={box} /> : <StickerSkeleton size={size} />;
+  }
   if (failed || (!uri && !json)) {
     return (
       <View style={box} accessibilityLabel={`Стикер ${sticker.emoji}`}>
@@ -73,7 +81,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
   }
   return (
     <View style={box} accessibilityLabel={`Стикер ${sticker.emoji}`}>
-      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={animate || playOnce} loop={!playOnce} progress={animate || playOnce ? undefined : 0.4} style={{ width: size, height: size }} />
+      <LottieView ref={lottie} source={(json ?? { uri: uri! }) as never} autoPlay={play} loop={!playOnce} progress={play ? undefined : 0.4} style={{ width: size, height: size }} />
     </View>
   );
 }
