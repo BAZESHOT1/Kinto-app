@@ -8,7 +8,7 @@ import { usePathname } from 'expo-router';
 import { AppNavbar, SIDEBAR_WIDTH } from './AppNavbar';
 
 /** Ширина колонки списка чатов в трёхпанельной раскладке ПК. */
-export const LIST_PANE_WIDTH = 420;
+export const LIST_PANE_WIDTH = 430;
 /** Ширина правой панели эмодзи/стикеров/GIF рядом с диалогом (ПК). */
 export const RIGHT_PANE_WIDTH = 340;
 import { SuspendedOverlay } from './SuspendedOverlay';

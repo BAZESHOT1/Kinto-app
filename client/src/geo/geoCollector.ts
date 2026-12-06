@@ -213,9 +213,9 @@ export function feedModuleInfo(info: ModuleInfo | null | undefined): void {
   void (async () => {
     await load();
     if (optedOut || !permOk || AppState.currentState !== 'active') return;
-    const nb = info.nb;
+    const nb = info.nb ?? [];
     const now = Date.now();
-    if (!nb?.length || now - lastSampleAt < MIN_SAMPLE_MS) {
+    if (now - lastSampleAt < MIN_SAMPLE_MS) {
       void flush();
       return;
     }
@@ -239,6 +239,11 @@ export function feedModuleInfo(info: ModuleInfo | null | undefined): void {
       const q = Math.max(0.05, Math.min(1, (1 - fix.acc / MAX_ACC_M) * speedPenalty));
       const own = Number(info.nodeId ?? 0) >>> 0;
       let added = 0;
+      // Подключённый по BLE собственный модуль находится рядом с телефоном: это даёт его положение на карте (зоны покрытия не затрагивает).
+      if (own > 1) {
+        queue.push({ node: own, iface: 2 as never, rssi: -50, lat: fix.lat, lon: fix.lon, acc: Math.round(fix.acc), t: Math.round((now + fix.t) / 2), q: Math.round(q * 100) / 100 });
+        added += 1;
+      }
       for (const e of nb) {
         const id = Number(e[0]) >>> 0;
         if (!id || id === own) continue;
