@@ -16,6 +16,7 @@ import {
   type ChatEnvelopeHeader,
   type MessagePayload,
 } from './chatkit';
+import { blurOfImage } from './blur';
 import { uploadEnvelope, downloadObject } from './chatkit';
 import {
   decryptFileBytes,
@@ -1046,6 +1047,7 @@ export async function attachManyAndSendWithProgress(
         prepared.push({ id: 'inline', key: '', name: file.name, mime: file.mime, size: file.bytes.length, duration: file.duration, data: toB64u(file.bytes) });
         continue;
       }
+      const sketch = await blurOfImage(compressed.bytes, compressed.mime);
       callbacks.onStage?.('encrypt');
       const encrypted = encryptFileBytes(compressed.bytes);
       const uploaded = await uploadBytesWithProgress(encrypted.bytes, {
@@ -1060,6 +1062,7 @@ export async function attachManyAndSendWithProgress(
         mime: compressed.mime,
         size: compressed.bytes.length,
         duration: file.duration,
+        ...sketch,
       });
     }
     const payload: MessagePayload = { text, file: prepared[0], files: prepared };

@@ -158,18 +158,23 @@ function MediaImage({
   }, [item.id, item.file?.id, previewUri]);
 
   const uri = previewUri ?? loadedUri;
-  const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / aspect));
+  const blur = item.file?.blur;
+  const known = item.file?.width && item.file?.height ? item.file.width / item.file.height : null;
+  const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / (uri ? aspect : (known ?? aspect))));
 
   if (!uri) {
     const pendingUpload = Boolean(uploading);
     return (
-      <View style={[styles.mediaFrame, { width, height: 170, backgroundColor: theme.surface }]}>
+      <View style={[styles.mediaFrame, { width, height: blur ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}>
+        {blur ? (
+          <Image source={null} placeholder={{ blurhash: blur, width: 32, height: 32 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
+        ) : null}
         {pendingUpload ? (
           <>
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>{progressPct ?? 0}%</Text>
             <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>{stageLabel ?? 'Отправляем'}…</Text>
           </>
-        ) : failed || !item.file?.id ? (
+        ) : blur && (failed || !item.file?.id) ? null : failed || !item.file?.id ? (
           <>
             <Ionicons name="alert-circle-outline" size={26} color={theme.warning} />
             <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Фото недоступно</Text>
@@ -190,6 +195,8 @@ function MediaImage({
     >
       <Image
         source={{ uri }}
+        placeholder={blur ? { blurhash: blur, width: 32, height: 32 } : undefined}
+        placeholderContentFit="cover"
         style={{ width: '100%', height: '100%', backgroundColor: theme.surface }}
         contentFit="cover"
         onLoad={(e) => {

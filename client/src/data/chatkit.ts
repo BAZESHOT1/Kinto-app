@@ -32,6 +32,10 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    /** Фото: BlurHash и размеры — набросок виден, пока само фото не скачано. */
+    blur?: string;
+    width?: number;
+    height?: number;
     /** Звук прямо в сообщении (голосовое kMesh, Codec2, base64url). */
     data?: string;
     /** Это начало длинной записи: целиком она загрузится при интернете. */
@@ -44,6 +48,9 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    blur?: string;
+    width?: number;
+    height?: number;
     data?: string;
     truncated?: boolean;
   }>;

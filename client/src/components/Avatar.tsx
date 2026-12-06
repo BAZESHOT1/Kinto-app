@@ -8,6 +8,7 @@ import type { AvatarInfo } from '../data/api';
 import { downloadObject } from '../data/chatkit';
 import { decryptFileBytes, fromB64u, toB64 } from '../crypto/core';
 import { getCachedAvatar, loadCachedAvatar, removeCachedAvatar, saveAvatar } from '../data/cache';
+import { reportAvatarBlur } from '../data/blur';
 
 /* Градиентные пары: детерминированно по первой букве имени (Telegram-стиль). */
 const PAIRS: [string, string][] = [
@@ -120,6 +121,7 @@ export function Avatar({
   const avatarObjectId = avatar?.objectId ?? '';
   const avatarKey = avatar?.key ?? '';
   const avatarMime = avatar?.mime ?? '';
+  const avatarBlur = avatar?.blur ?? '';
   const [photo, setPhoto] = React.useState<{ id: string; uri: string } | null>(() => {
     if (!avatarObjectId) return null;
     const uri = avatarCache.get(avatarObjectId) ?? getCachedAvatar(avatarObjectId);
@@ -186,6 +188,11 @@ export function Avatar({
     };
   }, [avatarObjectId, avatarKey, avatarMime]);
 
+  // У аватарки на Hub ещё нет наброска (загружена раньше) — считаем по уже имеющемуся фото.
+  React.useEffect(() => {
+    if (!avatarBlur && photo && photo.id === avatarObjectId) void reportAvatarBlur(photo.id, photo.uri).catch(() => undefined);
+  }, [avatarBlur, avatarObjectId, photo]);
+
   // Новый контракт: nodeOnline/moduleOnline; старые hasNode/hasModule — запасной вариант.
   const node = nodeOnline ?? hasNode ?? false;
   const moduleOn = moduleOnline ?? hasModule ?? false;
@@ -251,6 +258,14 @@ export function Avatar({
             cachePolicy="memory-disk"
             recyclingKey={photo?.uri ?? name}
             transition={120}
+            accessibilityIgnoresInvertColors
+          />
+        ) : avatarBlur ? (
+          <Image
+            source={null}
+            placeholder={{ blurhash: avatarBlur, width: 24, height: 24 }}
+            placeholderContentFit="cover"
+            style={{ width: inner, height: inner, borderRadius: innerRadius }}
             accessibilityIgnoresInvertColors
           />
         ) : checkingCache ? (

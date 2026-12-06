@@ -440,6 +440,8 @@ export interface AvatarInfo {
   objectId: string;
   key: string;
   mime: string;
+  /** BlurHash: размытый набросок, пока фото не скачано. */
+  blur?: string;
 }
 
 /** Ссылка в профиле пользователя. */
@@ -1229,6 +1231,9 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(typeof input === 'string' ? { displayName: input } : input),
     }),
+  /** BlurHash аватарки: Hub прикладывает его ко всем ответам, где она встречается. */
+  putMediaBlur: (input: { objectId: string; blur: string }) =>
+    req<{ ok: true }>('/v1/media/blur', { method: 'POST', body: JSON.stringify(input) }),
   /** Сохранить аватар: клиент уже загрузил шифротекст, Hub хранит ключ и mime. */
   putAvatar: (input: { objectId: string; key: string; mime: string }) =>
     req<{ avatar: AvatarInfo }>('/v1/me/avatar', { method: 'PUT', body: JSON.stringify(input) }),

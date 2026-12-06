@@ -2,6 +2,7 @@ import React from 'react';
 import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
+import { Image as BlurImage } from 'expo-image';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Avatar } from '../Avatar';
@@ -67,9 +68,12 @@ function AlbumTile({
         { width: size, height: size, borderRadius: radius, overflow: 'hidden', backgroundColor: theme.surface, opacity: pressed ? 0.9 : 1 },
       ]}
     >
+      {!uri && message.file?.blur ? (
+        <BlurImage source={null} placeholder={{ blurhash: message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
+      ) : null}
       {uri ? (
         <Image source={{ uri }} style={StyleSheet.absoluteFillObject as never} resizeMode="cover" />
-      ) : failed ? (
+      ) : message.file?.blur ? null : failed ? (
         <View style={styles.tileCenter}>
           <Ionicons name="alert-circle-outline" size={20} color={theme.warning} />
         </View>
