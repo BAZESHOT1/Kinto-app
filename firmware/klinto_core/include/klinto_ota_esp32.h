@@ -58,6 +58,8 @@ void kl_ota_esp32_remote_set(const char *hub_url, const char *token, const char 
 void kl_ota_esp32_remote_clear();
 /** Вызывать из задачи шлюза: подкачивает запрошенное окно образа. */
 void kl_ota_esp32_remote_service();
+/** Модулю нужно окно чужого образа с Hub: шлюзу пора освободить своё TLS-соединение. */
+bool kl_ota_esp32_remote_pending();
 /** Проверка подписи публичным ключом разработчика (ECDSA P-256). */
 bool kl_ota_esp32_verify_pubkey(const uint8_t digest[32], const uint8_t *sig, size_t sig_len);
 #endif

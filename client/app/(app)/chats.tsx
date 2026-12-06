@@ -6,6 +6,9 @@
  * каналы — через серверный поиск, сообщения — по последним 40 сообщениям
  * каждого чата (клиентская расшифровка). Фейковых строк нет.
  */
+import { TabSlide } from '../../src/components/transitions/TabSlide';
+import { stickerFallback } from '../../src/data/stickers';
+import { usePathname } from 'expo-router';
 import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -522,7 +525,8 @@ function SwipeChatRow(props: {
 
 /* --------------------------------------------------------------- экран */
 
-export default function ChatsScreen() {
+/** Список чатов: на ПК живёт постоянной левой панелью (см. _layout), на телефоне — экран маршрута. */
+export function ChatsList() {
   const theme = useTheme();
   const wide = useIsWide();
   const me = useMe();
@@ -1802,9 +1806,11 @@ export default function ChatsScreen() {
             ]}
           />
         ) : null}
-        <Reanimated.View style={[styles.headerTitle, headerTitleStyle]}>
-          <Text style={[styles.headerTitleText, { color: theme.textPrimary }]}>Чаты</Text>
-        </Reanimated.View>
+        {wide ? null : (
+          <Reanimated.View style={[styles.headerTitle, headerTitleStyle]}>
+            <Text style={[styles.headerTitleText, { color: theme.textPrimary }]}>Чаты</Text>
+          </Reanimated.View>
+        )}
         <View
           ref={searchHostRef}
           nativeID="sg-chats-search"
@@ -1822,7 +1828,7 @@ export default function ChatsScreen() {
               animate={{ opacity: 1, translateY: 0 }}
               transition={{ type: 'timing', duration: 180 }}
             >
-              <Glass radius={20} fill={GLASS_FILL_BUTTON} style={[styles.searchWrap, { justifyContent: 'center' }]}>
+              <Glass radius={16} fill={GLASS_FILL_BUTTON} style={[styles.searchWrap, { justifyContent: 'center' }]}>
                 <ConnectionIndicator phase={connectionPhase} />
               </Glass>
             </MotiView>
@@ -1831,6 +1837,7 @@ export default function ChatsScreen() {
             ref={searchRef}
             value={search}
             expanded={searchExpanded}
+            leftAligned={wide}
             onChange={(t) => {
               setSearch(t);
               setFilter('all');
@@ -2132,18 +2139,19 @@ const SearchField = React.forwardRef<
     onSubmit: () => void;
     placeholder: string;
     expanded?: boolean;
+    leftAligned?: boolean;
     onClose?: () => void;
   }
->(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, onClose }, ref) {
+>(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, leftAligned, onClose }, ref) {
   const theme = useTheme();
   return (
     <Glass
-      radius={20}
+      radius={16}
       fill={GLASS_FILL_BUTTON}
-      style={styles.searchWrap}
+      style={[styles.searchWrap, leftAligned ? { height: 48 } : null]}
     >
-      {expanded ? <Ionicons name="search" size={18} color="#636366" /> : null}
-      {!expanded && !value ? (
+      {expanded || leftAligned ? <Ionicons name="search" size={20} color="#8E8E93" /> : null}
+      {!expanded && !value && !leftAligned ? (
         <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, { alignItems: 'center', justifyContent: 'center' }]}>
           <Text style={{ textAlign: 'center', color: '#8E8E93', fontSize: 15 }}>
             {placeholder}
@@ -2157,13 +2165,13 @@ const SearchField = React.forwardRef<
         onFocus={onFocus}
         onBlur={onBlur}
         onSubmitEditing={onSubmit}
-        placeholder={expanded || value ? placeholder : undefined}
+        placeholder={expanded || value || leftAligned ? placeholder : undefined}
         placeholderTextColor="#636366"
         accessibilityLabel="Поиск людей, чатов, групп, каналов и сообщений"
         returnKeyType="search"
         autoCapitalize="none"
         autoCorrect={false}
-        style={[styles.searchInput, { color: theme.textPrimary, textAlign: value ? 'left' : 'center' }]}
+        style={[styles.searchInput, { color: theme.textPrimary, textAlign: value || leftAligned ? 'left' : 'center', fontSize: leftAligned ? 18 : 15 }]}
       />
       {expanded && onClose ? (
         <Pressable
@@ -2652,6 +2660,10 @@ function ChatRow({
 }) {
   const theme = useTheme();
   const qc = useQueryClient();
+  // Открытый сейчас чат подсвечивается (ПК: список остаётся рядом с диалогом).
+  const pathname = usePathname();
+  const href = chatHref(chat, myUsername);
+  const active = !selecting && Boolean(pathname) && (pathname === href || pathname.startsWith(`${href}/`));
   // Тёплый старт: наведение/нажатие заранее подтягивает метаданные и историю.
   const warmUp = React.useCallback(() => {
     void prefetchChat(qc, chat);
@@ -2671,7 +2683,7 @@ function ChatRow({
       ? localPreview
       : null;
   const who = freshPreview?.mine || last?.senderUsername === myUsername ? 'Вы: ' : '';
-  const previewText = freshPreview?.text || (typeof last?.text === 'string' ? last.text : '');
+  const previewText = stickerFallback(freshPreview?.text || (typeof last?.text === 'string' ? last.text : ''));
   const mediaKind = freshPreview?.kind ?? last?.kind ?? '';
   const body = previewText
     ? previewText
@@ -2725,8 +2737,10 @@ function ChatRow({
       style={({ pressed }) => [
         styles.row,
         {
-          backgroundColor: selected ? '#1C1C1E' : pressed ? '#161618' : 'transparent',
-          borderWidth: 0,
+          backgroundColor: selected ? '#1C1C1E' : active ? theme.surface : pressed ? '#161618' : 'transparent',
+          borderWidth: active ? 1 : 0,
+          borderColor: theme.textSecondary,
+          borderRadius: active ? 20 : 0,
         },
       ]}
       {...(webMenu as {})}
@@ -2811,7 +2825,7 @@ function ChatRow({
             {unread > 0 ? (
               <View
                 style={{
-                  backgroundColor: theme.surfacePressed,
+                  backgroundColor: muted ? theme.surfacePressed : theme.accent,
                   borderRadius: 11,
                   minWidth: 22,
                   height: 22,
@@ -2820,12 +2834,12 @@ function ChatRow({
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '600' }}>
+                <Text style={{ color: muted ? theme.textPrimary : theme.onAccent, fontSize: 12, fontWeight: '700' }}>
                   {unread > 99 ? '99+' : unread}
                 </Text>
               </View>
             ) : null}
-            {pinned ? <Ionicons name="bookmark" size={14} color={theme.textSecondary} /> : null}
+            {pinned ? <Ionicons name="pin" size={15} color={theme.textSecondary} /> : null}
           </View>
         </View>
       </View>
@@ -3120,7 +3134,7 @@ const styles = StyleSheet.create({
   searchLayer: { position: 'absolute', left: -16, right: -16, bottom: -200, zIndex: 65, elevation: 65, paddingHorizontal: 16, paddingTop: 2 },
   headerTitle: { height: 44, justifyContent: 'center', overflow: 'hidden' },
   headerTitleText: { fontSize: 28, fontWeight: '700', letterSpacing: -0.6 },
-  headerCreate: { height: 44, justifyContent: 'center', overflow: 'hidden', alignItems: 'flex-end' },
+  headerCreate: { height: 48, justifyContent: 'center', overflow: 'hidden', alignItems: 'flex-end' },
   searchHost: { flex: 1, position: 'relative', zIndex: 40 },
   headerHistory: { position: 'absolute', top: 46, left: 0, right: 0, zIndex: 50 },
   searchOverlay: {
@@ -3206,7 +3220,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     borderWidth: 1,
-    borderRadius: 20,
+    borderRadius: 16,
     paddingHorizontal: 12,
     height: 42,
     gap: 7,
@@ -3289,3 +3303,15 @@ const styles = StyleSheet.create({
     minHeight: 42,
   },
 });
+
+/** Маршрут /chats: на телефоне — список, на ПК список уже в левой панели, справа заглушка. */
+export default function ChatsRoute() {
+  const wide = useIsWide();
+  const theme = useTheme();
+  if (!wide) return <TabSlide><ChatsList /></TabSlide>;
+  return (
+    <TabSlide><View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ color: theme.textDisabled, fontSize: 15 }}>Выберите чат, чтобы начать общение</Text>
+    </View></TabSlide>
+  );
+}

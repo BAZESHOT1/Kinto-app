@@ -1,3 +1,4 @@
+import { ScreenTransition } from '../../../src/components/transitions/ScreenTransition';
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { MotiView } from 'moti';
@@ -35,7 +36,7 @@ const EDIT_LABELS: Record<EditField, string> = {
 };
 
 /** Свой профиль и профиль другого пользователя — тот же вид, что у информации о личном чате. */
-export default function UserProfileScreen() {
+function UserProfileScreen() {
   const theme = useTheme();
   const router = useRouter();
   const params = useLocalSearchParams<{ username: string }>();
@@ -406,3 +407,12 @@ export default function UserProfileScreen() {
 const styles = StyleSheet.create({
   note: { fontSize: 12.5, lineHeight: 18, textAlign: 'center', marginTop: 4, paddingHorizontal: 16 },
 });
+
+
+export default function UserProfileScreenScreen() {
+  return (
+    <ScreenTransition kind="origin">
+      <UserProfileScreen />
+    </ScreenTransition>
+  );
+}

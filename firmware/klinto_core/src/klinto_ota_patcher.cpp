@@ -72,7 +72,7 @@ bool kl_patch_parse_header(const uint8_t *patch, size_t len, kl_patch_header_t *
   uint32_t magic = 0;
   memcpy(&magic, patch, 4);
   if (magic != KL_PATCH_MAGIC) return false;
-  if (patch[4] != KL_PATCH_VERSION) return false;
+  if (patch[4] != KL_PATCH_VERSION && patch[4] != KL_PATCH_VERSION_DIFF) return false;
   memcpy(&out->base_size, patch + 5, 4);
   memcpy(&out->target_size, patch + 9, 4);
   memcpy(out->target_sha256, patch + 13, 32);
@@ -99,6 +99,7 @@ bool kl_patch_apply_stream(const uint8_t *patch, size_t patch_len,
   kl_patch_header_t hdr;
   if (!kl_patch_parse_header(header, sizeof(header), &hdr)) return false;
 
+  const bool patch_version_diff = header[4] == KL_PATCH_VERSION_DIFF;
   KlintoSha256 sha;
   kl_sha256_init(&sha);
   uint32_t written = 0;
@@ -162,6 +163,33 @@ bool kl_patch_apply_stream(const uint8_t *patch, size_t patch_len,
         written += take;
         left -= take;
       }
+    } else if (op == KL_PATCH_OP_DIFF && patch_version_diff) {
+      // DIFF: {base_off u32, out_len u16}, токены: ctl<0x80 — (ctl+1) байт разности к базе, ctl>=0x80 — (ctl&0x7f)+1 байт базы без изменений.
+      uint32_t boff = 0;
+      uint16_t out_len = 0;
+      if (!pr_u32(&reader, &boff) || !pr_u16(&reader, &out_len) || out_len == 0 || out_len > KL_PATCH_MAX_ADD ||
+          (uint64_t)boff + out_len > hdr.base_size || (uint64_t)written + out_len > hdr.target_size) {
+        ok = false;
+        break;
+      }
+      uint16_t n = 0;
+      uint8_t delta[128];
+      while (n < out_len && ok) {
+        uint8_t ctl = 0;
+        if (!pr_u8(&reader, &ctl)) { ok = false; break; }
+        const uint16_t k = (uint16_t)((ctl & 0x7f) + 1);
+        if ((uint32_t)n + k > out_len) { ok = false; break; }
+        if (!read_base(base_ctx, boff + n, buf + n, k)) { ok = false; break; }
+        if (!(ctl & 0x80)) {
+          if (!pr_read(&reader, delta, k)) { ok = false; break; }
+          for (uint16_t q = 0; q < k; ++q) buf[n + q] = (uint8_t)(buf[n + q] + delta[q]);
+        }
+        n = (uint16_t)(n + k);
+      }
+      if (!ok) break;
+      if (!write_target(target_ctx, buf, out_len)) { ok = false; break; }
+      kl_sha256_update(&sha, buf, out_len);
+      written += out_len;
     } else {
       ok = false;
     }

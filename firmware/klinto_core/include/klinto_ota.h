@@ -166,7 +166,7 @@ class KlintoOta {
 
  private:
   void set_state(uint8_t s);
-  void send_packet(uint8_t type, const uint8_t *payload, size_t len, bool broadcast);
+  bool send_packet(uint8_t type, const uint8_t *payload, size_t len, bool broadcast);
   void send_nack(uint32_t now_ms);
   void maybe_finish_download(uint32_t now_ms);
   bool apply_patch();

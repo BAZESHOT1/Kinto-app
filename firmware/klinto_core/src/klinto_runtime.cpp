@@ -1023,9 +1023,10 @@ bool KlintoNode::otaSend(void *ctx, uint8_t type, const uint8_t *payload, size_t
   KlintoNode *self = (KlintoNode *)ctx;
   if (!payload || len > KL_MAX_PAYLOAD) return false;
   /* OTA-чанки — только в пустой эфир: пользовательские очереди и ACK важнее. */
+  /* Ждущие маршрута пакеты (их у шлюза всегда хватает: узлы вне зоны) не должны останавливать раздачу навсегда —
+   * учитываем только квитанции и очередь LoRa; отказ отправки источник повторяет сам. */
   if (type == KL_TYPE_OTA_CHUNK &&
-      (self->router_.pending_count() > 0 || self->router_.ack_count() > 0 ||
-       (self->cfg_.lora_present && self->lora_.queueDepth() > 0))) {
+      (self->router_.ack_count() > 0 || (self->cfg_.lora_present && self->lora_.queueDepth() > 0))) {
     return false;
   }
   (void)broadcast;
@@ -1758,6 +1759,21 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
       g_gw_stage = "uplink";
       for (int budget = kBatch; budget > 0 && self->ramUpPop(&items[count]); --budget) {
         if (items[count].pkt.type == KL_TYPE_NODE_PRESENCE) {
+          /* Каждый presence — отдельный HTTPS-запрос (~0,4 с). Узлы шлют их раз в 1–3 с, и во время звонка шлюз не успевал
+           * опрашивать downlink (паузы до 11 с, голос терялся). Hub'у хватает отметки раз в 8 с на узел. */
+          static struct { uint32_t node; uint32_t at; } seen[12];
+          static uint8_t seen_next = 0;
+          const uint32_t src = items[count].pkt.src_id;
+          int slot = -1;
+          for (int i = 0; i < 12; ++i) if (seen[i].node == src) slot = i;
+          if (slot < 0) {
+            slot = seen_next;
+            seen_next = (uint8_t)((seen_next + 1) % 12);
+            seen[slot].node = src;
+            seen[slot].at = 0;
+          }
+          if (seen[slot].at && now - seen[slot].at < 8000u) continue;
+          seen[slot].at = now ? now : 1;
           self->gateway_.publish_presence(&items[count].pkt, items[count].rssi, items[count].iface, now);
         } else {
           list[count] = {&items[count].pkt, items[count].rssi, items[count].iface};
@@ -1779,6 +1795,8 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
     }
     self->enrollRelay();
     /* Окно чужого образа с Hub (HTTP Range) — только из этой задачи: она не держит радио. */
+    /* Своё TLS-соединение на окно образа: рядом с соединением шлюза к Hub памяти не хватает. */
+    if (kl_ota_esp32_remote_pending()) self->http_gateway_.release();
     kl_ota_esp32_remote_service();
 
     /* Проверка обновлений рвёт соединение с Hub и занимает секунды: пока идёт обмен, откладываем её (но не дольше 15 мин). */

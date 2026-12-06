@@ -21,6 +21,11 @@ import Reanimated, {
 import type { ViewMessage } from '../data/messaging';
 import { MediaMessage } from './chat/MediaMessage';
 import { roleColor } from './chat/roles';
+import { StickerView } from './stickers/StickerView';
+import { useMessageVisible } from '../state/visibleMessages';
+import { openPreview } from '../state/previewBus';
+import type { StickerInfo } from '../data/api';
+import { isEmojiOnly, loadStickerInfo, parseStickerText } from '../data/stickers';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -168,7 +173,7 @@ export function SystemMessage({
   );
 }
 
-export function MessageBubble({
+function MessageBubbleBase({
   item,
   group = 'single',
   onCopy,
@@ -385,6 +390,9 @@ export function MessageBubble({
   const tickSent = lightPlate ? theme.textSecondary : mineSub;
   const tickRead = theme.dark || lightPlate ? theme.accent : theme.onAccent;
   // Тёмная тема: полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете).
+  // GIF без подписи: без фона и обводки (как стикер).
+  const gifFile = item.kind === 'media' ? item.file ?? item.files?.[0] : null;
+  const bare = Boolean(item.kind === 'media' && !item.text && gifFile && /^image\/(gif|webp)$/.test(gifFile.mime));
   const bubbleColor = plate && item.mine
     ? plateFill(theme.dark)
     : theme.dark
@@ -522,12 +530,12 @@ export function MessageBubble({
             Platform.OS === 'web' && !overlay ? styles.webNoSelect : null,
             radii,
             {
-              backgroundColor: pressed ? theme.surfacePressed : bubbleColor,
+              backgroundColor: bare ? 'transparent' : pressed ? theme.surfacePressed : bubbleColor,
               borderColor: highlightActive ? theme.accent : theme.dark ? 'rgba(255,255,255,0.07)' : item.mine ? 'transparent' : theme.line,
-              borderWidth: highlightActive ? 1.5 : 1,
+              borderWidth: highlightActive ? 1.5 : bare ? 0 : 1,
               // Пришло или ушло напрямую по kMesh: сервер ещё не видел — пунктирная рамка.
               ...(unsynced && !highlightActive ? { borderStyle: 'dashed' as const, borderColor: theme.warning, borderWidth: 1.5 } : null),
-              ...(Platform.OS === 'web'
+              ...(Platform.OS === 'web' && !bare
                 ? ({ backdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)', WebkitBackdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)' } as object)
                 : null),
             },
@@ -835,3 +843,61 @@ const styles = StyleSheet.create({
     WebkitTouchCallout: 'none',
   } as object,
 });
+
+
+type BubbleProps = React.ComponentProps<typeof MessageBubbleBase>;
+
+/** Сообщение-стикер: без пузыря, крупно; по долгому нажатию — обычное меню сообщения. */
+function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }) {
+  const { item, stickerId, emoji, onOpenMenu, overlay } = props;
+  const [sticker, setSticker] = React.useState<StickerInfo | null>(null);
+  const visible = useMessageVisible(item.id);
+  React.useEffect(() => {
+    let alive = true;
+    void loadStickerInfo(stickerId).then((s) => alive && setSticker(s)).catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [stickerId]);
+  return (
+    <View style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
+      <Pressable
+        onPress={overlay ? undefined : () => sticker && openPreview({ kind: 'sticker', sticker })}
+        onLongPress={overlay ? undefined : () => onOpenMenu?.({ x: 0, y: 120, width: 160, height: 160 })}
+        delayLongPress={320}
+        accessibilityLabel={`Стикер ${emoji}`}
+      >
+        {sticker ? (
+          <StickerView sticker={sticker} size={160} animate={visible && !overlay} />
+        ) : (
+          <View style={{ width: 160, height: 160, alignItems: 'center', justifyContent: 'center' }}>
+            <Text style={{ fontSize: 72 }}>{emoji}</Text>
+          </View>
+        )}
+      </Pressable>
+    </View>
+  );
+}
+
+/** Одиночные эмодзи: крупно, без пузыря и обводки. */
+function EmojiBubble(props: BubbleProps) {
+  const { item, onOpenMenu, overlay } = props;
+  return (
+    <View style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
+      <Pressable
+        onPress={overlay ? undefined : () => openPreview({ kind: 'emoji', emoji: (item.text ?? '').trim(), sender: item.senderUsername })}
+        onLongPress={overlay ? undefined : () => onOpenMenu?.({ x: 0, y: 120, width: 120, height: 80 })}
+        delayLongPress={320}
+      >
+        <Text style={{ fontSize: 56, lineHeight: 70 }}>{(item.text ?? '').trim()}</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+export function MessageBubble(props: BubbleProps) {
+  const st = props.item.kind !== 'media' ? parseStickerText(props.item.text) : null;
+  if (st) return <StickerBubble {...props} stickerId={st.id} emoji={st.emoji} />;
+  if (props.item.kind !== 'media' && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;
+  return <MessageBubbleBase {...props} />;
+}

@@ -1,7 +1,7 @@
 /**
  * Нижняя парящая навигация Kinto (OLED-стиль).
  *
- * Центральная капсула «Чаты / Настройки», слева — статус соединения,
+ * Центральная капсула «Mini / Чаты / Настройки», слева — статус соединения,
  * справа — капсула носимого модуля KMesh_v1. Боковые капсулы появляются
  * только при необходимости и анимируются пружиной.
  */
@@ -21,6 +21,7 @@ import { useChatSearchActive } from '../state/chatSearchState';
 import { PressableScale } from './chat/PressableScale';
 import { Avatar } from './Avatar';
 import { motion } from '../theme/motion';
+import { setTabDirection } from './transitions/transitionState';
 import { Glass, GLASS_FILL_DOCK } from './Glass';
 import { useGlassSurface } from './profile/Glass';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
@@ -28,8 +29,15 @@ import { DOCK_BOTTOM_GAP, DOCK_HEIGHT, spacing } from '../theme/layout';
 
 const DOCK_PADDING = spacing.xxs + 1;
 const TILE_GAP = spacing.xxs;
-const DOCK_WIDTH = 200;
-const DOCK_WIDTH_COMPACT = 176;
+const TAB_ORDER = ['/mini', '/chats', '/settings'];
+function tabIndexOf(path: string): number {
+  if (path.startsWith('/mini')) return 0;
+  if (path.startsWith('/chats') || path.startsWith('/chat/')) return 1;
+  if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/modules') || path.startsWith('/language')) return 2;
+  return -1;
+}
+const DOCK_WIDTH = 240;
+const DOCK_WIDTH_COMPACT = 216;
 
 /** Установленное PWA (Домой / standalone): там нижний зазор под доком на 4 px меньше. */
 function isStandalonePwa(): boolean {
@@ -46,7 +54,7 @@ export function PhoneDock() {
   const { width: screenWidth } = useWindowDimensions();
   const narrow = screenWidth < 360;
   const compact = screenWidth < 390;
-  const dockWidthTarget = narrow ? 160 : compact ? DOCK_WIDTH_COMPACT : DOCK_WIDTH;
+  const dockWidthTarget = narrow ? 196 : compact ? DOCK_WIDTH_COMPACT : DOCK_WIDTH;
   const haptics = useHaptics();
   const capsuleGlass = useGlassSurface(24);
   const menuGlass = useGlassSurface(20);
@@ -110,11 +118,14 @@ export function PhoneDock() {
   if (hidden && !mounted) return null;
 
   const tiles = [
+    { id: 'mini', label: 'Mini', icon: 'grid-outline' as const, href: '/mini' },
     { id: 'chats', label: 'Чаты', icon: 'chatbubbles' as const, href: '/chats', badge: unread },
     { id: 'settings', label: 'Настройки', icon: 'settings-outline' as const, href: '/settings' },
   ];
 
-  const activeId = pathname.startsWith('/chats')
+  const activeId = pathname.startsWith('/mini')
+    ? 'mini'
+    : pathname.startsWith('/chats')
     ? 'chats'
     : pathname.startsWith('/settings') ||
         pathname.startsWith('/admin') ||
@@ -126,6 +137,9 @@ export function PhoneDock() {
   const activeIndex = tiles.findIndex((t) => t.id === activeId);
 
   const navigateTo = (href: string) => {
+    const from = tabIndexOf(pathname);
+    const to = TAB_ORDER.indexOf(href);
+    if (from >= 0 && to >= 0 && from !== to) setTabDirection(Math.sign(to - from));
     if (href === '/chats') {
       router.navigate('/chats' as never);
       return;
@@ -147,7 +161,7 @@ export function PhoneDock() {
     !pathname.endsWith('/edit') &&
     decodeURIComponent(userMatch?.[1] ?? '').toLowerCase() !== myUsername.toLowerCase();
   const dockVisible =
-    pathname.startsWith('/chats') || pathname.startsWith('/settings') || viewingOtherProfile;
+    pathname.startsWith('/chats') || pathname.startsWith('/mini') || pathname.startsWith('/settings') || viewingOtherProfile;
   if (!dockVisible) return null;
 
   // Капсула «Соединение/Обновление» слева от навбара убрана: статус уже
@@ -168,7 +182,7 @@ export function PhoneDock() {
 
       <Glass
         onLayout={onDockLayout}
-        radius={30}
+        radius={36}
         intensity={58}
         fill={GLASS_FILL_DOCK}
         style={[styles.dock, { width: dockWidthTarget }]}
@@ -182,8 +196,8 @@ export function PhoneDock() {
               left: DOCK_PADDING,
               top: DOCK_PADDING,
               width: tileWidth,
-              height: 50,
-              borderRadius: 25,
+              height: 60,
+              borderRadius: 30,
               backgroundColor: theme.dark ? '#2C2C2E' : 'rgba(0,0,0,0.07)',
             }}
           />
@@ -213,9 +227,9 @@ export function PhoneDock() {
               <View style={{ alignItems: 'center', gap: 3 }}>
                 <View>
                   {tile.id === 'settings' && me ? (
-                    <Avatar name={me.displayName || me.username || 'Я'} size={20} radius={7} avatar={me.avatar ?? null} />
+                    <Avatar name={me.displayName || me.username || 'Я'} size={24} radius={8} avatar={me.avatar ?? null} />
                   ) : (
-                    <Ionicons name={tile.icon} size={20} color={active ? theme.textPrimary : theme.textSecondary} />
+                    <Ionicons name={tile.icon} size={24} color={active ? theme.textPrimary : theme.textSecondary} />
                   )}
                   {tile.badge ? (
                     <View style={[styles.badge, { backgroundColor: '#3A3A3C' }]}>
@@ -225,7 +239,7 @@ export function PhoneDock() {
                     </View>
                   ) : null}
                 </View>
-                <Text numberOfLines={1} style={{ color: active ? theme.textPrimary : theme.textSecondary, fontSize: 11, fontWeight: active ? '600' : '500' }}>
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={{ color: active ? theme.textPrimary : theme.textSecondary, fontSize: 12, fontWeight: active ? '600' : '500', maxWidth: '100%' }}>
                   {tile.label}
                 </Text>
               </View>
@@ -343,18 +357,18 @@ const styles = StyleSheet.create({
   },
   dock: {
     flexDirection: 'row',
-    borderRadius: 30,
+    borderRadius: 36,
     padding: DOCK_PADDING,
     gap: TILE_GAP,
     borderWidth: 1,
-    height: 60,
+    height: 72,
     width: DOCK_WIDTH,
     maxWidth: '100%',
     justifyContent: 'space-between',
   },
   tile: {
-    height: 50,
-    borderRadius: 25,
+    height: 60,
+    borderRadius: 30,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,

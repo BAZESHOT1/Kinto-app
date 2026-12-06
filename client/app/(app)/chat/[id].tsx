@@ -26,6 +26,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from '../../../src/components/AppBlur';
 import { MotiView } from 'moti';
 import { FlashList } from '@shopify/flash-list';
+import { SIDEBAR_WIDTH } from '../../../src/components/AppNavbar';
+import { LIST_PANE_WIDTH } from '../../../src/components/AppShell';
+import { setVisibleMessageIds } from '../../../src/state/visibleMessages';
 import { KeyboardAvoidingView as KCKeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
@@ -40,6 +43,11 @@ import { hasRight } from '../../../src/components/chatinfo/ManageTypes';
 import { setSendTopic } from '../../../src/data/topicContext';
 import { ProgressiveBlur } from '../../../src/components/chat/ProgressiveBlur';
 import { Glass, GLASS_FILL_BUTTON } from '../../../src/components/Glass';
+import { ScreenTransition } from '../../../src/components/transitions/ScreenTransition';
+import { captureOrigin } from '../../../src/components/transitions/transitionState';
+import { setComposerHandlers } from '../../../src/state/composerBus';
+import { EmojiPanel } from '../../../src/components/stickers/EmojiPanel';
+import { makeStickerText } from '../../../src/data/stickers';
 import { useTheme } from '../../../src/theme/useTheme';
 import { copyText } from '../../../src/utils/clipboard';
 import { bytesToDataUri } from '../../../src/components/chat/MediaMessage';
@@ -136,12 +144,19 @@ function chatRowKey(r: Row): string {
 
 /** Максимальная высота многострочного ввода. */
 const INPUT_MAX = 120;
+/** Одна строка: такая же высота, как у кнопок по краям поля ввода. */
+const INPUT_MIN = 52;
 
 export default function ChatScreenRoute() {
   const routeParams = useLocalSearchParams<{ id: string }>();
+  const wideScreen = useIsWide();
   const peer = directPeerFromParam(String(routeParams.id ?? ''));
-  if (peer) return <DirectChatResolver username={peer} render={(id) => <ChatScreen forcedId={id} />} />;
-  return <ChatScreen />;
+  // Телефон — слайд справа, ПК — появление в правой колонке. Каждая смена диалога проигрывает вход заново.
+  return (
+    <ScreenTransition key={String(routeParams.id ?? '')} kind={wideScreen ? 'pane' : 'slide'} webOnly>
+      {peer ? <DirectChatResolver username={peer} render={(id) => <ChatScreen forcedId={id} />} /> : <ChatScreen />}
+    </ScreenTransition>
+  );
 }
 
 function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
@@ -152,6 +167,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const insets = useLayoutInsets();
   const shell = useShellMetrics();
   const contentLeft = shell.wide ? Math.max(0, shell.paddingLeft - 12) : 0;
+  // Размытие сверху/снизу доходит до самого левого края фона диалога (правая граница списка чатов).
+  const blurLeftShift = shell.wide ? (shell.insets.left || 0) + SIDEBAR_WIDTH + LIST_PANE_WIDTH - contentLeft : 0;
   const [topH, setTopH] = useState(0);
   const [bottomH, setBottomH] = useState(0);
   useEffect(() => {
@@ -199,7 +216,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
   const [text, setText] = useState(() => (chatId ? getDraft(chatId) : ''));
-  const [inputHeight, setInputHeight] = useState(42);
+  const [inputHeight, setInputHeight] = useState(INPUT_MIN);
   const [replyTo, setReplyTo] = useState<ViewMessage | null>(null);
   const [editing, setEditing] = useState<ViewMessage | null>(null);
   const [deleteChoice, setDeleteChoice] = useState<{ message: ViewMessage; buttons: Array<{ text: string; onPress: () => void }> } | null>(null);
@@ -256,6 +273,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [attachOpen, setAttachOpen] = useState(false);
   /** Вложения прикрепляются к черновику и уходят одним сообщением при Send. */
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const titleRef = useRef<View | null>(null);
   /** Локально учтённые просмотры (после markMessageView). */
   const [viewCounts, setViewCounts] = useState<Record<string, number>>({});
   /** Оверлей приватности секретного чата. */
@@ -732,6 +751,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /* --------------------------------------- просмотры постов канала */
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
   const onViewableItemsChanged = useRef((info: { viewableItems: Array<{ item: Row }> }) => {
+    // Анимированные стикеры играют только у видимых сообщений.
+    setVisibleMessageIds(info.viewableItems.flatMap((v) => (v.item ? (v.item.album ?? [v.item.m]).map((m) => m?.id) : [])));
     // Непрочитанные: уменьшаем счётчик по мере появления сообщений на экране.
     if (unreadCountRef.current > 0) {
       let readNow = 0;
@@ -1241,7 +1262,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   function hardClearInput() {
     setText('');
     inputRef.current?.clear();
-    setInputHeight(42);
+    setInputHeight(INPUT_MIN);
     for (const ms of [30, 120, 300]) {
       setTimeout(() => {
         inputRef.current?.clear();
@@ -1279,7 +1300,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         setEditing(null);
         setText('');
         inputRef.current?.clear();
-        setInputHeight(42);
+        setInputHeight(INPUT_MIN);
         await chatQuery.refetch();
         pushToast({ kind: 'success', message: 'Сообщение изменено' });
       } catch (e: unknown) {
@@ -1335,6 +1356,57 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
     proceed();
   }
+
+  // Панель эмодзи/стикеров/GIF (на ПК она в оболочке и общается с диалогом через шину).
+  // Поле пусто — стикер/эмодзи/GIF уходят сразу и без фона; в поле есть текст — вставляются в него.
+  const panelRef = useRef<{
+    emoji: (e: string) => void;
+    sticker: (s: { id: string; emoji: string }) => void;
+    gif: (g: { mime: string }, bytes: Uint8Array) => void;
+  }>({ emoji: () => undefined, sticker: () => undefined, gif: () => undefined });
+  useEffect(() => {
+    if (!wide) return undefined;
+    setComposerHandlers({
+      emoji: (e) => panelRef.current.emoji(e),
+      sticker: (st) => panelRef.current.sticker(st as never),
+      gif: (g, bytes) => panelRef.current.gif(g, bytes),
+    });
+    return () => setComposerHandlers(null);
+  }, [wide]);
+
+  /** Сообщение без вложений напрямую, минуя поле ввода (стикер-маркер или одиночный эмодзи). */
+  function sendPlain(body: string) {
+    if (!canCompose) return;
+    const clientId = makeClientId();
+    const postAsChannel = isChannel ? true : asChannel && canPostAsChannel;
+    const replyId = replyTo?.id;
+    setReplyTo(null);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    pendingScrollRef.current = true;
+    sendMutation.mutate({ body, clientId, myUsername, replyId, asChannel: postAsChannel, scheme: isE2e ? 'e2e' : 'server' });
+  }
+
+  const fieldEmpty = !text.trim() && !editing && pendingFiles.length === 0;
+  panelRef.current = {
+    // Эмодзи: в пустом поле уходит сразу, иначе встаёт в текст одним символом.
+    emoji: (e) => (fieldEmpty ? sendPlain(e) : setText((t) => t + e)),
+    // Стикер: в пустом поле уходит сразу (без фона), иначе в текст встаёт его эмодзи — один символ.
+    sticker: (st) => (fieldEmpty ? sendPlain(makeStickerText(st)) : setText((t) => t + st.emoji)),
+    // GIF: в пустом поле уходит сразу, иначе прикрепляется к набранному тексту подписью.
+    gif: (g, bytes) => {
+      const ext = g.mime === 'image/webp' ? 'webp' : 'gif';
+      const file = { name: `kinto-gif.${ext}`, mime: g.mime, bytes };
+      if (fieldEmpty) {
+        if (!canCompose) return;
+        startMediaUpload([file], replyTo?.id);
+        setReplyTo(null);
+        setPanelOpen(false);
+      } else {
+        setPendingFiles((cur) => [...cur, file].slice(0, 10));
+      }
+    },
+  };
 
   /* --- медиа: превью → сжатие → шифрование → загрузка с прогрессом --- */
   function performMediaUpload(
@@ -1605,7 +1677,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setReplyTo(null);
     setEditing(m);
     setText(m.text ?? '');
-    setInputHeight(42);
+    setInputHeight(INPUT_MIN);
     setTimeout(() => inputRef.current?.focus(), 60);
   }
 
@@ -1614,7 +1686,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (editing) {
       setEditing(null);
       setText('');
-      setInputHeight(42);
+      setInputHeight(INPUT_MIN);
     }
   }
 
@@ -1881,7 +1953,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                     <SystemMessage
                       item={row.m}
                       onOpenMenu={() => setSheetMessage(row.m)}
-                      onUsernamePress={(username) => router.push(`/user/${username}` as never)}
+                      onUsernamePress={(username) => void captureOrigin(avatarRef as never).then(() => router.push(`/user/${username}` as never))}
                     />
                   ) : row.album ? (
                     <MediaAlbum
@@ -1972,7 +2044,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onAvatarPress={
                         row.m.mine || !row.m.senderUsername || (row.m as ViewMessageExt).asChannel
                           ? undefined
-                          : () => router.push(`/user/${row.m.senderUsername}` as never)
+                          : () => void captureOrigin(avatarRef as never).then(() => router.push(`/user/${row.m.senderUsername}` as never))
                       }
                       onOpenComments={
                         isChannel
@@ -2026,7 +2098,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           // На широком экране диалог остаётся правее боковой панели (12 px зазор), а не уходит под неё.
           // Фон заходит под боковое меню; сам диалог (шапка/список/ввод) остаётся правее него (contentLeft).
           marginLeft: -shell.paddingLeft,
-          marginRight: -shell.paddingRight,
+          marginRight: -(shell.paddingRight - shell.rightPaneWidth),
           // Акцентная рамка вокруг экрана секретного чата.
           borderWidth: secret ? 1.5 : 0,
           borderColor: 'transparent',
@@ -2040,7 +2112,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onLayout={(e) => setTopH(Math.round(e.nativeEvent.layout.height))}
           style={{ position: 'absolute', top: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-          <ProgressiveBlur edge="top" height={topH} />
+          <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: blurLeftShift, right: 0, height: topH }}><ProgressiveBlur edge="top" height={topH} /></View>
         <View style={{ paddingTop: shell.wide ? 0 : shell.insets.top }} pointerEvents="box-none">
         <ChatHeader
           title={title || 'Диалог'}
@@ -2051,9 +2123,10 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           collapse={headerCollapse}
           onBack={() => safeBack(router, '/chats')}
           onMenu={() => setMenuOpen((v) => !v)}
+          titleRef={titleRef}
           onOpenInfo={() => {
             setMenuOpen(false);
-            router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never);
+            void captureOrigin(titleRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
           onSearch={() => {
             setMenuOpen(false);
@@ -2061,7 +2134,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           }}
           onAvatarPress={() => {
             setMenuOpen(false);
-            router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never);
+            void captureOrigin(avatarRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
           avatarRef={avatarRef}
           nodeOnline={peerPresence?.nodeOnline}
@@ -2261,7 +2334,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onLayout={(e) => setBottomH(Math.round(e.nativeEvent.layout.height))}
           style={{ position: 'absolute', bottom: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-        <ProgressiveBlur edge="bottom" height={bottomH} />
+        <View pointerEvents="none" style={{ position: 'absolute', bottom: 0, left: blurLeftShift, right: 0, height: bottomH }}><ProgressiveBlur edge="bottom" height={bottomH} /></View>
         {/* «печатает» показываем только в шапке чата — дубль над композером убран. */}
 
         {dropBusy ? (
@@ -2378,6 +2451,8 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             value={text}
             onChangeText={setText}
             multiline
+            numberOfLines={1}
+            {...(Platform.OS === 'web' ? ({ rows: 1 } as object) : null)}
             editable={canCompose}
             placeholder={
               !chat
@@ -2393,7 +2468,7 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             onContentSizeChange={(e) => {
               const h = e.nativeEvent.contentSize.height;
               // на web contentSize уже включает padding — не добавляем лишние 20px
-              setInputHeight(Math.min(INPUT_MAX, Math.max(42, Platform.OS === 'web' ? h : h + 20)));
+              setInputHeight(Math.min(INPUT_MAX, Math.max(INPUT_MIN, Platform.OS === 'web' ? h : h + 28)));
             }}
             onKeyPress={(e) => {
               // Enter отправляет, Shift+Enter переносит строку (web).
@@ -2413,9 +2488,22 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 borderWidth: 0,
                 maxWidth: contentWidth.chat,
                 height: inputHeight,
+                paddingRight: wide ? 18 : 48,
               },
             ]}
           />
+          {wide ? null : (
+            <Pressable
+              onPress={() => setPanelOpen((v) => !v)}
+              accessibilityRole="button"
+              accessibilityLabel="Эмодзи, стикеры и GIF"
+              accessibilityState={{ expanded: panelOpen }}
+              hitSlop={8}
+              style={{ position: 'absolute', right: 14, bottom: 13, width: 26, height: 26, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <Ionicons name={panelOpen ? 'keypad-outline' : 'happy-outline'} size={24} color={theme.textSecondary} />
+            </Pressable>
+          )}
           </Glass>
           {!text.trim() && !editing && pendingFiles.length === 0 ? (
             <VoiceRecorder
@@ -2452,6 +2540,15 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </Animated.View>
           ) : null}
         </View>
+        {panelOpen && !wide ? (
+          <EmojiPanel
+            variant="phone"
+            onClose={() => setPanelOpen(false)}
+            onEmoji={(e) => panelRef.current.emoji(e)}
+            onSticker={(st) => panelRef.current.sticker(st)}
+            onGif={(g, bytes) => panelRef.current.gif(g, bytes)}
+          />
+        ) : null}
         </View>
 
         <AttachmentMenu
@@ -2531,6 +2628,18 @@ function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 allowCopy={true}
                 onReply={() => { if (sheetMessage) startReply(sheetMessage); closeHoldMenu(); }}
                 onCopy={() => { if (sheetMessage) void copyMessageText(sheetMessage.text ?? ''); closeHoldMenu(); }}
+                onSaveGif={(() => {
+                  const f = sheetMessage?.kind === 'media' ? (sheetMessage.file ?? sheetMessage.files?.[0]) : null;
+                  if (!f || !f.id || !f.key || !/^image\/(gif|webp)$/.test(f.mime)) return undefined;
+                  return () => {
+                    closeHoldMenu();
+                    const key = String(f.key).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+                    void api.api
+                      .gifAdd({ objectId: f.id!, key, mime: f.mime, tags: String(f.name ?? '').replace(/\.[^.]+$/, '') })
+                      .then(() => pushToast({ kind: 'success', message: 'GIF добавлен в коллекцию' }))
+                      .catch(() => pushToast({ kind: 'error', message: 'Не удалось добавить GIF' }));
+                  };
+                })()}
                 onEdit={() => { if (sheetMessage) startEdit(sheetMessage); closeHoldMenu(); }}
                 onDelete={() => { if (sheetMessage) confirmDelete(sheetMessage); closeHoldMenu(); }}
                 canDeleteAll={Boolean(sheetMessage && canDeleteForAll(sheetMessage))}

@@ -1143,6 +1143,61 @@ export interface FirmwareBuilderStatus {
 /* ---------------------------------------------------------------- API ---- */
 
 export type CallMeshInfo = { key: string; keyId: number; scheme: number; codec: string; bitrate: 3200 | 1300 | 1200 | 700; frameMs: number; batch: number; nodeId: number; channel?: 'e-kmesh' | 'l-kmesh' };
+export interface StickerInfo { id: string; packId: string; objectId: string; key: string; format: 'webp' | 'lottie' | 'dotlottie'; emoji: string; width: number; height: number }
+export interface StickerPackInfo { id: string; slug: string; title: string; description: string; ownerUsername: string; count: number }
+export interface StickerPack extends StickerPackInfo { stickers: StickerInfo[] }
+export interface GifInfo { id: string; objectId: string; key: string; mime: string; width: number; height: number; tags: string }
+
+export interface MiniApp {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  url: string;
+  origin: string;
+  scopes: string[];
+  launches: number;
+  status?: 'pending' | 'approved' | 'rejected' | 'suspended';
+  reviewNote?: string;
+}
+export interface MiniAppInput {
+  name: string;
+  description?: string;
+  category?: string;
+  url: string;
+  scopes: string[];
+}
+/** Права мини-приложений: locked — пользователь отказать не может (username, почта). */
+export const MINI_SCOPES: { id: string; label: string; hint: string; locked: boolean }[] = [
+  { id: 'username', label: 'Username', hint: 'Обязательное право: без него приложение не отличит аккаунт', locked: true },
+  { id: 'email', label: 'Почта', hint: 'Обязательное право', locked: true },
+  { id: 'name', label: 'Имя', hint: 'Отображаемое имя', locked: false },
+  { id: 'avatar', label: 'Аватарка', hint: 'Фото профиля', locked: false },
+  { id: 'birthday', label: 'Дата рождения', hint: '', locked: false },
+  { id: 'city', label: 'Город', hint: '', locked: false },
+  { id: 'kmesh.modules', label: 'Модули kMesh', hint: 'Список ваших модулей (без MAC-адресов)', locked: false },
+  { id: 'messages.send', label: 'Писать вам сообщения', hint: 'Приложение сможет отправлять вам сообщения', locked: false },
+  { id: 'messages.read', label: 'Получать ваши сообщения', hint: 'Приложение будет получать сообщения, которые вы ему пишете', locked: false },
+];
+export const MINI_SCOPE_LABELS: Record<string, string> = Object.fromEntries(MINI_SCOPES.map((s) => [s.id, s.label]));
+export interface MiniConsent {
+  app: { id: string; name: string; origin: string };
+  declared: string[];
+  granted: string[];
+  denied: string[];
+  pending: string[];
+  locked: string[];
+}
+export interface MiniLaunch {
+  url: string;
+  origin: string;
+  ticket: string;
+  declared: string[];
+  granted: string[];
+  denied: string[];
+  expiresIn: number;
+}
+
 export const api = {
   /* ---- auth ---- */
   async register(input: {
@@ -1796,6 +1851,55 @@ export const api = {
     req<{ id: number; actor_id: string; actor: string; action: string; target: string; meta: unknown; created_at: string }[]>('/v1/admin/audit'),
   adminOverview: () =>
     req<AdminOverview>('/v1/admin/overview'),
+  /* ------------------------------------------------ Магазин прошивок -- */
+  fwStoreList: (opts: { chip?: string; q?: string; mine?: boolean } = {}) =>
+    req<FwStoreItem[]>(`/v1/fw-store/items?chip=${encodeURIComponent(opts.chip ?? '')}&q=${encodeURIComponent(opts.q ?? '')}&mine=${opts.mine ? '1' : '0'}`),
+  fwStoreUpload: (body: { title: string; description: string; chip: string; kind: 'source' | 'binary'; version: string; isPublic: boolean; dataB64: string }) =>
+    req<FwStoreItem>('/v1/fw-store/items', { method: 'POST', body: JSON.stringify(body) }),
+  fwStoreDelete: (id: string) => req<{ ok: boolean }>(`/v1/fw-store/items/${id}`, { method: 'DELETE' }),
+  fwStoreBuild: (id: string) =>
+    req<{ ok: boolean; appBase64: string; appSha256: string; chip: string }>(`/v1/fw-store/items/${id}/build`, { method: 'POST', signal: AbortSignal.timeout(25 * 60 * 1000) }),
+  fwStoreDownload: (id: string) => req<{ dataB64: string; sha256: string; kind: string; chip: string }>(`/v1/fw-store/items/${id}/download`),
+  /* ------------------------------------------------------------- Mini -- */
+  miniApps: (q = '') => req<{ apps: MiniApp[] }>(`/v1/mini/apps?q=${encodeURIComponent(q)}`),
+  miniMy: () => req<{ apps: MiniApp[] }>('/v1/mini/my'),
+  miniCreate: (body: MiniAppInput) =>
+    req<MiniApp & { secret: string }>('/v1/mini/apps', { method: 'POST', body: JSON.stringify(body) }),
+  miniUpdate: (id: string, body: Partial<MiniAppInput>) =>
+    req<MiniApp>(`/v1/mini/apps/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  miniRotateSecret: (id: string) => req<{ secret: string }>(`/v1/mini/apps/${id}/rotate-secret`, { method: 'POST' }),
+  miniDelete: (id: string) => req(`/v1/mini/apps/${id}`, { method: 'DELETE' }),
+  miniConsent: (id: string) => req<MiniConsent>(`/v1/mini/apps/${id}/consent`),
+  miniConsentSave: (id: string, allow: string[], deny: string[]) =>
+    req<{ granted: string[]; denied: string[] }>(`/v1/mini/apps/${id}/consent`, { method: 'POST', body: JSON.stringify({ allow, deny }) }),
+  miniLaunch: (id: string) => req<MiniLaunch>(`/v1/mini/apps/${id}/launch`, { method: 'POST' }),
+  miniCall: <T = Record<string, unknown>>(id: string, method: string, params: Record<string, unknown> = {}) =>
+    req<T>(`/v1/mini/apps/${id}/call`, { method: 'POST', body: JSON.stringify({ method, ...params }) }),
+  miniGrantChange: (id: string, allow: string[], deny: string[]) =>
+    req<{ granted: string[]; denied: string[] }>(`/v1/mini/grants/${id}`, { method: 'PATCH', body: JSON.stringify({ allow, deny }) }),
+  miniGrants: () => req<{ grants: { id: string; name: string; scopes: string[]; denied: string[]; declared: string[]; granted_at: string }[] }>('/v1/mini/grants'),
+  miniRevoke: (id: string) => req(`/v1/mini/grants/${id}`, { method: 'DELETE' }),
+  /* --------------------------------------------------- стикеры и GIF -- */
+  stickerMine: () => req<{ packs: StickerPack[] }>('/v1/stickers/mine'),
+  stickerPack: (id: string) => req<StickerPack>(`/v1/stickers/packs/${id}`),
+  stickerPackBySlug: (slug: string) => req<StickerPack>(`/v1/stickers/packs/by-slug/${encodeURIComponent(slug)}`),
+  stickerSearchPacks: (q: string) => req<{ packs: StickerPackInfo[] }>(`/v1/stickers/search/packs?q=${encodeURIComponent(q)}`),
+  stickerSearch: (q: string) => req<{ stickers: StickerInfo[] }>(`/v1/stickers/search?q=${encodeURIComponent(q)}`),
+  stickerGet: (id: string) => req<StickerInfo>(`/v1/stickers/${id}`),
+  stickerAddPack: (id: string) => req(`/v1/stickers/mine/${id}`, { method: 'POST' }),
+  stickerRemovePack: (id: string) => req(`/v1/stickers/mine/${id}`, { method: 'DELETE' }),
+  stickerCreatePack: (body: { title: string; description?: string; stickers: { objectId: string; key: string; format: string; emoji: string; width?: number; height?: number }[] }) =>
+    req<StickerPack>('/v1/stickers/packs', { method: 'POST', body: JSON.stringify(body) }),
+  gifMine: (q = '') => req<{ gifs: GifInfo[] }>(`/v1/gifs/mine?q=${encodeURIComponent(q)}`),
+  gifAdd: (body: { objectId: string; key: string; mime: string; width?: number; height?: number; tags?: string }) =>
+    req<GifInfo>('/v1/gifs', { method: 'POST', body: JSON.stringify(body) }),
+  gifRemove: (id: string) => req(`/v1/gifs/${id}`, { method: 'DELETE' }),
+  adminMiniApps: (status = 'pending') => req<{ apps: MiniApp[] }>(`/v1/admin/mini/apps?status=${status}`),
+  adminMiniReview: (id: string, status: string, note = '') =>
+    req(`/v1/admin/mini/apps/${id}/review`, { method: 'POST', body: JSON.stringify({ status, note }) }),
+  adminMiniSettings: () => req<{ autoApprove: boolean }>('/v1/admin/mini/settings'),
+  adminMiniSetAutoApprove: (autoApprove: boolean) =>
+    req<{ autoApprove: boolean }>('/v1/admin/mini/settings', { method: 'PUT', body: JSON.stringify({ autoApprove }) }),
   adminUserStatus: (id: string, status: string, reason: string) =>
     req(`/v1/admin/users/${id}/status`, { method: 'POST', body: JSON.stringify({ status, reason }) }),
   adminNodeBlock: (id: string, reason: string) =>
@@ -2426,4 +2530,10 @@ export interface KmeshAccessState {
   incoming: KmeshAccessItem[];
   outgoing: KmeshAccessItem[];
   modules: Array<KmeshModuleAccess & { moduleMac: string; mod6: string; nodeId: number; apiKey?: { scopes: string[]; lastUsedAt: string | null } | null }>;
+}
+
+export interface FwStoreItem {
+  id: string; title: string; description: string; chip: string; board: string; kind: 'source' | 'binary' | 'builtin';
+  version: string; isPublic: boolean; status: string; reviewNote: string; sizeBytes: number; sha256: string;
+  downloads: number; mine: boolean; createdAt: string;
 }

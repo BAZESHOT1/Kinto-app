@@ -5,6 +5,11 @@ import { AppShell, useShellMetrics } from '../../src/components/AppShell';
 import { IncomingCallOverlay } from '../../src/components/IncomingCallOverlay';
 import { useStore } from '../../src/state/useStore';
 import { useTheme } from '../../src/theme/useTheme';
+import { useIsWide } from '../../src/theme/useIsWide';
+import { ChatsList } from './chats';
+import { EmojiPanel } from '../../src/components/stickers/EmojiPanel';
+import { getComposerHandlers } from '../../src/state/composerBus';
+import { useMe } from '../../src/data/queries';
 
 /** Нативный жест назад доступен всем экранам, кроме корневых вкладок. */
 const backGesture = {
@@ -19,6 +24,12 @@ export default function AppLayout() {
   const theme = useTheme();
   const session = useStore((s) => s.session);
   const ready = useStore((s) => s.ready);
+  const wide = useIsWide();
+  // Профиль грузится здесь, а не только на экране чатов: от него зависят список чатов и пункт «Дашборд».
+  const meQuery = useMe(Boolean(session));
+  useEffect(() => {
+    if (meQuery.data) useStore.getState().setMe(meQuery.data);
+  }, [meQuery.data]);
 
   useEffect(() => {
     if (!ready || !pathname) return;
@@ -40,8 +51,9 @@ export default function AppLayout() {
     return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;
   }
 
+  const split = wide && (pathname === '/chats' || pathname.startsWith('/chat/'));
   return (
-    <AppShell>
+    <AppShell pane={split ? <ChatsList /> : undefined} rightPane={wide && /^\/chat\/[^/]+$/.test(pathname) ? <SideEmojiPanel /> : undefined}>
       <AppStack />
       <IncomingCallOverlay />
     </AppShell>
@@ -83,9 +95,10 @@ function AppStack() {
           // Корневая вкладка: свайп назад не должен уводить на другой экран.
           // Анимация фиксированная — смена опций по route.params во время
           // перехода тоже давала рывок.
-          options={{ gestureEnabled: false, fullScreenGestureEnabled: false }}
+          options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }}
         />
-        <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false }} />
+        <Stack.Screen name="mini" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
+        <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Все экраны, кроме корневых «Чаты»/«Настройки», поддерживают
             нативный жест назад от левого края (iOS edge swipe). */}
         <Stack.Screen name="settings/params" options={backGesture} />
@@ -104,8 +117,8 @@ function AppStack() {
         <Stack.Screen name="admin" options={backGesture} />
         <Stack.Screen name="chat/[id]" options={backGesture} />
         <Stack.Screen name="chat/[id]/call" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
-        <Stack.Screen name="chat/[id]/info" options={backGesture} />
-        <Stack.Screen name="user/[username]" options={backGesture} />
+        <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'none' }} />
+        <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'none' }} />
         <Stack.Screen name="user/[username]/edit" options={backGesture} />
         <Stack.Screen name="compose" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
       </Stack>
@@ -115,5 +128,17 @@ function AppStack() {
     <View style={{ flex: 1, marginTop: -shell.paddingTop, marginLeft: -shell.paddingLeft, marginRight: -shell.paddingRight }}>
       {stack}
     </View>
+  );
+}
+
+/** ПК: панель эмодзи, стикеров и GIF закреплена справа от открытого диалога. */
+function SideEmojiPanel() {
+  return (
+    <EmojiPanel
+      variant="side"
+      onEmoji={(e) => getComposerHandlers()?.emoji(e)}
+      onSticker={(s) => getComposerHandlers()?.sticker(s)}
+      onGif={(g, bytes) => getComposerHandlers()?.gif(g, bytes)}
+    />
   );
 }

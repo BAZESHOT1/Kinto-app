@@ -3,6 +3,7 @@ import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
+import { FirmwareStore } from '../../src/components/modules/FirmwareStore';
 import { NetworkLoadCard } from '../../src/components/modules/NetworkLoadCard';
 import { AccessRequestCard, IconTile, useKmesh, type KmeshDevice, type Tone } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
@@ -28,13 +29,13 @@ function Count({ value, label }: { value: number; label: string }) {
   );
 }
 
-type Tab = 'modules' | 'map';
+type Tab = 'modules' | 'map' | 'store';
 
 function TabSwitch({ value, onChange }: { value: Tab; onChange: (tab: Tab) => void }) {
   const theme = useTheme();
   return (
     <View accessibilityRole="tablist" style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, gap: 2 }}>
-      {([['modules', 'Модули'], ['map', 'Карта']] as const).map(([id, label]) => (
+      {([['modules', 'Модули'], ['map', 'Карта'], ['store', 'Магазин прошивок']] as const).map(([id, label]) => (
         <Pressable key={id} onPress={() => onChange(id)} accessibilityRole="tab" accessibilityState={{ selected: value === id }} hitSlop={4}
           style={{ minHeight: 36, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 11, backgroundColor: value === id ? theme.accent : 'transparent' }}>
           <Text style={{ color: value === id ? theme.onAccent : theme.textSecondary, fontSize: 14, fontWeight: '700' }}>{label}</Text>
@@ -46,7 +47,7 @@ function TabSwitch({ value, onChange }: { value: Tab; onChange: (tab: Tab) => vo
 
 export default function KmeshHomeScreen() {
   const params = useLocalSearchParams<{ tab?: string }>();
-  const [tab, setTab] = React.useState<Tab>(params.tab === 'map' ? 'map' : 'modules');
+  const [tab, setTab] = React.useState<Tab>(params.tab === 'map' ? 'map' : params.tab === 'store' ? 'store' : 'modules');
   const theme = useTheme();
   const k = useKmesh();
   const requests = (k.access.data?.incoming ?? []).filter((r) => r.status === 'pending');
@@ -57,7 +58,7 @@ export default function KmeshHomeScreen() {
 
   return (
     <SettingsPage title="kMesh" fullBleed={tab === 'map'} right={<TabSwitch value={tab} onChange={setTab} />}>
-      {tab === 'map' ? <GeoMapPanel /> : (
+      {tab === 'map' ? <GeoMapPanel /> : tab === 'store' ? <FirmwareStore /> : (
       <>
       <GlassCard style={{ marginBottom: 14 }}>
         <View style={{ padding: 16, gap: 12 }}>

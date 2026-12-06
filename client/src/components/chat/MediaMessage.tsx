@@ -1,3 +1,4 @@
+import { openPreview } from '../../state/previewBus';
 import React from 'react';
 import {
   ActivityIndicator,
@@ -523,7 +524,13 @@ export function MediaMessage({
           uploading={uploading}
           progressPct={progressPct}
           stageLabel={stageLabel}
-          onPress={setViewerUri}
+          onPress={(uri) => {
+            // GIF/анимированный WebP открываем так же, как стикер: по центру, с добавлением в коллекцию.
+            if (/^image\/(gif|webp)$/.test(mime)) {
+              const f = item.file as { id?: string; key?: string } | undefined;
+              openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
+            } else setViewerUri(uri);
+          }}
           width={mediaW}
         />
         <MediaLightbox

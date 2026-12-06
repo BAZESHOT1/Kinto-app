@@ -45,11 +45,17 @@ export const STALE = {
   search: 30_000,
 } as const;
 
-export function useMe() {
+export function useMe(enabled = true) {
   const query = useQuery({
+    enabled,
     queryKey: ['me'],
     queryFn: () => api.api.me(),
-    retry: false,
+    // Одна неудача (сеть, блокировка CSP, перезапуск Hub) раньше оставляла профиль пустым навсегда:
+    // без него не грузятся чаты и не появляется «Дашборд». Повторяем с нарастающей паузой.
+    retry: 5,
+    retryDelay: (n) => Math.min(1000 * 2 ** n, 15_000),
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     staleTime: STALE.me,
     gcTime: 10 * 60_000,
     // Кэш из storage — как initialData: при ошибке сети данные не пропадают,

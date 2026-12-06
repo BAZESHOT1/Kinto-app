@@ -41,6 +41,7 @@ export function MessageActionSheet({
   onClose,
   onReply,
   onCopy,
+  onSaveGif,
   onEdit,
   onDelete,
   onPin,
@@ -58,6 +59,8 @@ export function MessageActionSheet({
   onClose: () => void;
   onReply: () => void;
   onCopy: () => void;
+  /** Для GIF во вложении: добавить в личную коллекцию. */
+  onSaveGif?: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onPin: () => void;
@@ -97,6 +100,7 @@ export function MessageActionSheet({
   const items: Item[] = [];
   if (canRetry) items.push({ key: 'retry', icon: 'refresh-circle-outline', label: 'Повторить отправку', onPress: onRetry!, accent: true });
   items.push({ key: 'reply', icon: 'arrow-undo-outline', label: 'Ответить', onPress: onReply });
+  if (onSaveGif) items.push({ key: 'gif', icon: 'add-circle-outline', label: 'В мои GIF', onPress: onSaveGif });
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });
   if (canEdit) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });

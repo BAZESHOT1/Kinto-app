@@ -26,7 +26,7 @@ export const radius = {
 export const CONTENT_MAX_WIDTH = 900;
 
 /** Геометрия плавающего дока — единственный источник для зазоров снизу. */
-export const DOCK_HEIGHT = 60;
+export const DOCK_HEIGHT = 72;
 export const DOCK_BOTTOM_GAP = 12;
 /** Отступ снизу у скроллящихся экранов, чтобы последний элемент не прятался под док. */
 export const CONTENT_BOTTOM_PAD = DOCK_HEIGHT + DOCK_BOTTOM_GAP + spacing.lg;

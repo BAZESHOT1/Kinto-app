@@ -4,6 +4,7 @@
  * Если связь недоступна — сообщение остаётся в локальной очереди и будет
  * доставлено автоматически.
  */
+import { stickerFallback } from './stickers';
 import { getSendTopic } from './topicContext';
 import * as api from './api';
 import type { Chat, ChatEncryption, Envelope, MessageReaction } from './api';
@@ -419,7 +420,7 @@ export async function sendMessage(
       // Поле контракта data-слоя: публикация от имени канала.
       ...(opts.asChannel ? { asChannel: true } : {}),
       // Короткий предпросмотр для push (только для текста, не для E2E-секретов).
-      ...(kind === 'text' ? { pushText: String(payload.text ?? '').slice(0, 300) } : {}),
+      ...(kind === 'text' ? { pushText: stickerFallback(String(payload.text ?? '')).slice(0, 300) } : {}),
       // Шифротекст небольшого сообщения: получатели показывают его сразу, не скачивая с узлов.
       ...(ciphertext.length <= 8192 ? { inlineB64: ciphertext } : {}),
     } as never);
@@ -531,7 +532,7 @@ async function sendOutboxItem(item: OutboxItem, myUsername: string): Promise<boo
       replyTo: queuedReplyTo,
       ...(parsed.asChannel === true ? { asChannel: true } : {}),
       ...(item.kind === 'text' && typeof (item as { text?: unknown }).text === 'string'
-        ? { pushText: String((item as { text?: string }).text).slice(0, 300) }
+        ? { pushText: stickerFallback(String((item as { text?: string }).text)).slice(0, 300) }
         : {}),
       ...(ciphertext && ciphertext.length <= 8192 ? { inlineB64: ciphertext } : {}),
     } as never);

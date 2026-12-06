@@ -838,6 +838,11 @@ bool httpGetRange(const HttpUrl &base, const char *token, const char *path, uint
 
 }  // namespace
 
+bool kl_ota_esp32_remote_pending() {
+  const uint32_t want = g_remote_want;
+  return g_remote_size && want != 0xFFFFFFFFu && g_remote_off != want && want < g_remote_size;
+}
+
 void kl_ota_esp32_remote_service() {
   uint32_t want, size;
   char url_s[128], token[80], path[128];
@@ -856,7 +861,15 @@ void kl_ota_esp32_remote_service() {
   static uint8_t *tmp = nullptr;
   if (!tmp) tmp = (uint8_t *)malloc(kRemoteWindow);
   if (!tmp || !g_remote_buf) return;
-  if (!httpGetRange(url, token, path, want, len, tmp)) return;
+  if (!httpGetRange(url, token, path, want, len, tmp)) {
+    static uint32_t last_log = 0;
+    if (millis() - last_log > 10000u) {
+      last_log = millis();
+      Serial.printf("[ota] image window %lu+%lu from Hub failed (heap %u)\n", (unsigned long)want, (unsigned long)len,
+                    (unsigned)ESP.getFreeHeap());
+    }
+    return;
+  }
   portENTER_CRITICAL(&g_remote_mux);
   memcpy(g_remote_buf, tmp, len);
   g_remote_off = want;
@@ -1030,6 +1043,7 @@ bool kl_ota_esp32_sync_chip(const char *, const char *, const char *, uint8_t, u
 }
 int kl_ota_esp32_plan(const char *, const char *, uint32_t, char *, size_t) { return -1; }
 void kl_ota_esp32_remote_service() {}
+bool kl_ota_esp32_remote_pending() { return false; }
 bool kl_ota_esp32_query(const char *, const char *, const char *, uint8_t, uint8_t, uint16_t, uint32_t, bool,
                         kl_ota_manifest_t *, char *, size_t, bool *, bool) {
   return false;

@@ -1,5 +1,7 @@
 /** Разделы страницы модуля: статистика, прошивка и API-ключ самого модуля. */
 import React from 'react';
+import { DocButton } from '../DocView';
+import { KMESH_API_DOC } from '../../docs/kmeshApi';
 import { Text, View } from 'react-native';
 import { api } from '../../data/api';
 import { humanError } from '../../data/queries';
@@ -155,6 +157,9 @@ export function ModuleApiKey({ device, onChange }: { device: KmeshDevice; onChan
             })} />
           </View>
         ) : null}
+        <View style={{ padding: 14, paddingTop: 0 }}>
+          <DocButton title="Документация по API kMesh" source={KMESH_API_DOC} />
+        </View>
       </GlassCard>
     </SettingsSection>
   );

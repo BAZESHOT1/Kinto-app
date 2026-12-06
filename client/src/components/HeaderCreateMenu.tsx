@@ -14,6 +14,7 @@ import { useReducedMotion } from './useReducedMotion';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
 import { Glass, GLASS_FILL_BUTTON } from './Glass';
+import { useIsWide } from '../theme/useIsWide';
 
 const ACTIONS = [
   { key: 'direct', label: 'Личный чат', hint: 'Написать человеку', icon: 'chatbubbles-outline' as const, href: '/compose?mode=direct' },
@@ -26,6 +27,9 @@ export function HeaderCreateMenu() {
   const haptics = useHaptics();
   const reduced = useReducedMotion();
   const [open, setOpen] = React.useState(false);
+  const wide = useIsWide();
+  const size = wide ? 48 : 38;
+  const rad = 14;
 
   return (
     <>
@@ -39,6 +43,7 @@ export function HeaderCreateMenu() {
         accessibilityLabel={open ? 'Закрыть меню создания' : 'Создать чат, группу или канал'}
         style={({ pressed }) => [
           styles.fab,
+          { width: size, height: size, borderRadius: rad, marginLeft: wide ? 10 : 0 },
           {
             backgroundColor: 'transparent',
             opacity: pressed ? 0.85 : 1,
@@ -46,7 +51,7 @@ export function HeaderCreateMenu() {
         ]}
       >
         <Glass
-          radius={19}
+          radius={rad}
           fill={GLASS_FILL_BUTTON}
           pointerEvents="none"
           style={StyleSheet.absoluteFill}
@@ -55,7 +60,7 @@ export function HeaderCreateMenu() {
           animate={{ rotate: open ? '135deg' : '0deg' }}
           transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
         >
-          <Ionicons name="add" size={22} color="#FFFFFF" />
+          <Ionicons name="add" size={wide ? 28 : 22} color="#FFFFFF" />
         </MotiView>
       </PressableScale>
 

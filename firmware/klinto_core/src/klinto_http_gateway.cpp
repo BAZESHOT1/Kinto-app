@@ -331,7 +331,18 @@ bool HttpGatewayTransport::publish(const char *topic, const uint8_t *data, size_
 
 bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   if (now_ms - last_poll_ms_ < poll_interval_ms_) return false;
+  /* Сводка раз в 10 с: сколько опросов сделано и сколько занял самый долгий. Без неё не видно, почему голос идёт рывками. */
+  static uint32_t stat_at = 0, stat_polls = 0, stat_max = 0, stat_gap_max = 0, stat_items = 0;
+  if (last_poll_ms_ && now_ms - last_poll_ms_ > stat_gap_max) stat_gap_max = now_ms - last_poll_ms_;
   last_poll_ms_ = now_ms;
+  if (!stat_at) stat_at = now_ms;
+  if (now_ms - stat_at >= 10000u) {
+    Serial.printf("[gw] downlink polls=%lu items=%lu slowest=%lums longest_gap=%lums every=%lums\n", (unsigned long)stat_polls,
+                  (unsigned long)stat_items, (unsigned long)stat_max, (unsigned long)stat_gap_max,
+                  (unsigned long)poll_interval_ms_);
+    stat_at = now_ms;
+    stat_polls = stat_items = stat_max = stat_gap_max = 0;
+  }
   String url = String(base_) + "/v1/kmesh/v1/downlink?gateway_id=" +
                String((unsigned long)cfg_.gateway_id) + "&since=" + String((unsigned long)cursor_);
   if (!open_request(url)) return false;
@@ -340,11 +351,15 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   if (code < 200 || code >= 300) {
     http_.end();
     if (code < 0) release();
+    Serial.printf("[gw] downlink poll failed: %d\n", code);
     return false;
   }
   size_t n = 0;
   const bool complete = read_body(body_, sizeof(body_), &n);
   http_.end();
+  stat_polls++;
+  if (millis() - now_ms > stat_max) stat_max = millis() - now_ms;
+  for (const char *p = body_; complete && (p = strstr(p, "\"kind\"")) != nullptr; ++p) stat_items++;
   if (!complete) {
     Serial.println("[gw] hub response incomplete: reconnect");
     release();

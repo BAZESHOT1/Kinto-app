@@ -3,6 +3,7 @@
  * Порядок: Профиль → Модули → Уведомления и звук → Внешний вид → Приватность →
  * Безопасность → Сеть → О приложении → Выйти из аккаунта.
  */
+import { TabSlide } from '../../src/components/transitions/TabSlide';
 import React from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -98,7 +99,7 @@ const SECTION_ROWS: SectionRow[] = [
   },
 ];
 
-export default function SettingsScreen() {
+function SettingsScreen() {
   const theme = useTheme();
   const router = useRouter();
   const reduced = useReducedMotion();
@@ -334,3 +335,12 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
 });
+
+
+export default function SettingsScreenScreen() {
+  return (
+    <TabSlide>
+      <SettingsScreen />
+    </TabSlide>
+  );
+}

@@ -4,6 +4,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#if defined(ARDUINO)
+#define OTA_LOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define OTA_LOG(...) ((void)0)
+#endif
+
 
 #if defined(ARDUINO)
 #include <Arduino.h>
@@ -85,8 +91,8 @@ void KlintoOta::set_battery(uint8_t percent, bool charging) {
   charging_ = charging;
 }
 
-void KlintoOta::send_packet(uint8_t type, const uint8_t *payload, size_t len, bool broadcast) {
-  if (send_) send_(send_ctx_, type, payload, len, broadcast);
+bool KlintoOta::send_packet(uint8_t type, const uint8_t *payload, size_t len, bool broadcast) {
+  return send_ && send_(send_ctx_, type, payload, len, broadcast);
 }
 
 /* ------------------------------------------------------------- кодек ----- */
@@ -314,6 +320,7 @@ void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {
       memcmp(m.patch_sha256, manifest_.patch_sha256, 32) == 0) {
     if (m.ifc_mask) manifest_.ifc_mask = m.ifc_mask;
     last_packet_ms_ = now_ms;
+    last_reject_ = 0;
     return;
   }
   /* Анти-откат: только монотонно растущий build_number. */
@@ -514,11 +521,13 @@ void KlintoOta::maybe_finish_download(uint32_t now_ms) {
   uint8_t diff = 0;
   for (uint8_t i = 0; i < 32; ++i) diff |= (uint8_t)(digest[i] ^ manifest_.patch_sha256[i]);
   if (!ok || diff != 0) {
+    OTA_LOG("[ota] patch file check failed: read=%d sha_diff=%u size=%lu\n", ok ? 1 : 0, (unsigned)diff, (unsigned long)manifest_.patch_size);
     if (platform_.patch_erase) platform_.patch_erase(platform_.ctx);
     set_state(KL_OTA_FAILED_ROLLBACK);
     return;
   }
   if (!apply_patch()) {
+    OTA_LOG("[ota] applying the patch failed\n");
     if (platform_.patch_erase) platform_.patch_erase(platform_.ctx);
     set_state(KL_OTA_FAILED_ROLLBACK);
     return;
@@ -557,21 +566,23 @@ bool KlintoOta::apply_patch() {
     return false;
   }
   uint8_t header[KL_PATCH_HEADER_SIZE];
-  if (!platform_.patch_read(platform_.ctx, 0, header, sizeof(header))) return false;
+  if (!platform_.patch_read(platform_.ctx, 0, header, sizeof(header))) { OTA_LOG("[ota] patch header unreadable\n"); return false; }
   kl_patch_header_t ph;
-  if (!kl_patch_parse_header(header, sizeof(header), &ph)) return false;
-  if (!platform_.begin_target(platform_.ctx, ph.target_size)) return false;
+  if (!kl_patch_parse_header(header, sizeof(header), &ph)) { OTA_LOG("[ota] patch header invalid\n"); return false; }
+  if (!platform_.begin_target(platform_.ctx, ph.target_size)) { OTA_LOG("[ota] no room for the new image\n"); return false; }
   uint8_t sha[32];
   const bool ok = kl_patch_apply_stream(nullptr, 0, platform_.read_running, platform_.ctx,
                                         platform_.write_target, platform_.ctx,
                                         platform_.patch_read, platform_.ctx, sha);
   if (!ok) {
+    OTA_LOG("[ota] patch stream does not fit the running image\n");
     if (platform_.abort_target) platform_.abort_target(platform_.ctx);
     return false;
   }
   uint8_t diff = 0;
   for (uint8_t i = 0; i < 32; ++i) diff |= (uint8_t)(sha[i] ^ manifest_.target_sha256[i]);
   if (diff != 0 || !platform_.commit_target(platform_.ctx, sha, &manifest_)) {
+    OTA_LOG("[ota] new image rejected: sha_diff=%u\n", (unsigned)diff);
     if (platform_.abort_target) platform_.abort_target(platform_.ctx);
     return false;
   }
@@ -606,9 +617,10 @@ void KlintoOta::tick(uint32_t now_ms) {
     /* Зависшая раздача: по LoRa окна идут медленно, поэтому таймаут больше. */
     const uint32_t stall_ms = (manifest_.ifc_mask & 2) ? 900000u : 300000u;
     const uint32_t since = last_progress_ms_ ? last_progress_ms_ : last_packet_ms_;
-    if (since && now_ms - since > stall_ms) {
+    /* now_ms снят в начале цикла, а пакет мог обновить since позже: разность считаем со знаком. */
+    if (since && (int32_t)(now_ms - since) > (int32_t)stall_ms) {
       abort_update((manifest_.ifc_mask & 2) ? "no progress (lora)" : "no progress");
-    } else if (started_ms_ && now_ms - started_ms_ > ((manifest_.ifc_mask & 2) ? 43200000u : 5400000u)) {
+    } else if (started_ms_ && (int32_t)(now_ms - started_ms_) > (int32_t)((manifest_.ifc_mask & 2) ? 43200000u : 5400000u)) {
       abort_update("download too long");
     }
   }
@@ -701,7 +713,8 @@ void KlintoOta::gossip_tick(uint32_t now_ms) {
       if (!src_read(offset, data, take)) break;
       const size_t len = kl_ota_encode_chunk(manifest_.patch_id, idx, data, take, payload,
                                              sizeof(payload));
-      if (len) send_packet(KL_TYPE_OTA_CHUNK, payload, len, true);
+      /* Эфир занят — чанк не ушёл: окно не двигаем, повторим на следующем тике. */
+      if (!len || !send_packet(KL_TYPE_OTA_CHUNK, payload, len, true)) break;
     }
     if (idx == source_next_) {
       source_window_ms_ = now_ms + 200; /* окно ещё не готово — повторим чуть позже */
@@ -728,7 +741,7 @@ void KlintoOta::gossip_tick(uint32_t now_ms) {
       if (!src_read(offset, data, take)) break; /* окно запрошено — дошлём на следующем тике */
       const size_t len = kl_ota_encode_chunk(manifest_.patch_id, idx, data, take, payload,
                                              sizeof(payload));
-      if (len) send_packet(KL_TYPE_OTA_CHUNK, payload, len, true);
+      if (!len || !send_packet(KL_TYPE_OTA_CHUNK, payload, len, true)) break; /* дошлём на следующем тике */
       resend_mask_ &= ~(1u << i);
     }
   }

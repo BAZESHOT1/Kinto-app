@@ -1,3 +1,4 @@
+import { ScreenTransition } from '../../../../src/components/transitions/ScreenTransition';
 import { ConfirmDialog } from '../../../../src/components/chat/ConfirmDialog';
 import { useCallStore } from '../../../../src/call/callStore';
 import { DirectChatResolver, directPeerFromParam } from '../../../../src/components/chat/DirectChatResolver';
@@ -56,7 +57,7 @@ import { useStore } from '../../../../src/state/useStore';
 const TYPE_LABEL: Record<string, string> = { direct: 'Диалог', group: 'Группа', channel: 'Канал' };
 
 /** Страница информации о чате: hero, быстрые действия, вкладки и управление чатом. */
-export default function ChatInfoScreenRoute() {
+function ChatInfoScreenRoute() {
   const routeParams = useLocalSearchParams<{ id: string }>();
   const peer = directPeerFromParam(String(routeParams.id ?? ''));
   if (peer) return <DirectChatResolver username={peer} render={(id) => <ChatInfoScreen forcedId={id} />} />;
@@ -1022,3 +1023,12 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
 });
+
+
+export default function ChatInfoScreenRouteScreen() {
+  return (
+    <ScreenTransition kind="origin">
+      <ChatInfoScreenRoute />
+    </ScreenTransition>
+  );
+}

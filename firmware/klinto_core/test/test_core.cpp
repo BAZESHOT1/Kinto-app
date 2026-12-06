@@ -1225,6 +1225,49 @@ static void test_delta_patcher(void) {
   CHECK(!kl_patch_parse_header(patch, 10, &hdr));
 }
 
+static void test_delta_patcher_diff(void) {
+  /* Версия 2: DIFF = база + разность, с токенами «без изменений». */
+  uint8_t base[100];
+  for (size_t i = 0; i < sizeof(base); ++i) base[i] = (uint8_t)(i * 5 + 1);
+  uint8_t target[100];
+  memcpy(target, base, sizeof(base));
+  target[10] = (uint8_t)(base[10] + 3);
+  target[11] = (uint8_t)(base[11] + 250);
+  target[70] = (uint8_t)(base[70] + 1);
+
+  uint8_t patch[256];
+  size_t o = 0;
+  const uint32_t magic = KL_PATCH_MAGIC;
+  memcpy(patch + o, &magic, 4); o += 4;
+  patch[o++] = KL_PATCH_VERSION_DIFF;
+  kl_write_le32(patch + o, sizeof(base)); o += 4;
+  kl_write_le32(patch + o, sizeof(target)); o += 4;
+  kl_sha256(target, sizeof(target), patch + o); o += 32;
+  patch[o++] = KL_PATCH_OP_DIFF;
+  kl_write_le32(patch + o, 0); o += 4;
+  kl_write_le16(patch + o, 100); o += 2;
+  patch[o++] = 0x80 | 9;          /* 10 байт без изменений */
+  patch[o++] = 1;                 /* 2 байта разности */
+  patch[o++] = 3; patch[o++] = 250;
+  patch[o++] = 0x80 | 57;         /* 58 байт без изменений (12..69) */
+  patch[o++] = 0;                 /* 1 байт разности (70) */
+  patch[o++] = 1;
+  patch[o++] = 0x80 | 28;         /* 29 байт без изменений (71..99) */
+  patch[o++] = KL_PATCH_OP_END;
+
+  uint8_t out[100];
+  size_t out_len = 0;
+  uint8_t sha[32];
+  CHECK(kl_patch_apply_memory(base, sizeof(base), patch, o, out, sizeof(out), &out_len, sha));
+  CHECK(out_len == sizeof(target));
+  CHECK(!memcmp(out, target, sizeof(target)));
+  /* Версия 3 неизвестна. */
+  patch[4] = 3;
+  CHECK(!kl_patch_apply_memory(base, sizeof(base), patch, o, out, sizeof(out), &out_len, sha));
+  patch[4] = KL_PATCH_VERSION;  /* DIFF в патче версии 1 недопустим */
+  CHECK(!kl_patch_apply_memory(base, sizeof(base), patch, o, out, sizeof(out), &out_len, sha));
+}
+
 struct FakeOta {
   uint8_t base[120];
   size_t base_len;
@@ -1678,6 +1721,7 @@ int main(void) {
   test_rpc_services();
   test_hybrid_mode();
   test_delta_patcher();
+  test_delta_patcher_diff();
   test_ota();
   test_presence_telemetry();
   test_owner_identity();

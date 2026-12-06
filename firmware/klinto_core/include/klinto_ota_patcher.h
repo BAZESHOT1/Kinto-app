@@ -5,6 +5,7 @@
  *   заголовок: "KLDP" | ver u8 | base_size u32 | target_size u32 | target_sha256[32]
  *   операции:  0x01 COPY {offset u32, length u32}
  *              0x02 ADD  {length u16, bytes[length]}
+ *              0x03 DIFF {base_off u32, out_len u16, токены} — только версия 2 (см. Hub ota.ts)
  *              0x00 END
  *
  * Патч применяется потоково: 4 КБ буфер, без загрузки всего образа в RAM.
@@ -18,6 +19,9 @@
 
 #define KL_PATCH_MAGIC 0x50444C4Bu /* "K L D P" little-endian */
 #define KL_PATCH_VERSION 1
+/* Версия 2 добавляет операцию DIFF (0x03); устройства со сборкой < KL_PATCH_V2_MIN_BUILD понимают только версию 1. */
+#define KL_PATCH_VERSION_DIFF 2
+#define KL_PATCH_V2_MIN_BUILD 259
 #define KL_PATCH_HEADER_SIZE 45
 #define KL_PATCH_BUFFER 4096
 #define KL_PATCH_MAX_ADD 4096
@@ -25,6 +29,7 @@
 #define KL_PATCH_OP_END 0x00
 #define KL_PATCH_OP_COPY 0x01
 #define KL_PATCH_OP_ADD 0x02
+#define KL_PATCH_OP_DIFF 0x03
 
 struct kl_patch_header_t {
   uint32_t base_size;
