@@ -19,6 +19,7 @@ import { startCallKeepAlive } from './callBackground';
 import { ParticipantSheet } from './ParticipantSheet';
 import { CallAudioSheet } from './CallAudioSheet';
 import { callFlag } from './callFlags';
+import { callBitrate } from './meshCodec';
 import { chooseCallChannel, getMeshLinkState, type ChannelChoice } from './meshLinkState';
 import {
   joinCallRoom,
@@ -256,7 +257,7 @@ function ActiveCall({ session }: { session: CallSession }) {
           }
         } else {
           // Без интернета вход в чужой звонок — один запрос по радио: callMeshJoin делает всё сразу.
-          res = (joinId ? (meshMode ? { callId: joinId } : await api.callJoin(joinId, session.key)) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key, mesh: meshChannel ? { bitrate: 1300, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' } : undefined })) as unknown as StartRes;
+          res = (joinId ? (meshMode ? { callId: joinId } : await api.callJoin(joinId, session.key)) : await api.callStart({ chatId: chatId || undefined, channel: meshChannel ?? 'internet', serverId: meshChannel || callFlag('nopick') ? undefined : await pickReachableServer(), sessionKey: session.key, mesh: meshChannel ? { bitrate: callBitrate(meshChannel), channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' } : undefined })) as unknown as StartRes;
         }
 
         if (cancelled || !res) return;
@@ -267,7 +268,7 @@ function ActiveCall({ session }: { session: CallSession }) {
           // E-kMesh: голос идёт Codec2 через модуль, комната LiveKit подключается шлюзом на сервере.
           const m = res.mesh
             ? { mesh: res.mesh, peers: res.peers }
-            : await api.callMeshJoin(res.callId, 1300, meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
+            : await api.callMeshJoin(res.callId, callBitrate(meshChannel!), meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh', session.key);
           meshRef.current = await startMeshVoice({ callId: res.callId, ...m.mesh, channel: meshChannel === 'l-kmesh' ? 'l-kmesh' : 'e-kmesh' }, () => {
             // Через kMesh нет списка комнаты: услышали голос — значит собеседник в звонке.
             showRemoteRef.current();
