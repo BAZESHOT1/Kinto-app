@@ -2,6 +2,8 @@ import { openPreview } from '../../state/previewBus';
 import React from 'react';
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   FlatList,
 
   Modal,
@@ -20,8 +22,18 @@ import { useReducedMotion } from '../useReducedMotion';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { saveToDevice } from '../../data/files';
 import { useGifBlocked } from '../../data/stickers';
+import { retryLong, useLongProgress } from '../../data/longText';
 import { BlockedMark } from '../stickers/BlockedMark';
 import { toggleVoice, useVoiceState } from './voicePlayback';
+
+/** Состояние передачи голосового по kMesh/сети: заливка волны по мере отправки или докачки. */
+export interface VoiceTransfer {
+  /** Доля 0…1. */
+  progress: number;
+  caption: string;
+  failed?: boolean;
+  onRetry?: () => void;
+}
 
 /** Размеры медиа-пузыря: крупное фото, но не на весь экран. */
 const MEDIA_W = 268;
@@ -382,8 +394,19 @@ function waveOf(id: string, n: number): number[] {
 }
 
 /** Голосовое сообщение: прозрачное поверх стеклянного пузыря, волна с прогрессом и время. */
-function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
+function MediaAudio({ item, width = MEDIA_W, transfer }: { item: ViewMessage; width?: number; transfer?: VoiceTransfer | null }) {
   const theme = useTheme();
+  const reduced = useReducedMotion();
+  const busy = Boolean(transfer && !transfer.failed);
+  // Пока звук передаётся, волна заливается по ходу передачи, а не по ходу воспроизведения.
+  const pulse = React.useRef(new Animated.Value(0)).current;
+  React.useEffect(() => {
+    if (!busy || reduced) return undefined;
+    const half = { duration: 800, easing: Easing.inOut(Easing.quad), useNativeDriver: false };
+    const loop = Animated.loop(Animated.sequence([Animated.timing(pulse, { toValue: 1, ...half }), Animated.timing(pulse, { toValue: 0, ...half })]));
+    loop.start();
+    return () => loop.stop();
+  }, [busy, reduced, pulse]);
   const mine = Boolean(item.mine);
   const voice = useVoiceState(item);
   const { playing, loading, broken, position } = voice;
@@ -391,7 +414,7 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
   const duration = voice.duration ?? item.file?.duration ?? null;
   const bars = React.useMemo(() => waveOf(String(item.id), 30), [item.id]);
 
-  const progress = duration ? Math.min(1, position / duration) : 0;
+  const progress = transfer ? Math.max(0, Math.min(1, transfer.progress)) : duration ? Math.min(1, position / duration) : 0;
   const played = theme.dark || mine ? (mine && !theme.dark ? theme.onAccent : '#FFFFFF') : theme.accent;
   const rest = theme.dark ? 'rgba(255,255,255,0.32)' : mine ? 'rgba(26,18,6,0.3)' : 'rgba(0,0,0,0.22)';
   const timeColor = theme.dark ? 'rgba(255,255,255,0.7)' : theme.textSecondary;
@@ -399,20 +422,33 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
 
   return (
     <Pressable
-      onPress={() => toggleVoice(item)}
+      onPress={() => {
+        if (transfer?.failed) transfer.onRetry?.();
+        else if (!transfer) toggleVoice(item);
+      }}
+      disabled={busy}
       accessibilityRole="button"
-      accessibilityLabel={playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
+      accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
       style={({ pressed }) => [styles.audioCard, { width: Math.min(width, 280), opacity: pressed ? 0.85 : 1 }]}
     >
       <View style={[styles.audioPlay, { backgroundColor: theme.accent }]}>
-        {loading ? (
+        {transfer?.failed ? (
+          <Ionicons name="refresh" size={20} color={theme.onAccent} />
+        ) : busy ? (
+          <Text style={{ color: theme.onAccent, fontSize: 12, fontWeight: '800', fontVariant: ['tabular-nums'] as never }}>{Math.round(progress * 100)}%</Text>
+        ) : loading ? (
           <ActivityIndicator size="small" color={theme.onAccent} />
         ) : (
           <Ionicons name={playing ? 'pause' : 'play'} size={20} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
         )}
       </View>
       <View style={{ flex: 1, gap: 4 }}>
-        <View style={styles.waveRow}>
+        <Animated.View
+          style={[
+            styles.waveRow,
+            busy && !reduced ? { opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.7, 1] }) } : null,
+          ]}
+        >
           {bars.map((v, i) => (
             <View
               key={i}
@@ -421,19 +457,34 @@ function MediaAudio({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
                 maxWidth: 3,
                 borderRadius: 2,
                 height: Math.round(4 + v * 20),
-                backgroundColor: (i + 0.5) / bars.length <= progress ? played : rest,
+                backgroundColor: transfer?.failed ? rest : (i + 0.5) / bars.length <= progress ? played : rest,
               }}
             />
           ))}
-        </View>
+        </Animated.View>
         <Text style={{ color: timeColor, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
           {formatDuration(shown ?? 0) || '0:00'}
+          {transfer ? (transfer.failed ? ' · не передано, нажмите для повтора' : ` · ${transfer.caption}`) : ''}
           {broken ? ' · не удалось воспроизвести' : ''}
           {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
         </Text>
       </View>
     </Pressable>
   );
+}
+
+/** Голосовое, которое ещё докачивается по kMesh: скелетон волны с заливкой по числу полученных частей. */
+function MediaVoiceIncoming({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
+  const ref = item.longRef;
+  const got = useLongProgress(ref?.id);
+  const share = got && got.total > 0 ? got.have / got.total : 0;
+  const transfer: VoiceTransfer = {
+    progress: Math.max(0.04, share),
+    caption: got && got.total > 0 ? `загрузка по kMesh · ${got.have}/${got.total}` : 'загрузка по kMesh',
+    failed: got?.failed,
+    onRetry: ref ? () => retryLong(ref) : undefined,
+  };
+  return <MediaAudio item={{ ...item, file: { id: 'pending', key: '', name: 'voice-kmesh.c2', mime: 'audio/codec2', size: 0 } }} width={width} transfer={transfer} />;
 }
 
 /** Компактная карточка документа: имя и размер остаются, как в Telegram. */
@@ -500,9 +551,12 @@ export function MediaMessage({
   uploading,
   progressPct,
   stageLabel,
+  transfer,
 }: {
   item: ViewMessage;
   previewUri?: string;
+  /** Передача голосового по kMesh/сети (заливка волны). */
+  transfer?: VoiceTransfer | null;
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
@@ -530,6 +584,10 @@ export function MediaMessage({
         <BlockedMark size={140} />
       </View>
     );
+  }
+
+  if (!item.file && item.longRef) {
+    return <MediaVoiceIncoming item={item} width={mediaW} />;
   }
 
   if (!item.file && !previewUri) {
@@ -573,7 +631,7 @@ export function MediaMessage({
   }
 
   if (mime.startsWith('audio/') && (item.file?.name ?? '').toLowerCase().startsWith('voice-')) {
-    return <MediaAudio item={item} width={mediaW} />;
+    return <MediaAudio item={item} width={mediaW} transfer={transfer} />;
   }
 
   return <MediaDocument item={item} width={mediaW} />;

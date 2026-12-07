@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.1",
+    "version": "1.32.2",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "dark",

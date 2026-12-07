@@ -19,7 +19,7 @@ import Reanimated, {
   withSpring,
 } from 'react-native-reanimated';
 import type { ViewMessage } from '../data/messaging';
-import { MediaMessage, isGifFile } from './chat/MediaMessage';
+import { MediaMessage, isGifFile, type VoiceTransfer } from './chat/MediaMessage';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
 import { ReactionRow } from './chat/ReactionRow';
@@ -370,6 +370,18 @@ function MessageBubbleBase({
   const uploading = item.mine && item.pending && (uploadStage != null || (uploadProgress != null && uploadProgress < 1));
   const progressPct = Math.round(Math.max(0, Math.min(1, uploadProgress ?? 0)) * 100);
   const asChannel = Boolean(ext.asChannel || asChannelTitle);
+  // Голосовое в пути: заливка волны по ходу передачи (kMesh или сеть); при ошибке — повтор по нажатию.
+  const isVoiceFile = (item.file?.mime ?? '').startsWith('audio/') && (item.file?.name ?? '').toLowerCase().startsWith('voice-');
+  const voiceTransfer: VoiceTransfer | null =
+    item.kind === 'media' && item.mine && isVoiceFile
+      ? isFailed && onRetryUpload
+        ? { progress: 0, caption: '', failed: true, onRetry: onRetryUpload }
+        : mesh
+          ? { progress: mesh.progress, caption: `kMesh · ${mesh.caption}` }
+          : uploading
+            ? { progress: Math.max(0.04, progressPct / 100), caption: uploadStage ? STAGE_LABEL[uploadStage] : 'отправка' }
+            : null
+      : null;
 
   const menu = () => {
     const buttons: { text: string; onPress?: () => void; style?: 'destructive' | 'cancel' }[] = [];
@@ -596,7 +608,7 @@ function MessageBubbleBase({
 
           {item.kind === 'media' ? (
             <View>
-              {item.text ? richText(
+              {item.text && !(item.longRef && !item.file) ? richText(
                 item.text,
                 highlight,
                 item.mine ? onMine : theme.textPrimary,
@@ -623,6 +635,7 @@ function MessageBubbleBase({
                       uploading={uploading}
                       progressPct={progressPct}
                       stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
+                      transfer={voiceTransfer}
                     />
                   )}
             </View>

@@ -1608,15 +1608,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     } catch {
       /* звук не критичен */
     }
-    const send = () => startMediaUpload(file, replyTo?.id);
-    if (channel !== 'internet' && file.mime !== 'audio/codec2') {
-      Alert.alert('Медиа только через интернет', 'Голосовое будет отправлено, когда появится интернет. Продолжить?', [
-        { text: 'Отмена', style: 'cancel' },
-        { text: 'Продолжить', onPress: send },
-      ]);
-      return;
-    }
-    send();
+    // Без подтверждений: по kMesh голосовое уходит сразу (запись ограничена 60 с), иначе ждёт интернета в очереди.
+    startMediaUpload(file, replyTo?.id);
   }
 
   /* -------------------------------------------- drag&drop файлов (только web) */
