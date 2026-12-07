@@ -4,11 +4,12 @@
  * Сообщения уходят под шапку/поле ввода: у внутренней границы блока контент чёткий, к краю экрана размытие
  * нарастает без заметных ступеней. Блок ничего не закрашивает — только размывает то, что под ним.
  *  - Web: несколько слоёв backdrop-filter с маской-градиентом.
- *  - Native: стопка BlurView разной высоты (expo-blur не умеет маски, ступени сглажены малым шагом).
+ *  - Native: один BlurView + градиент цвета фона (без стопки слоёв).
  */
 import React from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
-import { BlurView } from '../AppBlur';
+import { BlurView as ExpoBlurView } from 'expo-blur';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../theme/useTheme';
 import { NATIVE_BLUR_OK } from '../blurSupport';
 
@@ -49,20 +50,36 @@ export function ProgressiveBlur({ edge, height }: { edge: 'top' | 'bottom'; heig
     );
   }
 
+  // Native: один BlurView (не стопка: каждый слой добавлял свой tint и давал серые ступени; на iOS 26 AppBlur
+  // превращал каждый слой в «стекло») + плавный градиент цвета фона, скрывающий жёсткую границу размытия.
+  const bg = theme.background;
+  const solid = withAlpha(bg, 0.85);
+  const clear = withAlpha(bg, 0);
   return (
     <View pointerEvents="none" style={[styles.box, pos, { height }]}>
-      {BLUR_STEPS_PX.map((_, k) => (
-        <BlurView
-          key={k}
-          pointerEvents="none"
-          intensity={7}
-          tint={theme.dark ? 'dark' : 'light'}
-          experimentalBlurMethod="dimezisBlurView"
-          style={[styles.band, pos, { height: (height * (n - k)) / n }]}
-        />
-      ))}
+      <ExpoBlurView
+        pointerEvents="none"
+        intensity={40}
+        tint={theme.dark ? 'dark' : 'light'}
+        experimentalBlurMethod="dimezisBlurView"
+        style={StyleSheet.absoluteFill}
+      />
+      <LinearGradient
+        pointerEvents="none"
+        colors={edge === 'top' ? [solid, clear] : [clear, solid]}
+        style={StyleSheet.absoluteFill}
+      />
     </View>
   );
+}
+
+function withAlpha(color: string, a: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (m) {
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+  }
+  return a === 0 ? 'rgba(0,0,0,0)' : color;
 }
 
 const styles = StyleSheet.create({
