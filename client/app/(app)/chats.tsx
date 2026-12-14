@@ -7,7 +7,7 @@
  * каждого чата (клиентская расшифровка). Фейковых строк нет.
  */
 import { TabSlide } from '../../src/components/transitions/TabSlide';
-import { stickerFallback } from '../../src/data/stickers';
+import { stickerFallback, parseStickerText } from '../../src/data/stickers';
 import { usePathname } from 'expo-router';
 import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -89,7 +89,7 @@ import { onReadAllRequest } from '../../src/state/chatEvents';
 import { dbGet, dbSet } from '../../src/data/db';
 import { useSearchGroupsSafe, type GroupSearchItem } from '../../src/components/chatinfo/ManageData';
 import { hasRight, visibilityLabel, normalizeVisibility } from '../../src/components/chatinfo/ManageTypes';
-import { previewTextOf } from '../../src/data/voiceLabel';
+import { previewTextOf, VOICE_LABEL } from '../../src/data/voiceLabel';
 
 /* ------------------------------------------------------------------ утилиты */
 
@@ -105,17 +105,29 @@ const SEARCH_HIDE_AFTER = 100;
 const SEARCH_HIDE_DELTA = 8;
 const SEARCH_SCROLL_THROTTLE_MS = 80;
 
+const WEEKDAYS_SHORT = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
+/**
+ * Дата строки чата в стиле Telegram: сегодня — «HH:MM», вчера — «Вчера»,
+ * последние дни — день недели, этот год — «день месяц», старше — «д.м.гг».
+ */
 const timeAgo = (iso: string): string => {
-  const d = new Date(iso).getTime();
-  if (!Number.isFinite(d)) return '';
-  const min = Math.floor((Date.now() - d) / 60_000);
-  if (min < 1) return 'сейчас';
-  if (min < 60) return `${min} мин`;
-  const h = Math.floor(min / 60);
-  if (h < 24) return `${h} ч`;
-  if (h < 48) return 'вчера';
-  const dd = new Date(d);
-  return `${dd.getDate()}.${dd.getMonth() + 1}`;
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t);
+  const now = new Date();
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+  const dayMs = 86_400_000;
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDay) / dayMs);
+  if (diffDays === 1) return 'Вчера';
+  if (diffDays > 1 && diffDays < 7) return WEEKDAYS_SHORT[d.getDay()];
+  if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}`;
+  return `${d.getDate()}.${d.getMonth() + 1}.${String(d.getFullYear()).slice(2)}`;
 };
 
 const activityOf = (c: Chat): number => {
@@ -263,6 +275,16 @@ type SearchRow =
   | { kind: 'message'; hit: MessageSearchHit };
 
 type SearchFilter = 'all' | 'people' | 'chats' | 'groups' | 'channels' | 'messages';
+
+/** Клиентский фильтр основного списка (выводится из уже загруженных чатов, без сети). */
+type ListFilter = 'all' | 'unread' | 'groups' | 'channels';
+
+const LIST_FILTERS: { key: ListFilter; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
+  { key: 'all', label: 'Все', icon: 'chatbubbles-outline' },
+  { key: 'unread', label: 'Непрочитанные', icon: 'mail-unread-outline' },
+  { key: 'groups', label: 'Группы', icon: 'people-outline' },
+  { key: 'channels', label: 'Каналы', icon: 'megaphone-outline' },
+];
 
 const FILTERS: { key: SearchFilter; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
   { key: 'all', label: 'Все', icon: 'apps' },
@@ -608,6 +630,7 @@ export function ChatsList() {
     marginLeft: interpolate(searchProgress.value, [0, 1], [8, 0]),
   }));
   const [filter, setFilter] = useState<SearchFilter>('all');
+  const [listFilter, setListFilter] = useState<ListFilter>('all');
   const [meshHits, setMeshHits] = useState<Array<{ entityId: number; type: number; name: string }>>([]);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
@@ -1515,8 +1538,26 @@ export function ChatsList() {
     [openRowId, searchFocused, search, setSearchHiddenAnimated, pinnedHeaderOpacity],
   );
 
+  const listFilterCounts = useMemo(
+    () => ({
+      all: allChats.length,
+      unread: allChats.filter((c) => (c.unread ?? 0) > 0).length,
+      groups: allChats.filter((c) => c.type === 'group').length,
+      channels: allChats.filter((c) => c.type === 'channel').length,
+    }),
+    [allChats],
+  );
+
   const chatRows = useMemo<ChatListRow[]>(() => {
-    const sorted = [...allChats].sort((a, b) => activityOf(b) - activityOf(a));
+    const filtered =
+      listFilter === 'all'
+        ? allChats
+        : listFilter === 'unread'
+          ? allChats.filter((c) => (c.unread ?? 0) > 0)
+          : listFilter === 'groups'
+            ? allChats.filter((c) => c.type === 'group')
+            : allChats.filter((c) => c.type === 'channel');
+    const sorted = [...filtered].sort((a, b) => activityOf(b) - activityOf(a));
     const pinnedList = sorted.filter((c) => isPinned(c.id));
     const restAll = sorted.filter((c) => !isPinned(c.id));
     // Телеграм-подобная пагинация: сначала 30 строк, остальное по скроллу.
@@ -1530,7 +1571,7 @@ export function ChatsList() {
       rest.forEach((chat) => rows.push({ kind: 'chat', chat }));
     }
     return rows;
-  }, [allChats, isPinned, chatPage]);
+  }, [allChats, isPinned, chatPage, listFilter]);
 
   // Список закреплённых чатов: по нему включается серый фон шапки и строк.
   const pinnedChats = useMemo(
@@ -1673,6 +1714,7 @@ export function ChatsList() {
 
 
   const noChats = allChats.length === 0 && archivedChats.length === 0;
+  const filteredEmpty = !chats.isLoading && !noChats && listFilter !== 'all' && chatRows.length === 0;
   const queryTooShort = Boolean(search.trim()) && search.trim().replace(/^@+/, '').length < 2;
   const queryActive = search.trim().length >= 2;
   const noResults = Boolean(activeQuery) && !searching && total === 0;
@@ -1877,6 +1919,10 @@ export function ChatsList() {
         </Reanimated.View>
       </View>
 
+      {!selecting ? (
+        <ListFilterChips theme={theme} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+      ) : null}
+
       {selecting ? (
         <View style={{ marginBottom: 10 }}>
           <SelectionToolbar
@@ -1922,7 +1968,19 @@ export function ChatsList() {
 
       {/* Без интернета HTTP-ошибки ожидаемы: данные идут через kMesh, красную ошибку не показываем. */}
       {(error || queryError) && transportOnline ? (
-        <Text style={{ color: theme.danger, marginTop: 8, fontSize: 13 }}>{error || queryError}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 8 }}>
+          <Text style={{ color: theme.danger, fontSize: 13, flexShrink: 1 }}>{error || queryError}</Text>
+          <Pressable
+            onPress={() => void refreshAll()}
+            accessibilityRole="button"
+            accessibilityLabel="Повторить загрузку"
+            hitSlop={8}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 4, minHeight: 32 }}
+          >
+            <Ionicons name="refresh-outline" size={14} color={theme.accent} />
+            <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>Повторить</Text>
+          </Pressable>
+        </View>
       ) : null}
       {meshRefreshing && !search.trim() ? (
         <MotiView
@@ -1953,6 +2011,26 @@ export function ChatsList() {
           />
           <OnboardingCard />
         </View>
+      ) : filteredEmpty ? (
+        <EmptyState
+          icon={listFilter === 'unread' ? 'mail-unread-outline' : listFilter === 'groups' ? 'people-outline' : 'megaphone-outline'}
+          title={
+            listFilter === 'unread'
+              ? 'Нет непрочитанных чатов'
+              : listFilter === 'groups'
+                ? 'Нет групп'
+                : 'Нет каналов'
+          }
+          subtitle={
+            listFilter === 'unread'
+              ? 'Все сообщения прочитаны. Новые непрочитанные чаты появятся здесь.'
+              : listFilter === 'groups'
+                ? 'Вы пока не состоите в группах. Найдите группу через поиск.'
+                : 'Вы пока не подписаны на каналы. Найдите канал через поиск.'
+          }
+          actionLabel="Показать все чаты"
+          onAction={() => setListFilter('all')}
+        />
       ) : (
         <>
           <FlashList
@@ -1975,7 +2053,7 @@ export function ChatsList() {
               paddingBottom: listBottomReserve(insets.bottom),
             }}
             ListFooterComponent={
-              archivedChats.length ? (
+              listFilter === 'all' && archivedChats.length ? (
                 <ArchiveSection
                   theme={theme}
                   reduced={reduced}
@@ -2158,10 +2236,10 @@ const SearchField = React.forwardRef<
       fill={GLASS_FILL_BUTTON}
       style={[styles.searchWrap, leftAligned ? { height: 48 } : null]}
     >
-      {expanded || leftAligned ? <Ionicons name="search" size={20} color="#8E8E93" /> : null}
+      {expanded || leftAligned ? <Ionicons name="search" size={20} color={theme.textSecondary} /> : null}
       {!expanded && !value && !leftAligned ? (
         <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, { alignItems: 'center', justifyContent: 'center' }]}>
-          <Text style={{ textAlign: 'center', color: '#8E8E93', fontSize: 15 }}>
+          <Text style={{ textAlign: 'center', color: theme.textSecondary, fontSize: 15 }}>
             {placeholder}
           </Text>
         </View>
@@ -2174,7 +2252,7 @@ const SearchField = React.forwardRef<
         onBlur={onBlur}
         onSubmitEditing={onSubmit}
         placeholder={expanded || value || leftAligned ? placeholder : undefined}
-        placeholderTextColor="#636366"
+        placeholderTextColor={theme.textDisabled}
         accessibilityLabel="Поиск людей, чатов, групп, каналов и сообщений"
         returnKeyType="search"
         autoCapitalize="none"
@@ -2187,12 +2265,12 @@ const SearchField = React.forwardRef<
           accessibilityRole="button"
           accessibilityLabel="Закрыть поиск"
           hitSlop={8}
-          style={{ width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: '#2C2C2E' }}
+          style={{ width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.surfacePressed }}
         >
-          <Ionicons name="close" size={13} color="#FFFFFF" />
+          <Ionicons name="close" size={13} color={theme.textPrimary} />
         </Pressable>
       ) : value ? (
-        <Pressable onPress={onClear} accessibilityRole="button" accessibilityLabel="Очистить поиск" style={styles.searchClear}>
+        <Pressable onPress={onClear} accessibilityRole="button" accessibilityLabel="Очистить поиск" hitSlop={8} style={styles.searchClear}>
           <Ionicons name="close-circle" size={18} color={theme.textDisabled} />
         </Pressable>
       ) : null}
@@ -2308,6 +2386,66 @@ function MeshLoadingBar({ theme, label }: { theme: ReturnType<typeof useTheme>; 
         style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: theme.accentSoft }}
       />
     </View>
+  );
+}
+
+/** Чипсы-фильтр основного списка чатов: принадлежность считается из загруженного списка. */
+function ListFilterChips({
+  theme,
+  value,
+  counts,
+  onChange,
+}: {
+  theme: ReturnType<typeof useTheme>;
+  value: ListFilter;
+  counts: Record<ListFilter, number>;
+  onChange: (f: ListFilter) => void;
+}) {
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={{ flexGrow: 0, flexShrink: 0 }}
+      contentContainerStyle={{ gap: 6, paddingVertical: 4, paddingBottom: 6 }}
+      keyboardShouldPersistTaps="handled"
+    >
+      {LIST_FILTERS.map((f) => {
+        const active = value === f.key;
+        const count = counts[f.key];
+        return (
+          <Pressable
+            key={f.key}
+            onPress={() => onChange(f.key)}
+            accessibilityRole="button"
+            accessibilityLabel={`${f.label}: ${count}`}
+            accessibilityState={{ selected: active }}
+            style={({ pressed }) => [
+              styles.filterTab,
+              {
+                backgroundColor: active
+                  ? theme.accent
+                  : pressed
+                    ? theme.surfacePressed
+                    : Platform.OS === 'web'
+                      ? theme.glass
+                      : theme.surface,
+                borderColor: active ? theme.accent : theme.glassBorder,
+              },
+            ]}
+          >
+            <Ionicons name={f.icon} size={14} color={active ? theme.onAccent : theme.textSecondary} />
+            <Text style={{ color: active ? theme.onAccent : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
+              {f.label}
+            </Text>
+            {count > 0 ? (
+              <View style={[styles.filterCount, { backgroundColor: active ? 'rgba(0,0,0,0.16)' : theme.accentSoft }]}>
+                <Text style={{ color: active ? theme.onAccent : theme.accent, fontSize: 10, fontWeight: '800' }}>{count}</Text>
+              </View>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </ScrollView>
   );
 }
 
@@ -2694,21 +2832,50 @@ export function ChatRow({
       new Date(localPreview.at).getTime() >= new Date(last.createdAt).getTime())
       ? localPreview
       : null;
-  const who = freshPreview?.mine || last?.senderUsername === myUsername ? 'Вы: ' : '';
-  const previewText = stickerFallback(freshPreview?.text || (typeof last?.text === 'string' ? last.text : ''));
+  const mineLast = Boolean(freshPreview?.mine || last?.senderUsername === myUsername);
+  const rawPreview = freshPreview?.text || (typeof last?.text === 'string' ? last.text : '');
   const mediaKind = freshPreview?.kind ?? last?.kind ?? '';
-  const body = previewText
-    ? previewText
-    : last || freshPreview
-      ? mediaKind === 'text' || !mediaKind
-        ? 'Сообщение'
-        : 'Медиа'
-      : chat.type === 'channel'
-        ? 'нет постов'
-        : chat.type === 'support'
-          ? 'Напишите нам, если у вас есть вопросы'
-          : 'нет сообщений';
-  const preview = `${who}${body}`;
+  // Тип последнего сообщения для иконки превью. MIME/имени файла в превью и
+  // lastMessage нет, поэтому «медиа» остаётся обобщённым — точнее не врём.
+  let previewIcon: keyof typeof Ionicons.glyphMap | null = null;
+  let body: string;
+  if (parseStickerText(rawPreview) || mediaKind === 'sticker') {
+    previewIcon = 'happy-outline';
+    body = stickerFallback(rawPreview) || 'Стикер';
+  } else if (rawPreview.trim() === VOICE_LABEL || mediaKind === 'voice') {
+    previewIcon = 'mic-outline';
+    body = VOICE_LABEL;
+  } else if (rawPreview.trim()) {
+    body = stickerFallback(rawPreview);
+  } else if (last || freshPreview) {
+    if (mediaKind === 'media') {
+      previewIcon = 'image-outline';
+      body = 'Медиа';
+    } else if (mediaKind === 'photo' || mediaKind === 'image') {
+      previewIcon = 'image-outline';
+      body = 'Фото';
+    } else if (mediaKind === 'gif') {
+      previewIcon = 'images-outline';
+      body = 'GIF';
+    } else if (mediaKind === 'file') {
+      previewIcon = 'document-outline';
+      body = 'Файл';
+    } else {
+      body = 'Сообщение';
+    }
+  } else if (chat.type === 'channel') {
+    body = 'нет постов';
+  } else if (chat.type === 'support') {
+    body = 'Напишите нам, если у вас есть вопросы';
+  } else {
+    body = 'нет сообщений';
+  }
+  // В группах показываем отправителя, но только когда превью точно от lastMessage.
+  const groupSender =
+    !mineLast && chat.type === 'group' && last && (!freshPreview || freshPreview.id === last.id)
+      ? chat.members?.find((m) => m.username === last.senderUsername)?.displayName || last.senderUsername
+      : '';
+  const preview = `${mineLast ? 'Вы: ' : groupSender ? `${groupSender}: ` : ''}${body}`;
   const timeStr = last ? timeAgo(last.createdAt) : '';
   const pendingRequests = chat.pendingRequests ?? 0;
   const showRequests = pendingRequests > 0 && hasRight(chat, myUsername, 'manageRequests');
@@ -2747,14 +2914,24 @@ export function ChatRow({
       accessibilityRole="button"
       accessibilityLabel={`${selecting ? (selected ? 'Снять выбор с ' : 'Выбрать ') : 'Открыть '}${title}${
         unread ? `, непрочитанных ${unread}` : ''
-      }${muted ? ', без звука' : ''}`}
-      style={({ pressed }) => [
+      }${muted ? ', без звука' : ''}${pinned ? ', закреплён' : ''}`}
+      style={({ pressed, hovered }) => [
         styles.row,
         {
-          backgroundColor: selected ? '#1C1C1E' : active ? theme.surface : pressed ? '#161618' : 'transparent',
-          borderWidth: active ? 1 : 0,
-          borderColor: theme.textSecondary,
-          borderRadius: active ? 20 : 0,
+          backgroundColor: selected || active
+            ? theme.accentSoft
+            : pressed
+              ? theme.surfacePressed
+              : hovered
+                ? theme.surface
+                : 'transparent',
+          // Граница всегда 1px (прозрачная у неактивных): переключение подсветки
+          // не двигает содержимое строки.
+          borderWidth: 1,
+          borderColor: active || selected ? theme.accent : 'transparent',
+          borderRadius: active || selected ? 16 : 0,
+          overflow: active || selected ? 'hidden' : undefined,
+          ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
         },
       ]}
       {...(webMenu as {})}
@@ -2793,37 +2970,67 @@ export function ChatRow({
             <Ionicons name={chat.type === 'channel' ? 'megaphone' : 'people'} size={12} color={theme.textPrimary} />
           </View>
         ) : online ? (
-          <View style={[styles.onlineDot, { backgroundColor: '#30D158', borderColor: theme.background }]} />
+          <View style={[styles.onlineDot, { backgroundColor: theme.success, borderColor: theme.background }]} />
         ) : null}
       </View>
 
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1 }}>
-            <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 17, flexShrink: 1 }} numberOfLines={1}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1, minWidth: 0 }}>
+            <Text
+              style={{
+                color: muted && !unread ? theme.textSecondary : theme.textPrimary,
+                fontWeight: unread ? '700' : '600',
+                fontSize: 17,
+                flexShrink: 1,
+              }}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
               {title}
             </Text>
             {muted ? <Ionicons name="notifications-off" size={12} color={theme.textDisabled} /> : null}
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, flexShrink: 0 }}>
             {showChecks ? (
               <Ionicons
                 name={last?.read ? 'checkmark-done' : 'checkmark'}
                 size={13}
-                color={last?.read ? '#30D158' : theme.textDisabled}
+                color={last?.read ? theme.success : theme.textDisabled}
               />
             ) : null}
-            <Text style={{ color: theme.textSecondary, fontSize: 13, fontVariant: ['tabular-nums'] as never }}>{timeStr}</Text>
+            <Text
+              style={{
+                color: muted ? theme.textDisabled : unread ? theme.accent : theme.textSecondary,
+                fontSize: 13,
+                fontVariant: ['tabular-nums'] as never,
+                minWidth: 38,
+                textAlign: 'right',
+              }}
+              numberOfLines={1}
+            >
+              {timeStr}
+            </Text>
           </View>
         </View>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8, alignItems: 'flex-end' }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 3 }}>
+          {previewIcon ? (
+            <Ionicons name={previewIcon} size={14} color={theme.textSecondary} style={{ flexShrink: 0 }} />
+          ) : null}
           <Text
-            style={{ color: theme.textSecondary, fontSize: 14, marginTop: 2, flexShrink: 1, lineHeight: 19 }}
-            numberOfLines={2}
+            style={{
+              color: muted ? theme.textDisabled : unread ? theme.textPrimary : theme.textSecondary,
+              fontSize: 14,
+              fontWeight: unread ? '600' : '400',
+              flex: 1,
+              minWidth: 0,
+            }}
+            numberOfLines={1}
+            ellipsizeMode="tail"
           >
             {preview}
           </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             {showRequests ? (
               <View
                 style={{
@@ -2836,8 +3043,8 @@ export function ChatRow({
                   height: 22,
                 }}
               >
-                <Ionicons name="mail-unread" size={10} color="#FFD60A" />
-                <Text style={{ color: '#FFD60A', fontSize: 10.5, fontWeight: '700' }}>{pendingRequests}</Text>
+                <Ionicons name="mail-unread" size={10} color={theme.warning} />
+                <Text style={{ color: theme.warning, fontSize: 10.5, fontWeight: '700' }}>{pendingRequests}</Text>
               </View>
             ) : null}
             {unread > 0 ? (
@@ -2852,7 +3059,7 @@ export function ChatRow({
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ color: muted ? theme.textPrimary : theme.onAccent, fontSize: 12, fontWeight: '700' }}>
+                <Text style={{ color: muted ? theme.textSecondary : theme.onAccent, fontSize: 12, fontWeight: '700' }}>
                   {unread > 99 ? '99+' : unread}
                 </Text>
               </View>
@@ -2861,7 +3068,7 @@ export function ChatRow({
           </View>
         </View>
       </View>
-      <View pointerEvents="none" style={styles.rowDivider} />
+      <View pointerEvents="none" style={[styles.rowDivider, { backgroundColor: theme.line }]} />
     </PressableScale>
   );
 }
@@ -3244,7 +3451,7 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   searchInput: { flex: 1, paddingVertical: 0, fontSize: 15 },
-  searchClear: { padding: 4 },
+  searchClear: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
   historyChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3291,9 +3498,9 @@ const styles = StyleSheet.create({
     gap: 5,
     borderWidth: 1,
     borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    minHeight: 27,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    minHeight: 36,
   },
   filterCount: { borderRadius: 999, paddingHorizontal: 4, minWidth: 15, alignItems: 'center' },
   hintCard: {
