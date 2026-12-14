@@ -11,6 +11,10 @@ export function useBodyBackground(): void {
     const h = document.documentElement;
     b.style.backgroundColor = theme.background;
     h.style.backgroundColor = theme.background;
+    // #root красится напрямую (не через CSS inherit): корень приложения не
+    // должен зависеть от цепочки html→body→#root в первом кадре/hydration.
+    const root = document.getElementById('root');
+    if (root) root.style.backgroundColor = theme.background;
     b.style.color = theme.textPrimary;
     // Safari/Chrome красят системные панели (адресная строка, нижний тулбар) по theme-color и color-scheme.
     h.style.colorScheme = theme.dark ? 'dark' : 'light';

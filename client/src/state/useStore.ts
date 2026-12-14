@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { kv } from '../crypto/storage';
+import { syncKv } from '../storage/kv';
 import { saveChatPreview, type ChatPreview } from '../data/cache';
 import type { Chat, SearchHistoryEntry, User } from '../data/api';
 import type { AccentName } from '../theme/theme';
@@ -153,6 +154,16 @@ const MODULE_NOTIFY: ModuleNotify[] = ['all', 'inapp', 'requests', 'off'];
 
 /** Тема читается синхронно при старте (web), иначе первый кадр рисуется светлой темой и часть строк остаётся с тёмным текстом. */
 function readStoredTheme(): ThemeName {
+  // Синхронное зеркало (MMKV на native / localStorage на web через syncKv):
+  // первый кадр красится сразу в сохранённую тему, а не в 'system'→ОС до
+  // асинхронного чтения kv в RootLayout (иначе при ОС=светлая и теме=тёмная
+  // внешние слои успевают показаться кремовой подложкой светлой темы).
+  try {
+    const mirrored = syncKv.getString('sg:theme');
+    if (mirrored === 'dark' || mirrored === 'light' || mirrored === 'system') return mirrored;
+  } catch {
+    /* хранилище недоступно */
+  }
   try {
     if (typeof localStorage !== 'undefined') {
       const v = localStorage.getItem('sg:theme');
@@ -161,6 +172,11 @@ function readStoredTheme(): ThemeName {
   } catch {
     /* хранилище недоступно */
   }
+  // SSR (web static render в Node): localStorage нет, а useColorScheme на
+  // сервере всегда 'light' — рендер в 'system' красил оболочку светлой темой
+  // (#FAF8F5), которая потом расходилась с тёмной гидратацией. Тёмная — тема
+  // по умолчанию приложения, её и рендерим на сервере.
+  if (typeof window === 'undefined') return 'dark';
   return 'system';
 }
 
@@ -168,6 +184,12 @@ export const useStore = create<AppState>((set, get) => ({
   themeName: readStoredTheme(),
   setThemeName: (themeName) => {
     set({ themeName });
+    // Синхронное зеркало для первого кадра следующего запуска (см. readStoredTheme).
+    try {
+      syncKv.setString('sg:theme', themeName);
+    } catch {
+      /* зеркало необязательно: асинхронный kv ниже остаётся источником правды */
+    }
     void kv.set('sg:theme', themeName);
   },
   accentName: 'orange',

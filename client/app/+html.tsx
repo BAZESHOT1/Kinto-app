@@ -10,7 +10,16 @@ export default function Root({ children }: PropsWithChildren) {
         <meta charSet="utf-8" />
         <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
-        <meta name="theme-color" content="#0A0E14" />
+        <meta name="theme-color" content="#08080E" />
+        {/* Pre-paint: фон первого кадра = сохранённая тема из localStorage (sg:theme /
+            klinto:sync:sg:theme), 'system' — по matchMedia. Цвета — токены theme.ts
+            (dark #08080E / light #FAF8F5), чтобы SSR/первый кадр не светили кремовой
+            подложкой светлой темы вокруг тёмного приложения (и наоборот). */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var t=null;try{t=localStorage.getItem('sg:theme')||localStorage.getItem('klinto:sync:sg:theme')}catch(e){}var light=t==='light'||((t!=='dark'&&t!=='light')&&window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches);var bg=light?'#FAF8F5':'#08080E';var h=document.documentElement;h.style.backgroundColor=bg;h.style.colorScheme=light?'light':'dark';var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',bg)}catch(e){}})();`,
+          }}
+        />
         <meta
           name="description"
           content="Kinto — приватный мессенджер на рое узлов: чаты, каналы, секретные диалоги и свои устройства хранения."
@@ -38,7 +47,7 @@ export default function Root({ children }: PropsWithChildren) {
         <style
       id="bg-root"
       dangerouslySetInnerHTML={{
-        __html: `html,body{margin:0;padding:0;background:#0A0E14;height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation}body{color:#E8F0FA;color-scheme:dark}html.full,html.full body{height:var(--full-h) !important;min-height:var(--full-h)}html.kb,html.kb body{height:var(--app-h) !important}html.kb body{position:fixed;left:0;right:0;top:var(--app-top,0px)}#scaling-root{display:none}#root{height:100%;overscroll-behavior:none;background:inherit}[style*="overflow-y: auto"],[style*="overflow-y: scroll"],[style*="overflow: auto"],[style*="overflow: scroll"]{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}*,*::before,*::after{-webkit-tap-highlight-color:transparent}[role=button],[role=button] *,button,button *,[role=tab],[role=tab] *,a{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}*{scrollbar-width:none}*::-webkit-scrollbar{width:0;height:0;display:none}@media (max-width:900px),(pointer:coarse){input,textarea,select{font-size:16px !important}html,body{touch-action:manipulation}}`,
+        __html: `html,body{margin:0;padding:0;background:#08080E;height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation}body{color:#E8F0FA;color-scheme:dark}html.full,html.full body{height:var(--full-h) !important;min-height:var(--full-h)}html.kb,html.kb body{height:var(--app-h) !important}html.kb body{position:fixed;left:0;right:0;top:var(--app-top,0px)}#scaling-root{display:none}#root{height:100%;overscroll-behavior:none;background:inherit}[style*="overflow-y: auto"],[style*="overflow-y: scroll"],[style*="overflow: auto"],[style*="overflow: scroll"]{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}*,*::before,*::after{-webkit-tap-highlight-color:transparent}[role=button],[role=button] *,button,button *,[role=tab],[role=tab] *,a{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}*{scrollbar-width:none}*::-webkit-scrollbar{width:0;height:0;display:none}@media (max-width:900px),(pointer:coarse){input,textarea,select{font-size:16px !important}html,body{touch-action:manipulation}}`,
       }}
     />
       </head>

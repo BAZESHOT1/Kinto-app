@@ -101,6 +101,8 @@ export default function AppLayout() {
  * full-bleed фон (отрицательные margin на экранах чата и профиля) упирался в отступы оболочки и давал рамки.
  * Здесь сам стек растягивается на весь экран (отрицательные margin = отступы оболочки), а те же отступы
  * возвращаются экранам через contentStyle: раскладка содержимого не меняется, зато фон может доходить до краёв.
+ * Обёртка непрозрачна (theme.background) и без радиуса/клипа: это тот же ЕДИНСТВЕННЫЙ фон приложения,
+ * а не вторая подложка; экраны — обычные 'card' (push) во всю ширину окна, никаких modal-inset нет.
  */
 function AppStack() {
   const theme = useTheme();
@@ -114,6 +116,7 @@ function AppStack() {
       <Stack
         screenOptions={{
           headerShown: false,
+          presentation: 'card',
           contentStyle: content,
           animation: 'slide_from_right',
           animationDuration: 240,
@@ -163,7 +166,7 @@ function AppStack() {
   );
   if (!native) return stack;
   return (
-    <View style={{ flex: 1, marginTop: -shell.paddingTop, marginLeft: -shell.paddingLeft, marginRight: -shell.paddingRight }}>
+    <View style={{ flex: 1, marginTop: -shell.paddingTop, marginLeft: -shell.paddingLeft, marginRight: -shell.paddingRight, backgroundColor: theme.background }}>
       {stack}
     </View>
   );
