@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   build-android:
+    if: github.repository == 'BAZESHOT1/Kinto-app'
     runs-on: ubuntu-latest
     defaults:
       run:

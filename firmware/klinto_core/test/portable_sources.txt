@@ -1,0 +1,51 @@
+# Portable/host-test sources for klinto_core -- SINGLE SOURCE OF TRUTH.
+#
+# Read by both host-test harnesses:
+#   Makefile       (Linux/macOS CI: `make test`)
+#   run_tests.ps1  (Windows: zig or g++)
+# One path per line, relative to firmware/klinto_core/. Blank lines and
+# full-line comments (first non-space char '#') are ignored; there are no
+# inline comments. CRLF is tolerated by both readers. To add a portable
+# src/*.cpp to the host tests, add one line here -- nowhere else.
+#
+# ESP32-only files are deliberately NOT listed: their bodies sit behind
+# ESP32/ESP_PLATFORM guards and include Arduino/ESP-IDF/FreeRTOS/NimBLE/
+# RadioLib/mbedTLS headers that do not exist on a host toolchain:
+#   klinto_ble_link.cpp       (#if ESP32 && KL_HAS_BLE, NimBLE)
+#   klinto_ctrl.cpp           (#if ESP_PLATFORM, FreeRTOS + mbedTLS ECDSA)
+#   klinto_espnow.cpp         (#if ESP32, WiFi/ESP-NOW)
+#   klinto_http_gateway.cpp   (#if ESP32, HTTPClient)
+#   klinto_lora.cpp           (#if ESP32 && KL_HAS_LORA, RadioLib/SPI)
+#   klinto_mesh_api.cpp       (#if ESP32, mbedTLS GCM)
+#   klinto_mqtt.cpp           (#if ESP32 && KL_HAS_MQTT, Arduino/WiFi)
+#   klinto_ota_esp32.cpp      (#if ESP32, LittleFS/Preferences/partitions)
+#   klinto_platform_esp32.cpp (#if ESP32, Arduino/Preferences/esp_random)
+#   klinto_runtime.cpp        (#if ESP32, FreeRTOS tasks)
+#   main.cpp                  (Arduino setup()/loop())
+# src/unishox2.c is a C file compiled separately by both harnesses
+# (unishox2.o), so it is not listed here.
+#
+# PlatformIO is unaffected: platformio.ini sets src_dir = src and builds
+# src/ wholesale (portable + ESP32-only). This list is host-test only.
+src/klinto_util.cpp
+src/klinto_config.cpp
+src/klinto_packet.cpp
+src/klinto_codec.cpp
+src/klinto_crypto.cpp
+src/klinto_dedup.cpp
+src/klinto_router.cpp
+src/klinto_router_paths.cpp
+src/klinto_flash_queue.cpp
+src/klinto_net.cpp
+src/klinto_channel_plan.cpp
+src/klinto_cell.cpp
+src/klinto_gateway.cpp
+src/klinto_bridge.cpp
+src/klinto_bridge_access.cpp
+src/klinto_bridge_frames.cpp
+src/klinto_access.cpp
+src/klinto_ban.cpp
+src/klinto_ota.cpp
+src/klinto_ota_patcher.cpp
+src/klinto_owner.cpp
+src/klinto_enroll.cpp
