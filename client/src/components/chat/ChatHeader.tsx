@@ -9,6 +9,9 @@ import { useReducedMotion } from '../useReducedMotion';
 import { ConnectionIndicator, type ConnectionPhase } from '../ConnectionStatus';
 import { PressableScale } from './PressableScale';
 import { motion } from '../../theme/motion';
+import { getMotionScale } from '../../theme/perf';
+import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
+import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
 import { plural } from './roles';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
@@ -78,6 +81,7 @@ function StatusDot({ color, waiting }: { color: string; waiting: boolean }) {
  */
 export function ChatHeader({
   title,
+  chatId,
   channel,
   typingUsername,
   scrollY,
@@ -86,6 +90,7 @@ export function ChatHeader({
   onMenu,
   onOpenInfo,
   onSearch,
+  searchOpen = false,
   onAvatarPress,
   avatarRef,
   titleRef,
@@ -99,6 +104,8 @@ export function ChatHeader({
   statusPhase,
 }: {
   title: string;
+  /** Id чата — по нему шапка берёт pending FLIP-переход из строки списка (chatOpenTransition). Без него берётся любой свежий pending. */
+  chatId?: string;
   channel: ChatChannel;
   typingUsername?: string | null;
   scrollY: Animated.Value;
@@ -110,6 +117,8 @@ export function ChatHeader({
   onOpenInfo?: () => void;
   /** Удержание на названии: поиск по чату (как в Telegram). */
   onSearch?: () => void;
+  /** Поиск открыт: кнопка в шапке показывает «закрыть» вместо лупы. */
+  searchOpen?: boolean;
   /** Тап по фото: профиль собеседника (личный чат) или информация о чате. */
   onAvatarPress?: () => void;
   avatarRef: React.RefObject<View | null>;
@@ -121,7 +130,7 @@ export function ChatHeader({
   moduleOnline?: boolean;
   avatar?: { objectId: string; key: string; mime: string } | null;
   /** Тип чата — определяет подпись «участники/подписчики». */
-  chatType?: 'direct' | 'group' | 'channel' | 'support';
+  chatType?: 'direct' | 'group' | 'channel' | 'support' | 'saved';
   /** Временный статус соединения вместо метода доставки. */
   statusText?: string | null;
   /** Количество участников/подписчиков. */
@@ -149,6 +158,136 @@ export function ChatHeader({
       useNativeDriver: false,
     }).start();
   }, [reduced, enter]);
+
+  /* FLIP-переход аватарки из строки списка: строка перед навигацией кладёт в
+   * chatOpenTransition рамку своей аватарки. Совпавший по chatId pending
+   * прячет аватарку шапки, замер ждёт стабилизации рамки (въезд экрана и
+   * enter-анимация шапки ещё двигают её), затем пружина доводит transform
+   * из рамки строки в финальную на UI-потоке. Нет pending (прямой вход,
+   * диплинк) или motion scale 0 — обычное появление, как раньше. */
+  const flipTx = useSharedValue(0);
+  const flipTy = useSharedValue(0);
+  const flipScale = useSharedValue(1);
+  const flipTitle = useSharedValue(1);
+  const [flipActive, setFlipActive] = React.useState(false);
+  const claimedForRef = React.useRef<string | null>(null);
+  const claimedRef = React.useRef<{ chatId: string; startedAt: number } | null>(null);
+  const avatarFlipStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: flipTx.value }, { translateY: flipTy.value }, { scale: flipScale.value }],
+  }));
+  const titleFlipStyle = useAnimatedStyle(() => ({
+    opacity: 0.35 + flipTitle.value * 0.65,
+    transform: [{ translateY: (1 - flipTitle.value) * 4 }],
+  }));
+
+  // Зависимость — только chatId: аватар/название берутся снимком на монтировании
+  // (позже подгруженные данные не должны ни отменять, ни перезапускать полёт).
+  React.useEffect(() => {
+    const claimKey = chatId ?? '__any__';
+    if (claimedForRef.current === claimKey) return undefined;
+    claimedForRef.current = claimKey;
+
+    if (getMotionScale() === 0 || reduced || hideAvatar) {
+      const stale = peekChatOpenTransition();
+      if (stale && (!chatId || stale.chatId === chatId)) clearChatOpenTransition(stale.chatId, stale.startedAt);
+      return undefined;
+    }
+    const pending = peekChatOpenTransition();
+    if (!pending || (chatId && pending.chatId !== chatId)) return undefined;
+    const expectedAvatarId =
+      avatar?.objectId ??
+      (chatType === 'support' ? 'support' : chatType === 'saved' ? 'saved' : title ? `name:${title}` : null);
+    if (expectedAvatarId && pending.avatarId && expectedAvatarId !== pending.avatarId) {
+      clearChatOpenTransition(pending.chatId, pending.startedAt);
+      return undefined;
+    }
+
+    claimedRef.current = { chatId: pending.chatId, startedAt: pending.startedAt };
+    setFlipActive(true);
+    let cancelled = false;
+    let raf = 0;
+    let safety: ReturnType<typeof setTimeout> | null = null;
+    const done = () => {
+      if (safety) {
+        clearTimeout(safety);
+        safety = null;
+      }
+      claimedRef.current = null;
+      setFlipActive(false);
+      clearChatOpenTransition(pending.chatId, pending.startedAt);
+    };
+    let lastRect: ChatOpenRect | null = null;
+    let stable = 0;
+    const pollStartedAt = Date.now();
+    const poll = () => {
+      if (cancelled) return;
+      const node = avatarRef.current as unknown as
+        | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
+        | null;
+      if (!node?.measureInWindow) {
+        if (Date.now() - pollStartedAt > 650) {
+          done();
+          return;
+        }
+        raf = requestAnimationFrame(poll);
+        return;
+      }
+      node.measureInWindow((x, y, w, h) => {
+        if (cancelled) return;
+        if (w <= 0 || h <= 0) {
+          if (Date.now() - pollStartedAt > 650) done();
+          else raf = requestAnimationFrame(poll);
+          return;
+        }
+        const rect: ChatOpenRect = { x, y, w, h };
+        stable =
+          lastRect && Math.abs(x - lastRect.x) <= 1.5 && Math.abs(y - lastRect.y) <= 1.5 && Math.abs(w - lastRect.w) <= 1
+            ? stable + 1
+            : 0;
+        lastRect = rect;
+        if (stable < 1 && Date.now() - pollStartedAt <= 650) {
+          raf = requestAnimationFrame(poll);
+          return;
+        }
+        // Финальная рамка за пределами окна — замер ещё едет с въездом экрана.
+        const cx = rect.x + rect.w / 2;
+        if (cx < -80 || cx > width + 80) {
+          done();
+          return;
+        }
+        const src = pending.rect;
+        flipTx.value = src.x + src.w / 2 - (rect.x + rect.w / 2);
+        flipTy.value = src.y + src.h / 2 - (rect.y + rect.h / 2);
+        flipScale.value = Math.max(0.2, (src.w + src.h) / 2 / ((rect.w + rect.h) / 2));
+        flipTitle.value = 0;
+        setFlipActive(false);
+        const cfg = {
+          damping: motion.spring.damping,
+          stiffness: motion.spring.stiffness,
+          mass: motion.spring.mass,
+          overshootClamping: true,
+        };
+        flipTx.value = withSpring(0, cfg, (finished) => {
+          if (finished) runOnJS(done)();
+        });
+        flipTy.value = withSpring(0, cfg);
+        flipScale.value = withSpring(1, cfg);
+        flipTitle.value = withSpring(1, cfg);
+        safety = setTimeout(done, 900);
+      });
+    };
+    raf = requestAnimationFrame(poll);
+    return () => {
+      cancelled = true;
+      if (raf) cancelAnimationFrame(raf);
+      if (safety) clearTimeout(safety);
+      if (claimedRef.current) {
+        clearChatOpenTransition(claimedRef.current.chatId, claimedRef.current.startedAt);
+        claimedRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatId]);
 
   const paddingTop = collapse.interpolate({ inputRange: [0, 1], outputRange: [44, 10] });
   const paddingBottom = collapse.interpolate({ inputRange: [0, 1], outputRange: [10, 6] });
@@ -205,7 +344,7 @@ export function ChatHeader({
         </PressableScale>
         )}
 
-        <View ref={titleRef as never} collapsable={false} style={{ flex: 1, minWidth: 0 }}>
+        <Reanimated.View ref={titleRef as never} collapsable={false} style={[titleFlipStyle, { flex: 1, minWidth: 0 }]}>
         <PressableScale
           pressedScale={0.97}
           onPress={onOpenInfo}
@@ -258,8 +397,21 @@ export function ChatHeader({
             </MotiView>
           </Glass>
         </PressableScale>
-        </View>
+        </Reanimated.View>
 
+        {onSearch ? (
+          <PressableScale
+            pressedScale={0.92}
+            onPress={onSearch}
+            accessibilityRole="button"
+            accessibilityLabel={searchOpen ? 'Закрыть поиск' : 'Поиск по чату'}
+            hitSlop={6}
+          >
+            <Glass radius={23} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.round, wide ? { width: 46, height: 46 } : { width: 52, height: 52 }]}>
+              <Ionicons name={searchOpen ? 'close' : 'search'} size={22} color={theme.textPrimary} />
+            </Glass>
+          </PressableScale>
+        ) : null}
 
         <PressableScale
           pressedScale={0.92}
@@ -268,17 +420,19 @@ export function ChatHeader({
           accessibilityRole="button"
           accessibilityLabel={chatType === 'direct' ? 'Профиль собеседника' : 'Информация о чате'}
         >
-          <View ref={avatarRef as never} style={{ opacity: hideAvatar ? 0 : 1 }}>
-            <Avatar
-              name={title || 'Диалог'}
-              size={wide ? 48 : 58}
-              radius={13}
-              ringSize={3}
-              nodeOnline={nodeOnline}
-              moduleOnline={moduleOnline}
-              avatar={avatar}
-            />
-          </View>
+          <Reanimated.View style={avatarFlipStyle}>
+            <View ref={avatarRef as never} style={{ opacity: hideAvatar || flipActive ? 0 : 1 }}>
+              <Avatar
+                name={title || 'Диалог'}
+                size={wide ? 48 : 58}
+                radius={13}
+                ringSize={3}
+                nodeOnline={nodeOnline}
+                moduleOnline={moduleOnline}
+                avatar={avatar}
+              />
+            </View>
+          </Reanimated.View>
         </PressableScale>
       </View>
     </Animated.View>

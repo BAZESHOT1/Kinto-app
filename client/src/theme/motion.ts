@@ -2,6 +2,9 @@
  * Единые тайминги анимаций в iOS-подобном стиле.
  * Используем мягкие пружины и короткие easing-переходы.
  */
+/** Масштаб/длительности из perf-режима: тяжёлые анимации могут усыновить через scaledDuration/useMotionScale (theme/perf). */
+export { getMotionScale, scaledDuration, useMotionScale } from './perf';
+
 export const motion = {
   /** Основная пружина для карточек, меню, кнопок. */
   spring: { type: 'spring' as const, damping: 22, stiffness: 260, mass: 0.9 },

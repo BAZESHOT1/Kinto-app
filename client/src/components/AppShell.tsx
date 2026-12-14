@@ -1,6 +1,7 @@
 import React from 'react';
 import { View, StyleSheet } from 'react-native';
-import { useTheme } from '../theme/useTheme';
+import { useTheme, useNativeBarStyle } from '../theme/useTheme';
+import { usePerfMonitor } from '../theme/perf';
 import { useIsWide } from '../theme/useIsWide';
 import { useLayoutInsets, type LayoutInsets } from '../theme/useLayoutInsets';
 import { SCREEN_X, WIDE_RIGHT_X, spacing } from '../theme/layout';
@@ -13,6 +14,7 @@ export const LIST_PANE_WIDTH = 430;
 export const RIGHT_PANE_WIDTH = 340;
 import { SuspendedOverlay } from './SuspendedOverlay';
 import { PreviewHost } from './stickers/PreviewHost';
+import { TourProvider } from './tour/TourProvider';
 
 export type ShellMetrics = {
   insets: LayoutInsets;
@@ -42,6 +44,9 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
   const insets = useLayoutInsets();
   const wide = useIsWide();
   const theme = useTheme();
+  // Единственный монтаж FPS-монитора автобаланса и стиля статус-бара.
+  usePerfMonitor();
+  useNativeBarStyle();
 
   // Открытое мини-приложение занимает весь экран: без навбара, списка чатов и боковой панели.
   const immersive = (usePathname() ?? '').startsWith('/mini-app');
@@ -59,6 +64,7 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
 
   return (
     <ShellMetricsContext.Provider value={metrics}>
+      <TourProvider>
       <View
         style={[
           styles.root,
@@ -94,6 +100,7 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
         <PreviewHost />
         <SuspendedOverlay />
       </View>
+      </TourProvider>
     </ShellMetricsContext.Provider>
   );
 }

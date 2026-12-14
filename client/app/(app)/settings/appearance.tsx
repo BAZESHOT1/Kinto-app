@@ -1,5 +1,6 @@
 /**
- * «Внешний вид»: тема (системная/тёмная/светлая), акцентный цвет и язык.
+ * «Внешний вид»: тема (системная/тёмная/светлая), качество графики
+ * (автобаланс/красота/скорость), акцентный цвет и язык.
  * Акцент меняется мгновенно через store; выбор анимируется spring-эффектом.
  */
 import React from 'react';
@@ -20,6 +21,7 @@ import { PressableScale } from '../../../src/components/profile/PressableScale';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
 import { LIQUID_GLASS_SUPPORTED } from '../../../src/components/liquidGlass';
 import { useStore, type ThemeName } from '../../../src/state/useStore';
+import { useOsReduceMotion, usePerfReduced, useQualityMode, usePerfStore, type QualityMode } from '../../../src/theme/perf';
 
 /** Варианты темы в порядке отображения. */
 const THEME_OPTIONS: Array<{
@@ -31,6 +33,18 @@ const THEME_OPTIONS: Array<{
   { value: 'system', label: 'Системная', hint: 'Как в операционной системе', icon: 'phone-portrait-outline' },
   { value: 'dark', label: 'Тёмная', hint: 'Тёмный фон, мягкие акценты', icon: 'moon-outline' },
   { value: 'light', label: 'Светлая', hint: 'Светлый фон для дневного света', icon: 'sunny-outline' },
+];
+
+/** Варианты качества графики: автобаланс следит за FPS, остальные — жёсткие режимы. */
+const QUALITY_OPTIONS: Array<{
+  value: QualityMode;
+  label: string;
+  hint: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  { value: 'auto', label: 'Автобаланс', hint: 'Снижает эффекты при низком FPS', icon: 'scale-outline' },
+  { value: 'beauty', label: 'Красота', hint: 'Все эффекты всегда включены', icon: 'sparkles-outline' },
+  { value: 'speed', label: 'Скорость', hint: 'Без размытия и тяжёлых анимаций', icon: 'flash-outline' },
 ];
 
 /** Порядок акцентов в палитре. */
@@ -46,6 +60,10 @@ export default function AppearanceScreen() {
   const setAccent = useStore((s) => s.setAccent);
   const uiVariant = useStore((s) => s.uiVariant);
   const setUiVariant = useStore((s) => s.setUiVariant);
+  const qualityMode = useQualityMode();
+  const setQualityMode = usePerfStore((s) => s.setQualityMode);
+  const perfReduced = usePerfReduced();
+  const osReduceMotion = useOsReduceMotion();
 
   return (
     <SettingsPage title="Внешний вид" subtitle="Тема, акцентный цвет и язык интерфейса">
@@ -59,7 +77,11 @@ export default function AppearanceScreen() {
                 key={option.value}
                 icon={option.icon}
                 title={option.label}
-                subtitle={option.hint}
+                subtitle={
+                  option.value === 'system'
+                    ? `Как в операционной системе · сейчас ${theme.dark ? 'тёмная' : 'светлая'}`
+                    : option.hint
+                }
                 delay={index * motion.staggerStepMs}
                 onPress={() => setThemeName(option.value)}
                 right={
@@ -75,6 +97,41 @@ export default function AppearanceScreen() {
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
           Системная тема автоматически следует настройке устройства. Переключение применяется сразу.
+        </Text>
+      </SettingsSection>
+
+      {/* -------------------------------------------------------- качество ---- */}
+      <SettingsSection title="Качество графики" delay={15}>
+        <GlassCard>
+          {QUALITY_OPTIONS.map((option, index) => {
+            const selected = qualityMode === option.value;
+            return (
+              <SettingsRow
+                key={option.value}
+                icon={option.icon}
+                title={option.label}
+                subtitle={
+                  option.value === 'auto' && perfReduced
+                    ? 'Сейчас включён облегчённый режим'
+                    : option.hint
+                }
+                delay={index * motion.staggerStepMs}
+                onPress={() => setQualityMode(option.value)}
+                right={
+                  selected ? (
+                    <Ionicons name="checkmark-circle" size={21} color={theme.accent} />
+                  ) : (
+                    <View style={[styles.radio, { borderColor: theme.line }]} />
+                  )
+                }
+              />
+            );
+          })}
+        </GlassCard>
+        <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
+          {osReduceMotion
+            ? 'Анимации сокращены из-за системной настройки «Уменьшить движение».'
+            : 'Автобаланс следит за FPS: ниже 50 кадров — эффекты упрощаются, стабильно выше 58 — возвращаются.'}
         </Text>
       </SettingsSection>
 

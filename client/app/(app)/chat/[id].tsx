@@ -150,6 +150,13 @@ function chatRowKey(r: Row): string {
 const INPUT_MAX = 120;
 /** Одна строка: такая же высота, как у кнопок по краям поля ввода. */
 const INPUT_MIN = 52;
+/**
+ * Потолок фоновой догрузки при поиске: сколько страниц по 40 более старых
+ * сообщений подгружаем, пока не исчерпаем совпадения (12×40 ≈ 480 сообщений
+ * помимо уже загруженных). Дальше поиск честно останавливается, чтобы не
+ * качать историю целиком на каждый запрос.
+ */
+const SEARCH_MAX_OLDER_PAGES = 12;
 
 export default function ChatScreenRoute() {
   const routeParams = useLocalSearchParams<{ id: string }>();
@@ -261,6 +268,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [matchIndex, setMatchIndex] = useState(-1);
+  /** Сообщение с временной рамкой-подсветкой после перехода к совпадению (~1,5 с). */
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  /** Сколько строк списка ниже последнего видимого — бейдж кнопки «вниз». */
+  const [belowCount, setBelowCount] = useState(0);
+  /** Догрузка старых страниц для текущего запроса завершена (исчерпано или потолок). */
+  const [searchDone, setSearchDone] = useState(false);
 
   // Черновик хранится синхронно: возврат в чат не теряет ввод даже офлайн.
   useEffect(() => {
@@ -324,7 +337,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const initialWindowRef = useRef(0);
   const userScrolledRef = useRef(false);
   const firstUnreadIndexRef = useRef(0);
+  /** id первого непрочитанного — разделитель ищем по строкам (индекс в allMessages≠индексу строк при топиках/альбомах). */
+  const firstUnreadIdRef = useRef<string | null>(null);
   const unreadSeenRef = useRef<Set<string>>(new Set());
+  // Рефы для стабильных колбэков списка: свежие строки/поиск без пересоздания обработчиков.
+  const visibleRowsRef = useRef<Row[]>([]);
+  const matchedRowsRef = useRef<Row[]>([]);
+  const searchActiveRef = useRef(false);
+  const loadOlderRef = useRef<() => Promise<boolean>>(async () => false);
+  const belowCountRef = useRef(0);
+  /** Прогрессивная догрузка при поиске: страниц загружено / история для запроса исчерпана. */
+  const searchPagesRef = useRef(0);
+  const searchExhaustedRef = useRef(false);
+  /** Позиция ленты до открытия поиска — восстанавливаем при закрытии. */
+  const searchRestoreRef = useRef<{ offset: number; atBottom: boolean } | null>(null);
+  const prevSearchOpenRef = useRef(false);
   const messageIndexRef = useRef<Map<string, number>>(new Map());
   const unreadCountRef = useRef(0);
   unreadCountRef.current = unreadCount;
@@ -346,6 +373,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const initialScrollRef = useRef(false);
   const serverAdjustedRef = useRef(false);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingSentAtRef = useRef(0);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Сообщения, по которым просмотр уже отправлен — защита от спама. */
@@ -355,6 +383,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   useEffect(() => {
     if (String(params.search ?? '') === '1') setSearchOpen(true);
   }, [params.search]);
+
+  // Позиция ленты в момент открытия поиска — закрытие поиска вернёт пользователя туда же.
+  useEffect(() => {
+    if (searchOpen && !prevSearchOpenRef.current) {
+      searchRestoreRef.current = { offset: lastScrollYRef.current, atBottom: atBottomRef.current };
+    }
+    prevSearchOpenRef.current = searchOpen;
+  }, [searchOpen]);
 
   /* --------------------------------------------------------- данные чата */
   const placeholderChat = useMemo(
@@ -574,7 +610,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setUnreadCount(0);
     setUnreadReady(false);
     firstUnreadIndexRef.current = 0;
+    firstUnreadIdRef.current = null;
     unreadSeenRef.current = new Set();
+    setHighlightedId(null);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setBelowCount(0);
+    belowCountRef.current = 0;
+    searchPagesRef.current = 0;
+    searchExhaustedRef.current = false;
+    setSearchDone(false);
+    searchRestoreRef.current = null;
     headerCollapsedRef.current = false;
     headerCollapse.setValue(0);
     scrollY.setValue(0);
@@ -762,9 +807,24 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   /* --------------------------------------- просмотры постов канала */
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
-  const onViewableItemsChanged = useRef((info: { viewableItems: Array<{ item: Row }> }) => {
+  const onViewableItemsChanged = useRef((info: { viewableItems: Array<{ item: Row; index?: number | null }> }) => {
     // Анимированные стикеры играют только у видимых сообщений.
     setVisibleMessageIds(info.viewableItems.flatMap((v) => (v.item ? (v.item.album ?? [v.item.m]).map((m) => m?.id) : [])));
+    // Бейдж кнопки «вниз»: сколько строк ниже последнего видимого. setState — только при смене целого числа.
+    const totalRows = visibleRowsRef.current.length;
+    if (totalRows > 0 && info.viewableItems.length > 0) {
+      let maxVisibleIndex = -1;
+      for (const v of info.viewableItems) {
+        if (typeof v.index === 'number') maxVisibleIndex = Math.max(maxVisibleIndex, v.index);
+      }
+      if (maxVisibleIndex >= 0) {
+        const below = Math.max(0, totalRows - 1 - maxVisibleIndex);
+        if (below !== belowCountRef.current) {
+          belowCountRef.current = below;
+          setBelowCount(below);
+        }
+      }
+    }
     // Непрочитанные: уменьшаем счётчик по мере появления сообщений на экране.
     if (unreadCountRef.current > 0) {
       let readNow = 0;
@@ -942,16 +1002,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     return seqs.length ? Math.min(...seqs) : 0;
   }, [older, data]);
 
-  const loadOlder = useCallback(async () => {
-    if (!chat || loadingOlderRef.current || !hasMore) return;
+  const loadOlder = useCallback(async (): Promise<boolean> => {
+    if (!chat || loadingOlderRef.current || !hasMore) return false;
     if (!oldestSeq || oldestSeq <= 1) {
       setHasMore(false);
-      return;
+      return false;
     }
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     // Якорь для сохранения позиции: высота и offset до подстановки старых сообщений.
     const anchor = { height: contentHeightRef.current, offset: lastScrollYRef.current };
+    let addedCount = 0;
     try {
       const envs = await api.api.listMessages(chatId, { before: oldestSeq, limit: 40 });
       // Без квитанций и topUp: пагинация не должна менять состояние чата. Расшифровка — параллельно.
@@ -960,8 +1021,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       if (decrypted.length < 40) setHasMore(false);
       const existing = new Set([...data, ...older].map((m) => m.id));
       const add = decrypted.filter((m) => !existing.has(m.id));
+      addedCount = add.length;
       if (add.length) {
-        prependAnchorRef.current = anchor;
+        // В поиске список отфильтрован: якорь полной ленты только уведёт от совпадения.
+        if (!searchActiveRef.current) prependAnchorRef.current = anchor;
         setOlder((prev) => {
           const seen = new Set([...data, ...prev].map((m) => m.id));
           const fresh = decrypted.filter((m) => !seen.has(m.id));
@@ -975,28 +1038,48 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       }
     } catch {
       /* сеть/узел недоступны: попробуем при следующем скролле к верху */
+      return false;
     } finally {
       loadingOlderRef.current = false;
       setLoadingOlder(false);
     }
+    return addedCount > 0;
   }, [chat, chatId, myUsername, hasMore, oldestSeq, data, older]);
+  loadOlderRef.current = loadOlder;
 
   /* ------------------------------------------------------------- поиск */
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const searchActive = searchOpen && normalizedQuery.length > 0;
+  searchActiveRef.current = searchActive;
+  // Серверного поиска по чату нет (только listMessages пагинацией) — ищем по загруженным
+  // расшифрованным сообщениям; эффект ниже догружает старые страницы, пока есть совпадения.
   const matchedRows = useMemo(
     () =>
       normalizedQuery
         ? allMessages
-            .filter((m) => (m.text ?? '').toLowerCase().includes(normalizedQuery))
+            .filter((m) => {
+              if ((m.text ?? '').toLowerCase().includes(normalizedQuery)) return true;
+              const names = [m.file?.name, ...(m.files ?? []).map((f) => f.name)].filter(Boolean);
+              return names.some((n) => String(n).toLowerCase().includes(normalizedQuery));
+            })
             .map((m): Row => ({ m, group: 'single' }))
         : [],
     [allMessages, normalizedQuery],
   );
+  matchedRowsRef.current = matchedRows;
+  // Индекс подсветленного совпадения по id: догрузка старых страниц вставляет совпадения
+  // в начало и сдвигает числовые индексы — счётчик ведём по id, а не по позиции.
+  const highlightedIndex = highlightedId ? matchedRows.findIndex((r) => r.m.id === highlightedId) : -1;
+  const currentMatchIndex = highlightedIndex >= 0 ? highlightedIndex : matchIndex;
   const visibleRows = useMemo<Row[]>(() => {
     if (searchActive) return matchedRows.map((r) => ({ m: r.m, group: 'single' as BubbleGroup }));
     if (unreadCount <= 0 || !unreadReady) return rows;
-    const boundary = firstUnreadIndexRef.current;
+    // Разделитель — перед строкой первого непрочитанного (по id; индекс allMessages
+    // не совпадает со строками при фильтре топика).
+    const byId = firstUnreadIdRef.current
+      ? rows.findIndex((r) => r.m.id === firstUnreadIdRef.current || Boolean(r.album?.some((a) => a.id === firstUnreadIdRef.current)))
+      : -1;
+    const boundary = byId >= 0 ? byId : firstUnreadIndexRef.current;
     if (boundary <= 0 || boundary >= rows.length) return rows;
     return [
       ...rows.slice(0, boundary),
@@ -1004,12 +1087,56 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       ...rows.slice(boundary),
     ];
   }, [searchActive, matchedRows, rows, unreadCount, unreadReady]);
+  visibleRowsRef.current = visibleRows;
   // Первый кадр ленты сразу у последнего сообщения (а не у самого старого), если сообщения уже есть.
   if (initialIndexRef.current === undefined && visibleRows.length > 0) initialIndexRef.current = visibleRows.length - 1;
 
   useEffect(() => {
     setMatchIndex(normalizedQuery ? 0 : -1);
+    setHighlightedId(null);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
   }, [normalizedQuery]);
+
+  // Счётчик после догрузки старых совпадений: matchIndex догоняет подсветленное сообщение.
+  useEffect(() => {
+    if (highlightedIndex >= 0 && highlightedIndex !== matchIndex) setMatchIndex(highlightedIndex);
+  }, [highlightedIndex, matchIndex]);
+
+  // Новый запрос — новый бюджет догрузки старых страниц.
+  useEffect(() => {
+    searchPagesRef.current = 0;
+    searchExhaustedRef.current = false;
+    setSearchDone(false);
+  }, [normalizedQuery, chatId]);
+
+  // Прогрессивная догрузка истории при поиске: страницы по 40, пока совпадения не
+  // исчерпаны (hasMore=false / страница без новых), сеть не перестанет отвечать
+  // или не упрёмся в SEARCH_MAX_OLDER_PAGES. Одна страница без прогресса = стоп,
+  // чтобы офлайн не долбил сервер в цикле.
+  useEffect(() => {
+    if (!searchActive) return undefined;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        while (!cancelled && !searchExhaustedRef.current && searchPagesRef.current < SEARCH_MAX_OLDER_PAGES) {
+          const progressed = await loadOlderRef.current();
+          if (cancelled) return;
+          if (!progressed) {
+            searchExhaustedRef.current = true;
+            break;
+          }
+          searchPagesRef.current += 1;
+        }
+        // Финиш (исчерпано/потолок): state нужен, чтобы подсказка переключилась
+        // с «ищем дальше» на финальную даже без последующих рендеров от данных.
+        if (!cancelled) setSearchDone(true);
+      })();
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchActive, normalizedQuery]);
 
   /* --------------------------------------------------- таймер «печатает» */
   useEffect(() => {
@@ -1051,6 +1178,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   useEffect(() => () => {
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     // Не оставляем «висящие» загрузки и таймеры очистки при уходе с экрана.
     for (const timer of uploadCleanupRef.current.values()) clearTimeout(timer);
@@ -1083,6 +1211,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const totalUnread = Math.max(0, Math.min(Number(chat.unread ?? 0), allMessages.length));
     const firstUnread = Math.max(0, allMessages.length - totalUnread);
     firstUnreadIndexRef.current = firstUnread;
+    firstUnreadIdRef.current = totalUnread > 0 ? allMessages[firstUnread]?.id ?? null : null;
     unreadSeenRef.current = new Set();
     setUnreadCount(totalUnread);
     setUnreadReady(true);
@@ -1099,7 +1228,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       // Один проход: повторные таймеры вместе с onContentSizeChange давали
       // несколько скачков ленты во время анимации перехода.
       const timer = setTimeout(() => {
-        if (!userScrolledRef.current) listRef.current?.scrollToIndex({ index: target, animated: false, viewPosition: 0.85 });
+        // В visibleRows после границы вставлен разделитель — индексы с неё сдвинуты на 1.
+        const dividerOffset = target >= firstUnread ? 1 : 0;
+        if (!userScrolledRef.current) listRef.current?.scrollToIndex({ index: target + dividerOffset, animated: false, viewPosition: 0.85 });
         revealList();
       }, 250);
       return () => clearTimeout(timer);
@@ -1187,6 +1318,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       if (bottom) {
         setNewCount(0);
         setUnreadCount(0);
+        // Сброс только на переходе через порог — без setState на каждый scroll-кадр.
+        if (belowCountRef.current !== 0) {
+          belowCountRef.current = 0;
+          setBelowCount(0);
+        }
       }
     }
 
@@ -1203,6 +1339,33 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     [visibleRows.length],
   );
 
+  /** Временная рамка вокруг совпадения (~1,5 с): существующие props пузыря (highlightActive). */
+  const flashHighlight = useCallback((messageId: string) => {
+    setHighlightedId(messageId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => setHighlightedId(null), 1500);
+  }, []);
+
+  /**
+   * Закрытие поиска. С восстановлением — возвращаемся к позиции ленты до поиска
+   * (offset или у конца) после перерендера полной ленты; без — вызывающий сам
+   * скроллит к нужному сообщению (цитата/закреп из результатов поиска).
+   */
+  function closeSearch(restore: boolean) {
+    setHighlightedId(null);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setSearchOpen(false);
+    setSearchQuery('');
+    if (!restore) return;
+    const saved = searchRestoreRef.current;
+    searchRestoreRef.current = null;
+    if (!saved) return;
+    setTimeout(() => {
+      if (saved.atBottom) listRef.current?.scrollToEnd({ animated: false });
+      else listRef.current?.scrollToOffset({ offset: Math.max(0, saved.offset), animated: false });
+    }, 180);
+  }
+
   function scrollToMessage(messageId: string) {
     const index = visibleRows.findIndex((r) => r.m.id === messageId || Boolean(r.album?.some((a) => a.id === messageId)));
     if (index >= 0) {
@@ -1210,8 +1373,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return;
     }
     if (searchActive) {
-      setSearchOpen(false);
-      setSearchQuery('');
+      closeSearch(false);
       setTimeout(() => {
         const indexInAll = rows.findIndex((r) => r.m.id === messageId || Boolean(r.album?.some((a) => a.id === messageId)));
         if (indexInAll >= 0 && indexInAll < rows.length) {
@@ -1223,16 +1385,27 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   function goMatch(delta: number) {
     if (!matchedRows.length) return;
-    const next = ((matchIndex < 0 ? 0 : matchIndex) + delta + matchedRows.length) % matchedRows.length;
+    const base = highlightedIndex >= 0 ? highlightedIndex : matchIndex < 0 ? 0 : matchIndex;
+    const next = (base + delta + matchedRows.length) % matchedRows.length;
     setMatchIndex(next);
+    const targetId = matchedRows[next]?.m.id;
+    if (targetId) flashHighlight(targetId);
     scrollToIndexSafe(next);
   }
 
+  // Первый кадр по новому запросу — к первому совпадению. Список читаем через ref:
+  // иначе догрузка старых страниц (visibleRows.length) перезапускала бы эффект
+  // и утягивала ленту наверх при каждом новом совпадении.
   useEffect(() => {
     if (!searchActive) return undefined;
-    const t = setTimeout(() => scrollToIndexSafe(0), 120);
+    const t = setTimeout(() => {
+      const first = matchedRowsRef.current[0];
+      if (!first) return;
+      flashHighlight(first.m.id);
+      listRef.current?.scrollToIndex({ index: 0, animated: true, viewPosition: 0.45 });
+    }, 120);
     return () => clearTimeout(t);
-  }, [normalizedQuery, searchActive, scrollToIndexSafe]);
+  }, [normalizedQuery, searchActive, flashHighlight]);
 
   /* ---------------- переход к сообщению из in-app уведомления (?msg=id) --- */
   const targetMsgId = String(params.msg ?? '');
@@ -2061,6 +2234,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     [allMessages],
   );
 
+  /** Поиск ещё догружает старые страницы — «ничего не найдено» показывать рано. */
+  const searchingOlder = searchActive && !searchDone && (loadingOlder || hasMore);
+
   const pinnedMessage = pinned ? allMessages.find((m) => m.id === pinned.id) ?? null : null;
   const pinnedText = pinnedMessage
     ? pinnedMessage.text || pinnedMessage.file?.name || 'Вложение'
@@ -2084,8 +2260,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // Стабильные renderItem/keyExtractor: FlatList не пересоздаёт все ячейки
   // на каждый рендер экрана. Свежие значения читаются через ref.
   const listExtraData = useMemo(
-    () => ({ flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, canPostAsChannel, isChannel, chatTitle: chat?.title ?? '', myRole, rolesByUsername, memberPresence, theme }),
-    [flashIds, viewCounts, searchActive, searchQuery, matchIndex, secret, canPostAsChannel, isChannel, chat?.title, myRole, rolesByUsername, memberPresence, theme],
+    () => ({ flashIds, viewCounts, searchActive, searchQuery, highlightedId, secret, canPostAsChannel, isChannel, chatTitle: chat?.title ?? '', myRole, rolesByUsername, memberPresence, theme }),
+    [flashIds, viewCounts, searchActive, searchQuery, highlightedId, secret, canPostAsChannel, isChannel, chat?.title, myRole, rolesByUsername, memberPresence, theme],
   );
   const renderRowRef = useRef<(info: { item: Row; index: number }) => React.ReactElement | null>(() => null);
   renderRowRef.current = ({ item: row, index }) => {
@@ -2101,7 +2277,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             }}
           >
             <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
-              Непрочитанные сообщения
+              Новые сообщения
             </Text>
           </View>
         </View>
@@ -2180,7 +2356,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                         if (q) scrollToMessage(q.id);
                       }}
                       highlight={searchActive ? searchQuery : ''}
-                      highlightActive={searchActive && index === matchIndex}
+                      highlightActive={searchActive && highlightedId !== null && row.m.id === highlightedId}
                       flash={Boolean(flashIds[row.m.id])}
                       onReactionPress={(emoji) => void reactTo(row.m, emoji)}
                       onDoubleTap={() => void reactTo(row.m, '❤️')}
@@ -2274,6 +2450,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         <View style={{ paddingTop: shell.wide ? 0 : shell.insets.top }} pointerEvents="box-none">
         <ChatHeader
           title={title || 'Диалог'}
+          chatId={chatId}
           channel={channel}
           statusPhase={connectionPhase}
           typingUsername={typingUsername}
@@ -2287,9 +2464,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             if (chat?.type === 'support') return; // у чата поддержки нет страницы информации
             void captureOrigin(titleRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
+          searchOpen={searchOpen}
           onSearch={() => {
             setMenuOpen(false);
-            setSearchOpen(true);
+            if (searchOpen) closeSearch(true);
+            else setSearchOpen(true);
           }}
           onAvatarPress={() => {
             setMenuOpen(false);
@@ -2351,13 +2530,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             value={searchQuery}
             onChange={setSearchQuery}
             count={matchedRows.length}
-            currentIndex={matchIndex}
+            currentIndex={currentMatchIndex}
+            searchingOlder={searchingOlder}
             onPrev={() => goMatch(-1)}
             onNext={() => goMatch(1)}
-            onClose={() => {
-              setSearchOpen(false);
-              setSearchQuery('');
-            }}
+            onClose={() => closeSearch(true)}
           />
         ) : null}
 
@@ -2394,7 +2571,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               />
             )
           ) : searchActive && matchedRows.length === 0 ? (
-            <EmptyState title="Ничего не найдено" subtitle={`По запросу «${searchQuery.trim()}» совпадений нет`} />
+            <EmptyState
+              title="Ничего не найдено"
+              subtitle={
+                searchingOlder || loadingOlder
+                  ? 'Совпадений пока нет — проверяем более старые сообщения…'
+                  : `По запросу «${searchQuery.trim()}» совпадений нет`
+              }
+            />
           ) : (
             <View style={{ flex: 1, opacity: listShown ? 1 : 0 }}>
             <FlashList
@@ -2457,17 +2641,24 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 initialScrollToRead();
               }}
               {...({ onScrollToIndexFailed: (info: { index: number; averageItemLength: number }) => {
+                // Индекс ещё не измерен: грубая оценка уводит примерно к цели,
+                // затем ретраи — FlashList дозамеряет строки по пути (до 5 кадров×~120 мс).
                 listRef.current?.scrollToOffset({
                   offset: Math.max(0, info.averageItemLength * info.index),
                   animated: true,
                 });
-                setTimeout(() => {
+                let attempts = 0;
+                const retry = () => {
+                  attempts += 1;
+                  const maxIndex = Math.max(0, visibleRowsRef.current.length - 1);
                   listRef.current?.scrollToIndex({
-                    index: Math.min(info.index, Math.max(0, visibleRows.length - 1)),
+                    index: Math.min(info.index, maxIndex),
                     animated: true,
                     viewPosition: 0.45,
                   });
-                }, 160);
+                  if (attempts < 5) setTimeout(retry, 120);
+                };
+                setTimeout(retry, 160);
               } } as object)}
             />
             </View>
@@ -2475,13 +2666,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
           <ScrollToBottom
             bottomOffset={bottomH}
-            visible={!atBottom || unreadCount > 0 || newCount > 0}
-            count={Math.max(unreadCount, newCount)}
+            visible={!searchActive && (!atBottom || unreadCount > 0 || newCount > 0 || belowCount > 0)}
+            count={Math.max(belowCount, unreadCount, newCount)}
             onPress={() => {
               atBottomRef.current = true;
               setAtBottom(true);
               setNewCount(0);
               setUnreadCount(0);
+              belowCountRef.current = 0;
+              setBelowCount(0);
               scrollToEnd(true);
             }}
           />

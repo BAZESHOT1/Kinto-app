@@ -2,15 +2,20 @@ import React from 'react';
 import { Image as BrandImage } from 'react-native';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const BRAND_LOGO = require('../../assets/logo.png');
-import { Modal, Pressable, View, Text, StyleSheet, Platform } from 'react-native';
+import { Animated, Keyboard, Modal, Pressable, View, Text, StyleSheet, Platform, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { usePathname, router } from 'expo-router';
 import { MotiView } from 'moti';
+import Reanimated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useTheme } from '../theme/useTheme';
 import { useHaptics } from './useHaptics';
 import { useReducedMotion } from './useReducedMotion';
 import { useIsWide } from '../theme/useIsWide';
-import { PhoneDock } from './PhoneDock';
+import { useLayoutInsets } from '../theme/useLayoutInsets';
+import { useMotionScale } from '../theme/perf';
+import { spacing } from '../theme/layout';
+import { Glass, GLASS_FILL_DOCK } from './Glass';
+import { useChatSearchActive } from '../state/chatSearchState';
 import { PCMenuDropdown } from './PCMenuDropdown';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
@@ -22,6 +27,16 @@ import { setTabDirection } from './transitions/transitionState';
 import { APP_VERSION } from '../version';
 
 export const SIDEBAR_WIDTH = 250;
+
+/** Геометрия мобильной плавающей капсулы (только !wide; ПК-сайдбар не затронут). */
+export const MOBILE_CAPSULE_HEIGHT = 64;
+export const MOBILE_CAPSULE_RADIUS = 27;
+const MOBILE_CAPSULE_MARGIN = 16;
+const MOBILE_CAPSULE_BOTTOM_GAP = 12;
+const MOBILE_CAPSULE_PADDING = 6;
+const MOBILE_TAB_GAP = 4;
+const MOBILE_TAB_HEIGHT = MOBILE_CAPSULE_HEIGHT - MOBILE_CAPSULE_PADDING * 2;
+const MOBILE_TAB_ORDER = ['/mini', '/chats', '/settings'];
 
 const BASE_ITEMS = [
   { key: 'chats', href: '/chats', label: 'Чаты', icon: 'chatbubbles-outline' as const },
@@ -119,8 +134,8 @@ export function AppNavbar() {
   };
 
   if (!wide) {
-    /* ------- смартфоны: LiveActivityDock-стиль ------- */
-    return <PhoneDock />;
+    /* ------- смартфоны: плавающая стеклянная капсула снизу ------- */
+    return <MobileDock unread={unread} reduced={reduced} haptics={haptics} />;
   }
 
   /* --------------------------- ПК: сайдбар как в макете --------------------------- */
@@ -232,6 +247,263 @@ export function AppNavbar() {
   );
 }
 
+/**
+ * Мобильная нижняя навигация: парящая стеклянная капсула во всю ширину
+ * (поля 16px, низ = safe-area + 12px). Рендерится только при !wide.
+ * Скрытие: экран чата/композита, полноэкранный поиск чатов и открытая
+ * клавиатура — капсула никогда не перекрывает композер.
+ */
+function MobileDock({
+  unread,
+  reduced,
+  haptics,
+}: {
+  unread: number;
+  reduced: boolean;
+  haptics: ReturnType<typeof useHaptics>;
+}) {
+  const theme = useTheme();
+  const pathname = usePathname();
+  const insets = useLayoutInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const searchActive = useChatSearchActive();
+  const motionScale = useMotionScale();
+  const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
+  const animReduced = reduced || motionScale === 0;
+
+  const [capsuleWidth, setCapsuleWidth] = React.useState(0);
+  const [chatsMenuOpen, setChatsMenuOpen] = React.useState(false);
+  const [keyboardOpen, setKeyboardOpen] = React.useState(false);
+
+  const hidden =
+    searchActive ||
+    keyboardOpen ||
+    pathname === '/' ||
+    pathname === '/login' ||
+    pathname.startsWith('/register') ||
+    pathname.startsWith('/verify') ||
+    pathname.startsWith('/chat/') ||
+    pathname.startsWith('/compose');
+
+  const enter = React.useRef(new Animated.Value(0)).current;
+  const [mounted, setMounted] = React.useState(() => !hidden);
+  React.useEffect(() => setChatsMenuOpen(false), [pathname]);
+  React.useEffect(() => {
+    if (animReduced) {
+      enter.setValue(hidden ? 0 : 1);
+      setMounted(!hidden);
+      return undefined;
+    }
+    if (!hidden) setMounted(true);
+    const animation = Animated.spring(enter, {
+      toValue: hidden ? 0 : 1,
+      damping: motion.softSpring.damping,
+      stiffness: motion.softSpring.stiffness,
+      mass: motion.softSpring.mass,
+      useNativeDriver: true,
+    });
+    animation.start(({ finished }) => {
+      if (finished && hidden) setMounted(false);
+    });
+    return () => animation.stop();
+  }, [pathname, hidden, animReduced, enter]);
+
+  // Клавиатура открыта — капсулу прячем (тот же паттерн, что в чате/[id].tsx).
+  React.useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => setKeyboardOpen(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardOpen(false));
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  const tiles = [
+    { id: 'mini', label: 'Mini', icon: 'grid-outline' as const, href: '/mini' },
+    { id: 'chats', label: 'Чаты', icon: 'chatbubbles' as const, href: '/chats', badge: unread },
+    { id: 'settings', label: 'Настройки', icon: 'settings-outline' as const, href: '/settings' },
+  ];
+  const activeId = pathname.startsWith('/mini')
+    ? 'mini'
+    : pathname.startsWith('/chats')
+      ? 'chats'
+      : pathname.startsWith('/settings') ||
+          pathname.startsWith('/admin') ||
+          pathname.startsWith('/nodes') ||
+          pathname.startsWith('/modules') ||
+          pathname.startsWith('/language')
+        ? 'settings'
+        : '';
+  const activeIndex = tiles.findIndex((t) => t.id === activeId);
+  const tileWidth =
+    capsuleWidth > 0
+      ? (capsuleWidth - MOBILE_CAPSULE_PADDING * 2 - MOBILE_TAB_GAP * (tiles.length - 1)) / tiles.length
+      : 0;
+
+  // Индикатор активной вкладки: Reanimated-трансформ ~220ms, без анимации при reduced-motion/perf.
+  const indicatorX = useSharedValue(0);
+  const indicatorReadyRef = React.useRef(false);
+  const prevActiveIndexRef = React.useRef(-1);
+  React.useEffect(() => {
+    if (tileWidth <= 0 || activeIndex < 0) return;
+    const to = activeIndex * (tileWidth + MOBILE_TAB_GAP);
+    const indexChanged = prevActiveIndexRef.current !== activeIndex;
+    prevActiveIndexRef.current = activeIndex;
+    if (!indicatorReadyRef.current || !indexChanged || motionScale === 0) {
+      indicatorX.value = to;
+      indicatorReadyRef.current = true;
+    } else {
+      indicatorX.value = withTiming(to, { duration: 220 });
+    }
+  }, [activeIndex, tileWidth, motionScale, indicatorX]);
+  const indicatorStyle = useAnimatedStyle(() => ({ transform: [{ translateX: indicatorX.value }] }));
+
+  if (hidden && !mounted) return null;
+
+  const userMatch = /^\/user\/([^/]+)(?:\/edit)?/.exec(pathname);
+  const viewingOtherProfile =
+    Boolean(userMatch) &&
+    !pathname.endsWith('/edit') &&
+    decodeURIComponent(userMatch?.[1] ?? '').toLowerCase() !== myUsername.toLowerCase();
+  const dockVisible =
+    pathname.startsWith('/chats') || pathname.startsWith('/mini') || pathname.startsWith('/settings') || viewingOtherProfile;
+  if (!dockVisible) return null;
+
+  const tabIndexOf = (path: string): number => {
+    if (path.startsWith('/mini')) return 0;
+    if (path.startsWith('/chats') || path.startsWith('/chat/')) return 1;
+    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/nodes') || path.startsWith('/modules') || path.startsWith('/language')) return 2;
+    return -1;
+  };
+  const navigateTo = (href: string) => {
+    const from = tabIndexOf(pathname);
+    const to = MOBILE_TAB_ORDER.indexOf(href);
+    if (from >= 0 && to >= 0 && from !== to) setTabDirection(Math.sign(to - from));
+    if (href === '/chats') {
+      router.navigate('/chats' as never);
+      return;
+    }
+    if (typeof router.navigate === 'function') router.navigate(href as never);
+    else router.push(href as never);
+  };
+
+  const enterTranslateY = enter.interpolate({ inputRange: [0, 1], outputRange: [16, 0] });
+  // Низ — над safe-area; в ландшафте (низкая высота) зазор меньше.
+  const bottomGap = windowHeight < 500 ? 8 : MOBILE_CAPSULE_BOTTOM_GAP;
+  const dockBottom = insets.bottom + bottomGap;
+  const marginLeft = Math.max(MOBILE_CAPSULE_MARGIN, insets.left || 0);
+  const marginRight = Math.max(MOBILE_CAPSULE_MARGIN, insets.right || 0);
+
+  return (
+    <Animated.View
+      pointerEvents={hidden ? 'none' : 'box-none'}
+      style={[
+        styles.mobileHost,
+        { left: marginLeft, right: marginRight, bottom: dockBottom, opacity: enter, transform: [{ translateY: enterTranslateY }] },
+      ]}
+    >
+      <View onLayout={(e) => setCapsuleWidth(e.nativeEvent.layout.width)} style={[styles.mobileCapsuleShadow, theme.shadow]}>
+        <Glass
+          radius={MOBILE_CAPSULE_RADIUS}
+          intensity={58}
+          fill={GLASS_FILL_DOCK}
+          borderColor={theme.line}
+          style={styles.mobileCapsule}
+        >
+          {tileWidth > 0 && activeIndex >= 0 ? (
+            <Reanimated.View
+              pointerEvents="none"
+              style={[styles.mobileIndicator, { width: tileWidth, backgroundColor: theme.accentSoft }, indicatorStyle]}
+            />
+          ) : null}
+          {tiles.map((tile) => {
+            const active = tile.id === activeId;
+            const color = active ? theme.accent : theme.textSecondary;
+            return (
+              <PressableScale
+                key={tile.id}
+                pressedScale={0.96}
+                onPress={() => {
+                  haptics.tap();
+                  navigateTo(tile.href);
+                }}
+                onLongPress={tile.id === 'chats' ? () => {
+                  haptics.tap();
+                  setChatsMenuOpen(true);
+                } : undefined}
+                delayLongPress={350}
+                accessibilityRole="tab"
+                accessibilityLabel={`${tile.label}${tile.badge ? `, непрочитанных ${tile.badge}` : ''}`}
+                accessibilityState={{ selected: active }}
+                containerStyle={{ flex: 1 }}
+                style={styles.mobileTile}
+              >
+                <View style={styles.mobileTileInner}>
+                  <View>
+                    <Ionicons name={tile.icon} size={22} color={color} />
+                    {tile.badge ? (
+                      <View style={styles.mobileBadge}>
+                        <Text style={styles.mobileBadgeText}>{tile.badge > 99 ? '99+' : tile.badge}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                    style={{ color, fontSize: 11, fontWeight: active ? '700' : '500', maxWidth: '100%' }}
+                  >
+                    {tile.label}
+                  </Text>
+                </View>
+              </PressableScale>
+            );
+          })}
+        </Glass>
+      </View>
+
+      <Modal visible={chatsMenuOpen} transparent animationType="fade" onRequestClose={() => setChatsMenuOpen(false)}>
+        <Pressable style={styles.mobileMenuBackdrop} onPress={() => setChatsMenuOpen(false)} accessibilityLabel="Закрыть меню чатов">
+          <View style={[styles.mobileMenuHost, { bottom: dockBottom + MOBILE_CAPSULE_HEIGHT + spacing.sm }]}>
+            <MotiView
+              from={{ opacity: 0, translateY: animReduced ? 0 : 10, scale: animReduced ? 1 : 0.96 }}
+              animate={{ opacity: 1, translateY: 0, scale: 1 }}
+              transition={animReduced ? { type: 'timing', duration: 0 } : motion.spring}
+              style={[styles.mobileMenuCard, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }, theme.shadow]}
+            >
+              <Pressable
+                onPress={() => {
+                  if (!unread) return;
+                  haptics.tap();
+                  requestReadAll();
+                  setChatsMenuOpen(false);
+                }}
+                disabled={!unread}
+                accessibilityRole="button"
+                accessibilityLabel={unread ? `Прочитать все, непрочитанных ${unread}` : 'Нет непрочитанных сообщений'}
+                style={({ pressed }) => [styles.mobileMenuItem, { opacity: unread ? (pressed ? 0.65 : 1) : 0.45 }]}
+              >
+                <View style={[styles.mobileMenuIcon, { backgroundColor: theme.accentSoft }]}>
+                  <Ionicons name="checkmark-done" size={17} color={theme.accent} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }}>Прочитать все</Text>
+                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+                    {unread ? `${unread} непрочитанных` : 'Нет непрочитанных'}
+                  </Text>
+                </View>
+              </Pressable>
+            </MotiView>
+          </View>
+        </Pressable>
+      </Modal>
+    </Animated.View>
+  );
+}
+
 const styles = StyleSheet.create({
   sidebar: {
     position: 'absolute',
@@ -262,4 +534,49 @@ const styles = StyleSheet.create({
   chatsMenu: { borderRadius: 16, borderWidth: 1, padding: 6 },
   chatsMenuItem: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 12 },
   chatsMenuIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  mobileHost: { position: 'absolute', zIndex: 50 },
+  mobileCapsuleShadow: { borderRadius: MOBILE_CAPSULE_RADIUS, height: MOBILE_CAPSULE_HEIGHT },
+  mobileCapsule: {
+    flexDirection: 'row',
+    borderRadius: MOBILE_CAPSULE_RADIUS,
+    padding: MOBILE_CAPSULE_PADDING,
+    gap: MOBILE_TAB_GAP,
+    height: MOBILE_CAPSULE_HEIGHT,
+  },
+  mobileIndicator: {
+    position: 'absolute',
+    left: MOBILE_CAPSULE_PADDING,
+    top: MOBILE_CAPSULE_PADDING,
+    height: MOBILE_TAB_HEIGHT,
+    borderRadius: 20,
+  },
+  mobileTile: {
+    height: MOBILE_TAB_HEIGHT,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+    zIndex: 1,
+  },
+  mobileTileInner: { alignItems: 'center', gap: 2 },
+  mobileBadge: {
+    position: 'absolute',
+    right: -8,
+    top: -5,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: '#000000',
+    backgroundColor: '#3A3A3C',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 3,
+  },
+  mobileBadgeText: { color: '#FFFFFF', fontSize: 9, fontWeight: '700' },
+  mobileMenuBackdrop: { flex: 1 },
+  mobileMenuHost: { position: 'absolute', left: 16, right: 16, alignItems: 'center' },
+  mobileMenuCard: { width: '100%', maxWidth: 380, borderRadius: 18, borderWidth: 1, padding: 6 },
+  mobileMenuItem: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 12 },
+  mobileMenuIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
 });

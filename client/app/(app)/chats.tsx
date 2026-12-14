@@ -63,6 +63,10 @@ import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
 import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
+import { MobileChatHeader } from '../../src/components/chat/MobileChatHeader';
+import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
+import { beginChatOpenTransition, useChatOpenTransition } from '../../src/components/chat/chatOpenTransition';
+import { getMotionScale } from '../../src/theme/perf';
 import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
 import { SelectionToolbar } from '../../src/components/chat/SelectionToolbar';
@@ -137,6 +141,7 @@ const activityOf = (c: Chat): number => {
 };
 
 const titleOf = (chat: Chat, myUsername: string): string => {
+  if (chat.type === 'saved') return 'Избранное';
   if (chat.type !== 'direct') return chat.title;
   const peer = chat.members.find((m) => m.username !== myUsername);
   return peer?.displayName || peer?.username || chat.title;
@@ -474,8 +479,8 @@ function SwipeChatRow(props: {
   };
 
   const leave = (chat.type === 'group' || chat.type === 'channel') && chat.myRole !== 'owner';
-  // Чат «Поддержка» нельзя удалить или покинуть.
-  const canRemove = chat.type !== 'support';
+  // Чат «Поддержка» и «Избранное» нельзя удалить или покинуть.
+  const canRemove = chat.type !== 'support' && chat.type !== 'saved';
   const dangerLabel = leave ? 'Выйти' : 'Удалить';
   const dangerA11y = leave ? `Выйти из чата ${title}` : `Удалить чат ${title}`;
 
@@ -613,6 +618,13 @@ export function ChatsList() {
     return () => setChatSearchActive(false);
   }, [search]);
   const searchExpanded = searchFocused || Boolean(search.trim());
+  // Мобильная стеклянная шапка (<900px): локальный запрос «открыть поиск»
+  // (тап по поисковой пилюле или лупе у капсулы соединения). Сбрасывается,
+  // когда фокус ушёл и запрос пуст; на широкой раскладке не используется.
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  useEffect(() => {
+    if (!searchFocused && !search.trim()) setMobileSearchOpen(false);
+  }, [searchFocused, search]);
   const searchProgress = useSharedValue(0);
   useEffect(() => {
     searchProgress.value = withTiming(searchExpanded ? 1 : 0, { duration: 200 });
@@ -1101,6 +1113,8 @@ export function ChatsList() {
   };
 
   const togglePin = useCallback((id: string) => {
+    // «Избранное» всегда закреплено сверху отдельно — ручное закрепление ему не нужно.
+    if (everyChat.some((c) => c.id === id && c.type === 'saved')) return;
     haptics.tap();
     // Закрепление переносит чат в другую секцию — закрываем открытый свайп-ряд,
     // иначе кнопки pin/mute/delete остаются висеть на новом месте.
@@ -1110,7 +1124,7 @@ export function ChatsList() {
       persistPinned(next);
       return next;
     });
-  }, [haptics]);
+  }, [haptics, everyChat]);
 
   const openChat = useCallback((c: Chat) => {
     if (!transportOnline) {
@@ -1235,8 +1249,8 @@ export function ChatsList() {
   );
 
   const requestDelete = useCallback((allChats: Chat[], fallbackTitle: string) => {
-    // «Поддержка» не удаляется и не покидается.
-    const chats = allChats.filter((c) => c.type !== 'support');
+    // «Поддержка» и «Избранное» не удаляются и не покидаются.
+    const chats = allChats.filter((c) => c.type !== 'support' && c.type !== 'saved');
     const ids = chats.map((c) => c.id);
     if (!ids.length) return;
     const mode: 'delete' | 'leave' | 'mixed' = chats.every(
@@ -1275,6 +1289,7 @@ export function ChatsList() {
 
   const setArchived = useCallback(
     async (chat: Chat, archived: boolean) => {
+      if (chat.type === 'saved') return; // «Избранное» не архивируется: оно всегда сверху списка.
       setError('');
       try {
         await api.api.setChatArchived(chat.id, archived);
@@ -1340,7 +1355,7 @@ export function ChatsList() {
           type: 'chat',
           id: row.chat.id,
           title: titleOf(row.chat, myUsername),
-          subtitle: row.chat.type === 'direct' ? 'Чат' : 'Группа',
+          subtitle: row.chat.type === 'saved' ? 'Избранное' : row.chat.type === 'direct' ? 'Чат' : 'Группа',
           avatar: peer?.avatar ?? null,
           at: new Date().toISOString(),
         });
@@ -1434,6 +1449,18 @@ export function ChatsList() {
     setSearchFocused(false);
     Keyboard.dismiss();
   }, []);
+
+  /** Мобильная шапка: открыть поиск из капсулы соединения или поисковой пилюли. */
+  const openMobileSearch = useCallback(() => {
+    setMobileSearchOpen(true);
+    setSearchHiddenAnimated(false);
+    requestAnimationFrame(() => searchRef.current?.focus());
+  }, [setSearchHiddenAnimated]);
+
+  const closeMobileSearch = useCallback(() => {
+    setMobileSearchOpen(false);
+    collapseSearch();
+  }, [collapseSearch]);
 
   /* -------------------------------------------------------------- клавиатура */
 
@@ -1557,12 +1584,16 @@ export function ChatsList() {
           : listFilter === 'groups'
             ? allChats.filter((c) => c.type === 'group')
             : allChats.filter((c) => c.type === 'channel');
-    const sorted = [...filtered].sort((a, b) => activityOf(b) - activityOf(a));
+    // «Избранное» — отдельной первой строкой выше закреплённых, только на вкладке «Все»
+    // (в «Непрочитанные» оно попадает само при unread>0, в «Группы»/«Каналы» — никогда).
+    const savedChat = listFilter === 'all' ? filtered.find((c) => c.type === 'saved') : undefined;
+    const sorted = [...filtered].filter((c) => c.type !== 'saved').sort((a, b) => activityOf(b) - activityOf(a));
     const pinnedList = sorted.filter((c) => isPinned(c.id));
     const restAll = sorted.filter((c) => !isPinned(c.id));
     // Телеграм-подобная пагинация: сначала 30 строк, остальное по скроллу.
     const rest = restAll.slice(0, Math.max(0, chatPage - pinnedList.length));
     const rows: ChatListRow[] = [];
+    if (savedChat) rows.push({ kind: 'chat', chat: savedChat });
     if (pinnedList.length) {
       rows.push({ kind: 'section', title: 'Закреплённые', count: pinnedList.length });
       pinnedList.forEach((chat) => rows.push({ kind: 'chat', chat }));
@@ -1833,7 +1864,13 @@ export function ChatsList() {
                   }
                   style={isPinned(chat.id) ? { backgroundColor: PINNED_SURFACE } : undefined}
                 >
-                  {content}
+                  {chat.type === 'saved' ? (
+                    <View ref={tourAnchorRef('saved')} onLayout={tourAnchorLayout('saved')}>
+                      {content}
+                    </View>
+                  ) : (
+                    content
+                  )}
                 </MotiView>
               );
   };
@@ -1843,7 +1880,7 @@ export function ChatsList() {
   );
   return (
     <View style={{ flex: 1, backgroundColor: theme.background }} onTouchStart={onScreenTouch}>
-      <View style={styles.header} onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
+      <View style={wide ? styles.header : [styles.header, styles.mobileHeader]} onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
         {/* Пока список вверху и есть закреплённые чаты — шапка лежит
             на той же серой подложке, что и блок «Закреплённые». */}
         {pinnedChats.length > 0 ? (
@@ -1855,6 +1892,8 @@ export function ChatsList() {
             ]}
           />
         ) : null}
+        {wide ? (
+          <>
         {wide ? null : (
           <Reanimated.View style={[styles.headerTitle, headerTitleStyle]}>
             <Text style={[styles.headerTitleText, { color: theme.textPrimary }]}>Чаты</Text>
@@ -1868,6 +1907,7 @@ export function ChatsList() {
             const h = e.nativeEvent?.layout?.height ?? 0;
             if (h > 0 && Math.abs(h - searchHeight) > 0.5) setSearchHeight(h);
             measureSearch();
+            registerAnchorNode('search', searchHostRef.current);
           }}
         >
           {connectionPhase === 'connecting' || connectionPhase === 'updating' ? (
@@ -1917,10 +1957,68 @@ export function ChatsList() {
         <Reanimated.View style={[styles.headerCreate, headerCreateStyle]}>
           <HeaderCreateMenu />
         </Reanimated.View>
+          </>
+        ) : (
+          <MobileChatHeader
+            phase={connectionPhase}
+            searchOpen={mobileSearchOpen || searchExpanded}
+            onOpenSearch={openMobileSearch}
+            searchField={
+              <SearchField
+                ref={searchRef}
+                value={search}
+                expanded
+                compact
+                onChange={(t) => {
+                  setSearch(t);
+                  setFilter('all');
+                }}
+                onClear={clearSearch}
+                onClose={closeMobileSearch}
+                onFocus={() => {
+                  if (blurTimer.current) clearTimeout(blurTimer.current);
+                  setSearchFocused(true);
+                  setSearchHiddenAnimated(false);
+                }}
+                onBlur={() => {
+                  if (blurTimer.current) clearTimeout(blurTimer.current);
+                  blurTimer.current = setTimeout(() => setSearchFocused(false), 160);
+                }}
+                onSubmit={() => {
+                  if (selectedKey) {
+                    const row = selectableRows.find((r) => rowKey(r) === selectedKey);
+                    if (row) openSearchRow(row);
+                  } else {
+                    rememberQuery(search);
+                  }
+                }}
+                placeholder="Поиск"
+              />
+            }
+            searchHostRef={searchHostRef}
+            onSearchHostLayout={(e) => {
+              const h = e.nativeEvent?.layout?.height ?? 0;
+              if (h > 0 && Math.abs(h - searchHeight) > 0.5) setSearchHeight(h);
+              measureSearch();
+              registerAnchorNode('search', searchHostRef.current);
+            }}
+            chips={
+              !selecting ? (
+                <View ref={tourAnchorRef('chips')} onLayout={tourAnchorLayout('chips')}>
+                  <ListFilterChips theme={theme} variant="mobile" value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+                </View>
+              ) : null
+            }
+            unreadCount={listFilterCounts.unread}
+            onReadAll={() => void readAll()}
+          />
+        )}
       </View>
 
-      {!selecting ? (
-        <ListFilterChips theme={theme} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+      {wide && !selecting ? (
+        <View ref={tourAnchorRef('chips')} onLayout={tourAnchorLayout('chips')}>
+          <ListFilterChips theme={theme} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+        </View>
       ) : null}
 
       {selecting ? (
@@ -2110,7 +2208,7 @@ export function ChatsList() {
               type: 'chat',
               id: chat.id,
               title: titleOf(chat, myUsername),
-              subtitle: chat.type === 'direct' ? 'Чат' : 'Группа',
+              subtitle: chat.type === 'saved' ? 'Избранное' : chat.type === 'direct' ? 'Чат' : 'Группа',
               avatar: peer?.avatar ?? null,
               at: new Date().toISOString(),
             });
@@ -2164,7 +2262,7 @@ export function ChatsList() {
         onMarkRead={() => menuChat && void markRead(menuChat)}
         onArchive={() => menuChat && void setArchived(menuChat, !menuChat.archived)}
         onSelect={() => menuChat && startSelect(menuChat)}
-        canDelete={menuChat?.type !== 'support'}
+        canDelete={menuChat?.type !== 'support' && menuChat?.type !== 'saved'}
         onDelete={() => {
           if (!menuChat) return;
           requestDelete([menuChat], titleOf(menuChat, myUsername));
@@ -2226,9 +2324,11 @@ const SearchField = React.forwardRef<
     placeholder: string;
     expanded?: boolean;
     leftAligned?: boolean;
+    /** Мобильная шапка: иконка и текст слева при стандартной высоте 42 (без 48 у leftAligned). */
+    compact?: boolean;
     onClose?: () => void;
   }
->(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, leftAligned, onClose }, ref) {
+>(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, leftAligned, compact, onClose }, ref) {
   const theme = useTheme();
   return (
     <Glass
@@ -2236,8 +2336,8 @@ const SearchField = React.forwardRef<
       fill={GLASS_FILL_BUTTON}
       style={[styles.searchWrap, leftAligned ? { height: 48 } : null]}
     >
-      {expanded || leftAligned ? <Ionicons name="search" size={20} color={theme.textSecondary} /> : null}
-      {!expanded && !value && !leftAligned ? (
+      {expanded || leftAligned || compact ? <Ionicons name="search" size={20} color={theme.textSecondary} /> : null}
+      {!expanded && !value && !leftAligned && !compact ? (
         <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, { alignItems: 'center', justifyContent: 'center' }]}>
           <Text style={{ textAlign: 'center', color: theme.textSecondary, fontSize: 15 }}>
             {placeholder}
@@ -2251,13 +2351,13 @@ const SearchField = React.forwardRef<
         onFocus={onFocus}
         onBlur={onBlur}
         onSubmitEditing={onSubmit}
-        placeholder={expanded || value || leftAligned ? placeholder : undefined}
+        placeholder={expanded || value || leftAligned || compact ? placeholder : undefined}
         placeholderTextColor={theme.textDisabled}
         accessibilityLabel="Поиск людей, чатов, групп, каналов и сообщений"
         returnKeyType="search"
         autoCapitalize="none"
         autoCorrect={false}
-        style={[styles.searchInput, { color: theme.textPrimary, textAlign: value || leftAligned ? 'left' : 'center', fontSize: leftAligned ? 18 : 15 }]}
+        style={[styles.searchInput, { color: theme.textPrimary, textAlign: value || leftAligned || compact ? 'left' : 'center', fontSize: leftAligned ? 18 : 15 }]}
       />
       {expanded && onClose ? (
         <Pressable
@@ -2395,12 +2495,16 @@ function ListFilterChips({
   value,
   counts,
   onChange,
+  variant,
 }: {
   theme: ReturnType<typeof useTheme>;
   value: ListFilter;
   counts: Record<ListFilter, number>;
   onChange: (f: ListFilter) => void;
+  /** mobile — стеклянная шапка <900px: активный чип светлее, бейдж в акцентном мягком тоне. */
+  variant?: 'mobile';
 }) {
+  const mobile = variant === 'mobile';
   return (
     <ScrollView
       horizontal
@@ -2423,23 +2527,27 @@ function ListFilterChips({
               styles.filterTab,
               {
                 backgroundColor: active
-                  ? theme.accent
+                  ? mobile
+                    ? theme.surfacePressed
+                    : theme.accent
                   : pressed
                     ? theme.surfacePressed
-                    : Platform.OS === 'web'
-                      ? theme.glass
-                      : theme.surface,
-                borderColor: active ? theme.accent : theme.glassBorder,
+                    : mobile
+                      ? 'transparent'
+                      : Platform.OS === 'web'
+                        ? theme.glass
+                        : theme.surface,
+                borderColor: active ? (mobile ? theme.accentSoft : theme.accent) : theme.glassBorder,
               },
             ]}
           >
-            <Ionicons name={f.icon} size={14} color={active ? theme.onAccent : theme.textSecondary} />
-            <Text style={{ color: active ? theme.onAccent : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
+            <Ionicons name={f.icon} size={14} color={active ? (mobile ? theme.accent : theme.onAccent) : theme.textSecondary} />
+            <Text style={{ color: active ? (mobile ? theme.textPrimary : theme.onAccent) : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
               {f.label}
             </Text>
             {count > 0 ? (
-              <View style={[styles.filterCount, { backgroundColor: active ? 'rgba(0,0,0,0.16)' : theme.accentSoft }]}>
-                <Text style={{ color: active ? theme.onAccent : theme.accent, fontSize: 10, fontWeight: '800' }}>{count}</Text>
+              <View style={[styles.filterCount, { backgroundColor: active ? (mobile ? theme.accentSoft : 'rgba(0,0,0,0.16)') : theme.accentSoft }]}>
+                <Text style={{ color: active ? (mobile ? theme.accent : theme.onAccent) : theme.accent, fontSize: 10, fontWeight: '800' }}>{count}</Text>
               </View>
             ) : null}
           </Pressable>
@@ -2809,6 +2917,13 @@ export function ChatRow({
 }) {
   const theme = useTheme();
   const qc = useQueryClient();
+  // Мобильная плотность (Telegram): squircle-аватарка и компактная строка.
+  // На широком экране — прежние метрики и радиус 14, пиксель-в-пиксель.
+  const wide = useIsWide();
+  const mobileCompact = !wide;
+  // Тот же squircle-пропорциональный радиус для собственных плиток saved/support:
+  // 54px × 0.33 ≈ 18 (как у Avatar при squircle), на ПК — прежние 14.
+  const tileRadius = mobileCompact ? Math.round(54 * 0.33) : 14;
   // Открытый сейчас чат подсвечивается (ПК: список остаётся рядом с диалогом).
   const pathname = usePathname();
   const href = chatHref(chat, myUsername);
@@ -2819,6 +2934,11 @@ export function ChatRow({
     void prefetchChat(qc, chat);
   }, [qc, chat, noWarmUp]);
   const peer = peerOf(chat, myUsername);
+  // FLIP-переход в шапку диалога: рамка аватарки для measureInWindow и флаг
+  // «переход этого чата в полёте» — аватарка строки прячется, пока шапка не долетит.
+  const avatarRef = React.useRef<View | null>(null);
+  const openingRef = React.useRef(false);
+  const openTransitionHidden = useChatOpenTransition((s) => s.pending?.chatId === chat.id);
   const localPreview = useStore((s) => s.chatPreviews[chat.id]);
   const last = chat.lastMessage as
     | (NonNullable<Chat['lastMessage']> & { text?: string; delivered?: boolean; read?: boolean })
@@ -2885,7 +3005,48 @@ export function ChatRow({
     (typeof last?.delivered === 'boolean' || typeof last?.read === 'boolean');
 
   const handleOpen = () => {
-    onOpen();
+    if (openingRef.current) return;
+    openingRef.current = true;
+    const proceed = () => {
+      openingRef.current = false;
+      onOpen();
+    };
+    // Reduced-motion/облегчённый режим и аватарки-иконки (поддержка/избранное:
+    // в шапке у них другая картинка) — без перехода, как раньше.
+    if (getMotionScale() === 0 || chat.type === 'support' || chat.type === 'saved') {
+      proceed();
+      return;
+    }
+    const node = avatarRef.current;
+    if (!node?.measureInWindow) {
+      proceed();
+      return;
+    }
+    // Рамку снимаем ДО навигации (паттерн captureOrigin в transitionState),
+    // иначе шапка успеет смонтироваться раньше замера. measureInWindow на
+    // RN-web работает (getBoundingClientRect) — переход не гейтим по платформе.
+    let done = false;
+    const finish = (rect?: { x: number; y: number; w: number; h: number }) => {
+      if (done) return;
+      done = true;
+      if (rect && rect.w > 0 && rect.h > 0) {
+        const avatarInfo = peer?.avatar ?? chat.avatar ?? null;
+        beginChatOpenTransition({
+          chatId: chat.id,
+          rect,
+          avatarId: avatarInfo?.objectId ?? `name:${title}`,
+        });
+      }
+      proceed();
+    };
+    try {
+      node.measureInWindow((x, y, w, h) => finish(w > 0 && h > 0 ? { x, y, w, h } : undefined));
+    } catch {
+      proceed();
+      return;
+    }
+    // Замер никогда не пришёл (редкий native-бридж) — всё равно открываем чат.
+    setTimeout(() => finish(undefined), 120);
   };
 
   const webMenu =
@@ -2931,6 +3092,9 @@ export function ChatRow({
           borderColor: active || selected ? theme.accent : 'transparent',
           borderRadius: active || selected ? 16 : 0,
           overflow: active || selected ? 'hidden' : undefined,
+          // Компактно только на мобильном: 54px аватар + 2×7 padding = 68px строка
+          // (было 74px при minHeight 74 и paddingVertical 10 из styles.row).
+          ...(mobileCompact ? { paddingVertical: 7, minHeight: 68 } : null),
           ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
         },
       ]}
@@ -2951,21 +3115,41 @@ export function ChatRow({
       ) : null}
 
       <View style={{ width: 54, height: 54 }}>
-        {chat.type === 'support' ? (
-          <SupportAvatar size={54} radius={14} />
-        ) : (
-          <Avatar
-            name={title}
-            size={54}
-            radius={14}
-            hasModule={false}
-            hasNode={false}
-            nodeOnline={peer?.nodeOnline}
-            moduleOnline={peer?.moduleOnline}
-            avatar={peer?.avatar ?? chat.avatar ?? null}
-          />
-        )}
-        {chat.type === 'support' ? null : chat.type !== 'direct' ? (
+        <View
+          ref={avatarRef as never}
+          collapsable={false}
+          style={openTransitionHidden ? { opacity: 0 } : undefined}
+        >
+          {chat.type === 'support' ? (
+            <SupportAvatar size={54} radius={tileRadius} />
+          ) : chat.type === 'saved' ? (
+            <View
+              style={{
+                width: 54,
+                height: 54,
+                borderRadius: tileRadius,
+                backgroundColor: theme.accentSoft,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Ionicons name="bookmark" size={24} color={theme.accent} />
+            </View>
+          ) : (
+            <Avatar
+              name={title}
+              size={54}
+              radius={mobileCompact ? undefined : 14}
+              squircle={mobileCompact}
+              hasModule={false}
+              hasNode={false}
+              nodeOnline={peer?.nodeOnline}
+              moduleOnline={peer?.moduleOnline}
+              avatar={peer?.avatar ?? chat.avatar ?? null}
+            />
+          )}
+        </View>
+        {chat.type === 'support' || chat.type === 'saved' ? null : chat.type !== 'direct' ? (
           <View style={[styles.typeBadge, { backgroundColor: theme.surfacePressed, borderColor: theme.background }]}>
             <Ionicons name={chat.type === 'channel' ? 'megaphone' : 'people'} size={12} color={theme.textPrimary} />
           </View>
@@ -3068,7 +3252,17 @@ export function ChatRow({
           </View>
         </View>
       </View>
-      <View pointerEvents="none" style={[styles.rowDivider, { backgroundColor: theme.line }]} />
+      {/* Волосяная линия между строками: на мобильном — отступ от левого края аватарки
+          (padding 12 + аватарка 54 + gap 12 = 78; в мультивыборе аватарку сдвигает
+          чекбокс 22 + gap 12 → 112). На ПК left остаётся базовым (78) из rowDivider. */}
+      <View
+        pointerEvents="none"
+        style={[
+          styles.rowDivider,
+          { backgroundColor: theme.line },
+          ...(mobileCompact ? [{ left: selecting ? 112 : 78 }] : []),
+        ]}
+      />
     </PressableScale>
   );
 }
@@ -3356,6 +3550,7 @@ function OnboardingCard() {
 
 const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, minHeight: 44, position: 'relative', backgroundColor: 'transparent', zIndex: 70, elevation: 70 },
+  mobileHeader: { flexDirection: 'column', alignItems: 'stretch' },
   searchLayer: { position: 'absolute', left: -16, right: -16, bottom: -200, zIndex: 65, elevation: 65, paddingHorizontal: 16, paddingTop: 2 },
   headerTitle: { height: 44, justifyContent: 'center', overflow: 'hidden' },
   headerTitleText: { fontSize: 28, fontWeight: '700', letterSpacing: -0.6 },

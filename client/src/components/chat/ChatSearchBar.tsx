@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, Text, TextInput, View } from 'react-native';
+import { Platform, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
@@ -13,6 +13,7 @@ export function ChatSearchBar({
   onChange,
   count,
   currentIndex,
+  searchingOlder = false,
   onPrev,
   onNext,
   onClose,
@@ -22,6 +23,8 @@ export function ChatSearchBar({
   count: number;
   /** 0-based индекс текущего совпадения, -1 если нет. */
   currentIndex: number;
+  /** Экран ещё догружает старые страницы — «ничего не найдено» рано. */
+  searchingOlder?: boolean;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
@@ -34,6 +37,26 @@ export function ChatSearchBar({
     const t = setTimeout(() => inputRef.current?.focus(), 180);
     return () => clearTimeout(t);
   }, []);
+
+  // Web-клавиатура: Enter — следующее совпадение, Shift+Enter/↑ — предыдущее,
+  // ↓ — следующее, Esc — закрыть. На нативе Enter обрабатывает onSubmitEditing.
+  const handleKeyPress = (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
+    if (Platform.OS !== 'web') return;
+    const ne = e.nativeEvent as { key?: string; shiftKey?: boolean };
+    if (ne.key === 'Enter') {
+      e.preventDefault?.();
+      if (ne.shiftKey) onPrev();
+      else onNext();
+    } else if (ne.key === 'ArrowUp') {
+      e.preventDefault?.();
+      onPrev();
+    } else if (ne.key === 'ArrowDown') {
+      e.preventDefault?.();
+      onNext();
+    } else if (ne.key === 'Escape') {
+      onClose();
+    }
+  };
 
   return (
     <MotiView
@@ -53,10 +76,13 @@ export function ChatSearchBar({
           accessibilityLabel="Поиск по чату"
           style={[styles.input, { color: theme.textPrimary }]}
           returnKeyType="search"
+          blurOnSubmit={false}
+          onSubmitEditing={() => onNext()}
+          onKeyPress={handleKeyPress}
         />
         {value.trim() ? (
           <Text style={{ color: count ? theme.accent : theme.textDisabled, fontSize: 12, fontWeight: '600' }}>
-            {count ? `${currentIndex + 1}/${count}` : 'Нет'}
+            {count ? `${Math.max(0, currentIndex) + 1} из ${count}` : '0 из 0'}
           </Text>
         ) : null}
         <PressableScale pressedScale={0.88} onPress={onPrev} disabled={count === 0} accessibilityRole="button" accessibilityLabel="Предыдущее совпадение" hitSlop={6} style={styles.navBtn}>
@@ -70,8 +96,8 @@ export function ChatSearchBar({
         </PressableScale>
       </View>
       {value.trim() ? (
-        <Text style={{ color: count ? theme.textSecondary : theme.warning, fontSize: 11.5, paddingHorizontal: 4, marginTop: 4 }}>
-          {count ? `${count} найдено` : 'Ничего не найдено'}
+        <Text style={{ color: count || searchingOlder ? theme.textSecondary : theme.warning, fontSize: 11.5, paddingHorizontal: 4, marginTop: 4 }}>
+          {count ? `${count} найдено` : searchingOlder ? 'Ищем в более старых сообщениях…' : 'Ничего не найдено'}
         </Text>
       ) : null}
     </MotiView>

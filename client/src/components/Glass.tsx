@@ -8,6 +8,8 @@
  *
  * Размытие всегда обрезается по радиусу контейнера (`overflow: 'hidden'`),
  * поэтому под скруглённой капсулой не появляется квадратная подложка.
+ * В облегчённом режиме качества (theme/perf) размытие заменяется плотной
+ * поверхностью theme.glassStrong.
  */
 import React from 'react';
 import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
@@ -15,6 +17,7 @@ import { BlurView } from './AppBlur';
 import { useTheme } from '../theme/useTheme';
 import { NATIVE_BLUR_OK } from './blurSupport';
 import { LiquidGlass, useLiquidGlass } from './liquidGlass';
+import { usePerfReduced } from '../theme/perf';
 
 export const GLASS_BORDER = 'rgba(255, 255, 255, 0.10)';
 /** Заливка кнопок шапки: 12% белого. */
@@ -55,6 +58,8 @@ export function Glass({
 }: GlassProps) {
   const theme = useTheme();
   const liquid = useLiquidGlass();
+  // Автобаланс/«Скорость»: без размытия — плотная поверхность из токенов.
+  const perfReduced = usePerfReduced();
   if (transparent) {
     return (
       <View
@@ -69,7 +74,7 @@ export function Glass({
       </View>
     );
   }
-  if (liquid) {
+  if (liquid && !perfReduced) {
     return (
       <LiquidGlass style={[{ borderRadius: radius }, style]} radius={radius} interactive scheme={theme.dark ? 'dark' : 'light'}>
         {children}
@@ -97,9 +102,16 @@ export function Glass({
           borderRadius: radius,
           borderWidth,
           borderColor: effBorder,
+          // Облегчённый режим: плотная поверхность вместо размытия.
           // На web лёгкая тёмная подложка нужна, чтобы стекло читалось на чёрном.
-          backgroundColor: web ? (light ? 'rgba(255, 255, 255, 0.65)' : 'rgba(10, 10, 12, 0.50)') : 'transparent',
-          ...(web
+          backgroundColor: perfReduced
+            ? theme.glassStrong
+            : web
+              ? light
+                ? 'rgba(255, 255, 255, 0.65)'
+                : 'rgba(10, 10, 12, 0.50)'
+              : 'transparent',
+          ...(web && !perfReduced
             ? ({
                 backdropFilter: 'blur(32px) saturate(1.6)',
                 WebkitBackdropFilter: 'blur(20px) saturate(1.5)',
@@ -109,7 +121,7 @@ export function Glass({
         style,
       ]}
     >
-      {!web && NATIVE_BLUR_OK ? (
+      {!web && !perfReduced && NATIVE_BLUR_OK ? (
         <BlurView
           intensity={intensity}
           tint={effTint}
@@ -119,7 +131,7 @@ export function Glass({
         />
       ) : null}
       {/* Android < 12: без размытия — плотная подложка под заливкой (см. blurSupport). */}
-      {!web && !NATIVE_BLUR_OK ? (
+      {!web && !perfReduced && !NATIVE_BLUR_OK ? (
         <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: light ? 'rgba(244,246,250,0.86)' : 'rgba(22,24,30,0.82)' }]} />
       ) : null}
       {/* Заливка поверх стекла: задаёт точный процент белого. */}

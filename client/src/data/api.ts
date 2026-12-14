@@ -532,8 +532,9 @@ export interface User {
   nodes: { id: string; name: string; status: string; free_bytes: number; capacity_bytes: number; reputation: number }[];
 }
 
-/** 'support' — служебный чат поддержки Kinto (один на пользователя, нельзя удалить/покинуть). */
-export type ChatKind = 'direct' | 'group' | 'channel' | 'support';
+/** 'support' — служебный чат поддержки Kinto (один на пользователя, нельзя удалить/покинуть).
+ *  'saved' — «Избранное»: личный чат пользователя с самим собой (один на пользователя, серверное шифрование). */
+export type ChatKind = 'direct' | 'group' | 'channel' | 'support' | 'saved';
 
 /** Обращение в поддержку в админке. */
 export interface SupportTicket {

@@ -27,6 +27,7 @@ import { hasNetworkAccess } from '../../src/data/access';
 import { logout } from '../../src/data/auth';
 import { useStore } from '../../src/state/useStore';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
+import { replayTour } from '../../src/components/tour/tourStore';
 
 /** Описание одной строки-раздела на главной странице настроек. */
 interface SectionRow {
@@ -132,6 +133,7 @@ function SettingsScreen() {
   const profileVisible = match('профиль', displayName, username, 'аккаунт', '@');
   const adminVisible = isAdmin && match('админка', 'админ', 'управление', 'аккаунты', 'сеть');
   const logoutVisible = match('выйти', 'выход', 'аккаунт', 'logout');
+  const tourVisible = match('обучение', 'тур', 'инструкция', 'подсказки', 'первый запуск');
 
   const visibleRows = SECTION_ROWS.filter(
     (row) => match(row.title, row.subtitle, ...row.keywords) && (row.key !== 'network' || hasNetworkAccess(me.data)),
@@ -143,6 +145,7 @@ function SettingsScreen() {
     profileVisible ||
     modulesVisible ||
     adminVisible ||
+    tourVisible ||
     logoutVisible ||
     visibleRows.length > 0;
 
@@ -289,6 +292,20 @@ function SettingsScreen() {
                     title="Админка"
                     subtitle="Аккаунты, узлы, модули, чаты"
                     onPress={() => go('/admin')}
+                  />
+                </GlassCard>
+              </SettingsSection>
+            ) : null}
+
+            {/* -------------------------------------------- обучение --- */}
+            {tourVisible ? (
+              <SettingsSection title="Обучение" delay={100}>
+                <GlassCard>
+                  <SettingsRow
+                    icon="school-outline"
+                    title="Обучение приложению"
+                    subtitle="Короткий тур по основным функциям"
+                    onPress={() => replayTour()}
                   />
                 </GlassCard>
               </SettingsSection>

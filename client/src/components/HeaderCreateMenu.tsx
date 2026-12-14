@@ -30,20 +30,30 @@ export function HeaderCreateMenu() {
   const wide = useIsWide();
   const size = wide ? 48 : 38;
   const rad = 14;
+  const fabRef = React.useRef<View>(null);
+  const [menuTop, setMenuTop] = React.useState<number | null>(null);
 
   return (
     <>
+      <View
+        ref={fabRef}
+        collapsable={false}
+        style={{ marginLeft: wide ? 10 : 0 }}
+      >
       <PressableScale
         pressedScale={0.92}
         onPress={() => {
           haptics.tap();
+          fabRef.current?.measureInWindow((_x, y, _w, h) => {
+            setMenuTop(y + h + 8);
+          });
           setOpen((v) => !v);
         }}
         accessibilityRole="button"
         accessibilityLabel={open ? 'Закрыть меню создания' : 'Создать чат, группу или канал'}
         style={({ pressed }) => [
           styles.fab,
-          { width: size, height: size, borderRadius: rad, marginLeft: wide ? 10 : 0 },
+          { width: size, height: size, borderRadius: rad },
           {
             backgroundColor: 'transparent',
             opacity: pressed ? 0.85 : 1,
@@ -63,6 +73,7 @@ export function HeaderCreateMenu() {
           <Ionicons name="add" size={wide ? 28 : 22} color="#FFFFFF" />
         </MotiView>
       </PressableScale>
+      </View>
 
       <Modal visible={open} transparent animationType="none" onRequestClose={() => setOpen(false)}>
         <Pressable style={styles.backdrop} onPress={() => setOpen(false)} accessibilityLabel="Закрыть меню создания">
@@ -75,6 +86,7 @@ export function HeaderCreateMenu() {
               {
                 backgroundColor: theme.dark ? 'rgba(20,28,42,0.94)' : 'rgba(255,255,255,0.96)',
                 borderColor: theme.glassBorder,
+                top: menuTop ?? undefined,
               },
               theme.shadow,
               Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,

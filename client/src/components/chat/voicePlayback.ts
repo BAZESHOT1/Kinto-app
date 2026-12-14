@@ -6,6 +6,7 @@ import React from 'react';
 import { Platform } from 'react-native';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { isVoiceMessage } from '../../data/voiceLabel';
+import { syncKv } from '../../storage/kv';
 
 export type VoiceState = {
   playing: boolean;
@@ -21,6 +22,65 @@ interface VoicePlayer {
   play(): Promise<void>;
   pause(): Promise<void>;
   release(): void;
+  /** Смена скорости без перезапуска аудио (pitch correction включён). */
+  setRate(rate: number): Promise<void>;
+}
+
+/* ---- Скорость воспроизведения: глобальная настройка плеера, переживает смену голосового и перезапуск приложения. ---- */
+
+export const VOICE_SPEEDS = [1, 1.5, 2, 3] as const;
+export type VoiceSpeed = (typeof VOICE_SPEEDS)[number];
+
+const VOICE_SPEED_KEY = 'sg:voice-speed';
+
+function loadVoiceSpeed(): VoiceSpeed {
+  try {
+    const raw = syncKv.getNumber(VOICE_SPEED_KEY, 1);
+    return (VOICE_SPEEDS as readonly number[]).includes(raw) ? (raw as VoiceSpeed) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+let voiceSpeed: VoiceSpeed = loadVoiceSpeed();
+const speedListeners = new Set<() => void>();
+
+export function getVoiceSpeed(): VoiceSpeed {
+  return voiceSpeed;
+}
+
+/** Применяет скорость к текущему плееру на месте (без рестарта) и запоминает её для следующих голосовых. */
+export function setVoiceSpeed(rate: number): void {
+  const next = (VOICE_SPEEDS as readonly number[]).includes(rate) ? (rate as VoiceSpeed) : 1;
+  voiceSpeed = next;
+  try {
+    syncKv.setNumber(VOICE_SPEED_KEY, next);
+  } catch {
+    /* хранилище недоступно — скорость живёт до перезапуска */
+  }
+  speedListeners.forEach((l) => l());
+  void player?.setRate(next).catch(() => undefined);
+}
+
+/** Следующая скорость по циклу: 1 → 1.5 → 2 → 3 → 1. */
+export function cycleVoiceSpeed(): VoiceSpeed {
+  const at = VOICE_SPEEDS.indexOf(voiceSpeed);
+  const next = VOICE_SPEEDS[(at + 1) % VOICE_SPEEDS.length];
+  setVoiceSpeed(next);
+  return next;
+}
+
+export function useVoiceSpeed(): VoiceSpeed {
+  return React.useSyncExternalStore(
+    (fn) => {
+      speedListeners.add(fn);
+      return () => {
+        speedListeners.delete(fn);
+      };
+    },
+    getVoiceSpeed,
+    getVoiceSpeed,
+  );
 }
 
 type Events = { duration: (s: number) => void; position: (s: number) => void; ended: () => void };
@@ -34,12 +94,18 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events): Promis
     const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime || 'audio/webm' }));
     const audio = (webAudio ??= new globalThis.Audio());
     audio.src = url;
+    audio.playbackRate = voiceSpeed;
+    if ('preservesPitch' in audio) audio.preservesPitch = true;
     audio.onloadedmetadata = () => Number.isFinite(audio.duration) && on.duration(audio.duration);
     audio.ontimeupdate = () => on.position(audio.currentTime);
     audio.onended = () => on.ended();
     return {
       play: () => audio.play(),
       pause: async () => audio.pause(),
+      setRate: async (rate: number) => {
+        audio.playbackRate = rate;
+        if ('preservesPitch' in audio) audio.preservesPitch = true;
+      },
       release: () => {
         audio.onloadedmetadata = null;
         audio.ontimeupdate = null;
@@ -66,7 +132,7 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events): Promis
   await ExpoAudio.setAudioModeAsync({ playsInSilentModeIOS: true, allowsRecordingIOS: false }).catch(() => undefined);
   const { sound } = await ExpoAudio.Sound.createAsync(
     { uri: path },
-    { shouldPlay: false, progressUpdateIntervalMillis: 150 },
+    { shouldPlay: false, progressUpdateIntervalMillis: 150, rate: voiceSpeed, shouldCorrectPitch: true },
     (st) => {
       if (!st.isLoaded) return;
       if (st.durationMillis) on.duration(st.durationMillis / 1000);
@@ -83,6 +149,9 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events): Promis
     },
     pause: async () => {
       await sound.pauseAsync();
+    },
+    setRate: async (rate: number) => {
+      await sound.setRateAsync(rate, true);
     },
     release: () => {
       sound.setOnPlaybackStatusUpdate(null);

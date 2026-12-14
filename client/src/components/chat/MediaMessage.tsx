@@ -24,7 +24,7 @@ import { saveToDevice } from '../../data/files';
 import { useGifBlocked } from '../../data/stickers';
 import { retryLong, useLongProgress } from '../../data/longText';
 import { BlockedMark } from '../stickers/BlockedMark';
-import { toggleVoice, useVoiceState } from './voicePlayback';
+import { cycleVoiceSpeed, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
 
 /** Состояние передачи голосового по kMesh/сети: заливка волны по мере отправки или докачки. */
 export interface VoiceTransfer {
@@ -63,6 +63,43 @@ export function formatDuration(sec?: number | null): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/**
+ * Двойной тап по пузырю — быстрая реакция ❤️ (MessageBubble). Одиночное действие
+ * медиа (открыть фото, play/pause голосового, скачать файл) потому откладывается
+ * на 280 мс: второй быстрый тап отменяет его, а реакцию ловит жестовый обработчик пузыря.
+ * Когда у пузыря нет двойного тапа (`enabled=false`), действие выполняется сразу.
+ */
+const TAP_DELAY_MS = 280;
+
+function useDelayedTap(enabled: boolean): (action: () => void) => void {
+  const pending = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(
+    () => () => {
+      if (pending.current) clearTimeout(pending.current);
+    },
+    [],
+  );
+  return React.useCallback(
+    (action: () => void) => {
+      if (!enabled) {
+        action();
+        return;
+      }
+      if (pending.current) {
+        // Второй тап внутри окна двойного: отменяем одиночное действие.
+        clearTimeout(pending.current);
+        pending.current = null;
+        return;
+      }
+      pending.current = setTimeout(() => {
+        pending.current = null;
+        action();
+      }, TAP_DELAY_MS);
+    },
+    [enabled],
+  );
 }
 
 /**
@@ -148,6 +185,7 @@ function MediaImage({
   progressPct,
   stageLabel,
   onPress,
+  tapDelay,
   width = MEDIA_W,
 }: {
   item: ViewMessage;
@@ -156,9 +194,12 @@ function MediaImage({
   progressPct?: number;
   stageLabel?: string | null;
   onPress: (uri: string) => void;
+  /** Двойной тап по пузырю = реакция: открытие фото откладывается (см. useDelayedTap). */
+  tapDelay?: boolean;
   width?: number;
 }) {
   const theme = useTheme();
+  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const [loadedUri, setLoadedUri] = React.useState<string | null>(null);
   const [aspect, setAspect] = React.useState(4 / 3);
   const [failed, setFailed] = React.useState(false);
@@ -213,7 +254,7 @@ function MediaImage({
 
   return (
     <Pressable
-      onPress={() => onPress(uri)}
+      onPress={() => delayedTap(() => onPress(uri))}
       accessibilityRole="imagebutton"
       accessibilityLabel="Открыть фотографию"
       style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
@@ -240,8 +281,9 @@ function MediaImage({
 }
 
 /** Видео: карточка с play, на web — blob URL и <video controls>, на native — скачивание. */
-function MediaVideo({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
+function MediaVideo({ item, tapDelay, width = MEDIA_W }: { item: ViewMessage; tapDelay?: boolean; width?: number }) {
   const theme = useTheme();
+  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const [uri, setUri] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState(false);
@@ -355,7 +397,7 @@ function MediaVideo({ item, width = MEDIA_W }: { item: ViewMessage; width?: numb
   const shownPoster = poster;
   return (
     <Pressable
-      onPress={() => void prepare()}
+      onPress={() => delayedTap(() => void prepare())}
       accessibilityRole="button"
       accessibilityLabel="Воспроизвести видео"
       style={({ pressed }) => [
@@ -394,9 +436,12 @@ function waveOf(id: string, n: number): number[] {
 }
 
 /** Голосовое сообщение: прозрачное поверх стеклянного пузыря, волна с прогрессом и время. */
-function MediaAudio({ item, width = MEDIA_W, transfer }: { item: ViewMessage; width?: number; transfer?: VoiceTransfer | null }) {
+function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewMessage; width?: number; transfer?: VoiceTransfer | null; tapDelay?: boolean }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const delayedTap = useDelayedTap(Boolean(tapDelay));
+  const speed = useVoiceSpeed();
+  const speedActive = speed > 1;
   const busy = Boolean(transfer && !transfer.failed);
   // Пока звук передаётся, волна заливается по ходу передачи, а не по ходу воспроизведения.
   const pulse = React.useRef(new Animated.Value(0)).current;
@@ -422,10 +467,12 @@ function MediaAudio({ item, width = MEDIA_W, transfer }: { item: ViewMessage; wi
 
   return (
     <Pressable
-      onPress={() => {
-        if (transfer?.failed) transfer.onRetry?.();
-        else if (!transfer) toggleVoice(item);
-      }}
+      onPress={() =>
+        delayedTap(() => {
+          if (transfer?.failed) transfer.onRetry?.();
+          else if (!transfer) toggleVoice(item);
+        })
+      }
       disabled={busy}
       accessibilityRole="button"
       accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
@@ -462,19 +509,47 @@ function MediaAudio({ item, width = MEDIA_W, transfer }: { item: ViewMessage; wi
             />
           ))}
         </Animated.View>
-        <Text style={{ color: timeColor, fontSize: 11.5, fontVariant: ['tabular-nums'] as never }}>
-          {formatDuration(shown ?? 0) || '0:00'}
-          {transfer ? (transfer.failed ? ' · не передано, нажмите для повтора' : ` · ${transfer.caption}`) : ''}
-          {broken ? ' · не удалось воспроизвести' : ''}
-          {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
-        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text style={{ color: timeColor, fontSize: 11.5, flexShrink: 1, fontVariant: ['tabular-nums'] as never }}>
+            {formatDuration(shown ?? 0) || '0:00'}
+            {transfer ? (transfer.failed ? ' · не передано, нажмите для повтора' : ` · ${transfer.caption}`) : ''}
+            {broken ? ' · не удалось воспроизвести' : ''}
+            {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
+          </Text>
+          {!transfer ? (
+            <Pressable
+              onPress={() => cycleVoiceSpeed()}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={`Скорость голосового ${speed}×, нажмите чтобы изменить`}
+              style={({ pressed }) => [
+                styles.speedBtn,
+                {
+                  backgroundColor: speedActive ? theme.accentSoft : theme.surfacePressed,
+                  opacity: pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: speedActive ? theme.accent : timeColor,
+                  fontSize: 11,
+                  fontWeight: '700',
+                  fontVariant: ['tabular-nums'] as never,
+                }}
+              >
+                {speed}×
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       </View>
     </Pressable>
   );
 }
 
 /** Голосовое, которое ещё докачивается по kMesh: скелетон волны с заливкой по числу полученных частей. */
-function MediaVoiceIncoming({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
+function MediaVoiceIncoming({ item, width = MEDIA_W, tapDelay }: { item: ViewMessage; width?: number; tapDelay?: boolean }) {
   const ref = item.longRef;
   const got = useLongProgress(ref?.id);
   const share = got && got.total > 0 ? got.have / got.total : 0;
@@ -484,12 +559,13 @@ function MediaVoiceIncoming({ item, width = MEDIA_W }: { item: ViewMessage; widt
     failed: got?.failed,
     onRetry: ref ? () => retryLong(ref) : undefined,
   };
-  return <MediaAudio item={{ ...item, file: { id: 'pending', key: '', name: 'voice-kmesh.c2', mime: 'audio/codec2', size: 0 } }} width={width} transfer={transfer} />;
+  return <MediaAudio item={{ ...item, file: { id: 'pending', key: '', name: 'voice-kmesh.c2', mime: 'audio/codec2', size: 0 } }} width={width} transfer={transfer} tapDelay={tapDelay} />;
 }
 
 /** Компактная карточка документа: имя и размер остаются, как в Telegram. */
-function MediaDocument({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
+function MediaDocument({ item, width = MEDIA_W, tapDelay }: { item: ViewMessage; width?: number; tapDelay?: boolean }) {
   const theme = useTheme();
+  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const name = item.file?.name ?? 'Файл';
   const mime = (item.file?.mime ?? '').toLowerCase();
   const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
@@ -506,16 +582,20 @@ function MediaDocument({ item, width = MEDIA_W }: { item: ViewMessage; width?: n
 
   return (
     <Pressable
-      onPress={async () => {
-        if (busy || !item.file?.id) return;
-        setBusy(true);
-        try {
-          const opened = await openMessageFile(item);
-          if (opened) await saveToDevice(opened.name, opened.mime, opened.bytes);
-        } finally {
-          setBusy(false);
-        }
-      }}
+      onPress={() =>
+        delayedTap(() => {
+          void (async () => {
+            if (busy || !item.file?.id) return;
+            setBusy(true);
+            try {
+              const opened = await openMessageFile(item);
+              if (opened) await saveToDevice(opened.name, opened.mime, opened.bytes);
+            } finally {
+              setBusy(false);
+            }
+          })();
+        })
+      }
       accessibilityRole="button"
       accessibilityLabel={`Скачать файл ${name}`}
       style={({ pressed }) => [
@@ -552,6 +632,7 @@ export function MediaMessage({
   progressPct,
   stageLabel,
   transfer,
+  tapDelay,
 }: {
   item: ViewMessage;
   previewUri?: string;
@@ -560,6 +641,8 @@ export function MediaMessage({
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
+  /** Пузырь поддерживает двойной тап = реакцию: одиночные тапы по медиа откладываются (см. useDelayedTap). */
+  tapDelay?: boolean;
 }) {
   const theme = useTheme();
   const { width: screenW } = useWindowDimensions();
@@ -587,7 +670,7 @@ export function MediaMessage({
   }
 
   if (!item.file && item.longRef) {
-    return <MediaVoiceIncoming item={item} width={mediaW} />;
+    return <MediaVoiceIncoming item={item} width={mediaW} tapDelay={tapDelay} />;
   }
 
   if (!item.file && !previewUri) {
@@ -615,6 +698,7 @@ export function MediaMessage({
               openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
             } else setViewerUri(uri);
           }}
+          tapDelay={tapDelay}
           width={mediaW}
         />
         <MediaLightbox
@@ -627,14 +711,14 @@ export function MediaMessage({
   }
 
   if (mime.startsWith('video/')) {
-    return <MediaVideo item={item} width={mediaW} />;
+    return <MediaVideo item={item} width={mediaW} tapDelay={tapDelay} />;
   }
 
   if (mime.startsWith('audio/') && (item.file?.name ?? '').toLowerCase().startsWith('voice-')) {
-    return <MediaAudio item={item} width={mediaW} transfer={transfer} />;
+    return <MediaAudio item={item} width={mediaW} transfer={transfer} tapDelay={tapDelay} />;
   }
 
-  return <MediaDocument item={item} width={mediaW} />;
+  return <MediaDocument item={item} width={mediaW} tapDelay={tapDelay} />;
 }
 
 /** Лёгкая анимация появления медиа внутри пузыря. */
@@ -677,6 +761,7 @@ const styles = StyleSheet.create({
   audioCard: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4, paddingHorizontal: 2 },
   audioPlay: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
   waveRow: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 26 },
+  speedBtn: { marginLeft: 'auto', minWidth: 36, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
   docCard: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 9, borderRadius: 14, borderWidth: 1 },
   docIcon: { width: 38, height: 38, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   docDownload: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },

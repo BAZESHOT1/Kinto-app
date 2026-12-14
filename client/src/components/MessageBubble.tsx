@@ -16,10 +16,12 @@ import Reanimated, {
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
+  withSequence,
   withSpring,
 } from 'react-native-reanimated';
 import type { ViewMessage } from '../data/messaging';
 import { MediaMessage, isGifFile, type VoiceTransfer } from './chat/MediaMessage';
+import { HeartBurst } from './chat/HeartBurst';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
 import { ReactionRow } from './chat/ReactionRow';
@@ -266,7 +268,6 @@ function MessageBubbleBase({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
-  const lastTapRef = React.useRef(0);
   const ext = item as ViewMessageExt;
   // Локальное превью запоминаем: после подтверждения сервером проп localPreview
   // исчезает, но картинка не должна мигать/пропадать до расшифровки файла.
@@ -284,6 +285,10 @@ function MessageBubbleBase({
   // Свайп влево — быстрый ответ. Всё на UI-потоке, без setState в движении.
   const swipeX = useSharedValue(0);
   const swipeStyle = useAnimatedStyle(() => ({ transform: [{ translateX: swipeX.value }] }));
+  // Двойной тап = быстрая реакция: пружинный pulse пузыря + взрыв сердечек при добавлении ❤️.
+  const pulseScale = useSharedValue(1);
+  const pulseStyle = useAnimatedStyle(() => ({ transform: [{ scale: pulseScale.value }] }));
+  const [heartBurstKey, setHeartBurstKey] = React.useState(0);
   const replyIconStyle = useAnimatedStyle(() => ({
     opacity: Math.min(1, Math.max(0, -swipeX.value / 45)),
     transform: [{ scale: 0.8 + Math.min(0.2, Math.max(0, -swipeX.value / 250)) }],
@@ -447,6 +452,42 @@ function MessageBubbleBase({
         };
 
   const reactions = ext.reactions ?? [];
+
+  // Двойной тап: переключаем ❤️ через тот же путь, что и реакции из меню (onDoubleTap у вызывающего).
+  // Сердечки летят только при добавлении реакции; pulse — всегда (кроме reduced-motion/оверлея).
+  const handleDoubleTap = React.useCallback(() => {
+    if (overlay || !onDoubleTap) return;
+    const addingHeart = !reactions.some((r) => r.emoji === '❤️' && r.mine);
+    onDoubleTap();
+    replyHaptic();
+    if (reduced) return;
+    pulseScale.value = withSequence(
+      withSpring(1.1, { damping: 11, stiffness: 320, mass: 0.5 }),
+      withSpring(1, { damping: 16, stiffness: 260, mass: 0.6 }),
+    );
+    if (addingHeart) setHeartBurstKey((k) => k + 1);
+  }, [overlay, onDoubleTap, reactions, reduced, pulseScale, replyHaptic]);
+
+  // Tap-жест висит только на пузыре (не на аватаре/реакциях/комментариях) и объявлен
+  // simultaneous со свайпом-ответом внешнего детектора: свайп не блокируется ожиданием
+  // второго тапа, а тап не срабатывает при движении (maxDistance). В оверлее (выделение
+  // текста на web) жест отключён полностью.
+  const doubleTapGesture = React.useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(2)
+        .maxDuration(300)
+        .maxDelay(350)
+        .maxDistance(24)
+        .shouldCancelWhenOutside(true)
+        .enabled(!overlay && Boolean(onDoubleTap))
+        .simultaneousWithExternalGesture(replyGesture)
+        .onEnd((_event, success) => {
+          if (success) runOnJS(handleDoubleTap)();
+        }),
+    [handleDoubleTap, overlay, onDoubleTap, replyGesture],
+  );
+
   const senderColor = asChannel ? theme.accent : roleColor(theme, role);
   const senderName = asChannel ? asChannelTitle ?? 'Канал' : item.senderUsername;
   const showAvatar = !item.mine && (Boolean(onAvatarPress) || asChannel);
@@ -502,19 +543,11 @@ function MessageBubbleBase({
           transform: [{ scale: pressScale }, { translateY: holdY }],
         }}
       >
+        <GestureDetector gesture={doubleTapGesture}>
+        <Reanimated.View style={pulseStyle}>
         <Pressable
           ref={bubbleRef}
           disabled={overlay}
-          onPress={() => {
-            if (overlay || !onDoubleTap) return;
-            const now = Date.now();
-            if (now - lastTapRef.current < 320) {
-              lastTapRef.current = 0;
-              onDoubleTap();
-            } else {
-              lastTapRef.current = now;
-            }
-          }}
           onLongPress={overlay ? undefined : () => {
             // Замеряем ДО подъёма — якорь должен быть реальным кадром сообщения.
             bubbleRef.current?.measureInWindow((x, y, width, height) => {
@@ -538,9 +571,10 @@ function MessageBubbleBase({
             : null)}
           accessibilityRole="button"
           accessibilityLabel={
-            item.mine
+            (item.mine
               ? `Моё сообщение, долгое нажатие меню, ${fmtTime(item.createdAt)}`
-              : `Сообщение от ${senderName}, долгое нажатие меню`
+              : `Сообщение от ${senderName}, долгое нажатие меню`) +
+            (!overlay && onDoubleTap ? ', двойное нажатие — реакция ❤️' : '')
           }
           style={({ pressed }) => [
             styles.bubble,
@@ -626,6 +660,7 @@ function MessageBubbleBase({
                       uploading={uploading}
                       progressPct={progressPct}
                       stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
+                      tapDelay={Boolean(onDoubleTap) && !overlay}
                     />
                   ))
                 : (
@@ -636,6 +671,7 @@ function MessageBubbleBase({
                       progressPct={progressPct}
                       stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
                       transfer={voiceTransfer}
+                      tapDelay={Boolean(onDoubleTap) && !overlay}
                     />
                   )}
             </View>
@@ -746,7 +782,10 @@ function MessageBubbleBase({
             {secret ? <Ionicons name="lock-closed" size={9} color={item.mine ? mineSub : theme.accent} /> : null}
           </View>
           )}
+          <HeartBurst burstKey={heartBurstKey} />
         </Pressable>
+        </Reanimated.View>
+        </GestureDetector>
 
         {reactions.length ? (
           <ReactionRow reactions={reactions} align={item.mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress} />

@@ -2,10 +2,10 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.4",
+    "version": "1.32.6",
     "orientation": "portrait",
     "scheme": "klinto",
-    "userInterfaceStyle": "dark",
+    "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "jsEngine": "hermes",
     "platforms": [
@@ -38,8 +38,9 @@
         {
           "android": {
             "minSdkVersion": 24,
-            "enableProguardInReleaseBuilds": false,
-            "enableShrinkResourcesInReleaseBuilds": false,
+            "enableProguardInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "extraProguardRules": "-keep class com.op.sqlite.OPSQLiteBridge { *; }\n-keep class com.transistorsoft.rnbackgroundfetch.HeadlessTask { *; }\n-keep class com.swmansion.audioapi.AudioAPIModule { *; }\n",
             "googleServicesFile": "./google-services.json"
           },
           "ios": {
@@ -65,7 +66,6 @@
         }
       ],
       "expo-sqlite",
-      "expo-build-properties",
       [
         "expo-av",
         {
