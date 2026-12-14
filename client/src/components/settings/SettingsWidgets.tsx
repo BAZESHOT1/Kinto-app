@@ -19,6 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
+import { usePerfReduced } from '../../theme/perf';
 import { useReducedMotion } from '../useReducedMotion';
 import { GlassCard } from './SettingsUI';
 
@@ -233,6 +234,7 @@ export function SettingsModal({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={[styles.modalRoot, { backgroundColor: theme.overlay }]}>
@@ -248,7 +250,7 @@ export function SettingsModal({
               maxWidth,
               backgroundColor: theme.glassStrong,
               borderColor: theme.glassBorder,
-              ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.3)' } as object) : null),
+              ...(Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.3)' } as object) : null),
             },
           ]}
         >

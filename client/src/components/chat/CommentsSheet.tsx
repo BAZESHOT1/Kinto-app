@@ -10,16 +10,17 @@ import React from 'react';
 import {
   ActivityIndicator,
   Alert,
-  KeyboardAvoidingView,
+  KeyboardAvoidingView as RNKeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { KeyboardAvoidingView as KCKeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -94,6 +95,13 @@ const useComments =
 /** Кэш расшифрованного текста: objectId → текст (комментарии не меняются). */
 const decryptedCache = new Map<string, string>();
 
+/**
+ * Один контроллер клавиатуры: KeyboardProvider в корне приложения.
+ * На нативе — KAV из react-native-keyboard-controller (поднимает композер и на
+ * Android, где RN KAV без behavior не работает), на web — RN KAV.
+ */
+const Avoider: React.ComponentType<any> = Platform.OS === 'web' ? RNKeyboardAvoidingView : KCKeyboardAvoidingView;
+
 /** Текст ошибки: русские сообщения ApiError + собственные понятные причины. */
 function errorText(err: unknown): string {
   if (err instanceof api.ApiError) return humanError(err);
@@ -128,6 +136,96 @@ function postPreview(post: CommentsPost | null): string {
   return post.kind === 'media' ? 'Вложение' : 'Зашифрованное сообщение';
 }
 
+/**
+ * Строка комментария: расшифровывает свой текст сама (кэш по objectId общий),
+ * чтобы виртуализированный FlashList не держал батч-расшифровку всего списка.
+ */
+const CommentItem = React.memo(function CommentItem({
+  comment,
+  chatId,
+  myUserId,
+  myUsername,
+  isDeleting,
+  onDelete,
+}: {
+  comment: ChannelComment;
+  chatId: string;
+  myUserId: string;
+  myUsername: string;
+  isDeleting: boolean;
+  onDelete: (comment: ChannelComment) => void;
+}) {
+  const theme = useTheme();
+  const [body, setBody] = React.useState<string>(() =>
+    typeof comment.text === 'string' ? comment.text : comment.objectId ? decryptedCache.get(comment.objectId) ?? '' : '',
+  );
+
+  React.useEffect(() => {
+    if (typeof comment.text === 'string') {
+      setBody(comment.text);
+      return undefined;
+    }
+    const objectId = comment.objectId;
+    if (!objectId || !comment.nonce) return undefined;
+    const cached = decryptedCache.get(objectId);
+    if (cached !== undefined) {
+      setBody(cached);
+      return undefined;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const header = parseHeader(comment.header);
+        const version = typeof header.keyVersion === 'number' ? header.keyVersion : undefined;
+        const { key } = await getServerChatKey(chatId, version);
+        const bytes = await downloadObject(objectId);
+        const payload = bytes ? await decryptPayload(key, toB64(bytes), comment.nonce as string) : null;
+        const value = payload?.text ?? '';
+        decryptedCache.set(objectId, value);
+        if (!cancelled) setBody(value);
+      } catch {
+        if (!cancelled) setBody('');
+      }
+    })().catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [comment.id, comment.text, comment.objectId, comment.nonce, comment.header, chatId]);
+
+  const mine = comment.userId === myUserId || comment.username === myUsername;
+  const removable = comment.canDelete ?? mine;
+  return (
+    <View style={styles.commentRow}>
+      <Avatar name={comment.username || '?'} size={30} hasModule={false} hasNode={false} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>
+            {comment.username}
+          </Text>
+          <Text style={{ color: theme.textDisabled, fontSize: 11 }}>{fmtWhen(comment.createdAt)}</Text>
+        </View>
+        <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 19, marginTop: 1 }}>{body || '…'}</Text>
+      </View>
+      {removable ? (
+        <Pressable
+          onPress={() => onDelete(comment)}
+          disabled={isDeleting}
+          accessibilityRole="button"
+          accessibilityLabel="Удалить комментарий"
+          hitSlop={6}
+          style={({ pressed }) => [styles.deleteBtn, { opacity: isDeleting ? 0.5 : pressed ? 0.6 : 1 }]}
+        >
+          {isDeleting ? (
+            <ActivityIndicator size="small" color={theme.danger} />
+          ) : (
+            <Ionicons name="trash-outline" size={16} color={theme.textDisabled} />
+          )}
+        </Pressable>
+      ) : null}
+    </View>
+  );
+});
+
 export function CommentsSheet({
   visible,
   chatId,
@@ -161,47 +259,11 @@ export function CommentsSheet({
   const [text, setText] = React.useState('');
   const [sending, setSending] = React.useState(false);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
-  const [texts, setTexts] = React.useState<Record<string, string>>({});
   const inputRef = React.useRef<TextInput | null>(null);
 
   const list = comments.data ?? [];
 
-  // Расшифровка комментариев, у которых нет готового text (контракт data-слоя).
-  React.useEffect(() => {
-    if (!open) return undefined;
-    const need = list.filter((c) => c.text === undefined && c.objectId && c.nonce);
-    if (!need.length) return undefined;
-    let cancelled = false;
-    void (async () => {
-      const patch: Record<string, string> = {};
-      for (const item of need) {
-        const objectId = item.objectId as string;
-        const cached = decryptedCache.get(objectId);
-        if (cached !== undefined) {
-          patch[item.id] = cached;
-          continue;
-        }
-        try {
-          const header = parseHeader(item.header);
-          const version = typeof header.keyVersion === 'number' ? header.keyVersion : undefined;
-          const { key } = await getServerChatKey(chatId, version);
-          const bytes = await downloadObject(objectId);
-          const payload = bytes ? await decryptPayload(key, toB64(bytes), item.nonce as string) : null;
-          const value = payload?.text ?? '';
-          decryptedCache.set(objectId, value);
-          patch[item.id] = value;
-        } catch {
-          patch[item.id] = '';
-        }
-      }
-      if (!cancelled && Object.keys(patch).length) {
-        setTexts((prev) => ({ ...prev, ...patch }));
-      }
-    })().catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [open, list, chatId]);
+  // Расшифровка — в CommentItem (поэлементно, с общим кэшем по objectId).
 
   // При открытии другого поста очищаем недописанный текст.
   React.useEffect(() => {
@@ -213,10 +275,28 @@ export function CommentsSheet({
   }, [visible, messageId]);
 
   async function refresh() {
+    // Реальный хук data-слоя ключует список как ['comments', messageId],
+    // локальный фолбэк — ['channel-comments', chatId, messageId]: читаем/инвалидируем оба.
+    const readCount = () =>
+      qc.getQueryData<ChannelComment[]>(['comments', messageId])?.length ??
+      qc.getQueryData<ChannelComment[]>(['channel-comments', chatId, messageId])?.length;
+    const before = readCount() ?? list.length;
     await Promise.resolve(comments.refetch?.()).catch(() => undefined);
-    void qc.invalidateQueries({ queryKey: ['channel-comments'] });
-    void qc.invalidateQueries({ queryKey: ['messages', chatId] });
-    onChanged?.();
+    void qc.invalidateQueries({ queryKey: ['comments', messageId] });
+    void qc.invalidateQueries({ queryKey: ['channel-comments', chatId, messageId] });
+    const nowCount = readCount();
+    if (nowCount !== undefined && nowCount !== before) {
+      // Число комментариев изменилось: ленту за шитом не трогаем целиком —
+      // правим счётчик поста прямо в кэше сообщений. onChanged (refetch у родителя) —
+      // только если кэша сообщений нет и править нечего.
+      if (qc.getQueryData(['messages', chatId]) != null) {
+        qc.setQueryData<Array<{ id: string; commentsCount?: number }>>(['messages', chatId], (old) =>
+          old ? old.map((m) => (m.id === messageId ? { ...m, commentsCount: nowCount } : m)) : old,
+        );
+      } else {
+        onChanged?.();
+      }
+    }
   }
 
   async function onSend() {
@@ -271,21 +351,33 @@ export function CommentsSheet({
     }
   }
 
-  function confirmDelete(comment: ChannelComment) {
+  // Стабильный обработчик для memo-строк FlashList: всегда зовёт свежий doDelete через ref.
+  const doDeleteRef = React.useRef<(comment: ChannelComment) => Promise<void>>(async () => undefined);
+  doDeleteRef.current = doDelete;
+  const confirmDelete = React.useCallback((comment: ChannelComment) => {
     if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (window.confirm('Удалить комментарий?')) void doDelete(comment);
+      if (window.confirm('Удалить комментарий?')) void doDeleteRef.current(comment);
       return;
     }
     Alert.alert('Удалить комментарий?', 'Он исчезнет из обсуждения без возможности восстановления.', [
       { text: 'Отмена', style: 'cancel' },
-      { text: 'Удалить', style: 'destructive', onPress: () => void doDelete(comment) },
+      { text: 'Удалить', style: 'destructive', onPress: () => void doDeleteRef.current(comment) },
     ]);
-  }
+  }, []);
 
-  function commentText(comment: ChannelComment): string {
-    if (typeof comment.text === 'string') return comment.text;
-    return texts[comment.id] ?? '';
-  }
+  const renderComment = React.useCallback(
+    ({ item }: { item: ChannelComment }) => (
+      <CommentItem
+        comment={item}
+        chatId={chatId}
+        myUserId={myUserId}
+        myUsername={myUsername}
+        isDeleting={deletingId === item.id}
+        onDelete={confirmDelete}
+      />
+    ),
+    [chatId, myUserId, myUsername, deletingId, confirmDelete],
+  );
 
   const canSend = !secretsOnly && Boolean(post) && Boolean(text.trim()) && !sending;
 
@@ -298,9 +390,9 @@ export function CommentsSheet({
           accessibilityRole="button"
           accessibilityLabel="Закрыть обсуждение"
         />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          keyboardVerticalOffset={Platform.OS === 'ios' ? 24 : 0}
+        <Avoider
+          behavior={Platform.OS === 'web' ? undefined : 'padding'}
+          keyboardVerticalOffset={Platform.OS === 'web' ? 0 : Platform.OS === 'ios' ? 24 : 0}
           style={styles.keyboardWrap}
         >
           <MotiView
@@ -353,14 +445,8 @@ export function CommentsSheet({
               </View>
             ) : (
               <>
-                <ScrollView
-                  style={styles.list}
-                  contentContainerStyle={{ paddingVertical: 6, gap: 4 }}
-                  keyboardShouldPersistTaps="handled"
-                  showsVerticalScrollIndicator={false}
-                >
-                  {comments.isLoading ? (
-                    <View style={{ gap: 12, paddingVertical: 8 }}>
+                {comments.isLoading ? (
+                  <View style={[styles.list, { gap: 12, paddingVertical: 8 }]}>
                       {[0, 1, 2].map((i) => (
                         <View key={i} style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
                           <SkeletonBlock width={30} height={30} radius={15} />
@@ -372,7 +458,7 @@ export function CommentsSheet({
                       ))}
                     </View>
                   ) : comments.isError ? (
-                    <View style={{ paddingVertical: 16, gap: 8, alignItems: 'center' }}>
+                    <View style={[styles.list, { paddingVertical: 16, gap: 8, alignItems: 'center' }]}>
                       <Text style={{ color: theme.danger, fontSize: 13, textAlign: 'center' }}>
                         {errorText(comments.error)}
                       </Text>
@@ -389,7 +475,7 @@ export function CommentsSheet({
                       </Pressable>
                     </View>
                   ) : list.length === 0 ? (
-                    <View style={styles.empty}>
+                    <View style={[styles.list, styles.empty]}>
                       <Ionicons name="chatbubbles-outline" size={26} color={theme.textDisabled} />
                       <Text style={{ color: theme.textSecondary, fontSize: 13.5, fontWeight: '600' }}>Пока нет комментариев</Text>
                       <Text style={{ color: theme.textDisabled, fontSize: 12, textAlign: 'center' }}>
@@ -397,55 +483,18 @@ export function CommentsSheet({
                       </Text>
                     </View>
                   ) : (
-                    list.map((comment, index) => {
-                      const body = commentText(comment);
-                      const mine = comment.userId === myUserId || comment.username === myUsername;
-                      const removable = comment.canDelete ?? mine;
-                      return (
-                        <MotiView
-                          key={comment.id}
-                          from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 8 }}
-                          animate={{ opacity: 1, translateY: 0 }}
-                          transition={
-                            reduced
-                              ? { type: 'timing', duration: 0 }
-                              : { ...motion.spring, delay: Math.min(index, 8) * motion.staggerStepMs }
-                          }
-                          style={styles.commentRow}
-                        >
-                          <Avatar name={comment.username || '?'} size={30} hasModule={false} hasNode={false} />
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                              <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>
-                                {comment.username}
-                              </Text>
-                              <Text style={{ color: theme.textDisabled, fontSize: 11 }}>{fmtWhen(comment.createdAt)}</Text>
-                            </View>
-                            <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 19, marginTop: 1 }}>
-                              {body || '…'}
-                            </Text>
-                          </View>
-                          {removable ? (
-                            <Pressable
-                              onPress={() => confirmDelete(comment)}
-                              disabled={deletingId === comment.id}
-                              accessibilityRole="button"
-                              accessibilityLabel="Удалить комментарий"
-                              hitSlop={6}
-                              style={({ pressed }) => [styles.deleteBtn, { opacity: deletingId === comment.id ? 0.5 : pressed ? 0.6 : 1 }]}
-                            >
-                              {deletingId === comment.id ? (
-                                <ActivityIndicator size="small" color={theme.danger} />
-                              ) : (
-                                <Ionicons name="trash-outline" size={16} color={theme.textDisabled} />
-                              )}
-                            </Pressable>
-                          ) : null}
-                        </MotiView>
-                      );
-                    })
+                    <FlashList
+                      data={list}
+                      estimatedItemSize={64}
+                      getItemType={() => 'comment'}
+                      keyExtractor={(c) => c.id}
+                      renderItem={renderComment}
+                      style={styles.list}
+                      contentContainerStyle={{ paddingVertical: 6 }}
+                      keyboardShouldPersistTaps="handled"
+                      showsVerticalScrollIndicator={false}
+                    />
                   )}
-                </ScrollView>
 
                 <View style={[styles.composer, { borderTopColor: theme.line }]}>
                   <TextInput
@@ -482,7 +531,7 @@ export function CommentsSheet({
               </>
             )}
           </MotiView>
-        </KeyboardAvoidingView>
+        </Avoider>
       </View>
     </Modal>
   );

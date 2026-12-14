@@ -13,6 +13,7 @@ import { useHaptics } from './useHaptics';
 import { useReducedMotion } from './useReducedMotion';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
+import { usePerfReduced } from '../theme/perf';
 import { Glass, GLASS_FILL_BUTTON } from './Glass';
 import { useIsWide } from '../theme/useIsWide';
 
@@ -26,6 +27,7 @@ export function HeaderCreateMenu() {
   const theme = useTheme();
   const haptics = useHaptics();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
   const [open, setOpen] = React.useState(false);
   const wide = useIsWide();
   const size = wide ? 48 : 38;
@@ -89,7 +91,7 @@ export function HeaderCreateMenu() {
                 top: menuTop ?? undefined,
               },
               theme.shadow,
-              Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
+              Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
             ]}
           >
             {ACTIONS.map((action, index) => (

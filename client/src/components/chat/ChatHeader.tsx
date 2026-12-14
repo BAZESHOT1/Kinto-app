@@ -13,6 +13,7 @@ import { getMotionScale } from '../../theme/perf';
 import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
 import { plural } from './roles';
+import { coerceTypingMap, useStore } from '../../state/useStore';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
 export type ChatChannel = 'internet' | 'kmesh' | 'kmeshOffline' | 'waiting';
@@ -74,19 +75,99 @@ function StatusDot({ color, waiting }: { color: string; waiting: boolean }) {
   );
 }
 
+type TypingMember = { username: string; displayName?: string | null };
+
 /**
- * Компактная шапка чата: сворачивается при прокрутке вниз (paddingTop/Bottom),
- * статус плавно прячется, лёгкий параллакс содержимого. JS-driver — потому что
- * анимируются layout-свойства (native driver для padding невозможен).
+ * Подпись «печатает…»: сама подписана на typing-стор чата и сама тикает раз в
+ * секунду, только пока есть печатающие, — перерисовывается только эта строка
+ * шапки, а не весь экран чата. Без печатающих показывает fallback-подпись.
  */
+function TypingSubtitle({
+  chatId,
+  members,
+  myUsername,
+  channel,
+  fallback,
+  viaMesh,
+  dotColor,
+  meshColor,
+}: {
+  chatId?: string;
+  members?: ReadonlyArray<TypingMember>;
+  myUsername: string;
+  channel: ChatChannel;
+  /** Подпись без typing: участники / статус соединения / канал доставки. */
+  fallback: string;
+  viaMesh: string;
+  dotColor: string;
+  meshColor: string;
+}) {
+  const theme = useTheme();
+  const reduced = useReducedMotion();
+  const entry = useStore((s) => (chatId ? s.typingByChat[chatId] : undefined));
+  const [nowTick, setNowTick] = React.useState(() => Date.now());
+  const hasEntry = Boolean(entry && (entry instanceof Map ? entry.size > 0 : true));
+  React.useEffect(() => {
+    if (!hasEntry) return undefined;
+    setNowTick(Date.now());
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [hasEntry, entry]);
+
+  const names = React.useMemo<string[]>(() => {
+    if (!entry) return [];
+    const byUsername = new Map<string, string>();
+    for (const m of members ?? []) byUsername.set(m.username, m.displayName || m.username);
+    const seen = new Set<string>();
+    return [...coerceTypingMap(entry).entries()]
+      .filter(([name, at]) => Boolean(name) && name !== myUsername && nowTick - at < 4000)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name]) => byUsername.get(name) ?? name)
+      .filter((name) => {
+        if (seen.has(name)) return false;
+        seen.add(name);
+        return true;
+      });
+  }, [entry, nowTick, members, myUsername]);
+
+  const label = names.length
+    ? names.length === 1
+      ? `${names[0]} печатает…`
+      : names.length === 2
+        ? `${names[0]} и ${names[1]} печатают…`
+        : `${names[0]} и ещё ${names.length - 1} печатают…`
+    : null;
+  const subtitle = label ?? fallback;
+  // Канал kMesh виден и там, где подпись занята участниками или статусом собеседника.
+  const showMesh = !label && Boolean(viaMesh) && subtitle !== viaMesh;
+
+  return (
+    <MotiView
+      key={`${label ? 'typing' : channel}-${subtitle}`}
+      from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 3 }}
+      animate={{ opacity: 1, translateY: 0 }}
+      transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' }}
+    >
+      {!label && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
+      <Text
+        numberOfLines={1}
+        style={{ color: label ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
+      >
+        {subtitle}
+        {showMesh ? <Text style={{ color: meshColor }}>{`${subtitle ? ' · ' : ''}${viaMesh}`}</Text> : null}
+      </Text>
+    </MotiView>
+  );
+}
+
+/** Компактная шапка чата: стеклянная капсула с названием и статусом под шапкой диалога. */
 export function ChatHeader({
   title,
   chatId,
   channel,
-  typingUsername,
-  typingNames,
-  scrollY,
-  collapse,
+  typingMembers,
+  myUsername,
   onBack,
   onMenu,
   onOpenInfo,
@@ -108,12 +189,10 @@ export function ChatHeader({
   /** Id чата — по нему шапка берёт pending FLIP-переход из строки списка (chatOpenTransition). Без него берётся любой свежий pending. */
   chatId?: string;
   channel: ChatChannel;
-  typingUsername?: string | null;
-  /** Все печатающие (группа): первый + «и ещё N». Если задан — приоритет над typingUsername. */
-  typingNames?: string[] | null;
-  scrollY: Animated.Value;
-  /** 0 — развёрнута, 1 — свёрнута; управляется экраном по направлению скролла. */
-  collapse: Animated.Value;
+  /** Участники чата — по ним подпись «печатает» показывает displayName (сам тик живёт в TypingSubtitle). */
+  typingMembers?: ReadonlyArray<TypingMember>;
+  /** Своё имя: собственные typing-события в подпись не попадают. */
+  myUsername?: string;
   onBack: () => void;
   onMenu: () => void;
   /** Тап по аватару/названию открывает информацию о чате. */
@@ -292,45 +371,18 @@ export function ChatHeader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatId]);
 
-  const paddingTop = collapse.interpolate({ inputRange: [0, 1], outputRange: [44, 10] });
-  const paddingBottom = collapse.interpolate({ inputRange: [0, 1], outputRange: [10, 6] });
-  const statusOpacity = collapse.interpolate({ inputRange: [0, 0.55], outputRange: [1, 0], extrapolate: 'clamp' });
-  const statusHeight = collapse.interpolate({ inputRange: [0, 1], outputRange: [17, 0] });
-  const parallax = scrollY.interpolate({ inputRange: [0, 140], outputRange: [0, -4], extrapolate: 'clamp' });
-  const contentOpacity = collapse.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
-  const nameScale = collapse.interpolate({ inputRange: [0, 1], outputRange: [1, 0.96] });
-
-  const typingLabel = typingNames?.length
-    ? typingNames.length === 1
-      ? `${typingNames[0]} печатает…`
-      : typingNames.length === 2
-        ? `${typingNames[0]} и ${typingNames[1]} печатают…`
-        : `${typingNames[0]} и ещё ${typingNames.length - 1} печатают…`
-    : typingUsername
-      ? `${typingUsername} печатает…`
-      : null;
-
   const dotColor =
-    typingLabel
-      ? theme.accent
-      : channel === 'internet'
-        ? theme.success
-        : channel === 'kmesh'
-          ? theme.accent
-          : theme.warning;
+    channel === 'internet' ? theme.success : channel === 'kmesh' ? theme.accent : theme.warning;
 
-  const subtitle = typingLabel
-    ? typingLabel
-    : statusText
-      ? statusText
-      : chatType === 'channel' && membersCount
-          ? `${membersCount} ${plural(membersCount, 'подписчик', 'подписчика', 'подписчиков')}`
-          : chatType === 'group' && membersCount
-            ? `${membersCount} ${plural(membersCount, 'участник', 'участника', 'участников')}`
-            : STATUS_LABEL[channel];
+  const subtitle = statusText
+    ? statusText
+    : chatType === 'channel' && membersCount
+      ? `${membersCount} ${plural(membersCount, 'подписчик', 'подписчика', 'подписчиков')}`
+      : chatType === 'group' && membersCount
+        ? `${membersCount} ${plural(membersCount, 'участник', 'участника', 'участников')}`
+        : STATUS_LABEL[channel];
   // Канал kMesh виден и там, где подпись занята участниками или статусом собеседника.
   const viaMesh = channel === 'kmesh' || channel === 'kmeshOffline' ? STATUS_LABEL[channel] : '';
-  const showMesh = !typingLabel && Boolean(viaMesh) && subtitle !== viaMesh;
   const meshColor = channel === 'kmeshOffline' ? theme.danger : theme.textSecondary;
 
   // Шапка по макету: стеклянная «назад», капсула с названием и статусом, квадратный аватар справа.
@@ -392,22 +444,16 @@ export function ChatHeader({
                 </MotiView>
               )}
             </View>
-            <MotiView
-              key={`${typingLabel ? 'typing' : channel}-${subtitle}`}
-              from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 3 }}
-              animate={{ opacity: 1, translateY: 0 }}
-              transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' }}
-            >
-              {!typingLabel && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
-              <Text
-                numberOfLines={1}
-                style={{ color: typingLabel ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
-              >
-                {subtitle}
-                {showMesh ? <Text style={{ color: meshColor }}>{`${subtitle ? ' · ' : ''}${viaMesh}`}</Text> : null}
-              </Text>
-            </MotiView>
+            <TypingSubtitle
+              chatId={chatId}
+              members={typingMembers}
+              myUsername={myUsername ?? ''}
+              channel={channel}
+              fallback={subtitle}
+              viaMesh={viaMesh}
+              dotColor={dotColor}
+              meshColor={meshColor}
+            />
           </Glass>
         </PressableScale>
         </Reanimated.View>

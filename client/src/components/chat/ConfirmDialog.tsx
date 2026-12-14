@@ -9,6 +9,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { motion } from '../../theme/motion';
+import { usePerfReduced } from '../../theme/perf';
 
 export function ConfirmDialog({
   visible,
@@ -34,6 +35,7 @@ export function ConfirmDialog({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
   return (
     <Modal visible={visible} transparent animationType="none" onRequestClose={onCancel}>
       <Pressable style={[styles.backdrop, { backgroundColor: theme.overlay }]} onPress={busy ? undefined : onCancel}>
@@ -48,7 +50,7 @@ export function ConfirmDialog({
               backgroundColor: theme.dark ? 'rgba(20,28,42,0.96)' : 'rgba(255,255,255,0.98)',
               borderColor: theme.glassBorder,
             },
-            Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px)' } as object) : null,
+            Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px)' } as object) : null,
           ]}
         >
           <View style={[styles.icon, { backgroundColor: theme.dangerSoft }]}>

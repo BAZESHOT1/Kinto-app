@@ -14,6 +14,7 @@ import { BlurView } from '../AppBlur';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';
+import { usePerfReduced } from '../../theme/perf';
 import { NATIVE_BLUR_OK } from '../blurSupport';
 
 export type HoldFrame = { x: number; y: number; width: number; height: number };
@@ -39,27 +40,29 @@ export function HoldOverlay({
 }) {
   const theme = useTheme();
   const insets = useLayoutInsets();
+  // Облегчённый режим качества (theme/perf): оверлей — единственный слой размытия меню,
+  // в reduced-режиме вместо него плотная затемняющая заливка.
+  const perfReduced = usePerfReduced();
   const { width: W, height: H } = useWindowDimensions();
   const [msgH, setMsgH] = React.useState(anchor?.height ?? 60);
   const [rH, setRH] = React.useState(58);
   const [aH, setAH] = React.useState(230);
-  // Расстановку выбираем ОДИН раз, когда измерены все три блока, и больше не меняем: иначе на границе «помещается / не помещается»
-  // меню перескакивало между двумя вариантами (мерцание, лишняя нагрузка, нажатия попадали мимо).
+  // Меню показывается СРАЗУ по якорю долгого нажатия (высота пузыря — из anchor, реакции/действия —
+  // по константам-оценкам выше). Прежний гейт «показать только когда все три блока измерены» держал
+  // невидимым всё меню до последнего onLayout; теперь измеренные высоты лишь уточняют расстановку.
+  // Расстановку фиксируем ОДИН раз, когда измерены все три блока, и больше не меняем: иначе на границе
+  // «помещается / не помещается» меню перескакивало между двумя вариантами (мерцание, нажатия мимо).
   const measured = React.useRef({ r: false, a: false, m: false });
   const lockedOrder = React.useRef<Array<'R' | 'M' | 'A'> | null>(null);
-  const [ready, setReady] = React.useState(false);
-  // Оверлей монтируется заново при каждом удержании (Modal), поэтому сброс по смене якоря не нужен.
-  // Страховка: если какой-то блок не прислал размер, показываем через 700 мс всё равно.
+  const orderRef = React.useRef<Array<'R' | 'M' | 'A'> | null>(null);
+  // Страховка: если какой-то блок не прислал размер (например, пустое меню действий), фиксируем
+  // расстановку по оценкам через 700 мс — видимость от этого больше не зависит.
   React.useEffect(() => {
-    const t = setTimeout(() => setReady(true), 700);
+    const t = setTimeout(() => { if (!lockedOrder.current) lockedOrder.current = orderRef.current; }, 700);
     return () => clearTimeout(t);
   }, []);
-  const markReady = () => {
-    const m = measured.current;
-    if (m.r && m.a && m.m && !ready) setReady(true);
-  };
-  const onR = (h: number) => { measured.current.r = true; setRH((p) => (Math.abs(p - h) > 1 ? h : p)); markReady(); };
-  const onA = (h: number) => { measured.current.a = true; setAH((p) => (Math.abs(p - h) > 1 ? h : p)); markReady(); };
+  const onR = (h: number) => { measured.current.r = true; setRH((p) => (Math.abs(p - h) > 1 ? h : p)); };
+  const onA = (h: number) => { measured.current.a = true; setAH((p) => (Math.abs(p - h) > 1 ? h : p)); };
 
   const topInset = insets.top + 12;
   const bottomInset = insets.bottom + 12;
@@ -78,7 +81,8 @@ export function HoldOverlay({
     } else {
       order = ['M', 'R', 'A'];
     }
-    if (ready) lockedOrder.current = order;
+    orderRef.current = order;
+    if (measured.current.r && measured.current.a && measured.current.m) lockedOrder.current = order;
   }
   const size = { R: rH, M: msgH, A: aH };
   const above = order.slice(0, order.indexOf('M')).reduce((sum, k) => sum + size[k] + GAP, 0);
@@ -89,12 +93,15 @@ export function HoldOverlay({
   const stackTop = Math.max(topInset, Math.min(desiredTop, maxTop));
 
   const fillDim = theme.dark ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.38)';
+  // Reduced-режим: размытия нет, поэтому дим чуть плотнее — иначе резкий чат под меню спорит за внимание.
+  const fillDimReduced = theme.dark ? 'rgba(0,0,0,0.62)' : 'rgba(255,255,255,0.55)';
+  const dimFill = perfReduced ? fillDimReduced : fillDim;
   const parts: Record<'R' | 'M' | 'A', React.ReactNode> = {
     R: <View key="R">{reactions(onR)}</View>,
     M: (
       <View
         key="M"
-        onLayout={(e) => { measured.current.m = true; const h = Math.round(e.nativeEvent.layout.height); setMsgH((p) => (Math.abs(p - h) > 1 ? h : p)); markReady(); }}
+        onLayout={(e) => { measured.current.m = true; const h = Math.round(e.nativeEvent.layout.height); setMsgH((p) => (Math.abs(p - h) > 1 ? h : p)); }}
         // Нажатие по сообщению не закрывает оверлей (иначе нельзя выделить текст); долгое нажатие по тексту — выделение.
         onStartShouldSetResponder={() => true}
         style={{ alignSelf: mine ? 'flex-end' : 'flex-start', maxWidth: '100%' }}
@@ -113,13 +120,14 @@ export function HoldOverlay({
           React.createElement('div', {
             style: {
               position: 'absolute', left: 0, top: 0, right: 0, bottom: 0,
-              backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)', background: fillDim,
+              ...(perfReduced ? null : { backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)' }),
+              background: dimFill,
             },
           })
-        ) : NATIVE_BLUR_OK ? (
-          <BlurView intensity={45} tint={theme.dark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} pointerEvents="none" />
-        ) : (
+        ) : perfReduced || !NATIVE_BLUR_OK ? (
           <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: theme.dark ? 'rgba(0,0,0,0.82)' : 'rgba(255,255,255,0.8)' }]} />
+        ) : (
+          <BlurView intensity={45} tint={theme.dark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} pointerEvents="none" />
         )}
       </Pressable>
 
@@ -131,7 +139,7 @@ export function HoldOverlay({
       >
         {/* Пустые места колонки тоже закрывают оверлей, а вложенные элементы получают свои нажатия. */}
         <Pressable onPress={onClose} accessible={false} style={{ gap: GAP }}>
-          <MotiView from={{ opacity: 0, translateY: 6 }} animate={{ opacity: ready ? 1 : 0, translateY: ready ? 0 : 6 }} transition={{ type: 'timing', duration: 140 }} style={{ gap: GAP }}>
+          <MotiView from={{ opacity: 0, translateY: 6 }} animate={{ opacity: 1, translateY: 0 }} transition={{ type: 'timing', duration: 140 }} style={{ gap: GAP }}>
             {order.map((k) => parts[k])}
           </MotiView>
         </Pressable>

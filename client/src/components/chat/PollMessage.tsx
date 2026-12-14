@@ -35,16 +35,36 @@ function votesWord(n: number): string {
   return 'голосов';
 }
 
-function PollBar({ pct, selected, track, fill }: { pct: number; selected: boolean; track: string; fill: string }) {
+/**
+ * Полосы опросов анимируются 0→pct только при ПЕРВОМ показе за сессию
+ * (module Set по ключу poll+option). При ремаунте от рециклинга списка
+ * (скролл вверх/вниз) ширина выставляется сразу — без «проигрывания» заново.
+ * Изменение pct после первого монтирования (новый голос) по-прежнему анимируется.
+ */
+const animatedPollBars = new Set<string>();
+
+function PollBar({ pct, selected, track, fill, barKey }: { pct: number; selected: boolean; track: string; fill: string; barKey?: string }) {
   const reduced = useReducedMotion();
-  const width = React.useRef(new Animated.Value(reduced ? pct : 0)).current;
+  const seenBefore = barKey ? animatedPollBars.has(barKey) : false;
+  const width = React.useRef(new Animated.Value(reduced || seenBefore ? pct : 0)).current;
+  const mountedRef = React.useRef(false);
   React.useEffect(() => {
+    const firstMount = !mountedRef.current;
+    mountedRef.current = true;
+    if (barKey) {
+      if (animatedPollBars.size > 1000) animatedPollBars.clear();
+      animatedPollBars.add(barKey);
+    }
     if (reduced) {
       width.setValue(pct);
       return;
     }
+    if (firstMount && seenBefore) {
+      width.setValue(pct);
+      return;
+    }
     Animated.timing(width, { toValue: pct, duration: 450, useNativeDriver: false }).start();
-  }, [pct, reduced, width]);
+  }, [pct, reduced, width, barKey, seenBefore]);
   return (
     <View pointerEvents="none" style={[styles.barTrack, { backgroundColor: track }]}>
       <Animated.View
@@ -206,7 +226,7 @@ export function PollMessage({
               accessibilityLabel={`Вариант: ${option}${showResults ? `, ${pct}%` : ''}${isMine ? ', мой выбор' : ''}`}
               style={({ pressed }) => [styles.option, { opacity: pressed && !votingDisabled ? 0.75 : 1 }]}
             >
-              {showResults ? <PollBar pct={pct} selected={isMine} track={track} fill={accentBar} /> : null}
+              {showResults ? <PollBar pct={pct} selected={isMine} track={track} fill={accentBar} barKey={`${item.clientId ?? item.id}:${idx}`} /> : null}
               <View style={styles.optionContent}>
                 <Ionicons
                   name={poll.multiple ? (isMine ? 'checkbox' : 'square-outline') : isMine ? 'radio-button-on' : 'radio-button-off'}

@@ -1,19 +1,26 @@
 import React from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { Image as BlurImage } from 'expo-image';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Avatar } from '../Avatar';
-import { openMessageFile, type ViewMessage } from '../../data/messaging';
-import { bytesToDataUri, MediaLightbox } from './MediaMessage';
+import { type ViewMessage } from '../../data/messaging';
+import { MediaLightbox } from './MediaMessage';
+import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
+import { usePlaySlot } from '../stickers/stickerRuntime';
+import { useMessageVisible } from '../../state/visibleMessages';
 import { roleColor } from './roles';
 import { ReactionRow } from './ReactionRow';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
-/** Одна плитка альбома: лениво расшифровывает изображение и сообщает URI наверх. */
+/** Ключ URI в родительской карте альбома: сообщение + файл (смена файла не тащит старое фото в lightbox). */
+const albumUriKey = (m: ViewMessage) => `${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`;
+
+/** Одна плитка альбома: берёт изображение из общего кэша и сообщает URI наверх.
+ *  Ключуется по файлу в месте вызова — переиспользование канвы не показывает чужое фото. */
 function AlbumTile({
   message,
   size,
@@ -25,30 +32,47 @@ function AlbumTile({
   message: ViewMessage;
   size: number;
   radius: number;
-  onLoaded: (id: string, uri: string) => void;
+  onLoaded: (key: string, uri: string) => void;
   onOpen: (id: string, uri: string) => void;
   onLongPress?: () => void;
 }) {
   const theme = useTheme();
-  const [uri, setUri] = React.useState<string | null>(message.localPreview ?? null);
+  const cacheKey = mediaCacheKey(message);
+  const [uri, setUri] = React.useState<string | null>(() => message.localPreview ?? getCachedMediaUri(message));
   const [failed, setFailed] = React.useState(false);
+  const [animated, setAnimated] = React.useState(
+    () => mimeLooksAnimated(message) || Boolean(getCachedMediaEntry(message)?.animated),
+  );
+  const visible = useMessageVisible(message.id);
+  const playSlot = usePlaySlot(animated && visible);
 
   React.useEffect(() => {
     let cancelled = false;
+    const key = albumUriKey(message);
     if (message.localPreview) {
       setUri(message.localPreview);
-      onLoaded(message.id, message.localPreview);
+      onLoaded(key, message.localPreview);
       return undefined;
     }
     if (!message.file?.id) return undefined;
+    const hit = getCachedMediaUri(message);
+    if (hit) {
+      setUri(hit);
+      if (getCachedMediaEntry(message)?.animated) setAnimated(true);
+      onLoaded(key, hit);
+      return undefined;
+    }
     void (async () => {
       try {
-        const opened = await openMessageFile(message);
-        if (!opened || cancelled) return;
-        if (!opened.mime.toLowerCase().startsWith('image/')) return;
-        const next = bytesToDataUri(opened.bytes, opened.mime);
+        const next = await loadMediaUri(message);
+        if (cancelled) return;
+        if (!next) {
+          setFailed(true);
+          return;
+        }
         setUri(next);
-        onLoaded(message.id, next);
+        if (getCachedMediaEntry(message)?.animated) setAnimated(true);
+        onLoaded(key, next);
       } catch {
         if (!cancelled) setFailed(true);
       }
@@ -58,7 +82,7 @@ function AlbumTile({
     };
     // onLoaded намеренно не в зависимостях: загрузка идёт один раз на сообщение.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id, message.localPreview, message.file?.id]);
+  }, [message.id, message.localPreview, message.file?.id, message.file?.key]);
 
   const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
 
@@ -77,7 +101,17 @@ function AlbumTile({
         <BlurImage source={null} placeholder={{ blurhash: message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
       ) : null}
       {uri ? (
-        <Image source={{ uri }} style={StyleSheet.absoluteFillObject as never} resizeMode="cover" />
+        <BlurImage
+          source={{ uri }}
+          style={StyleSheet.absoluteFillObject as never}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+          recyclingKey={cacheKey ?? message.file?.id ?? message.id}
+          transition={0}
+          autoplay={animated ? visible && playSlot : undefined}
+          placeholder={message.file?.blur ? { blurhash: message.file.blur, width: 24, height: 24 } : undefined}
+          placeholderContentFit="cover"
+        />
       ) : message.file?.blur ? null : failed ? (
         <View style={styles.tileCenter}>
           <Ionicons name="alert-circle-outline" size={20} color={theme.warning} />
@@ -157,8 +191,8 @@ export function MediaAlbum({
   const tile = Math.floor((albumW - gap * (columns - 1)) / columns);
 
   const items = messages
-    .filter((m) => uris[m.id])
-    .map((m) => ({ id: m.id, uri: uris[m.id], name: m.file?.name }));
+    .filter((m) => uris[albumUriKey(m)])
+    .map((m) => ({ id: m.id, uri: uris[albumUriKey(m)], name: m.file?.name }));
   const viewerIndex = viewer ? Math.max(0, items.findIndex((it) => it.id === viewer.id)) : null;
 
   // Агрегируем реакции по всем фото альбома.
@@ -218,12 +252,12 @@ export function MediaAlbum({
         <View ref={gridRef} style={[styles.grid, { width: albumW, gap }]}>
           {messages.map((m) => (
             <AlbumTile
-              key={m.id}
+              key={`${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`}
               message={m}
               size={tile}
               radius={10}
-              onLoaded={(id, uri) =>
-                setUris((prev) => (prev[id] === uri ? prev : { ...prev, [id]: uri }))
+              onLoaded={(key, uri) =>
+                setUris((prev) => (prev[key] === uri ? prev : { ...prev, [key]: uri }))
               }
               onOpen={(id) => setViewer({ id })}
               onLongPress={

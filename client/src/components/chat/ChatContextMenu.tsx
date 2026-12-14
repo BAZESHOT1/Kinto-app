@@ -9,6 +9,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { motion } from '../../theme/motion';
+import { usePerfReduced } from '../../theme/perf';
 
 interface MenuAction {
   key: string;
@@ -55,6 +56,7 @@ export function ChatContextMenu({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
 
   const actions: MenuAction[] = [
     {
@@ -119,7 +121,7 @@ export function ChatContextMenu({
               backgroundColor: theme.dark ? 'rgba(20,28,42,0.95)' : 'rgba(255,255,255,0.97)',
               borderColor: theme.glassBorder,
             },
-            Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
+            Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
           ]}
         >
           <View style={styles.head}>

@@ -6,6 +6,7 @@ import React from 'react';
 import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { BlurView } from '../AppBlur';
 import { useTheme } from '../../theme/useTheme';
+import { usePerfReduced } from '../../theme/perf';
 import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 
 export const PLATE_DARK = 'rgba(6,6,8,0.66)';
@@ -20,8 +21,10 @@ export function plateFill(dark: boolean): string {
 export function Plate({ children, style, radius = 14 }: { children: React.ReactNode; style?: StyleProp<ViewStyle>; radius?: number }) {
   const theme = useTheme();
   const liquid = useLiquidGlass();
-  const fill = plateFill(theme.dark);
-  if (liquid) {
+  // Облегчённый режим качества (theme/perf): без размытия и без LiquidGlass — плотная заливка.
+  const perfReduced = usePerfReduced();
+  const fill = perfReduced ? theme.glassStrong : plateFill(theme.dark);
+  if (liquid && !perfReduced) {
     return (
       <LiquidGlass style={[{ borderRadius: radius }, style]} radius={radius} scheme={theme.dark ? 'dark' : 'light'}>
         {children}
@@ -32,7 +35,9 @@ export function Plate({ children, style, radius = 14 }: { children: React.ReactN
     return (
       <View
         style={[
-          { borderRadius: radius, backgroundColor: fill, backdropFilter: PLATE_BLUR, WebkitBackdropFilter: PLATE_BLUR } as object,
+          perfReduced
+            ? { borderRadius: radius, backgroundColor: fill }
+            : ({ borderRadius: radius, backgroundColor: fill, backdropFilter: PLATE_BLUR, WebkitBackdropFilter: PLATE_BLUR } as object),
           style,
         ]}
       >
@@ -42,7 +47,9 @@ export function Plate({ children, style, radius = 14 }: { children: React.ReactN
   }
   return (
     <View style={[{ borderRadius: radius, overflow: 'hidden' }, style]}>
-      <BlurView intensity={70} tint={theme.dark ? 'dark' : 'light'} experimentalBlurMethod="dimezisBlurView" style={StyleSheet.absoluteFill} pointerEvents="none" />
+      {!perfReduced ? (
+        <BlurView intensity={70} tint={theme.dark ? 'dark' : 'light'} experimentalBlurMethod="dimezisBlurView" style={StyleSheet.absoluteFill} pointerEvents="none" />
+      ) : null}
       <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: fill }]} />
       {children}
     </View>

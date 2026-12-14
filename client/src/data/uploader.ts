@@ -276,10 +276,29 @@ function putViaXhr(
     }
     const xhr = new XMLHttpRequest();
     let settled = false;
+    // XHR onprogress приходит очень часто: наружу — не чаще ~150 мс и только при смене процента.
+    let lastPct = -1;
+    let lastAt = 0;
+    let pendingFrac: number | null = null;
+    let trailing: ReturnType<typeof setTimeout> | null = null;
+    const flushPending = () => {
+      trailing = null;
+      if (pendingFrac === null) return;
+      const frac = pendingFrac;
+      pendingFrac = null;
+      lastPct = Math.round(frac * 100);
+      lastAt = Date.now();
+      onPct(frac);
+    };
     beginRequest();
     const finish = (value: { size: number; sha256: string } | null) => {
       if (settled) return;
       settled = true;
+      if (trailing) {
+        clearTimeout(trailing);
+        trailing = null;
+      }
+      pendingFrac = null;
       endRequest();
       signal?.removeEventListener('abort', onAbort);
       resolve(value);
@@ -298,7 +317,30 @@ function putViaXhr(
       xhr.setRequestHeader('x-sg-ticket', ticket);
       if (xhr.upload) {
         xhr.upload.onprogress = (event) => {
-          if (event.lengthComputable && event.total > 0) onPct(event.loaded / event.total);
+          if (!event.lengthComputable || event.total <= 0) return;
+          const frac = event.loaded / event.total;
+          const pct = Math.round(frac * 100);
+          const now = Date.now();
+          if (frac >= 1) {
+            if (trailing) {
+              clearTimeout(trailing);
+              trailing = null;
+            }
+            pendingFrac = null;
+            lastPct = 100;
+            lastAt = now;
+            onPct(1);
+            return;
+          }
+          if (pct === lastPct && now - lastAt < 150) return;
+          if (now - lastAt >= 150) {
+            lastPct = pct;
+            lastAt = now;
+            onPct(frac);
+            return;
+          }
+          pendingFrac = frac;
+          if (!trailing) trailing = setTimeout(flushPending, Math.max(0, 150 - (now - lastAt)));
         };
       }
       xhr.onload = () => {

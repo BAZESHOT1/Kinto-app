@@ -1004,7 +1004,177 @@ function envelopeMeta(env: Envelope): EnvelopeMeta {
   };
 }
 
+/* ------------------------------------------------- кэш расшифровки (memo) --
+ * Повторный refetch истории (каждые 60 c / фокус / реакция) раньше заново
+ * скачивал 60 конвертов и расшифровывал их в НОВЫЕ объекты: структурное
+ * равенство терялось, все пузыри перерисовывались. Теперь расшифрованный
+ * ViewMessage кэшируется по идентичности конверта, и при совпадении ключа
+ * возвращается ТОТ ЖЕ объект (structural sharing у источника).
+ *
+ * Ключ: chatId + myUsername + id сервера (clientId — fallback) + seq + kind +
+ * sender + scheme/keyVersion + edited + nonce + objectId + fingerprint
+ * inline-шифртекста (длина + голова/хвост) + replyTo/clientId. Правка
+ * сообщения = новый nonce/objectId/edited → другой ключ. Long-сообщения
+ * (env.long) не кэшируются: тело может догрузиться позже.
+ *
+ * Волатильная мета (reactions/viewsCount/commentsCount/poll-результаты)
+ * НЕ входит в ключ: она меняется без перешифрования. При попадании в кэш
+ * overlayFreshMeta сравнивает её по значению со свежим конвертом — если
+ * совпала, возвращается кэшированный объект как есть; если изменилась
+ * (новая реакция/голос), делается ОДИН дешёвый клон {...cached, ...meta}
+ * без скачивания и крипты, и клон заменяет запись в кэше.
+ *
+ * Кэшированные объекты заморожены (shallow freeze): вызывающие, которым
+ * нужны свои поля (read/pending/upload*), обязаны спредить {...m, ...patch},
+ * а не мутировать — так кэш не загрязняется оверлеями экрана.
+ * Неудачные расшифровки (failed: нет ключа/конверт не скачался) не кэшируем,
+ * чтобы поздний успех не был заморожен ложным провалом.
+ */
+const DECRYPT_CACHE_MAX = 1000;
+const decryptCache = new Map<string, ViewMessage>();
+
+function reactionsValueEqual(a: MessageReaction[] | undefined, b: MessageReaction[] | undefined): boolean {
+  const aa = a ?? [];
+  const bb = b ?? [];
+  if (aa === bb) return true;
+  if (aa.length !== bb.length) return false;
+  return aa.every((r, i) => {
+    const s = bb[i];
+    if (r === s) return true;
+    const keys = new Set([...Object.keys(r), ...Object.keys(s as object)]);
+    for (const k of keys) {
+      if ((r as unknown as Record<string, unknown>)[k] !== (s as unknown as Record<string, unknown>)[k]) return false;
+    }
+    return true;
+  });
+}
+
+function pollValueEqual(a: PollHeader | undefined, b: PollHeader | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.question !== b.question || a.multiple !== b.multiple || a.anonymous !== b.anonymous || a.closed !== b.closed) return false;
+  if (a.options.length !== b.options.length || a.options.some((o, i) => o !== b.options[i])) return false;
+  const ra = a.results;
+  const rb = b.results;
+  if (!ra || !rb) return ra === rb;
+  const ca = ra.myChoices;
+  const cb = rb.myChoices;
+  const choicesEq =
+    (ca === null && cb === null) ||
+    (ca !== null && cb !== null && ca.length === cb.length && ca.every((c, i) => c === cb[i]));
+  return (
+    ra.voters === rb.voters &&
+    ra.closed === rb.closed &&
+    ra.counts.length === rb.counts.length &&
+    ra.counts.every((c, i) => c === rb.counts[i]) &&
+    choicesEq
+  );
+}
+
+function decryptCacheKey(env: Envelope, myUsername: string): string | null {
+  if (env.long) return null;
+  const meta = envelopeMeta(env);
+  const h = parseHeader(env.header);
+  const clientId = env.clientId ?? (typeof h.clientId === 'string' ? h.clientId : undefined);
+  const idPart = env.id || clientId || '';
+  if (!idPart) return null;
+  const inlineSrc = env.envelopeB64 ?? (typeof h.ciphertextB64 === 'string' ? h.ciphertextB64 : '');
+  const inlineFp = inlineSrc ? `${inlineSrc.length}:${inlineSrc.slice(0, 16)}:${inlineSrc.slice(-16)}` : '';
+  const systemFp =
+    env.kind === 'system'
+      ? `${String(h.systemText ?? '')}|${String(h.actorUsername ?? '')}|${String(h.targetUsername ?? '')}|${String(h.event ?? '')}`
+      : '';
+  return [
+    env.chatId ?? '',
+    myUsername,
+    env.senderUsername,
+    idPart,
+    env.seq,
+    env.kind,
+    meta.scheme,
+    meta.keyVersion ?? '',
+    meta.edited ? 1 : 0,
+    env.nonce ?? '',
+    env.objectId ?? '',
+    inlineFp,
+    systemFp,
+    meta.replyTo ?? '',
+    clientId ?? '',
+  ].join('|');
+}
+
+/**
+ * Свежая волатильная мета конверта поверх кэшированного базового объекта.
+ * Совпала по значению — возвращаем cached как есть (тот же референс);
+ * изменилась — один клон с новым poll/reactions (заморожен и положен в кэш
+ * вызывающим), остальные поля кэша не трогаем.
+ */
+function overlayFreshMeta(cached: ViewMessage, env: Envelope): ViewMessage {
+  const meta = envelopeMeta(env);
+  const envHeader = parseHeader(env.header);
+  const clientId = env.clientId ?? (typeof envHeader.clientId === 'string' ? envHeader.clientId : undefined);
+  const envExt = env as Envelope & { asChannel?: boolean; viewsCount?: number };
+  const poll = env.kind === 'poll' ? parsePollHeader(envHeader, env.poll) : undefined;
+  const asChannel = envExt.asChannel === true || envHeader.asChannel === true;
+  const topicId = typeof envHeader.topicId === 'string' ? envHeader.topicId : undefined;
+  const sameReactions = reactionsValueEqual(cached.reactions, meta.reactions);
+  const samePoll = pollValueEqual(cached.poll, poll);
+  if (
+    sameReactions &&
+    samePoll &&
+    cached.edited === meta.edited &&
+    cached.replyTo === meta.replyTo &&
+    cached.clientId === clientId &&
+    cached.scheme === meta.scheme &&
+    cached.commentsCount === env.commentsCount &&
+    cached.viewsCount === envExt.viewsCount &&
+    cached.asChannel === asChannel &&
+    cached.topicId === topicId
+  ) {
+    return cached;
+  }
+  const next: ViewMessage = {
+    ...cached,
+    edited: meta.edited,
+    replyTo: meta.replyTo,
+    clientId,
+    scheme: meta.scheme,
+    commentsCount: env.commentsCount,
+    viewsCount: envExt.viewsCount,
+    asChannel,
+    topicId,
+    reactions: sameReactions ? cached.reactions : meta.reactions,
+    ...(env.kind === 'poll' ? { poll: samePoll ? cached.poll : poll } : {}),
+  };
+  return Object.freeze(next) as ViewMessage;
+}
+
 async function decryptWithKey(env: Envelope, rawKey: Uint8Array | null, myUsername: string): Promise<ViewMessage> {
+  const key = decryptCacheKey(env, myUsername);
+  if (key) {
+    const cached = decryptCache.get(key);
+    if (cached) {
+      const overlaid = overlayFreshMeta(cached, env);
+      // LRU-touch + (при изменившейся мете) заменить запись клоном.
+      decryptCache.delete(key);
+      decryptCache.set(key, overlaid);
+      return overlaid;
+    }
+  }
+  const result = await decryptWithKeyUncached(env, rawKey, myUsername);
+  if (key && !result.failed && !result.longRef) {
+    const frozen = Object.freeze(result) as ViewMessage;
+    if (decryptCache.size >= DECRYPT_CACHE_MAX) {
+      const oldest = decryptCache.keys().next().value;
+      if (oldest !== undefined) decryptCache.delete(oldest);
+    }
+    decryptCache.set(key, frozen);
+    return frozen;
+  }
+  return result;
+}
+
+async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, myUsername: string): Promise<ViewMessage> {
   const envHeader = parseHeader(env.header);
   // Сообщения, сохранённые через KMesh, держат шифртекст в header.
   if (!env.envelopeB64 && typeof envHeader.ciphertextB64 === 'string') {

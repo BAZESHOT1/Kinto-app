@@ -1,4 +1,4 @@
-import { Plate, plateFill, PLATE_BLUR } from './chat/Plate';
+import { Plate, plateFill } from './chat/Plate';
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
 import React from 'react';
@@ -408,13 +408,22 @@ function MessageBubbleBase({
   // Анимация въезда только у только что пришедших/отправленных: история и прокрутка без дёрганья.
   const fresh = React.useMemo(() => Date.now() - new Date(item.createdAt).getTime() < 5000, [item.createdAt]);
   const glassBubbles = theme.dark;
-  const onMine = glassBubbles ? '#FFFFFF' : theme.onAccent;
-  const mineSub = glassBubbles ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)';
+  // Web: backdrop-filter на каждом пузыре убран (он пересчитывался на каждый кадр скролла) —
+  // вместо «стеклянного» блюра пузыря плотные заливки токенов, см. webBubbleColor ниже.
+  // Единственный случай, где это меняет схему текста: своё сообщение в тёмной web-теме без plate —
+  // заливка bubbleMine (акцент), текст/галочки на ней — theme.onAccent, а не белый/акцентный.
+  const webSolid = Platform.OS === 'web';
+  const webSolidMine = webSolid && theme.dark && item.mine && !(plate && item.mine);
+  const onMine = glassBubbles && !webSolidMine ? '#FFFFFF' : theme.onAccent;
+  const mineSub = glassBubbles && !webSolidMine ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)';
   // Галочки должны читаться на любом пузыре: тёмном стекле, светлой подложке и цветной заливке.
   const lightPlate = plate && !theme.dark;
   const tickSent = lightPlate ? theme.textSecondary : mineSub;
-  const tickRead = theme.dark || lightPlate ? theme.accent : theme.onAccent;
-  // Тёмная тема: полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете).
+  const tickRead = webSolidMine ? theme.onAccent : theme.dark || lightPlate ? theme.accent : theme.onAccent;
+  // Тёмная тема (native): полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете);
+  // на web блюр у пузырей отключён полностью — там плотные токены bubbleMine/bubbleOther/glassStrong
+  // (bubbleColor ниже остаётся native-схемой, web берёт webBubbleColor). В оверлее пузыря блюр тоже
+  // не нужен: под копией уже размытие HoldOverlay.
   // GIF без подписи: без фона и обводки (как стикер).
   // Без пузыря рисуются ТОЛЬКО GIF-файлы (явный признак gif или настоящий image/gif), а не любое одиночное фото.
   const gifFile = item.kind === 'media' ? item.file ?? item.files?.[0] : null;
@@ -431,6 +440,8 @@ function MessageBubbleBase({
     : item.mine
       ? theme.bubbleMine
       : theme.bubbleOther;
+  // Web-заливка без backdrop-filter: свои в direct-чатах — плотное стекло plate, прочие — токены пузырей.
+  const webBubbleColor = plate && item.mine ? theme.glassStrong : item.mine ? theme.bubbleMine : theme.bubbleOther;
   const first = group === 'single' || group === 'first';
   const last = group === 'single' || group === 'last';
   // Крупные скругления без «хвостиков»: 20 снаружи, 8 между сообщениями группы.
@@ -475,12 +486,17 @@ function MessageBubbleBase({
     if (addingHeart) setHeartBurstKey((k) => k + 1);
   }, [overlay, onDoubleTap, reactions, reduced, pulseScale, replyHaptic]);
 
-  // Tap-жест висит только на пузыре (не на аватаре/реакциях/комментариях) и объявлен
-  // simultaneous со свайпом-ответом внешнего детектора: свайп не блокируется ожиданием
-  // второго тапа, а тап не срабатывает при движении (maxDistance). В оверлее (выделение
-  // текста на web) жест отключён полностью.
-  const doubleTapGesture = React.useMemo(
-    () =>
+  // Double-tap ❤️ висит только на текстовой/служебной части пузыря: верхний сегмент
+  // (имя/пересылка/цитата/текст/опрос/подпись к медиа) и нижний (подпись/мета-строка),
+  // объявлен simultaneous со свайпом-ответом внешнего детектора: свайп не блокируется
+  // ожиданием второго тапа, а тап не срабатывает при движении (maxDistance). Медиа-часть
+  // пузыря детекторами НЕ накрыта: одиночные тапы по медиа (открыть фото, play голосового,
+  // подготовить видео, скачать документ) срабатывают сразу, без задержки под двойной тап,
+  // а двойной тап по самому медиа реакцию не даёт (принятый компромисс). Долгое нажатие
+  // при этом остаётся на всём пузыре (Pressable ниже), включая медиа. В оверлее
+  // (выделение текста на web) жесты отключены полностью.
+  const [doubleTapTopGesture, doubleTapBottomGesture] = React.useMemo(() => {
+    const make = () =>
       Gesture.Tap()
         .numberOfTaps(2)
         .maxDuration(300)
@@ -491,9 +507,9 @@ function MessageBubbleBase({
         .simultaneousWithExternalGesture(replyGesture)
         .onEnd((_event, success) => {
           if (success) runOnJS(handleDoubleTap)();
-        }),
-    [handleDoubleTap, overlay, onDoubleTap, replyGesture],
-  );
+        });
+    return [make(), make()];
+  }, [handleDoubleTap, overlay, onDoubleTap, replyGesture]);
 
   const senderColor = asChannel ? theme.accent : roleColor(theme, role);
   const senderName = asChannel ? asChannelTitle ?? 'Канал' : item.senderUsername;
@@ -550,7 +566,6 @@ function MessageBubbleBase({
           transform: [{ scale: pressScale }, { translateY: holdY }],
         }}
       >
-        <GestureDetector gesture={doubleTapGesture}>
         <Reanimated.View style={pulseStyle}>
         <Pressable
           ref={bubbleRef}
@@ -588,14 +603,11 @@ function MessageBubbleBase({
             Platform.OS === 'web' && !overlay ? styles.webNoSelect : null,
             radii,
             {
-              backgroundColor: bare ? 'transparent' : pressed ? theme.surfacePressed : bubbleColor,
+              backgroundColor: bare ? 'transparent' : pressed ? theme.surfacePressed : webSolid ? webBubbleColor : bubbleColor,
               borderColor: highlightActive ? theme.accent : theme.dark ? 'rgba(255,255,255,0.07)' : item.mine ? 'transparent' : theme.line,
               borderWidth: highlightActive ? 1.5 : bare ? 0 : 1,
               // Пришло или ушло напрямую по kMesh: сервер ещё не видел — пунктирная рамка.
               ...(unsynced && !highlightActive ? { borderStyle: 'dashed' as const, borderColor: theme.warning, borderWidth: 1.5 } : null),
-              ...(Platform.OS === 'web' && !bare
-                ? ({ backdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)', WebkitBackdropFilter: plate && item.mine ? PLATE_BLUR : 'blur(24px) saturate(1.4)' } as object)
-                : null),
             },
             first && styles.bubbleFirst,
             item.kind === 'media' && styles.bubbleMedia,
@@ -620,6 +632,8 @@ function MessageBubbleBase({
             ]}
           />
 
+          <GestureDetector gesture={doubleTapTopGesture}>
+          <View>
           {first && !item.mine ? (
             <View style={styles.whoRow}>
               {asChannel ? <Ionicons name="megaphone" size={12} color={senderColor} /> : null}
@@ -650,40 +664,15 @@ function MessageBubbleBase({
           {item.kind === 'poll' ? (
             <PollMessage item={item} chatId={chatId} overlay={overlay} />
           ) : item.kind === 'media' ? (
-            <View>
-              {item.text && !(item.longRef && !item.file) ? richText(
-                item.text,
-                highlight,
-                item.mine ? onMine : theme.textPrimary,
-                item.mine ? onMine : theme.accent,
-                item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
-                item.mine,
-                overlay,
-              ) : null}
-              {item.files && item.files.length > 1
-                ? item.files.map((f, idx) => (
-                    <MediaMessage
-                      key={f.id || idx}
-                      item={{ ...item, file: f }}
-                      previewUri={idx === 0 ? previewUri : undefined}
-                      uploading={uploading}
-                      progressPct={progressPct}
-                      stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
-                      tapDelay={Boolean(onDoubleTap) && !overlay}
-                    />
-                  ))
-                : (
-                    <MediaMessage
-                      item={item}
-                      previewUri={previewUri}
-                      uploading={uploading}
-                      progressPct={progressPct}
-                      stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
-                      transfer={voiceTransfer}
-                      tapDelay={Boolean(onDoubleTap) && !overlay}
-                    />
-                  )}
-            </View>
+            item.text && !(item.longRef && !item.file) ? richText(
+              item.text,
+              highlight,
+              item.mine ? onMine : theme.textPrimary,
+              item.mine ? onMine : theme.accent,
+              item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
+              item.mine,
+              overlay,
+            ) : null
           ) : item.text ? (
             richText(
               item.text,
@@ -697,7 +686,39 @@ function MessageBubbleBase({
           ) : (
             <Text style={[styles.text, { color: item.mine ? onMine : theme.textSecondary, fontStyle: 'italic' }]}>🔒 Зашифрованное сообщение</Text>
           )}
+          </View>
+          </GestureDetector>
 
+          {item.kind === 'media' ? (
+            <View>
+              {item.files && item.files.length > 1
+                ? item.files.map((f, idx) => (
+                    <MediaMessage
+                      key={f.id || idx}
+                      item={{ ...item, file: f }}
+                      previewUri={idx === 0 ? previewUri : undefined}
+                      uploading={uploading}
+                      progressPct={progressPct}
+                      stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
+                      replyGesture={replyGesture}
+                    />
+                  ))
+                : (
+                    <MediaMessage
+                      item={item}
+                      previewUri={previewUri}
+                      uploading={uploading}
+                      progressPct={progressPct}
+                      stageLabel={uploadStage ? STAGE_LABEL[uploadStage] : null}
+                      transfer={voiceTransfer}
+                      replyGesture={replyGesture}
+                    />
+                  )}
+            </View>
+          ) : null}
+
+          <GestureDetector gesture={doubleTapBottomGesture}>
+          <View>
           {/* Подпись пользователя к пересылке: отдельным блоком под содержимым оригинала (его текстом/подписью). */}
           {item.caption ? (
             <View
@@ -756,9 +777,7 @@ function MessageBubbleBase({
             </View>
           ) : null}
 
-          {bare ? (
-            <MetaPill item={item} viewsCount={viewsCount} style={{ right: 11, bottom: 11 }} />
-          ) : (
+          {bare ? null : (
           <View style={styles.metaRow}>
             {unsynced ? (
               <>
@@ -805,10 +824,12 @@ function MessageBubbleBase({
             {secret ? <Ionicons name="lock-closed" size={9} color={item.mine ? mineSub : theme.accent} /> : null}
           </View>
           )}
+          </View>
+          </GestureDetector>
+          {bare ? <MetaPill item={item} viewsCount={viewsCount} style={{ right: 11, bottom: 11 }} /> : null}
           <HeartBurst burstKey={heartBurstKey} />
         </Pressable>
         </Reanimated.View>
-        </GestureDetector>
 
         {reactions.length ? (
           <ReactionRow reactions={reactions} align={item.mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress} />
@@ -984,12 +1005,15 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
   const { item, stickerId, emoji, onOpenMenu, overlay, viewsCount } = props;
   const theme = useTheme();
   const forwardShown = item.forward && !item.forward.hidden ? item.forward : null;
-  const [sticker, setSticker] = React.useState<StickerInfo | null>(null);
+  // Стикер помечен своим id (как фото в Avatar): если пузырь переиспользовали под другой
+  // стикер — прежняя картинка не мелькает, пока грузится новая, сразу видна эмодзи-заглушка.
+  const [stickerState, setStickerState] = React.useState<{ id: string; info: StickerInfo | null }>({ id: stickerId, info: null });
+  const sticker = stickerState.id === stickerId ? stickerState.info : null;
   const visible = useMessageVisible(item.id);
   const epoch = useStickerEpoch();
   React.useEffect(() => {
     let alive = true;
-    void loadStickerInfo(stickerId).then((s) => alive && setSticker(s)).catch(() => undefined);
+    void loadStickerInfo(stickerId).then((s) => alive && setStickerState({ id: stickerId, info: s })).catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -1038,11 +1062,20 @@ function EmojiBubble(props: BubbleProps) {
   );
 }
 
-export function MessageBubble(props: BubbleProps) {
+/**
+ * Memo-обёртка (dialog audit §2): пузырь перерисовывается, только если
+ * shallow изменился хотя бы один проп. Работает в паре со структурным
+ * шарингом у источника: item/reactions/poll приходят одними референсами
+ * из кэша расшифровки и merge экрана, quoted — стабильным объектом из
+ * предрасчёта, колбэки — стабильными per-message хендлерами. Кастомный
+ * компаратор не нужен: все объектные пропы стабилизированы у вызывающего.
+ * Внутренние подписки (тема, стор, видимость стикера) memo не подавляет.
+ */
+export const MessageBubble = React.memo(function MessageBubble(props: BubbleProps) {
   // Опрос с вопросом-эмодзи не должен уезжать в EmojiBubble/StickerBubble.
   if (props.item.kind === 'poll') return <MessageBubbleBase {...props} />;
   const st = props.item.kind !== 'media' ? parseStickerText(props.item.text) : null;
   if (st) return <StickerBubble {...props} stickerId={st.id} emoji={st.emoji} />;
   if (props.item.kind !== 'media' && !(props.item.forward && !props.item.forward.hidden) && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;
   return <MessageBubbleBase {...props} />;
-}
+});

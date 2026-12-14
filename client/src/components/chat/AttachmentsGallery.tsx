@@ -1,21 +1,15 @@
 import React from 'react';
-import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useIsWide } from '../../theme/useIsWide';
-import { openMessageFile, type ViewMessage } from '../../data/messaging';
+import { type ViewMessage } from '../../data/messaging';
+import { getCachedMediaUri, loadMediaUri, mediaCacheKey } from './mediaCache';
 
-/** Uint8Array → data-URI (как в MessageBubble, но с чанками — без переполнения стека). */
-function bytesToDataUri(bytes: Uint8Array, mime: string): string {
-  const view = bytes.subarray(0, Math.min(bytes.length, 400_000));
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < view.length; i += chunk) {
-    bin += String.fromCharCode(...Array.from(view.subarray(i, i + chunk)));
-  }
-  return `data:${mime};base64,${btoa(bin)}`;
-}
+/** Ключ записи галереи: сообщение + файл (смена файла не показывает прежнюю картинку). */
+const galKey = (m: ViewMessage) => `${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`;
 
 interface MediaThumb {
   id: string;
@@ -48,27 +42,35 @@ export function AttachmentsGallery({
         .slice(-48),
     [messages],
   );
-  const mediaKey = media.map((m) => `${m.id}:${m.message.file?.mime ?? ''}`).join('|');
+  const mediaKey = media.map((m) => `${m.id}:${m.message.file?.id ?? ''}:${m.message.file?.mime ?? ''}`).join('|');
 
   React.useEffect(() => {
     if (!visible) return undefined;
     let cancelled = false;
+    // Повторное открытие галереи: всё уже в общем кэше — показываем сразу, без загрузок.
+    const hits: Record<string, string> = {};
+    for (const m of media) {
+      const hit = getCachedMediaUri(m.message);
+      if (hit) hits[galKey(m.message)] = hit;
+    }
+    if (Object.keys(hits).length) setUris((prev) => ({ ...prev, ...hits }));
+    const missing = media.filter((m) => !hits[galKey(m.message)] && !failed[galKey(m.message)]);
+    if (!missing.length) return undefined;
     setLoading(true);
     void (async () => {
-      for (const m of media) {
+      for (const m of missing) {
         if (cancelled) return;
-        if (uris[m.id] || failed[m.id]) continue;
+        const k = galKey(m.message);
         try {
-          const opened = await openMessageFile(m.message);
+          const uri = await loadMediaUri(m.message);
           if (cancelled) return;
-          if (!opened) {
-            setFailed((prev) => ({ ...prev, [m.id]: true }));
+          if (!uri) {
+            setFailed((prev) => ({ ...prev, [k]: true }));
             continue;
           }
-          const uri = bytesToDataUri(opened.bytes, opened.mime);
-          setUris((prev) => ({ ...prev, [m.id]: uri }));
+          setUris((prev) => ({ ...prev, [k]: uri }));
         } catch {
-          if (!cancelled) setFailed((prev) => ({ ...prev, [m.id]: true }));
+          if (!cancelled) setFailed((prev) => ({ ...prev, [k]: true }));
         }
       }
       if (!cancelled) setLoading(false);
@@ -113,7 +115,7 @@ export function AttachmentsGallery({
             </View>
           ) : (
             media.map((m, index) => {
-              const uri = uris[m.id];
+              const uri = uris[galKey(m.message)] ?? getCachedMediaUri(m.message);
               return (
                 <MotiView
                   key={m.id}
@@ -129,8 +131,18 @@ export function AttachmentsGallery({
                     style={({ pressed }) => [styles.tile, { backgroundColor: theme.surface, borderColor: theme.line, opacity: pressed ? 0.85 : 1 }]}
                   >
                     {uri ? (
-                      <Image source={{ uri }} style={StyleSheet.absoluteFill as never} resizeMode="cover" />
-                    ) : failed[m.id] ? (
+                      <ExpoImage
+                        source={{ uri }}
+                        style={StyleSheet.absoluteFill as never}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                        recyclingKey={mediaCacheKey(m.message) ?? m.id}
+                        transition={0}
+                        autoplay={false}
+                        placeholder={m.message.file?.blur ? { blurhash: m.message.file.blur, width: 24, height: 24 } : undefined}
+                        placeholderContentFit="cover"
+                      />
+                    ) : failed[galKey(m.message)] ? (
                       <Ionicons name="alert-circle-outline" size={24} color={theme.warning} />
                     ) : (
                       <ActivityIndicator color={theme.accent} />
@@ -145,7 +157,7 @@ export function AttachmentsGallery({
         {viewer ? (
           <MotiView from={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ type: 'timing', duration: 180 }} style={styles.viewer}>
             <Pressable style={StyleSheet.absoluteFill as never} onPress={() => setViewer(null)} accessibilityRole="button" accessibilityLabel="Закрыть просмотр" />
-            <Image source={{ uri: viewer.uri }} style={styles.viewerImage} resizeMode="contain" />
+            <ExpoImage source={{ uri: viewer.uri }} style={styles.viewerImage} contentFit="contain" cachePolicy="memory-disk" recyclingKey={viewer.id} transition={0} />
             <Pressable onPress={() => setViewer(null)} accessibilityRole="button" accessibilityLabel="Закрыть" style={[styles.viewerClose, { backgroundColor: theme.overlay }]}>
               <Ionicons name="close" size={24} color="#fff" />
             </Pressable>

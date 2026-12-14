@@ -8,6 +8,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../theme/useTheme';
 import { useReducedMotion } from './useReducedMotion';
+import { usePerfReduced } from '../theme/perf';
 import { Btn } from './Btn';
 
 export function EmptyState({
@@ -25,6 +26,7 @@ export function EmptyState({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
 
   return (
     <View style={styles.wrap} accessibilityLabel={title} accessibilityRole="text">
@@ -38,7 +40,7 @@ export function EmptyState({
           {
             backgroundColor: theme.glass,
             borderColor: theme.glassBorder,
-            ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px) saturate(1.2)' } as object) : null),
+            ...(Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(16px) saturate(1.2)' } as object) : null),
           },
         ]}
       >

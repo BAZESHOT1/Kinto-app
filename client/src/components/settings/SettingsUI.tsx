@@ -12,6 +12,7 @@ import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 import { useTheme } from '../../theme/useTheme';
 import { CONTENT_BOTTOM_PAD, contentWidth, spacing } from '../../theme/layout';
 import { motion } from '../../theme/motion';
+import { usePerfReduced } from '../../theme/perf';
 import { useReducedMotion } from '../useReducedMotion';
 import { PressableScale } from '../profile/PressableScale';
 import type { Theme } from '../../theme/theme';
@@ -19,7 +20,8 @@ import type { Theme } from '../../theme/theme';
 export function GlassCard({ children, style }: { children: React.ReactNode; style?: object }) {
   const theme = useTheme();
   const liquid = useLiquidGlass();
-  if (liquid) {
+  const perfReduced = usePerfReduced();
+  if (liquid && !perfReduced) {
     return (
       <LiquidGlass style={[styles.card, { borderWidth: 0 }, style]} radius={styles.card.borderRadius} scheme={theme.dark ? 'dark' : 'light'}>
         {children}
@@ -31,7 +33,7 @@ export function GlassCard({ children, style }: { children: React.ReactNode; styl
       style={[
         styles.card,
         { backgroundColor: theme.glass, borderColor: theme.glassBorder },
-        Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
+        Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
         style,
       ]}
     >

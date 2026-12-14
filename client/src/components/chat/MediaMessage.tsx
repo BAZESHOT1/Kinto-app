@@ -7,7 +7,6 @@ import {
   FlatList,
 
   Modal,
-  PanResponder,
   Platform,
   Pressable,
   StyleSheet,
@@ -17,6 +16,8 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
+import { Gesture, GestureDetector, type GestureType } from 'react-native-gesture-handler';
+import { runOnJS } from 'react-native-reanimated';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
@@ -26,6 +27,9 @@ import { useGifBlocked } from '../../data/stickers';
 import { retryLong, useLongProgress } from '../../data/longText';
 import { BlockedMark } from '../stickers/BlockedMark';
 import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
+import { usePlaySlot } from '../stickers/stickerRuntime';
+import { useMessageVisible } from '../../state/visibleMessages';
+import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
 import { copyText } from '../../utils/clipboard';
 import {
   getCachedTranscript,
@@ -76,43 +80,6 @@ export function formatDuration(sec?: number | null): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-/**
- * Двойной тап по пузырю — быстрая реакция ❤️ (MessageBubble). Одиночное действие
- * медиа (открыть фото, play/pause голосового, скачать файл) потому откладывается
- * на 280 мс: второй быстрый тап отменяет его, а реакцию ловит жестовый обработчик пузыря.
- * Когда у пузыря нет двойного тапа (`enabled=false`), действие выполняется сразу.
- */
-const TAP_DELAY_MS = 280;
-
-function useDelayedTap(enabled: boolean): (action: () => void) => void {
-  const pending = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  React.useEffect(
-    () => () => {
-      if (pending.current) clearTimeout(pending.current);
-    },
-    [],
-  );
-  return React.useCallback(
-    (action: () => void) => {
-      if (!enabled) {
-        action();
-        return;
-      }
-      if (pending.current) {
-        // Второй тап внутри окна двойного: отменяем одиночное действие.
-        clearTimeout(pending.current);
-        pending.current = null;
-        return;
-      }
-      pending.current = setTimeout(() => {
-        pending.current = null;
-        action();
-      }, TAP_DELAY_MS);
-    },
-    [enabled],
-  );
 }
 
 /**
@@ -167,7 +134,7 @@ export function MediaLightbox({
           onMomentumScrollEnd={(e) => setCurrent(Math.round(e.nativeEvent.contentOffset.x / width))}
           renderItem={({ item }) => (
             <View style={{ width, height: '100%', alignItems: 'center', justifyContent: 'center' }}>
-              <Image source={{ uri: item.uri }} style={{ width, height: '100%' }} contentFit="contain" />
+              <Image source={{ uri: item.uri }} style={{ width, height: '100%' }} contentFit="contain" cachePolicy="memory-disk" recyclingKey={item.id} transition={0} />
             </View>
           )}
         />
@@ -190,43 +157,69 @@ export function MediaLightbox({
   );
 }
 
-/** Одиночное изображение: крупный кадр + прогресс + полноэкранный просмотр. */
-function MediaImage({
-  item,
-  previewUri,
-  uploading,
-  progressPct,
-  stageLabel,
-  onPress,
-  tapDelay,
-  width = MEDIA_W,
-}: {
+type MediaImageProps = {
   item: ViewMessage;
   previewUri?: string;
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
   onPress: (uri: string) => void;
-  /** Двойной тап по пузырю = реакция: открытие фото откладывается (см. useDelayedTap). */
-  tapDelay?: boolean;
   width?: number;
-}) {
+};
+
+/**
+ * Одиночное изображение: крупный кадр + прогресс + полноэкранный просмотр.
+ * Обёртка ключует внутреннюю компоненту по файлу: пузырь переиспользуют под другое
+ * сообщение — прежние loadedUri/aspect/failed не должны «переехать» (нет вспышки чужого фото).
+ */
+function MediaImage(props: MediaImageProps) {
+  const file = props.item.file;
+  const fileId = file?.id && file.id !== 'inline' && file.id !== 'pending' ? file.id : props.item.id;
+  return <MediaImageInner key={`${props.item.id}:${fileId}:${file?.key ?? ''}`} {...props} />;
+}
+
+function MediaImageInner({
+  item,
+  previewUri,
+  uploading,
+  progressPct,
+  stageLabel,
+  onPress,
+  width = MEDIA_W,
+}: MediaImageProps) {
   const theme = useTheme();
-  const delayedTap = useDelayedTap(Boolean(tapDelay));
-  const [loadedUri, setLoadedUri] = React.useState<string | null>(null);
+  // Общий кэш расшифрованных картинок: хит — URI сразу при первом рендере, без спиннера.
+  const cacheKey = mediaCacheKey(item);
+  const [loadedUri, setLoadedUri] = React.useState<string | null>(() => getCachedMediaUri(item));
   const [aspect, setAspect] = React.useState(4 / 3);
   const [failed, setFailed] = React.useState(false);
+  const [animated, setAnimated] = React.useState(
+    () => mimeLooksAnimated(item) || Boolean(getCachedMediaEntry(item)?.animated),
+  );
+  // Анимация (gif/анимированный webp) играет только у видимого сообщения и только
+  // если есть свободный play-слот (лимит stickerRuntime); вне экрана — статичный первый кадр.
+  const visible = useMessageVisible(item.id);
+  const playSlot = usePlaySlot(animated && visible);
 
   React.useEffect(() => {
     let cancelled = false;
     if (previewUri || !item.file?.id) return undefined;
+    const hit = getCachedMediaUri(item);
+    if (hit) {
+      setLoadedUri(hit);
+      if (getCachedMediaEntry(item)?.animated) setAnimated(true);
+      return undefined;
+    }
     void (async () => {
       try {
-        const opened = await openMessageFile(item);
-        if (!opened || cancelled) return;
-        if (opened.mime.toLowerCase().startsWith('image/')) {
-          setLoadedUri(bytesToDataUri(opened.bytes, opened.mime));
+        const uri = await loadMediaUri(item);
+        if (cancelled) return;
+        if (!uri) {
+          setFailed(true);
+          return;
         }
+        setLoadedUri(uri);
+        if (getCachedMediaEntry(item)?.animated) setAnimated(true);
       } catch {
         if (!cancelled) setFailed(true);
       }
@@ -234,17 +227,18 @@ function MediaImage({
     return () => {
       cancelled = true;
     };
-  }, [item.id, item.file?.id, previewUri]);
+  }, [item.id, item.file?.id, item.file?.key, previewUri]);
 
   const uri = previewUri ?? loadedUri;
   const blur = item.file?.blur;
+  // Известные размеры из payload главнее промеренных по onLoad: высота верна сразу (без прыжка после загрузки).
   const known = item.file?.width && item.file?.height ? item.file.width / item.file.height : null;
-  const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / (uri ? aspect : (known ?? aspect))));
+  const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / (known ?? aspect)));
 
   if (!uri) {
     const pendingUpload = Boolean(uploading);
     return (
-      <View style={[styles.mediaFrame, { width, height: blur ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}>
+      <View style={[styles.mediaFrame, { width, height: blur || known ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}>
         {blur ? (
           <Image source={null} placeholder={{ blurhash: blur, width: 32, height: 32 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
         ) : null}
@@ -267,7 +261,7 @@ function MediaImage({
 
   return (
     <Pressable
-      onPress={() => delayedTap(() => onPress(uri))}
+      onPress={() => onPress(uri)}
       accessibilityRole="imagebutton"
       accessibilityLabel="Открыть фотографию"
       style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
@@ -278,7 +272,13 @@ function MediaImage({
         placeholderContentFit="cover"
         style={{ width: '100%', height: '100%', backgroundColor: theme.surface }}
         contentFit="cover"
+        cachePolicy="memory-disk"
+        recyclingKey={cacheKey ?? item.file?.id ?? item.id}
+        transition={0}
+        autoplay={animated ? visible && playSlot : undefined}
         onLoad={(e) => {
+          // Размеры из payload уже задали высоту — перемерять не нужно; onLoad — только запасной вариант.
+          if (known) return;
           const src = (e as unknown as { nativeEvent?: { source?: { width?: number; height?: number } } }).nativeEvent?.source;
           if (src?.width && src?.height) setAspect(src.width / src.height);
         }}
@@ -293,10 +293,18 @@ function MediaImage({
   );
 }
 
-/** Видео: карточка с play, на web — blob URL и <video controls>, на native — скачивание. */
-function MediaVideo({ item, tapDelay, width = MEDIA_W }: { item: ViewMessage; tapDelay?: boolean; width?: number }) {
+type MediaVideoProps = { item: ViewMessage; width?: number };
+
+/** Видео: карточка с play, на web — blob URL и <video controls>, на native — скачивание.
+ *  Ключуется по файлу (как MediaImage): канва пузыря под другим сообщением не показывает чужой кадр/постер. */
+function MediaVideo(props: MediaVideoProps) {
+  const file = props.item.file;
+  const fileId = file?.id && file.id !== 'inline' && file.id !== 'pending' ? file.id : props.item.id;
+  return <MediaVideoInner key={`${props.item.id}:${fileId}`} {...props} />;
+}
+
+function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   const theme = useTheme();
-  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const [uri, setUri] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState(false);
@@ -410,7 +418,7 @@ function MediaVideo({ item, tapDelay, width = MEDIA_W }: { item: ViewMessage; ta
   const shownPoster = poster;
   return (
     <Pressable
-      onPress={() => delayedTap(() => void prepare())}
+      onPress={() => void prepare()}
       accessibilityRole="button"
       accessibilityLabel="Воспроизвести видео"
       style={({ pressed }) => [
@@ -449,10 +457,9 @@ function waveOf(id: string, n: number): number[] {
 }
 
 /** Голосовое сообщение: прозрачное поверх стеклянного пузыря, волна с прогрессом и время. */
-function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewMessage; width?: number; transfer?: VoiceTransfer | null; tapDelay?: boolean }) {
+function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: ViewMessage; width?: number; transfer?: VoiceTransfer | null; replyGesture?: GestureType }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
-  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const speed = useVoiceSpeed();
   const speedActive = speed > 1;
   const busy = Boolean(transfer && !transfer.failed);
@@ -496,11 +503,12 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
   const timeColor = theme.dark ? 'rgba(255,255,255,0.7)' : theme.textSecondary;
   const shown = playing || position > 0 ? position : duration;
 
-  /* Перемотка по волне: тап — прыжок, горизонтальный драг — живой скруб.
-     Вертикальный скролл ленты не перехватываем: респондер заявляется только при
-     горизонтально-доминантном движении (|dx| > |dy|·1.4 после 10 px), поэтому
-     свайп вверх/вниз, начавшийся на волне, уходит списку. Сообщение пузырю целиком
-     больше не тогглит: play/pause — только отдельная кнопка слева. */
+  /* Перемотка по волне: тап — прыжок (Pressable ниже), горизонтальный драг — живой скруб.
+     Пан на RNGH: failOffsetY уступает вертикальный свайп списку, activeOffsetX
+     берёт только горизонтальное движение. Панseek блокирует внешний свайп-ответ
+     пузыря (blocksExternalGesture): на волне горизонтальный скруб выигрывает,
+     пузырь не уезжает влево. Сообщение пузырю целиком не тогглит: play/pause —
+     только отдельная кнопка слева. */
   const seekItemRef = React.useRef(item);
   seekItemRef.current = item;
   const seekDurRef = React.useRef<number | null>(duration);
@@ -508,8 +516,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
   const waveWidthRef = React.useRef(0);
   const lastSeekSecRef = React.useRef(0);
   const lastWaveXRef = React.useRef(0);
-  const grantLocRef = React.useRef(0);
-  const grantMoveXRef = React.useRef(0);
+  const seekActiveRef = React.useRef(false);
   const seekToX = React.useCallback(
     (x: number, commit: boolean) => {
       lastWaveXRef.current = x;
@@ -528,25 +535,46 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
     },
     [transfer],
   );
-  const seekResponder = React.useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
-        onPanResponderTerminationRequest: () => false,
-        onPanResponderGrant: (e, g) => {
-          grantLocRef.current = e.nativeEvent.locationX;
-          grantMoveXRef.current = g.moveX;
-          seekToX(e.nativeEvent.locationX, false);
-        },
-        onPanResponderMove: (_e, g) => {
-          seekToX(grantLocRef.current + (g.moveX - grantMoveXRef.current), false);
-        },
-        onPanResponderRelease: () => seekToX(lastWaveXRef.current, true),
-        onPanResponderTerminate: () => seekToX(lastWaveXRef.current, true),
-      }),
+  const startSeek = React.useCallback(
+    (x: number) => {
+      seekActiveRef.current = true;
+      seekToX(x, false);
+    },
     [seekToX],
   );
+  const endSeek = React.useCallback(
+    (x: number) => {
+      seekActiveRef.current = false;
+      seekToX(x, true);
+    },
+    [seekToX],
+  );
+  // Terminate прежнего респондера: активированный скруб коммитится в finalize,
+  // а провалившийся по вертикали (активации не было) — нет, как раньше.
+  const finalizeSeek = React.useCallback(() => {
+    if (!seekActiveRef.current) return;
+    seekActiveRef.current = false;
+    seekToX(lastWaveXRef.current, true);
+  }, [seekToX]);
+  const seekGesture = React.useMemo(() => {
+    const pan = Gesture.Pan()
+      .enabled(!transfer)
+      .activeOffsetX([-8, 8])
+      .failOffsetY([-12, 12])
+      .onStart((event) => {
+        runOnJS(startSeek)(event.x);
+      })
+      .onUpdate((event) => {
+        runOnJS(seekToX)(event.x, false);
+      })
+      .onEnd((event, success) => {
+        if (success) runOnJS(endSeek)(event.x);
+      })
+      .onFinalize(() => {
+        runOnJS(finalizeSeek)();
+      });
+    return replyGesture && !transfer ? pan.blocksExternalGesture(replyGesture) : pan;
+  }, [transfer, replyGesture, seekToX, startSeek, endSeek, finalizeSeek]);
   // Позиция на паузе/перемотке сохраняется в плеере; здесь — добить при размонтировании карточки.
   React.useEffect(
     () => () => {
@@ -650,12 +678,10 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
     <View style={{ width: Math.min(width, 280) }}>
     <View style={[styles.audioCard, { width: '100%' }]}>
       <Pressable
-        onPress={() =>
-          delayedTap(() => {
-            if (transfer?.failed) transfer.onRetry?.();
-            else if (!transfer) toggleVoice(item);
-          })
-        }
+        onPress={() => {
+          if (transfer?.failed) transfer.onRetry?.();
+          else if (!transfer) toggleVoice(item);
+        }}
         disabled={busy}
         accessibilityRole="button"
         accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : loading ? 'Остановить загрузку голосового сообщения' : broken ? 'Повторить воспроизведение голосового сообщения' : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
@@ -672,8 +698,8 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
         )}
       </Pressable>
       <View style={{ flex: 1, gap: 4 }}>
+        <GestureDetector gesture={seekGesture}>
         <Pressable
-          {...seekResponder.panHandlers}
           onPress={(e) => seekToX(e.nativeEvent.locationX, true)}
           onLayout={(e) => {
             waveWidthRef.current = e.nativeEvent.layout.width;
@@ -702,6 +728,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
           ))}
         </Animated.View>
         </Pressable>
+        </GestureDetector>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <Text style={{ color: timeColor, fontSize: 11.5, flexShrink: 1, fontVariant: ['tabular-nums'] as never }}>
             {transfer
@@ -822,7 +849,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
 }
 
 /** Голосовое, которое ещё докачивается по kMesh: скелетон волны с заливкой по числу полученных частей. */
-function MediaVoiceIncoming({ item, width = MEDIA_W, tapDelay }: { item: ViewMessage; width?: number; tapDelay?: boolean }) {
+function MediaVoiceIncoming({ item, width = MEDIA_W, replyGesture }: { item: ViewMessage; width?: number; replyGesture?: GestureType }) {
   const ref = item.longRef;
   const got = useLongProgress(ref?.id);
   const share = got && got.total > 0 ? got.have / got.total : 0;
@@ -832,13 +859,12 @@ function MediaVoiceIncoming({ item, width = MEDIA_W, tapDelay }: { item: ViewMes
     failed: got?.failed,
     onRetry: ref ? () => retryLong(ref) : undefined,
   };
-  return <MediaAudio item={{ ...item, file: { id: 'pending', key: '', name: 'voice-kmesh.c2', mime: 'audio/codec2', size: 0 } }} width={width} transfer={transfer} tapDelay={tapDelay} />;
+  return <MediaAudio item={{ ...item, file: { id: 'pending', key: '', name: 'voice-kmesh.c2', mime: 'audio/codec2', size: 0 } }} width={width} transfer={transfer} replyGesture={replyGesture} />;
 }
 
 /** Компактная карточка документа: имя и размер остаются, как в Telegram. */
-function MediaDocument({ item, width = MEDIA_W, tapDelay }: { item: ViewMessage; width?: number; tapDelay?: boolean }) {
+function MediaDocument({ item, width = MEDIA_W }: { item: ViewMessage; width?: number }) {
   const theme = useTheme();
-  const delayedTap = useDelayedTap(Boolean(tapDelay));
   const name = item.file?.name ?? 'Файл';
   const mime = (item.file?.mime ?? '').toLowerCase();
   const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
@@ -855,20 +881,18 @@ function MediaDocument({ item, width = MEDIA_W, tapDelay }: { item: ViewMessage;
 
   return (
     <Pressable
-      onPress={() =>
-        delayedTap(() => {
-          void (async () => {
-            if (busy || !item.file?.id) return;
-            setBusy(true);
-            try {
-              const opened = await openMessageFile(item);
-              if (opened) await saveToDevice(opened.name, opened.mime, opened.bytes);
-            } finally {
-              setBusy(false);
-            }
-          })();
-        })
-      }
+      onPress={() => {
+        void (async () => {
+          if (busy || !item.file?.id) return;
+          setBusy(true);
+          try {
+            const opened = await openMessageFile(item);
+            if (opened) await saveToDevice(opened.name, opened.mime, opened.bytes);
+          } finally {
+            setBusy(false);
+          }
+        })();
+      }}
       accessibilityRole="button"
       accessibilityLabel={`Скачать файл ${name}`}
       style={({ pressed }) => [
@@ -905,7 +929,7 @@ export function MediaMessage({
   progressPct,
   stageLabel,
   transfer,
-  tapDelay,
+  replyGesture,
 }: {
   item: ViewMessage;
   previewUri?: string;
@@ -914,8 +938,8 @@ export function MediaMessage({
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
-  /** Пузырь поддерживает двойной тап = реакцию: одиночные тапы по медиа откладываются (см. useDelayedTap). */
-  tapDelay?: boolean;
+  /** Внешний свайп-ответ пузыря: скруб голосового блокирует его на волне (см. MediaAudio). */
+  replyGesture?: GestureType;
 }) {
   const theme = useTheme();
   const { width: screenW } = useWindowDimensions();
@@ -943,7 +967,7 @@ export function MediaMessage({
   }
 
   if (!item.file && item.longRef) {
-    return <MediaVoiceIncoming item={item} width={mediaW} tapDelay={tapDelay} />;
+    return <MediaVoiceIncoming item={item} width={mediaW} replyGesture={replyGesture} />;
   }
 
   if (!item.file && !previewUri) {
@@ -971,7 +995,6 @@ export function MediaMessage({
               openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
             } else setViewerUri(uri);
           }}
-          tapDelay={tapDelay}
           width={mediaW}
         />
         <MediaLightbox
@@ -984,14 +1007,14 @@ export function MediaMessage({
   }
 
   if (mime.startsWith('video/')) {
-    return <MediaVideo item={item} width={mediaW} tapDelay={tapDelay} />;
+    return <MediaVideo item={item} width={mediaW} />;
   }
 
   if (mime.startsWith('audio/') && (item.file?.name ?? '').toLowerCase().startsWith('voice-')) {
-    return <MediaAudio item={item} width={mediaW} transfer={transfer} tapDelay={tapDelay} />;
+    return <MediaAudio item={item} width={mediaW} transfer={transfer} replyGesture={replyGesture} />;
   }
 
-  return <MediaDocument item={item} width={mediaW} tapDelay={tapDelay} />;
+  return <MediaDocument item={item} width={mediaW} />;
 }
 
 /** Лёгкая анимация появления медиа внутри пузыря. */

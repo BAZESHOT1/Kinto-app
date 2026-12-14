@@ -1,6 +1,6 @@
 /** Панель под полем ввода: эмодзи, стикеры, GIF — с поиском. */
 import React from 'react';
-import { Animated, Easing, FlatList, PanResponder, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
+import { Animated, Easing, FlatList, PanResponder, Pressable, ScrollView, Text, TextInput, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
@@ -17,8 +17,17 @@ import { BlockedMark, BLOCKED_TEXT } from './BlockedMark';
 import { pickFiles } from './pickFiles';
 import { ConfirmDialog } from '../chat/ConfirmDialog';
 import { useMe } from '../../data/queries';
+import { useReducedMotion } from '../useReducedMotion';
 
 type Tab = 'emoji' | 'stickers' | 'gif';
+
+/**
+ * Фиксированная высота телефонного слота панели (audit item 6): родительский
+ * экран ([id].tsx) резервирует в paddingBottom списка ровно эту высоту один
+ * раз при открытии/закрытии; внутри слота панель только СДВИГАЕТСЯ
+ * transform: translateY — никакой анимации высоты и per-frame layout списка.
+ */
+export const EMOJI_PANEL_SLOT_H = 330;
 
 export function EmojiPanel({
   onEmoji,
@@ -36,7 +45,7 @@ export function EmojiPanel({
   onClose?: () => void;
 }) {
   const theme = useTheme();
-  const { height: winH } = useWindowDimensions();
+  const reduced = useReducedMotion();
   const [tab, setTab] = React.useState<Tab>('emoji');
   const [q, setQ] = React.useState('');
   const [debounced, setDebounced] = React.useState('');
@@ -47,80 +56,76 @@ export function EmojiPanel({
     return () => clearTimeout(t);
   }, [q]);
 
-  /* Телефон: прокрутка вниз растягивает панель почти на весь экран, вверх — возвращает обычный размер,
-   * а потянув за верхнюю рамку вниз, панель закрывается. */
-  const baseH = 330;
-  const fullH = Math.round(winH * 0.9);
-  const heightAnim = React.useRef(new Animated.Value(baseH)).current;
-  const expandedRef = React.useRef(false);
-  const [expanded, setExpanded] = React.useState(false);
+  /* Телефон (audit item 6): панель занимает ФИКСИРОВАННЫЙ слот EMOJI_PANEL_SLOT_H
+   * (высота слота у родителя меняется один раз при открытии/закрытии), а появление
+   * и drag-to-close — только transform: translateY внутри overflow-hidden слота.
+   * Высоту ничего не анимирует: layout/паддинги списка не меняются покадрово.
+   * Прежнее «растяжение почти на весь экран» убрано сознательно — оно и было
+   * источником per-frame смены высоты композера. */
+  const panelH = EMOJI_PANEL_SLOT_H;
+  const slideY = React.useRef(new Animated.Value(reduced ? 0 : panelH)).current;
   const contentY = React.useRef(0);
   const closeRef = React.useRef(onClose);
   closeRef.current = onClose;
-  const animateTo = React.useCallback((next: boolean) => {
-    expandedRef.current = next;
-    setExpanded(next);
-    heightAnim.stopAnimation();
-    Animated.spring(heightAnim, { toValue: next ? fullH : baseH, damping: 24, stiffness: 240, mass: 0.9, useNativeDriver: false }).start();
-  }, [heightAnim, fullH]);
+  React.useEffect(() => {
+    if (variant !== 'phone') return undefined;
+    if (reduced) {
+      slideY.setValue(0);
+      return undefined;
+    }
+    Animated.spring(slideY, { toValue: 0, damping: 24, stiffness: 240, mass: 0.9, useNativeDriver: true }).start();
+    return undefined;
+  }, [variant, reduced, slideY]);
   /** Запоминаем позицию списка (без setState: прокрутка не вызывает перерисовок). */
   const onScroll = React.useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
     contentY.current = e.nativeEvent.contentOffset.y;
   }, []);
   /**
-   * Жесты высоты окна (рамка сверху и содержимое): окно следует за пальцем между 0 (закрыто), baseH и fullH.
-   * Отпускание — плавная привязка к ближайшему состоянию с учётом скорости; закрытие — плавное схлопывание до 0, затем onClose.
-   *  - свёрнуто: жест вверх растягивает окно (список не листается), жест вниз закрывает;
-   *  - развёрнуто: список листается, а на самом верху жест вниз сворачивает окно и дальше закрывает.
+   * Drag-to-close только вниз: во время драга меняется лишь translateY (0..panelH),
+   * на отпускании — snap к открытому состоянию (0) или уезжание вниз (panelH) + onClose.
+   * Содержимое перехватывает жест вниз только у самого верха своего списка.
    */
   const closing = React.useRef(false);
-  const settle = React.useCallback((h: number, vy: number) => {
+  const settle = React.useCallback((offset: number, vy: number) => {
     if (closing.current) return;
-    // Скорость (px/мс, вниз > 0) смещает цель: быстрый бросок срабатывает и при коротком пути.
-    const projected = h - vy * 180;
-    let target: 'closed' | 'base' | 'full';
-    if (projected < baseH * 0.55) target = 'closed';
-    else if (projected > (baseH + fullH) / 2) target = 'full';
-    else target = 'base';
-    if (target === 'closed') {
+    // Скорость (px/мс, вниз > 0) смещает проекцию: быстрый бросок закрывает и при коротком пути.
+    const projected = offset + vy * 150;
+    if (projected > panelH * 0.4) {
       closing.current = true;
-      expandedRef.current = false;
-      setExpanded(false);
-      heightAnim.stopAnimation();
-      Animated.timing(heightAnim, { toValue: 0, duration: 180, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(() => {
+      slideY.stopAnimation();
+      Animated.timing(slideY, { toValue: panelH, duration: 180, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
         closing.current = false;
-        closeRef.current?.();
+        if (finished) closeRef.current?.();
       });
       return;
     }
-    animateTo(target === 'full');
-  }, [animateTo, heightAnim, fullH]);
-  const makeHeightPan = React.useCallback((isHandle: boolean) => {
-    let startH = baseH;
+    Animated.spring(slideY, { toValue: 0, damping: 24, stiffness: 240, mass: 0.9, useNativeDriver: true }).start();
+  }, [slideY, panelH]);
+  const makeSlidePan = React.useCallback((isHandle: boolean) => {
+    let startY = 0;
     let dy0 = 0;
-    const current = (g: { dy: number }) => Math.max(0, Math.min(fullH, startH - (g.dy - dy0)));
+    const current = (g: { dy: number }) => Math.max(0, Math.min(panelH, startY + (g.dy - dy0)));
     return PanResponder.create({
       onStartShouldSetPanResponder: () => isHandle,
       onMoveShouldSetPanResponder: (_e, g) => isHandle && Math.abs(g.dy) > 3,
       onMoveShouldSetPanResponderCapture: (_e, g) => {
         if (isHandle) return false;
-        if (Math.abs(g.dy) < 8 || Math.abs(g.dy) < Math.abs(g.dx) * 1.4) return false;
-        if (!expandedRef.current) return true;
-        return g.dy > 0 && contentY.current <= 0;
+        if (g.dy <= 0 || Math.abs(g.dy) < 8 || Math.abs(g.dy) < Math.abs(g.dx) * 1.4) return false;
+        return contentY.current <= 0;
       },
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (_e, g) => {
-        heightAnim.stopAnimation((v) => { startH = v; });
-        dy0 = isHandle ? 0 : g.dy;
+        slideY.stopAnimation((v) => { startY = v; });
+        dy0 = g.dy;
       },
-      onPanResponderMove: (_e, g) => heightAnim.setValue(current(g)),
+      onPanResponderMove: (_e, g) => slideY.setValue(current(g)),
       onPanResponderRelease: (_e, g) => settle(current(g), g.vy),
       onPanResponderTerminate: (_e, g) => settle(current(g), 0),
     });
-  }, [heightAnim, settle, fullH]);
-  const pan = React.useMemo(() => makeHeightPan(true), [makeHeightPan]);
-  const bodyPan = React.useMemo(() => makeHeightPan(false), [makeHeightPan]);
-  const scrollEnabled = variant !== 'phone' || expanded;
+  }, [slideY, settle, panelH]);
+  const pan = React.useMemo(() => makeSlidePan(true), [makeSlidePan]);
+  const bodyPan = React.useMemo(() => makeSlidePan(false), [makeSlidePan]);
+  const scrollEnabled = true;
 
   const [hold, setHold] = React.useState<StickerInfo | null>(null);
   const pickSticker = React.useCallback((s: StickerInfo) => {
@@ -136,7 +141,7 @@ export function EmojiPanel({
   const Wrapper: React.ElementType = variant === 'phone' ? Animated.View : View;
   const wrapperStyle =
     variant === 'phone'
-      ? { height: heightAnim, borderTopWidth: 1, borderTopColor: theme.line, backgroundColor: theme.background, borderTopLeftRadius: 20, borderTopRightRadius: 20, overflow: 'hidden' as const }
+      ? { height: panelH, transform: [{ translateY: slideY }], borderTopWidth: 1, borderTopColor: theme.line, backgroundColor: theme.background, borderTopLeftRadius: 20, borderTopRightRadius: 20, overflow: 'hidden' as const }
       : { flex: 1, backgroundColor: theme.background };
   return (
     <Wrapper style={wrapperStyle}>

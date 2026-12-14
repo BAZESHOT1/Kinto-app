@@ -8,6 +8,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
+import { usePerfReduced } from '../../theme/perf';
 import { useReducedMotion } from '../useReducedMotion';
 import { GlassCard } from '../settings/SettingsUI';
 import type { BadgeTone } from '../settings/SettingsWidgets';
@@ -76,6 +77,7 @@ export function ChoiceCard({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const perfReduced = usePerfReduced();
   return (
     <MotiView
       from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 8 }}
@@ -95,7 +97,7 @@ export function ChoiceCard({
           backgroundColor: selected ? theme.accentSoft : theme.glass,
           padding: 13,
           opacity: pressed ? 0.86 : 1,
-          ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null),
+          ...(Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null),
         })}
       >
         <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 11 }}>

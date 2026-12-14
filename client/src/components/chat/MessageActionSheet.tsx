@@ -5,6 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { usePerfReduced } from '../../theme/perf';
 import type { ViewMessage } from '../../data/messaging';
 
 /** Текст самого меню не выделяется (выделяется только текст сообщения). */
@@ -94,6 +95,7 @@ export function MessageActionSheet({
   onDeleteAll?: () => void;
 }) {
   const theme = useTheme();
+  const perfReduced = usePerfReduced();
   const [deleteStage, setDeleteStage] = React.useState(false);
   React.useEffect(() => { setDeleteStage(false); }, [message?.id]);
   const open = Boolean(message);
@@ -155,6 +157,11 @@ export function MessageActionSheet({
   const divider = theme.dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.10)';
   const text = theme.dark ? '#FFFFFF' : '#111114';
   const sub = theme.dark ? 'rgba(235,235,245,0.62)' : 'rgba(60,60,67,0.6)';
+  // Один слой размытия на холд-меню: его держит оверлей (HoldOverlay). В inline-режиме свой BlurView
+  // не рендерим вовсе (фон прозрачный, под ним размытый/затемнённый оверлей); standalone — BlurView
+  // как раньше, но в облегчённом режиме качества заменён плотной заливкой glassStrong.
+  const showBlur = !inline && !perfReduced;
+  const cardBg = perfReduced ? theme.glassStrong : inline ? 'transparent' : undefined;
 
   return (
     <View pointerEvents="box-none" style={[inline ? { alignSelf: mine ? 'flex-end' : 'flex-start' } : styles.root, NO_SELECT]}>
@@ -162,15 +169,17 @@ export function MessageActionSheet({
         from={{ opacity: 0, scale: 0.88, translateY: -8 }}
         animate={{ opacity: 1, scale: 1, translateY: 0 }}
         transition={{ type: 'spring', damping: 22, stiffness: 320 }}
-        style={[styles.card, inline ? { borderColor: border, width: cardW } : { borderColor: border, position: 'absolute' as const, left, top, width: cardW }]}
+        style={[styles.card, inline ? { borderColor: border, width: cardW } : { borderColor: border, position: 'absolute' as const, left, top, width: cardW }, cardBg ? { backgroundColor: cardBg } : null]}
         onLayout={(e) => onLayoutHeight?.(Math.round(e.nativeEvent.layout.height))}
       >
-        <BlurView
-          intensity={Platform.OS === 'web' ? 0 : 80}
-          tint={theme.dark ? 'dark' : 'light'}
-          style={[StyleSheet.absoluteFill, { backgroundColor: fill }, Platform.OS === 'web' ? ({ backdropFilter: 'blur(40px) saturate(1.8)', WebkitBackdropFilter: 'blur(40px) saturate(1.8)' } as object) : null]}
-          pointerEvents="none"
-        />
+        {showBlur ? (
+          <BlurView
+            intensity={Platform.OS === 'web' ? 0 : 80}
+            tint={theme.dark ? 'dark' : 'light'}
+            style={[StyleSheet.absoluteFill, { backgroundColor: fill }, Platform.OS === 'web' ? ({ backdropFilter: 'blur(40px) saturate(1.8)', WebkitBackdropFilter: 'blur(40px) saturate(1.8)' } as object) : null]}
+            pointerEvents="none"
+          />
+        ) : null}
         {/* Заголовок: статус и время отправки. */}
         <View style={[styles.header, { borderBottomColor: divider }]}>
           <Ionicons

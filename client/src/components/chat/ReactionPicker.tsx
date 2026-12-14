@@ -9,6 +9,7 @@ import { BlurView } from '../AppBlur';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { usePerfReduced } from '../../theme/perf';
 import { useReducedMotion } from '../useReducedMotion';
 import { useQuery } from '@tanstack/react-query';
 import * as api from '../../data/api';
@@ -56,6 +57,7 @@ export function ReactionPicker({
   onLayoutHeight?: (h: number) => void;
 }) {
   const theme = useTheme();
+  const perfReduced = usePerfReduced();
   const reduced = useReducedMotion();
   const { width: screenW, height: screenH } = useWindowDimensions();
   const [expanded, setExpanded] = React.useState(false);
@@ -81,6 +83,10 @@ export function ReactionPicker({
 
   const fill = theme.dark ? 'rgba(34,34,38,0.62)' : 'rgba(250,250,252,0.78)';
   const border = theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)';
+  // Один слой размытия на холд-меню: его держит оверлей (HoldOverlay). В inline-режиме свой BlurView
+  // не рендерим (фон прозрачный); standalone — BlurView как раньше, в облегчённом режиме — glassStrong.
+  const showBlur = !inline && !perfReduced;
+  const cardBg = perfReduced ? theme.glassStrong : inline ? 'transparent' : undefined;
 
   const Wrapper = inline ? View : View;
   return (
@@ -93,15 +99,18 @@ export function ReactionPicker({
           styles.card,
           expanded ? styles.cardExpanded : null,
           inline ? { borderColor: border, width: cardW } : { borderColor: border, position: 'absolute' as const, left, width: cardW, ...position },
+          cardBg ? { backgroundColor: cardBg } : null,
         ]}
         onLayout={(e) => onLayoutHeight?.(Math.round(e.nativeEvent.layout.height))}
       >
-        <BlurView
-          intensity={Platform.OS === 'web' ? 0 : 70}
-          tint={theme.dark ? 'dark' : 'light'}
-          style={[StyleSheet.absoluteFill, { backgroundColor: fill }, Platform.OS === 'web' ? ({ backdropFilter: 'blur(36px) saturate(1.7)', WebkitBackdropFilter: 'blur(36px) saturate(1.7)' } as object) : null]}
-          pointerEvents="none"
-        />
+        {showBlur ? (
+          <BlurView
+            intensity={Platform.OS === 'web' ? 0 : 70}
+            tint={theme.dark ? 'dark' : 'light'}
+            style={[StyleSheet.absoluteFill, { backgroundColor: fill }, Platform.OS === 'web' ? ({ backdropFilter: 'blur(36px) saturate(1.7)', WebkitBackdropFilter: 'blur(36px) saturate(1.7)' } as object) : null]}
+            pointerEvents="none"
+          />
+        ) : null}
         {expanded ? (
           <ScrollView style={{ maxHeight: 232 }} showsVerticalScrollIndicator={false} contentContainerStyle={styles.grid}>
             {MORE_REACTIONS.map((emoji) => (

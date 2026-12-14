@@ -25,6 +25,7 @@ import {
   Text,
   TextInput,
   View,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
@@ -32,7 +33,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { router } from 'expo-router';
 import { useLayoutInsets } from '../../src/theme/useLayoutInsets';
-import { CONTENT_BOTTOM_PAD, listBottomReserve } from '../../src/theme/layout';
+import { CONTENT_BOTTOM_PAD, SCREEN_X, listBottomReserve } from '../../src/theme/layout';
 import { useQueryClient } from '@tanstack/react-query';
 import { MotiView } from 'moti';
 import { useTheme } from '../../src/theme/useTheme';
@@ -54,7 +55,8 @@ import { loadChatMessages, searchMessagesAcrossChats, type MessageSearchHit } fr
 import { getServerChatKey } from '../../src/data/chatkit';
 import { loadCachedMessages, saveMessages } from '../../src/data/cache';
 import { Avatar } from '../../src/components/Avatar';
-import { Glass, GLASS_FILL_BUTTON, PINNED_SURFACE } from '../../src/components/Glass';
+import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
+import { NATIVE_BLUR_OK } from '../../src/components/blurSupport';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
@@ -66,7 +68,7 @@ import { MobileChatHeader, type ChatFolderKey, type ChatFoldersConfig } from '..
 import { syncKv } from '../../src/storage/kv';
 import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
 import { beginChatOpenTransition, clearChatOpenTransition, useChatOpenTransition } from '../../src/components/chat/chatOpenTransition';
-import { getMotionScale, useMotionScale } from '../../src/theme/perf';
+import { getMotionScale, useMotionScale, usePerfReduced } from '../../src/theme/perf';
 import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
 import { SelectionToolbar } from '../../src/components/chat/SelectionToolbar';
@@ -848,6 +850,7 @@ function SwipeChatRow(props: {
 export function ChatsList() {
   const theme = useTheme();
   const wide = useIsWide();
+  const perfReduced = usePerfReduced();
   const me = useMe();
   const chats = useChats();
   const archivedQ = useArchivedChats();
@@ -973,7 +976,41 @@ export function ChatsList() {
   const [busyUser, setBusyUser] = useState('');
   const [pinned, setPinned] = useState<Record<string, boolean>>({});
   const [chatPage, setChatPage] = useState(30);
-  const pinnedHeaderOpacity = useRef(new Animated.Value(1)).current;
+  // Единая подложка закреплённых (рендер — у корня списка): один сплошной слой
+  // от верха экрана до низа последнего закреплённого ряда. Нижний край считается
+  // только по layout-замерам (верх списка + заголовок секции + ряды), скролл его
+  // не пересчитывает — лишь сдвигает поверхность вверх через pinnedScrollY, как
+  // прежняя полоска шапки сдвигала свою прозрачность.
+  const pinnedScrollY = useRef(new Animated.Value(0)).current;
+  const [pinnedSurfaceBottom, setPinnedSurfaceBottom] = useState(0);
+  const pinnedSurfaceListTopRef = useRef(0);
+  const pinnedTitleHeightRef = useRef(0);
+  const pinnedRowHeightsRef = useRef<Record<string, number>>({});
+  const visiblePinnedIdsRef = useRef<string[]>([]);
+  const recomputePinnedSurfaceBottom = useCallback(() => {
+    const ids = visiblePinnedIdsRef.current;
+    if (!ids.length) {
+      setPinnedSurfaceBottom(0);
+      return;
+    }
+    const rowsHeight = ids.reduce((sum, id) => sum + (pinnedRowHeightsRef.current[id] ?? 0), 0);
+    const bottom = pinnedSurfaceListTopRef.current + pinnedTitleHeightRef.current + rowsHeight;
+    setPinnedSurfaceBottom((prev) => (Math.abs(prev - bottom) > 0.5 ? bottom : prev));
+  }, []);
+  const onPinnedListLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      pinnedSurfaceListTopRef.current = e.nativeEvent.layout.y;
+      recomputePinnedSurfaceBottom();
+    },
+    [recomputePinnedSurfaceBottom],
+  );
+  const onPinnedTitleLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      pinnedTitleHeightRef.current = e.nativeEvent.layout.height;
+      recomputePinnedSurfaceBottom();
+    },
+    [recomputePinnedSurfaceBottom],
+  );
   const [openRowId, setOpenRowId] = useState<string | null>(null);
   const swipingRef = useRef(false);
   const swipeCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1874,8 +1911,9 @@ export function ChatsList() {
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (openRowId) setOpenRowId(null);
       const y = Math.max(0, e.nativeEvent.contentOffset.y);
-      // Серый фон шапки плавно растворяется по мере ухода закреплённых чатов.
-      pinnedHeaderOpacity.setValue(Math.max(0, Math.min(1, 1 - y / 72)));
+      // Подложка закреплённых едет вверх вместе со списком: её нижний край
+      // остаётся у низа последнего закреплённого ряда при любом скролле.
+      pinnedScrollY.setValue(y);
       const now = Date.now();
       if (now - lastScrollTickRef.current < SEARCH_SCROLL_THROTTLE_MS) return;
       lastScrollTickRef.current = now;
@@ -1892,7 +1930,7 @@ export function ChatsList() {
         setSearchHiddenAnimated(false);
       }
     },
-    [openRowId, searchFocused, search, setSearchHiddenAnimated, pinnedHeaderOpacity],
+    [openRowId, searchFocused, search, setSearchHiddenAnimated, pinnedScrollY],
   );
 
   const listFilterCounts = useMemo(
@@ -1933,13 +1971,6 @@ export function ChatsList() {
     }
     return rows;
   }, [allChats, isPinned, chatPage, listFilter]);
-
-  // Список закреплённых чатов: по нему включается серый фон шапки и строк.
-  const pinnedChats = useMemo(
-    () => [...allChats].sort((a, b) => activityOf(b) - activityOf(a)).filter((c) => isPinned(c.id)),
-    [allChats, isPinned],
-  );
-
 
   // Ремонт превью: прежняя версия перетирала текст последнего сообщения пустым превью из ленты
   // kMesh («Сообщение»). Восстанавливаем текст из кэша сообщений чата.
@@ -2076,6 +2107,52 @@ export function ChatsList() {
 
   const noChats = allChats.length === 0 && archivedChats.length === 0;
   const filteredEmpty = !chats.isLoading && !noChats && listFilter !== 'all' && chatRows.length === 0;
+  // Закреплённые, реально присутствующие в основном списке: подложка нужна
+  // только когда секция «Закреплённые» рендерится в FlashList (при фильтре
+  // папок закреплённых может не быть, хотя закреплённые среди всех чатов есть).
+  const visiblePinnedChats = useMemo(
+    () =>
+      chatRows.some((r) => r.kind === 'section')
+        ? chatRows.filter((r): r is Extract<ChatListRow, { kind: 'chat' }> => r.kind === 'chat' && isPinned(r.chat.id))
+        : [],
+    [chatRows, isPinned],
+  );
+  visiblePinnedIdsRef.current = visiblePinnedChats.map((r) => r.chat.id);
+  const visiblePinnedKey = visiblePinnedChats.map((r) => r.chat.id).join(',');
+  useEffect(() => {
+    recomputePinnedSurfaceBottom();
+  }, [visiblePinnedKey, recomputePinnedSurfaceBottom]);
+  const showPinnedSurface = visiblePinnedChats.length > 0 && !chats.isLoading && !noChats && !filteredEmpty;
+  // Цвет подложки = стек заливок шапки-капсулы (MobileChatHeader: Glass
+  // fill=GLASS_FILL_BUTTON) без самого размытия: та же база по состоянию
+  // perf/web/blur и та же заливка поверх. В светлой теме заливка Glass
+  // пересчитывает белое 0.08 в 0.6 + 0.08*2 = 0.76 (потолок 0.92 не достигается).
+  const pinnedSurfaceBaseColor = perfReduced
+    ? theme.glassStrong
+    : Platform.OS === 'web'
+      ? theme.dark
+        ? 'rgba(10, 10, 12, 0.50)'
+        : 'rgba(255, 255, 255, 0.65)'
+      : !NATIVE_BLUR_OK
+        ? theme.dark
+          ? 'rgba(22, 24, 30, 0.82)'
+          : 'rgba(244, 246, 250, 0.86)'
+        : 'transparent';
+  const pinnedSurfaceFillColor = theme.dark ? GLASS_FILL_BUTTON : 'rgba(255, 255, 255, 0.76)';
+  // Геометрия: от самого верха экрана/панели (та же формула, что paddingTop в
+  // AppShell) до краёв без инсетов страницы — мобильный корень выдвинут на -6
+  // в SCREEN_X оболочки, у широкой панели paddingHorizontal 12 (стиль pane).
+  const pinnedSurfaceTopExt = (insets.top || 12) + 12;
+  const pinnedSurfaceSideExt = wide ? 12 : SCREEN_X - 6;
+  const pinnedSurfaceTranslateY = useMemo(
+    () =>
+      pinnedScrollY.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0, -1],
+        extrapolate: 'extend',
+      }),
+    [pinnedScrollY],
+  );
   const queryTooShort = Boolean(search.trim()) && search.trim().replace(/^@+/, '').length < 2;
   const queryActive = search.trim().length >= 2;
   const noResults = Boolean(activeQuery) && !searching && total === 0;
@@ -2137,7 +2214,7 @@ export function ChatsList() {
                         ? { type: 'timing', duration: 0 }
                         : { ...motion.softSpring, delay: Math.min(index, 8) * motion.staggerStepMs }
                     }
-                    style={{ backgroundColor: PINNED_SURFACE }}
+                    onLayout={onPinnedTitleLayout}
                   >
                     <Text style={[styles.sectionTitle, { color: theme.textSecondary }, wide ? null : { marginTop: 8 }]}>{item.title}</Text>
                   </MotiView>
@@ -2192,7 +2269,14 @@ export function ChatsList() {
                       ? { type: 'timing', duration: 0 }
                       : { ...motion.softSpring, delay: Math.min(index, 12) * motion.staggerStepMs }
                   }
-                  style={isPinned(chat.id) ? { backgroundColor: PINNED_SURFACE } : undefined}
+                  onLayout={
+                    isPinned(chat.id)
+                      ? (e) => {
+                          pinnedRowHeightsRef.current[chat.id] = e.nativeEvent.layout.height;
+                          recomputePinnedSurfaceBottom();
+                        }
+                      : undefined
+                  }
                 >
                   {chat.type === 'saved' ? (
                     <View ref={tourAnchorRef('saved')} onLayout={tourAnchorLayout('saved')}>
@@ -2212,19 +2296,31 @@ export function ChatsList() {
     // Телефон: въезжаем на 6px в отступ оболочки (AppShell SCREEN_X=16), чтобы
     // боковой инсет страницы чатов был 10px без изменения глобального токена.
     // Шапка и строки сдвигаются одинаково — колонка аватаров остаётся общей.
-    <View style={{ flex: 1, backgroundColor: theme.background, ...(wide ? null : { marginHorizontal: -6 }) }} onTouchStart={onScreenTouch}>
+    // Корень прозрачен: под всеми строками виден общий фон оболочки
+    // (theme.background + NEON-градиент AppShell), второй сплошной подложки
+    // у списка нет.
+    <View style={{ flex: 1, ...(wide ? null : { marginHorizontal: -6 }) }} onTouchStart={onScreenTouch}>
+      {/* Единая подложка закреплённых: от верха экрана до низа последнего
+          закреплённого ряда, на всю ширину экрана/панели. Шапка (стекло) и
+          строки лежат поверх; скролл сдвигает её вверх на ту же величину,
+          поэтому нижний край всегда у последнего закреплённого ряда. */}
+      {showPinnedSurface ? (
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: -pinnedSurfaceTopExt,
+            left: -pinnedSurfaceSideExt,
+            right: -pinnedSurfaceSideExt,
+            height: pinnedSurfaceTopExt + pinnedSurfaceBottom,
+            backgroundColor: pinnedSurfaceBaseColor,
+            transform: [{ translateY: pinnedSurfaceTranslateY }],
+          }}
+        >
+          <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: pinnedSurfaceFillColor }]} />
+        </Animated.View>
+      ) : null}
       <View style={wide ? styles.header : [styles.header, styles.mobileHeader]} onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
-        {/* Пока список вверху и есть закреплённые чаты — шапка лежит
-            на той же серой подложке, что и блок «Закреплённые». */}
-        {pinnedChats.length > 0 ? (
-          <Animated.View
-            pointerEvents="none"
-            style={[
-              StyleSheet.absoluteFill,
-              { bottom: wide ? -10 : -4, backgroundColor: PINNED_SURFACE, opacity: pinnedHeaderOpacity },
-            ]}
-          />
-        ) : null}
         {wide ? (
           <>
         {wide ? null : (
@@ -2467,7 +2563,7 @@ export function ChatsList() {
           onAction={() => setListFilter('all')}
         />
       ) : (
-        <>
+        <View style={{ flex: 1 }} onLayout={onPinnedListLayout}>
           <FlashList
             data={chatRows}
             keyExtractor={chatListKey}
@@ -2509,7 +2605,7 @@ export function ChatsList() {
             renderItem={renderChatRow}
 
           />
-        </>
+        </View>
       )}
 
 
