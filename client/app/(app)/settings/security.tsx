@@ -3,7 +3,7 @@
  * Все операции идут через реальные API; выход из аккаунта — на главной настройке.
  */
 import React from 'react';
-import { StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useTheme } from '../../../src/theme/useTheme';
@@ -12,7 +12,24 @@ import {
   SettingsPage,
   SettingsRow,
   SettingsSection,
+  SettingsToggle,
 } from '../../../src/components/settings/SettingsUI';
+import { PinPad } from '../../../src/components/AppLockOverlay';
+import {
+  AUTO_LOCK_OPTIONS,
+  MAX_PIN_ATTEMPTS,
+  disableAppLock,
+  getBiometricAvailability,
+  getPinLockoutRemainingSec,
+  registerFailedPinAttempt,
+  resetPinAttempts,
+  saveAppLockConfig,
+  setAppLockAutoLockSec,
+  setAppLockBiometric,
+  setAppLockPin,
+  useAppLockConfig,
+  verifyAppLockPin,
+} from '../../../src/security/appLock';
 import { SettingsInput, SettingsModal } from '../../../src/components/settings/SettingsWidgets';
 import { SettingsRowsSkeleton } from '../../../src/components/skeletons/PageSkeletons';
 import { ConfirmModal } from '../../../src/components/profile/ConfirmModal';
@@ -22,6 +39,277 @@ import { getSession } from '../../../src/data/api';
 import * as api from '../../../src/data/api';
 import { logout } from '../../../src/data/auth';
 import { useStore } from '../../../src/state/useStore';
+
+type AppLockFlow = 'setNew' | 'setConfirm' | 'verifyDisable' | 'verifyChange' | 'changeNew' | null;
+
+/**
+ * «Блокировка приложения»: PIN (4–6 цифр, с подтверждением), биометрия и задержка автоблокировки.
+ * Включение без заданного PIN сразу открывает ввод нового; выключение и смена — только после
+ * проверки текущего PIN. Неверные текущие PIN в этих диалогах идут в общий счётчик попыток
+ * с 30-секундной блокировкой ввода после пяти неудач (как на экране разблокировки).
+ */
+function AppLockSection() {
+  const theme = useTheme();
+  const pushToast = useStore((s) => s.pushToast);
+  const config = useAppLockConfig();
+  const [bioAvailable, setBioAvailable] = React.useState(false);
+  const [flow, setFlow] = React.useState<AppLockFlow>(null);
+  const [confirmFor, setConfirmFor] = React.useState<'enable' | 'change'>('enable');
+  const [entry, setEntry] = React.useState('');
+  const [pendingPin, setPendingPin] = React.useState<string | null>(null);
+  const [flowError, setFlowError] = React.useState('');
+  const [shakeKey, setShakeKey] = React.useState(0);
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    let alive = true;
+    void getBiometricAvailability().then((r) => {
+      if (alive) setBioAvailable(r.available);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  function closeFlowInternal() {
+    setFlow(null);
+    setEntry('');
+    setPendingPin(null);
+    setFlowError('');
+  }
+
+  function openFlow(next: Exclude<AppLockFlow, null>) {
+    const remain = getPinLockoutRemainingSec();
+    if (remain > 0) {
+      pushToast({ kind: 'error', message: `Ввод PIN временно заблокирован: попробуйте через ${remain} с.` });
+      return;
+    }
+    setEntry('');
+    setPendingPin(null);
+    setFlowError('');
+    setFlow(next);
+  }
+
+  function onToggleEnabled(v: boolean) {
+    if (v) {
+      if (config.pinHash) {
+        saveAppLockConfig({ enabled: true });
+        pushToast({ kind: 'success', message: 'Блокировка приложения включена' });
+      } else {
+        setConfirmFor('enable');
+        openFlow('setNew');
+      }
+    } else {
+      openFlow('verifyDisable');
+    }
+  }
+
+  function failCurrentPin() {
+    const res = registerFailedPinAttempt();
+    setShakeKey((k) => k + 1);
+    setEntry('');
+    setFlowError(
+      res.lockout
+        ? `Неверный PIN. Ввод заблокирован на ${res.remainingSec} с.`
+        : `Неверный PIN. Осталось попыток: ${Math.max(0, MAX_PIN_ATTEMPTS - res.fails)}.`,
+    );
+  }
+
+  async function completeEntry(pin: string) {
+    if (busy || !flow) return;
+    if (flow === 'setNew' || flow === 'changeNew') {
+      setPendingPin(pin);
+      setEntry('');
+      setFlowError('');
+      setFlow('setConfirm');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (flow === 'setConfirm') {
+        if (pendingPin && pin === pendingPin) {
+          await setAppLockPin(pin);
+          resetPinAttempts();
+          pushToast({
+            kind: 'success',
+            message: confirmFor === 'change' ? 'PIN-код изменён' : 'Блокировка приложения включена',
+          });
+          closeFlowInternal();
+        } else {
+          setShakeKey((k) => k + 1);
+          setEntry('');
+          setPendingPin(null);
+          setFlowError('Не совпадает с первым вводом. Введите PIN заново.');
+          setFlow(confirmFor === 'change' ? 'changeNew' : 'setNew');
+        }
+      } else if (flow === 'verifyDisable') {
+        const ok = await disableAppLock(pin);
+        if (ok) {
+          pushToast({ kind: 'success', message: 'Блокировка приложения отключена' });
+          closeFlowInternal();
+        } else {
+          failCurrentPin();
+        }
+      } else if (flow === 'verifyChange') {
+        const ok = await verifyAppLockPin(pin);
+        if (ok) {
+          resetPinAttempts();
+          setEntry('');
+          setFlowError('');
+          setFlow('changeNew');
+        } else {
+          failCurrentPin();
+        }
+      }
+    } catch {
+      setFlowError('Не удалось сохранить PIN. Попробуйте ещё раз.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const isNewPinStep = flow === 'setNew' || flow === 'changeNew';
+  const confirmLen = flow === 'setConfirm' ? (pendingPin?.length ?? config.pinLen) : undefined;
+  const verifyLen =
+    flow === 'verifyDisable' || flow === 'verifyChange' ? config.pinLen : undefined;
+  const fixedLen = confirmLen ?? verifyLen;
+  const canSubmitFixed = fixedLen !== undefined && entry.length === fixedLen;
+  const modalTitle =
+    flow === 'setConfirm'
+      ? 'Повторите PIN-код'
+      : flow === 'verifyDisable'
+        ? 'Отключить блокировку?'
+        : flow === 'verifyChange'
+          ? 'Смена PIN-кода'
+          : flow === 'changeNew'
+            ? 'Новый PIN-код'
+            : 'Задайте PIN-код';
+  const modalSubtitle =
+    flow === 'setConfirm'
+      ? 'Введите тот же PIN ещё раз.'
+      : flow === 'verifyDisable'
+        ? 'Введите текущий PIN-код, чтобы отключить блокировку приложения.'
+        : flow === 'verifyChange'
+          ? 'Введите текущий PIN-код.'
+          : flow === 'changeNew'
+            ? 'Придумайте новый PIN из 4–6 цифр.'
+            : '4–6 цифр. Он понадобится при открытии Kinto и после сворачивания приложения.';
+
+  return (
+    <SettingsSection title="Блокировка приложения" delay={20}>
+      <GlassCard>
+        <SettingsToggle
+          icon="lock-closed-outline"
+          title="Блокировка приложения"
+          subtitle={config.enabled ? `PIN из ${config.pinLen} цифр` : 'Защитить приложение PIN-кодом'}
+          value={config.enabled}
+          onValueChange={onToggleEnabled}
+        />
+        {config.enabled ? (
+          <>
+            <SettingsRow
+              icon="keypad-outline"
+              title="Сменить PIN-код"
+              subtitle="Сначала текущий, затем новый"
+              onPress={() => {
+                setConfirmFor('change');
+                openFlow('verifyChange');
+              }}
+            />
+            {bioAvailable ? (
+              <SettingsToggle
+                icon="finger-print"
+                title="Биометрия"
+                subtitle="Разблокировка отпечатком или лицом"
+                value={config.biometric}
+                onValueChange={(v) => {
+                  setAppLockBiometric(v);
+                  pushToast({ kind: 'success', message: v ? 'Биометрия включена' : 'Биометрия отключена' });
+                }}
+              />
+            ) : null}
+            <View style={{ paddingHorizontal: 12, paddingTop: 8, paddingBottom: 10, gap: 2 }}>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600', marginBottom: 4 }}>
+                Автоблокировка после сворачивания
+              </Text>
+              {AUTO_LOCK_OPTIONS.map((o) => {
+                const selected = config.autoLockSec === o.sec;
+                return (
+                  <Pressable
+                    key={o.sec}
+                    onPress={() => setAppLockAutoLockSec(o.sec)}
+                    accessibilityRole="button"
+                    accessibilityLabel={o.label}
+                    accessibilityState={{ selected }}
+                    style={({ pressed }) => [styles.autoLockRow, { opacity: pressed ? 0.7 : 1 }]}
+                  >
+                    <Text style={{ color: selected ? theme.accent : theme.textPrimary, fontSize: 13.5, fontWeight: selected ? '700' : '500' }}>
+                      {o.label}
+                    </Text>
+                    {selected ? <Ionicons name="checkmark" size={17} color={theme.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </>
+        ) : null}
+      </GlassCard>
+      <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 8, paddingHorizontal: 4, lineHeight: 17 }}>
+        Блокировка защищает только от случайного доступа к уже открытому приложению. PIN хранится на этом устройстве в
+        виде хэша, данные устройства блокировка не шифрует: если устройство скомпрометировано, защиты от него нет.
+      </Text>
+
+      <SettingsModal
+        visible={flow !== null}
+        title={modalTitle}
+        subtitle={modalSubtitle}
+        onClose={() => {
+          if (!busy) closeFlowInternal();
+        }}
+        maxWidth={420}
+      >
+        <View style={{ alignItems: 'center', paddingVertical: 4 }}>
+          <PinPad
+            value={entry}
+            onChange={setEntry}
+            dotCount={fixedLen}
+            maxLength={6}
+            disabled={busy}
+            shakeKey={shakeKey}
+            onComplete={(pin) => void completeEntry(pin)}
+          />
+        </View>
+        {flowError ? (
+          <Text style={{ color: theme.danger, fontSize: 12.5, marginBottom: 4, textAlign: 'center' }}>{flowError}</Text>
+        ) : null}
+        <View style={styles.modalButtons}>
+          <View style={{ flex: 1 }}>
+            <Btn title="Отмена" variant="ghost" disabled={busy} onPress={closeFlowInternal} />
+          </View>
+          <View style={{ flex: 1 }}>
+            {isNewPinStep ? (
+              <Btn
+                title="Далее"
+                size="s"
+                disabled={entry.length < 4 || busy}
+                onPress={() => void completeEntry(entry)}
+              />
+            ) : (
+              <Btn
+                title={flow === 'verifyDisable' ? 'Отключить' : 'Готово'}
+                variant={flow === 'verifyDisable' ? 'danger' : undefined}
+                size="s"
+                loading={busy}
+                disabled={!canSubmitFixed}
+                onPress={() => void completeEntry(entry)}
+              />
+            )}
+          </View>
+        </View>
+      </SettingsModal>
+    </SettingsSection>
+  );
+}
 
 export default function SecurityScreen() {
   const theme = useTheme();
@@ -174,6 +462,9 @@ export default function SecurityScreen() {
         </GlassCard>
       </SettingsSection>
 
+      {/* ------------------------------------------------ блокировка приложения -- */}
+      <AppLockSection />
+
       {/* ---------------------------------------------------- устройства -- */}
       <SettingsSection
         title="Активные устройства"
@@ -318,4 +609,5 @@ const styles = StyleSheet.create({
   },
   deviceIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   modalButtons: { flexDirection: 'row', gap: 10, marginTop: 6 },
+  autoLockRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 7, paddingHorizontal: 2 },
 });

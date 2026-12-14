@@ -66,6 +66,9 @@ import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { ModuleConfigSheet } from '../../src/components/modules/ModuleConfigSheet';
 import { nodeIdFromMac, type MapLink, type MapNode } from '../../src/components/modules/ClusterMap';
 import { KmeshModuleCard, ROLE_COLORS } from '../../src/components/modules/KmeshModuleCard';
+import { ConnectionTestPanel } from '../../src/components/modules/ConnectionTestPanel';
+import { bestRssi, hopsFromTopology, type RemoteModuleSnapshot } from '../../src/components/modules/connectionTest';
+import { fetchRemoteSnapshot } from '../../src/components/modules/useConnectionTest';
 import { kv } from '../../src/crypto/storage';
 import { router } from 'expo-router';
 
@@ -444,6 +447,8 @@ export default function ModulesScreen() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ModuleFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** Строка, для которой открыта панель «Тест связи» (кнопка «Проверить связь» в карточке). */
+  const [testRowKey, setTestRowKey] = useState<string | null>(null);
   const [unbindTarget, setUnbindTarget] = useState<ModuleRow | null>(null);
   const [blockTarget, setBlockTarget] = useState<ModuleRow | null>(null);
   const [blockReason, setBlockReason] = useState('');
@@ -971,6 +976,61 @@ export default function ModulesScreen() {
     return [...out.values()].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }, [meshModules, realModules, map, directInfo]);
 
+  /* ------------------------------------------------- тест связи -- */
+  /** Снимок для режима B из уже загруженных данных строки (без выдумок: только то, что прислал Hub/модуль). */
+  const remoteSnapshotForRow = useCallback((r: Row): RemoteModuleSnapshot => {
+    const meshRaw = (r.mesh ?? null) as unknown as Record<string, unknown> | null;
+    const numOrNull = (v: unknown): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const rssiOrNull = (v: unknown): number | null => {
+      const n = numOrNull(v);
+      return n != null && n !== 0 ? n : null;
+    };
+    const lastSeenAt = [meshRaw?.lastSeenAt, r.legacy?.lastSeenAt, r.legacy?.last_seen_at]
+      .filter((v): v is string => typeof v === 'string' && !!v)
+      .sort()
+      .pop() ?? null;
+    const nodeId = numOrNull(meshRaw?.nodeId) ?? (r.mac ? nodeIdFromMac(r.mac) : 0);
+    const rootEff = rootId || topology?.root || 0;
+    const fwText = r.legacy?.firmware
+      ? firmwareLabel(r.legacy.firmware)
+      : typeof meshRaw?.fwVersion === 'string' && meshRaw.fwVersion
+        ? meshRaw.fwVersion
+        : numOrNull(meshRaw?.fwBuild)
+          ? `сборка ${numOrNull(meshRaw?.fwBuild)}`
+          : '';
+    return {
+      lastSeenAt,
+      online: r.online,
+      rssiDbm: bestRssi(
+        rssiOrNull(r.radio?.espnowRssi),
+        rssiOrNull(r.radio?.loraRssi),
+        rssiOrNull(r.rssi),
+        rssiOrNull(meshRaw?.espnowRssi),
+        rssiOrNull(meshRaw?.loraRssi),
+        rssiOrNull(meshRaw?.rssi),
+      ),
+      batteryPct: r.battery != null && Number.isFinite(Number(r.battery)) ? Number(r.battery) : null,
+      firmware: fwText || null,
+      hops: nodeId && rootEff ? hopsFromTopology(rootEff, nodeId, topology?.links ?? []) : null,
+      roleLabel: r.role || null,
+    };
+  }, [rootId, topology]);
+
+  const directRawLink = localConnection.connection?.rawLink ?? null;
+  const liveUnavailableNote = directInfo && !directRawLink
+    ? 'Прямой PING по этому подключению недоступен: у транспорта нет raw-канала (USB в браузере). Показан серверный снимок.'
+    : null;
+  const isDirectRow = (r: Row): boolean =>
+    Boolean(
+      directInfo && r.mac &&
+      directInfo.hardwareId.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '') ===
+        r.mac.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, ''),
+    );
+  const testRow = testRowKey ? rows.find((r) => r.key === testRowKey) ?? null : null;
+
   const subtitle = loading
     ? 'Загружаем модули…'
     : total > 0
@@ -1035,25 +1095,38 @@ export default function ModulesScreen() {
           {(() => {
             const rad = summarizeNb(directInfo?.nb, directInfo?.lora, Boolean(directInfo?.hw && (Number(directInfo.hw.i ?? 0) & 2) !== 0), Number(directInfo?.rssi || 0) || null);
             const roleKey = directInfo?.role === 'gateway' ? 'gateway' : directInfo?.role === 'repeater' ? 'relay' : 'wearable';
+            const directRow = rows.find((r) => isDirectRow(r)) ?? null;
             return (
-              <KmeshModuleCard
-                name={directModule.customName || directModule.name || directInfo?.name || 'Модуль'}
-                mac={hardwareIdOf(directModule)}
-                role={roleKey}
-                linkText="подключён"
-                cluster={directInfo?.clusterId ? directInfo.clusterId.replace(/^ch/, '') : ''}
-                firmware={directInfo?.firmware || directModule.firmware || ''}
-                neighbors={directInfo?.nb?.length ?? null}
-                radio={{ espnowRssi: rad.espnowRssi, loraRssi: rad.loraRssi, hasLora: rad.hasLora, loraState: rad.loraState, espnowOn: true }}
-                onManage={() => router.push({ pathname: '/module-manage', params: { mac: hardwareIdOf(directModule), name: directModule.customName || directModule.name || '' } } as never)}
-                onCheck={() => void disconnectCurrent().then(() => undefined)}
-                extra={
-                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
-                    <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectCurrent()} />
-                    <Btn title="Отвязать" size="s" variant="ghost" onPress={() => setUnbindTarget(directModule)} />
-                  </View>
-                }
-              />
+              <View style={{ gap: 8 }}>
+                <KmeshModuleCard
+                  name={directModule.customName || directModule.name || directInfo?.name || 'Модуль'}
+                  mac={hardwareIdOf(directModule)}
+                  role={roleKey}
+                  linkText="подключён"
+                  cluster={directInfo?.clusterId ? directInfo.clusterId.replace(/^ch/, '') : ''}
+                  firmware={directInfo?.firmware || directModule.firmware || ''}
+                  neighbors={directInfo?.nb?.length ?? null}
+                  radio={{ espnowRssi: rad.espnowRssi, loraRssi: rad.loraRssi, hasLora: rad.hasLora, loraState: rad.loraState, espnowOn: true }}
+                  onManage={() => router.push({ pathname: '/module-manage', params: { mac: hardwareIdOf(directModule), name: directModule.customName || directModule.name || '' } } as never)}
+                  onCheck={() => void disconnectCurrent().then(() => undefined)}
+                  extra={
+                    <View style={{ flexDirection: 'row', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                      <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectCurrent()} />
+                      <Btn title="Отвязать" size="s" variant="ghost" onPress={() => setUnbindTarget(directModule)} />
+                    </View>
+                  }
+                />
+                <ConnectionTestPanel
+                  moduleName={directModule.customName || directModule.name || undefined}
+                  liveRawLink={directRawLink}
+                  liveUnavailableNote={liveUnavailableNote}
+                  remoteSnapshot={directRow ? remoteSnapshotForRow(directRow) : null}
+                  refreshRemote={() => fetchRemoteSnapshot({
+                    mac: hardwareIdOf(directModule),
+                    topoRootNodeId: directInfo?.nodeId ?? rootId ?? null,
+                  })}
+                />
+              </View>
             );
           })()}
         </SettingsSection>
@@ -1134,7 +1207,7 @@ export default function ModulesScreen() {
                   }}
                   hasUpdate={hasUpdate}
                   onManage={() => router.push({ pathname: '/module-manage', params: { mac: r.mac, name: r.name } } as never)}
-                  onCheck={() => { void reloadMeshModules(); }}
+                  onCheck={() => { setTestRowKey((prev) => (prev === r.key ? null : r.key)); void reloadMeshModules(); }}
                   onUpdate={r.legacy && !String(r.legacy.id).startsWith('local:') ? () => setOtaTarget(r.legacy!) : undefined}
                   onDelete={() => setDeleteTarget(r)}
                 />
@@ -1142,6 +1215,22 @@ export default function ModulesScreen() {
             })
           )}
         </GlassCard>
+        {testRow ? (
+          <View style={{ marginTop: 8 }}>
+            <ConnectionTestPanel
+              key={testRow.key}
+              moduleName={testRow.name}
+              autoRun
+              liveRawLink={isDirectRow(testRow) ? directRawLink : null}
+              liveUnavailableNote={isDirectRow(testRow) ? liveUnavailableNote : null}
+              remoteSnapshot={remoteSnapshotForRow(testRow)}
+              refreshRemote={() => fetchRemoteSnapshot({
+                mac: testRow.mac,
+                topoRootNodeId: rootId || topology?.root || directInfo?.nodeId || null,
+              })}
+            />
+          </View>
+        ) : null}
         {meshModules?.incoming.map((c) => (
           <GlassCard key={c.id} style={{ marginTop: 8 }}>
             <View style={{ padding: 12 }}>

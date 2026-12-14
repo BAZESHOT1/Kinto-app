@@ -14,6 +14,10 @@ import { GatewayWifiModal } from '../../src/components/modules/GatewayWifiModal'
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { useModules } from '../../src/data/queries';
 import * as api from '../../src/data/api';
+import { ConnectionTestPanel } from '../../src/components/modules/ConnectionTestPanel';
+import { bestRssi, type RemoteModuleSnapshot } from '../../src/components/modules/connectionTest';
+import { fetchRemoteSnapshot } from '../../src/components/modules/useConnectionTest';
+import { moduleRoleLabel } from '../../src/components/modules/moduleUi';
 
 export default function ModuleManageScreen() {
   const theme = useTheme();
@@ -32,6 +36,16 @@ export default function ModuleManageScreen() {
   const info = connection.connected ? connection.info : null;
   const live = info && key(info.hardwareId) === key(mac) ? info : null;
   const isGateway = (live?.role ?? row?.role) === 'gateway';
+  /** Запасной серверный снимок из уже загруженного списка модулей (режим B без свежего запроса). */
+  const fallbackSnapshot: RemoteModuleSnapshot = {
+    lastSeenAt: row?.lastSeenAt ?? row?.last_seen_at ?? null,
+    online: row?.online ?? null,
+    rssiDbm: bestRssi(row?.rssi, live?.rssi),
+    batteryPct: live && live.battery > 0 ? live.battery : row && row.battery > 0 ? row.battery : null,
+    firmware: live?.firmware || row?.firmware || null,
+    hops: null,
+    roleLabel: moduleRoleLabel(live?.role ?? row?.role),
+  };
 
   const rename = async () => {
     setSaved('');
@@ -72,6 +86,22 @@ export default function ModuleManageScreen() {
             </Text>
           </View>
         </GlassCard>
+      </SettingsSection>
+
+      <SettingsSection title="Тест связи" delay={60}>
+        <ConnectionTestPanel
+          moduleName={name || undefined}
+          liveRawLink={live ? (connection.connection?.rawLink ?? null) : null}
+          liveUnavailableNote={live && !connection.connection?.rawLink
+            ? 'Прямой PING по этому подключению недоступен: у транспорта нет raw-канала (USB в браузере). Показан серверный снимок.'
+            : null}
+          remoteSnapshot={fallbackSnapshot}
+          refreshRemote={() => fetchRemoteSnapshot({
+            mac,
+            nodeId: live?.nodeId ?? null,
+            topoRootNodeId: connection.info?.nodeId ?? null,
+          })}
+        />
       </SettingsSection>
 
       <SettingsSection title="Параметры железа" delay={80}>

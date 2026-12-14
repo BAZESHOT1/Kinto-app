@@ -7,7 +7,7 @@
 import { stickerFallback } from './stickers';
 import { getSendTopic } from './topicContext';
 import * as api from './api';
-import type { Chat, ChatEncryption, Envelope, MessageReaction } from './api';
+import type { Chat, ChatEncryption, Envelope, MessageReaction, PollHeader } from './api';
 import {
   decryptPayload,
   encryptForChat,
@@ -74,6 +74,8 @@ export interface ViewMessage {
   replyTo?: string | null;
   edited?: boolean;
   reactions?: MessageReaction[];
+  /** Опрос (kind='poll'): метаданные из header.poll + результаты с Hub. */
+  poll?: PollHeader;
   scheme?: 'server' | 'e2e';
   commentsCount?: number;
   delivered: boolean;
@@ -113,6 +115,11 @@ export interface ViewMessage {
   systemTarget?: string;
   /** Тип события участника группы. */
   systemEvent?: string;
+  /* ---- отложенное сообщение (только свои, до доставки) ---- */
+  /** id строки scheduled_messages на Hub. */
+  scheduledId?: string;
+  /** ISO-время плановой отправки. */
+  scheduledAt?: string;
 }
 
 /** Колбэки прогресса отправки медиа (экран держит их в своём состоянии). */
@@ -132,6 +139,8 @@ export interface AttachSendOptions {
   avatar?: boolean;
   /** Опубликовать от имени канала (для owner/admin/mod с правом publish). */
   asChannel?: boolean;
+  /** ISO плановой отправки: вместо sendMessage конверт уходит в POST /scheduled (только онлайн). */
+  scheduledAt?: string;
 }
 
 export type SendState = 'boxSending' | 'boxSent' | 'boxDelivered' | 'boxFailed';
@@ -240,6 +249,8 @@ export async function sendMessage(
     scheme?: 'e2e' | 'server';
     /** Только HTTP (досылка mesh-сообщений в Hub): без mesh-фолбэка и без повторов. */
     httpOnly?: boolean;
+    /** Опрос (kind='poll'): метаданные уйдут в header.poll (hub-visible). */
+    poll?: { question: string; options: string[]; multiple: boolean; anonymous: boolean };
   } = {},
 ): Promise<ViewMessage> {
   const clientId = opts.clientId ?? `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
@@ -347,6 +358,16 @@ export async function sendMessage(
   const headerObj: ChatEnvelopeHeader = {
     ...header,
     clientId,
+    ...(opts.poll
+      ? {
+          poll: {
+            question: opts.poll.question,
+            options: opts.poll.options,
+            multiple: opts.poll.multiple,
+            anonymous: opts.poll.anonymous,
+          },
+        }
+      : {}),
     ...(opts.asChannel ? ({ asChannel: true } as object) : {}),
     ...(getSendTopic(chatId) ? ({ topicId: getSendTopic(chatId) } as object) : {}),
   };
@@ -366,6 +387,15 @@ export async function sendMessage(
     replyTo: opts.replyTo ?? null,
     scheme: header.scheme,
     reactions: [],
+    ...(opts.poll
+      ? {
+          poll: {
+            ...opts.poll,
+            closed: false,
+            results: { counts: opts.poll.options.map(() => 0), voters: 0, myChoices: null, closed: false },
+          } satisfies PollHeader,
+        }
+      : {}),
     delivered: false,
     failed: false,
     pending: true,
@@ -427,6 +457,7 @@ export async function sendMessage(
       ...(opts.asChannel ? { asChannel: true } : {}),
       // Короткий предпросмотр для push (только для текста, не для E2E-секретов).
       ...(kind === 'text' ? { pushText: stickerFallback(String(payload.text ?? '')).slice(0, 300) } : {}),
+      ...(kind === 'poll' && opts.poll ? { pushText: `📊 Опрос: ${opts.poll.question}`.slice(0, 300) } : {}),
       // Шифротекст небольшого сообщения: получатели показывают его сразу, не скачивая с узлов.
       ...(ciphertext.length <= 8192 ? { inlineB64: ciphertext } : {}),
     } as never);
@@ -523,11 +554,15 @@ async function sendOutboxItem(item: OutboxItem, myUsername: string): Promise<boo
     const queuedReplyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
     const { replyTo: _queuedReplyTo, ...restHeader } = parsed;
     void _queuedReplyTo;
+    const queuedPoll = parsePollHeader(restHeader);
     const header: ChatEnvelopeHeader = {
       scheme: restHeader.scheme === 'server' ? 'server' : 'e2e',
       ...(typeof restHeader.keyVersion === 'number' ? { keyVersion: restHeader.keyVersion } : {}),
       nonce: item.nonce,
       clientId: item.clientId,
+      ...(queuedPoll
+        ? { poll: { question: queuedPoll.question, options: queuedPoll.options, multiple: queuedPoll.multiple, anonymous: queuedPoll.anonymous } }
+        : {}),
     };
     await api.api.sendMessage(item.chatId, {
       objectId: uploaded.objectId,
@@ -582,6 +617,7 @@ export async function flushOutbox(myUsername: string): Promise<ViewMessage[]> {
       createdAt: item.createdAt,
       kind: item.kind,
       text: extra.text,
+      ...(item.kind === 'poll' ? { poll: parsePollHeader(item.header) } : {}),
       file: extra.file,
       files: extra.files,
       delivered: true,
@@ -597,6 +633,203 @@ export async function outboxCount(): Promise<number> {
   return (await listOutbox()).length;
 }
 
+/* --------------------------------------------------- отложенные сообщения -- */
+
+/**
+ * Планирование — ТОЛЬКО онлайн (v1): конверт шифруется и раскладывается по узлам
+ * сейчас, Hub хранит objectId/nonce/header и доставит в sendAt через тот же
+ * storeChatMessage, что и обычную отправку. Офлайн сообщение НЕ ставится в
+ * локальную очередь — вызывающий экран показывает ошибку и возвращает черновик.
+ */
+export interface ScheduledServerRow {
+  id: string;
+  chatId: string;
+  kind: string;
+  objectId: string | null;
+  nonce: string;
+  header: unknown;
+  envelopeB64?: string;
+  replyTo: string | null;
+  asChannel?: boolean;
+  senderUserId?: string;
+  senderUsername?: string;
+  senderDeviceId?: string | null;
+  clientId?: string | null;
+  sendAt: string;
+  status?: string;
+  createdAt: string;
+}
+
+interface ScheduledError extends Error {
+  status?: number;
+  code?: string;
+}
+
+async function scheduledRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const run = async (force: boolean): Promise<Response> => {
+    const token = await api.ensureAccessToken(force).catch(() => null);
+    const headers = new Headers(init.headers ?? {});
+    if (token) headers.set('authorization', `Bearer ${token}`);
+    if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+    return fetch(`${api.apiBase}${path}`, { ...init, headers });
+  };
+  let res = await run(false);
+  if (res.status === 401) res = await run(true);
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const d = (data ?? {}) as { error?: string; message?: string };
+    const err = new Error(d.message || d.error || `scheduled_request_${res.status}`) as ScheduledError;
+    err.status = res.status;
+    err.code = d.error;
+    throw err;
+  }
+  return data as T;
+}
+
+export interface ScheduleMessageOptions {
+  sendAt: string;
+  replyTo?: string;
+  clientId?: string;
+  onProgress?: (progress: number) => void;
+  signal?: AbortSignal;
+  asChannel?: boolean;
+}
+
+export async function scheduleMessage(
+  chatId: string,
+  payload: MessagePayload,
+  kind: string,
+  myUsername: string,
+  opts: ScheduleMessageOptions,
+): Promise<ViewMessage> {
+  if (kind === 'system' || kind === 'poll') throw new Error('unsupported_kind');
+  if (!useStore.getState().transportOnline) {
+    throw new Error('Отложенная отправка требует подключения к интернету. Сейчас сообщение не запланировано.');
+  }
+  if (opts.signal?.aborted) throw abortError();
+  const keys = await requireKeys();
+  if (!keys) throw new Error('Нет ключей устройства — запланировать сообщение нельзя.');
+  const clientId = opts.clientId ?? `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
+
+  // Те же шаги, что у обычной отправки: схема чата с Hub → шифрование → конверт на узлы.
+  const chat = await api.api.getChat(chatId);
+  const encrypted = await encryptForChat(
+    { id: chat.id, encryption: chat.encryption === 'e2e' ? 'e2e' : 'server' },
+    payload,
+    keys,
+  );
+  const { ciphertext, nonce, header } = encrypted;
+  const headerObj: ChatEnvelopeHeader = {
+    ...header,
+    clientId,
+    ...(opts.asChannel ? ({ asChannel: true } as object) : {}),
+    ...(getSendTopic(chatId) ? ({ topicId: getSendTopic(chatId) } as object) : {}),
+  };
+  const uploaded = await uploadEnvelopeBounded(
+    fromB64u(ciphertext),
+    { onProgress: opts.onProgress, signal: opts.signal },
+    60_000,
+  );
+  if (opts.signal?.aborted) throw abortError();
+
+  const saved = await scheduledRequest<ScheduledServerRow>(`/v1/chats/${chatId}/scheduled`, {
+    method: 'POST',
+    body: JSON.stringify({
+      sendAt: opts.sendAt,
+      objectId: uploaded.objectId,
+      nonce,
+      header: headerObj,
+      kind,
+      clientId,
+      replyTo: opts.replyTo,
+      ...(opts.asChannel ? { asChannel: true } : {}),
+      ...(kind === 'text' ? { pushText: stickerFallback(String(payload.text ?? '')).slice(0, 300) } : {}),
+      ...(ciphertext.length <= 8192 ? { inlineB64: ciphertext } : {}),
+    }),
+  });
+
+  return {
+    id: `sched:${saved.id}`,
+    clientId,
+    scheduledId: saved.id,
+    scheduledAt: saved.sendAt,
+    seq: Number.MAX_SAFE_INTEGER,
+    senderUsername: myUsername,
+    mine: true,
+    createdAt: saved.createdAt ?? new Date().toISOString(),
+    kind,
+    text: payload.text,
+    file: payload.file,
+    files: payload.files,
+    forward: payload.forward,
+    caption: payload.caption,
+    replyTo: opts.replyTo ?? null,
+    scheme: header.scheme,
+    reactions: [],
+    delivered: false,
+    failed: false,
+    pending: true,
+    asChannel: opts.asChannel,
+    topicId: getSendTopic(chatId) ?? undefined,
+  };
+}
+
+/** Свои отложенные сообщения чата с сервера, расшифрованные в пузыри (для сверки при входе в чат). */
+export async function loadScheduledMessages(chat: Chat, myUsername: string): Promise<ViewMessage[]> {
+  const rows = await scheduledRequest<ScheduledServerRow[]>(`/v1/chats/${chat.id}/scheduled`);
+  if (!rows.length) return [];
+  const envs: Envelope[] = rows.map((r) => ({
+    id: `sched:${r.id}`,
+    seq: 0,
+    chatId: chat.id,
+    kind: r.kind,
+    objectId: r.objectId,
+    nonce: r.nonce,
+    header: r.header,
+    ...(r.envelopeB64 ? { envelopeB64: r.envelopeB64 } : {}),
+    replyTo: r.replyTo ?? null,
+    asChannel: r.asChannel ?? false,
+    createdAt: r.createdAt,
+    senderUserId: r.senderUserId ?? '',
+    senderUsername: r.senderUsername || myUsername,
+    senderDeviceId: r.senderDeviceId ?? '',
+    clientId: r.clientId ?? undefined,
+  }));
+  const decrypted = await decryptMany(envs, chat, myUsername);
+  return rows.map((r, i) => {
+    const m = decrypted[i];
+    return {
+      ...(m ?? {
+        id: `sched:${r.id}`,
+        seq: 0,
+        senderUsername: myUsername,
+        mine: true,
+        createdAt: r.createdAt,
+        kind: r.kind,
+        delivered: false,
+        failed: true,
+        pending: true,
+      }),
+      id: `sched:${r.id}`,
+      clientId: r.clientId ?? undefined,
+      scheduledId: r.id,
+      scheduledAt: r.sendAt,
+      pending: true,
+      delivered: false,
+    } as ViewMessage;
+  });
+}
+
+export async function cancelScheduledMessage(scheduledId: string): Promise<void> {
+  await scheduledRequest<{ ok: true }>(`/v1/scheduled/${encodeURIComponent(scheduledId)}`, { method: 'DELETE' });
+}
+
 /* -------------------------------------------------------------- получение */
 
 function parseHeader(value: unknown): Record<string, unknown> {
@@ -609,6 +842,33 @@ function parseHeader(value: unknown): Record<string, unknown> {
     }
   }
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/** Опрос из header.poll (или топ-левел poll конверта); битые варианты отбрасываем. */
+export function parsePollHeader(header: unknown, topLevel?: unknown): PollHeader | undefined {
+  const raw = (topLevel && typeof topLevel === 'object' ? topLevel : parseHeader(header).poll) as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object') return undefined;
+  const options = Array.isArray(raw.options) ? raw.options.filter((o): o is string => typeof o === 'string' && !!o.trim()).map((o) => o.trim()) : [];
+  if (options.length < 2 || options.length > 10) return undefined;
+  const question = typeof raw.question === 'string' ? raw.question : '';
+  const resultsRaw = raw.results && typeof raw.results === 'object' ? (raw.results as Record<string, unknown>) : undefined;
+  const countsRaw = Array.isArray(resultsRaw?.counts) ? resultsRaw.counts : [];
+  const myChoicesRaw = resultsRaw?.myChoices;
+  return {
+    question,
+    options,
+    multiple: raw.multiple === true,
+    anonymous: raw.anonymous === true,
+    closed: raw.closed === true || resultsRaw?.closed === true,
+    results: {
+      counts: options.map((_, i) => (typeof countsRaw[i] === 'number' ? Number(countsRaw[i]) : 0)),
+      voters: typeof resultsRaw?.voters === 'number' ? Number(resultsRaw.voters) : 0,
+      myChoices: Array.isArray(myChoicesRaw)
+        ? myChoicesRaw.filter((c): c is number => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c < options.length)
+        : null,
+      closed: raw.closed === true || resultsRaw?.closed === true,
+    },
+  };
 }
 
 interface EnvelopeMeta {
@@ -666,6 +926,7 @@ async function decryptWithKey(env: Envelope, rawKey: Uint8Array | null, myUserna
     replyTo: meta.replyTo,
     edited: meta.edited,
     reactions: meta.reactions,
+    ...(env.kind === 'poll' ? { poll: parsePollHeader(envHeader, (env as Envelope).poll) } : {}),
     scheme: meta.scheme,
     commentsCount: env.commentsCount,
     asChannel: envExt.asChannel === true || envHeader.asChannel === true,
@@ -829,6 +1090,7 @@ export async function loadChatMessages(chat: Chat, myUsername: string, limit = 6
         createdAt: item.createdAt,
         kind: item.kind,
         text: extra.text,
+        ...(item.kind === 'poll' ? { poll: parsePollHeader(item.header) } : {}),
         file: extra.file,
         files: extra.files,
         replyTo: extra.replyTo ?? null,
@@ -965,6 +1227,7 @@ export function envelopeToView(
     createdAt: env.createdAt,
     kind: env.kind,
     text: payload?.text ?? '',
+    ...(env.kind === 'poll' ? { poll: parsePollHeader(env.header, env.poll) } : {}),
     file: payload?.file,
     files: payload?.files,
     forward: payload?.forward,
@@ -1028,7 +1291,14 @@ export async function attachManyAndSendWithProgress(
   callbacks: AttachProgressCallbacks = {},
 ): Promise<ViewMessage> {
   try {
-    assertMediaTransport();
+    if (opts.scheduledAt) {
+      // Планирование — только онлайн: mesh-only отложенной отправки в v1 нет.
+      if (!useStore.getState().transportOnline) {
+        throw new Error('Отложенная отправка требует подключения к интернету. Сейчас сообщение не запланировано.');
+      }
+    } else {
+      assertMediaTransport();
+    }
     if (!files.length) throw new Error('no_files');
     if (files.length > 10) throw new Error('too_many_files');
     const prepared: NonNullable<MessagePayload['files']> = [];
@@ -1079,12 +1349,19 @@ export async function attachManyAndSendWithProgress(
       });
     }
     const payload: MessagePayload = { text, file: prepared[0], files: prepared };
-    const message = await sendMessage(chatId, payload, 'media', myUsername, {
-      replyTo: opts.replyTo,
-      clientId: opts.clientId,
-      signal: opts.signal,
-      asChannel: opts.asChannel,
-    });
+    const message = opts.scheduledAt
+      ? await scheduleMessage(chatId, payload, 'media', myUsername, {
+          sendAt: opts.scheduledAt,
+          replyTo: opts.replyTo,
+          clientId: opts.clientId,
+          asChannel: opts.asChannel,
+        })
+      : await sendMessage(chatId, payload, 'media', myUsername, {
+          replyTo: opts.replyTo,
+          clientId: opts.clientId,
+          signal: opts.signal,
+          asChannel: opts.asChannel,
+        });
     callbacks.onDone?.(message);
     return message;
   } catch (e) {

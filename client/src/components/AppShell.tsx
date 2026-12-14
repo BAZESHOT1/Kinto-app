@@ -12,7 +12,9 @@ import { AppNavbar, SIDEBAR_WIDTH } from './AppNavbar';
 export const LIST_PANE_WIDTH = 430;
 /** Ширина правой панели эмодзи/стикеров/GIF рядом с диалогом (ПК). */
 export const RIGHT_PANE_WIDTH = 340;
+import { NeonBackground } from './NeonBackground';
 import { SuspendedOverlay } from './SuspendedOverlay';
+import { AppLockOverlay } from './AppLockOverlay';
 import { PreviewHost } from './stickers/PreviewHost';
 import { TourProvider } from './tour/TourProvider';
 
@@ -77,6 +79,8 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
           },
         ]}
       >
+        {/* NEON-подложка: первый ребёнок — под всем контентом; null в perf-reduced (плоский theme.background выше). */}
+        <NeonBackground />
         {children}
         {split ? (
           <View
@@ -86,7 +90,8 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
                 left: (insets.left || 0) + SIDEBAR_WIDTH,
                 width: LIST_PANE_WIDTH,
                 paddingTop,
-                backgroundColor: theme.background,
+                // Прозрачно: виден общий фон оболочки (плоский в perf-reduced / NEON-градиент иначе) без шва между панелями.
+                backgroundColor: 'transparent',
               },
             ]}
           >
@@ -94,11 +99,13 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
           </View>
         ) : null}
         {rightPaneWidth ? (
-          <View style={[styles.rightPane, { width: rightPaneWidth, paddingTop, borderLeftColor: theme.line, backgroundColor: theme.background }]}>{rightPane}</View>
+          <View style={[styles.rightPane, { width: rightPaneWidth, paddingTop, borderLeftColor: theme.line, backgroundColor: 'transparent' }]}>{rightPane}</View>
         ) : null}
         {immersive ? null : <AppNavbar />}
         <PreviewHost />
         <SuspendedOverlay />
+        {/* Блокировка приложения (PIN/биометрия): UI-оверлей поверх всего, фоновая синхронизация не останавливается. */}
+        <AppLockOverlay />
       </View>
       </TourProvider>
     </ShellMetricsContext.Provider>

@@ -553,6 +553,9 @@ function RealtimeBridge() {
             applyPresence(event);
           } else if (event.type === 'module_status') {
             applyModuleStatus(event);
+          } else if (event.type === 'message_poll') {
+            // Голос/закрытие опроса: результаты персональны (myChoices), перечитываем ленту.
+            if (typeof event.chatId === 'string' && event.chatId) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
           } else if (event.type === 'message_reaction' || event.type === 'message_edited') {
             const messageId = typeof event.messageId === 'string' ? event.messageId : '';
             const patch = (m: any) => ({

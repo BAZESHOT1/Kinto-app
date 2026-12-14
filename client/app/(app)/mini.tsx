@@ -7,8 +7,10 @@ import * as api from '../../src/data/api';
 import { MINI_CATEGORY_LIST, type MiniApp } from '../../src/data/api';
 import { useTheme } from '../../src/theme/useTheme';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
+import { AppIcon } from '../../src/components/mini/AppIcon';
 import { AppRow, BannerCarousel, Shelf } from '../../src/components/mini/StoreParts';
 import { useMiniAdded } from '../../src/state/miniAdded';
+import { useMiniFavorites, useMiniRecents } from '../../src/state/miniHome';
 
 const SORTS = [['popular', 'Популярные'], ['new', 'Новые'], ['name', 'По алфавиту']] as const;
 
@@ -31,9 +33,39 @@ function MiniScreen() {
     enabled: searching,
   });
   const added = useMiniAdded();
+  const recentIds = useMiniRecents();
+  const favoriteIds = useMiniFavorites();
   // Согласие на права показывается при запуске (и только если оно ещё не получено).
   const open = (a: MiniApp) => router.push({ pathname: '/mini-app', params: { id: a.id } } as never);
   const data = store.data;
+  // «Недавние»/«Избранное» хранят id: разрешаем их по уже загруженным данным экрана
+  // (витрина + «Мои приложения» + поиск); неизвестные id молча отбрасываются.
+  const byId = React.useMemo(() => {
+    const m = new Map<string, MiniApp>();
+    const put = (a: MiniApp) => {
+      if (!m.has(a.id)) m.set(a.id, a);
+    };
+    (data?.banners ?? []).forEach(put);
+    (data?.collections ?? []).forEach((c) => c.apps.forEach(put));
+    (data?.top ?? []).forEach(put);
+    (data?.fresh ?? []).forEach(put);
+    added.forEach(put);
+    (results.data?.apps ?? []).forEach(put);
+    return m;
+  }, [data, added, results.data]);
+  const hasUnresolved = [...recentIds, ...favoriteIds].some((id) => !byId.has(id));
+  // Свои приложения могут отсутствовать в витрине — добираем из /v1/mini/my только когда нужно.
+  const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy(), enabled: hasUnresolved });
+  const lookup = React.useMemo(() => {
+    if (!mine.data?.apps.length) return byId;
+    const m = new Map(byId);
+    mine.data.apps.forEach((a) => {
+      if (!m.has(a.id)) m.set(a.id, a);
+    });
+    return m;
+  }, [byId, mine.data]);
+  const recentApps = recentIds.map((id) => lookup.get(id)).filter((a): a is MiniApp => Boolean(a));
+  const favoriteApps = favoriteIds.map((id) => lookup.get(id)).filter((a): a is MiniApp => Boolean(a));
 
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 120, gap: 18 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
@@ -48,6 +80,26 @@ function MiniScreen() {
           <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Разработчикам</Text>
         </Pressable>
       </View>
+
+      {!searching && recentApps.length ? (
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }}>Недавние</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }} style={{ flexGrow: 0 }}>
+            {recentApps.map((a) => (
+              <Pressable
+                key={a.id}
+                onPress={() => open(a)}
+                accessibilityRole="button"
+                accessibilityLabel={`Открыть ${a.name}`}
+                style={({ pressed }) => ({ width: 92, gap: 6, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}
+              >
+                <AppIcon app={a} size={52} />
+                <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700', textAlign: 'center' }} numberOfLines={2}>{a.name}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
 
       {!searching && data?.banners.length ? <BannerCarousel banners={data.banners} onOpen={open} /> : null}
 
@@ -73,6 +125,7 @@ function MiniScreen() {
       ) : (
         <>
           {added.length ? <Shelf title="Мои приложения" apps={added} onOpen={open} /> : null}
+          {favoriteApps.length ? <Shelf title="Избранное" apps={favoriteApps} onOpen={open} /> : null}
           {(data?.collections ?? []).map((c) => <Shelf key={c.id} title={c.title} subtitle={c.subtitle} apps={c.apps} onOpen={open} />)}
           <Shelf title="Популярное" apps={data?.top ?? []} onOpen={open} />
           <Shelf title="Новинки" apps={data?.fresh ?? []} onOpen={open} />

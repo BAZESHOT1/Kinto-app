@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.6",
+    "version": "1.32.7",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "automatic",
@@ -76,6 +76,19 @@
         "expo-image-picker",
         {
           "photosPermission": "Kinto открывает галерею, чтобы отправлять фото и видео и ставить фон чатов и профиля."
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Kinto использует Face ID, чтобы разблокировать приложение без ввода PIN-кода."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Kinto использует микрофон для записи голосовых сообщений.",
+          "speechRecognitionPermission": "Kinto распознаёт голосовые сообщения в текст на устройстве, без отправки звука в сеть."
         }
       ]
     ],

@@ -435,6 +435,65 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+/**
+ * Скачать экспорт своих данных (GET /v1/me/export): сырой JSON-текст документа и имя файла
+ * из Content-Disposition. Отдельный fetch, а не req(): ответ большой (весь ящик), лимит
+ * req() в 9 секунд не подходит — здесь 120 секунд. При 413 ApiError.details — тело ответа
+ * целиком ({ error: 'export_too_large', count }).
+ */
+export async function downloadMyExport(): Promise<{ text: string; filename: string }> {
+  await ensureAccessToken();
+  const attempt = async (): Promise<Response> => {
+    const headers = new Headers({ accept: 'application/json' });
+    if (session?.accessToken) headers.set('authorization', `Bearer ${session.accessToken}`);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 120_000) : null;
+    beginRequest();
+    try {
+      return await fetch(`${apiBase}/v1/me/export`, {
+        headers,
+        ...(controller ? { signal: controller.signal } : null),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      endRequest();
+    }
+  };
+
+  let res: Response;
+  try {
+    res = await attempt();
+  } catch (networkError) {
+    // Домен ещё не настроен — пробуем запасной адрес, как в req().
+    const next = nextApiBase();
+    if (!next) throw networkError;
+    apiBase = next;
+    res = await attempt();
+  }
+  // 401 — токен всё же истёк: обновляем и повторяем один раз, как в req().
+  if (res.status === 401 && session?.refreshToken) {
+    const token = await ensureAccessToken(true);
+    if (token) res = await attempt();
+  }
+
+  const disposition = res.headers?.get?.('content-disposition') ?? '';
+  const rawName = /filename\*=(?:UTF-8'')"?([^";]+)"?|filename="([^"]+)"/i.exec(disposition);
+  const clean = (rawName?.[1] ?? rawName?.[2] ?? '').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const filename = clean || `klinto-export-${new Date().toISOString().slice(0, 10)}.json`;
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let data: { error?: string; message?: string; count?: number } | null = null;
+    try {
+      data = text ? (JSON.parse(text) as { error?: string; message?: string; count?: number }) : null;
+    } catch {
+      data = null;
+    }
+    throw new ApiError(res.status, data?.error ?? 'error', data?.message ?? res.statusText, data);
+  }
+  return { text: await res.text(), filename };
+}
+
 /* ----------------------------------------------------------- типы API ---- */
 
 /** Аватар: зашифрованный объект на узлах + ключ расшифровки (base64url). */
@@ -797,6 +856,24 @@ export interface MessageReaction {
   mine: boolean;
 }
 
+/** Результаты опроса: голоса по вариантам, всего проголосовавших и мой выбор (null — не голосовал). */
+export interface PollResults {
+  counts: number[];
+  voters: number;
+  myChoices: number[] | null;
+  closed: boolean;
+}
+
+/** Метаданные опроса в header.poll (hub-visible; в E2E-чатах опросы не создаются). */
+export interface PollHeader {
+  question: string;
+  options: string[];
+  multiple: boolean;
+  anonymous: boolean;
+  closed?: boolean;
+  results?: PollResults;
+}
+
 export interface PinnedMessageMeta {
   id: string;
   senderUsername: string;
@@ -879,6 +956,8 @@ export interface Envelope {
   keyVersion?: number;
   edited?: boolean;
   reactions?: MessageReaction[];
+  /** Опрос (kind='poll'): метаданные из header.poll (+ результаты с Hub). */
+  poll?: PollHeader;
   /** Число комментариев (только для постов каналов). */
   commentsCount?: number;
   /** Число просмотревших сообщение. */
@@ -1254,6 +1333,41 @@ export interface MiniLaunch {
   expiresIn: number;
 }
 
+/* ---- «Общие медиа» чата (GET /v1/chats/:id/media) ---- */
+export type ChatMediaKind = 'media' | 'file' | 'voice' | 'link';
+
+export interface ChatMediaFile {
+  name: string;
+  mime: string;
+  size: number;
+  durationSec?: number;
+  /** Объект вложения на узлах; нужен существующему openMessageFile. */
+  id?: string;
+  /** Ключ файла (участник и так получает его в payload сообщения). */
+  key?: string;
+  /** Inline-звук Codec2 mesh-голосового (без объекта на узлах). */
+  data?: string;
+}
+
+export interface ChatMediaItem {
+  messageId: string;
+  seq: number;
+  kind: ChatMediaKind;
+  createdAt: string;
+  senderId: string;
+  file: ChatMediaFile | null;
+  /** Сниппет подписи/ссылки; у голосового без подписи — «Голосовое сообщение». */
+  text?: string;
+  url?: string;
+}
+
+export interface ChatMediaResponse {
+  items: ChatMediaItem[];
+  nextBeforeSeq: number | null;
+  /** 'e2e_unavailable' — Hub не может читать E2E-чат, список пуст по этой причине. */
+  note?: string;
+}
+
 export const api = {
   /* ---- auth ---- */
   async register(input: {
@@ -1431,6 +1545,16 @@ export const api = {
     req<MessageReaction[]>(`/v1/chats/${chatId}/messages/${messageId}/reactions`, {
       method: 'PUT',
       body: JSON.stringify({ emoji }),
+    }),
+  votePoll: (chatId: string, messageId: string, choices: number[]) =>
+    req<PollResults>(`/v1/chats/${chatId}/messages/${messageId}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ choices }),
+    }),
+  closePoll: (chatId: string, messageId: string) =>
+    req<PollResults>(`/v1/chats/${chatId}/messages/${messageId}/poll/close`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
   editMessage: (chatId: string, messageId: string, body: { objectId: string; nonce: string; header?: unknown }) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/messages/${messageId}`, { method: 'PATCH', body: JSON.stringify(body) }),
@@ -1675,6 +1799,19 @@ export const api = {
     return req<Envelope[]>(`/v1/chats/${chatId}/messages?${qs.toString()}`);
   },
   getMessage: (chatId: string, messageId: string) => req<Envelope>(`/v1/chats/${chatId}/messages/${messageId}`),
+
+  /** «Общие медиа»: медиа/файлы/голосовые/ссылки чата с пагинацией по beforeSeq. */
+  getChatMedia: (
+    chatId: string,
+    params: { kind: ChatMediaKind; q?: string; beforeSeq?: number; limit?: number } = { kind: 'media' },
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set('kind', params.kind);
+    if (params.q) qs.set('q', params.q);
+    if (params.beforeSeq) qs.set('beforeSeq', String(params.beforeSeq));
+    qs.set('limit', String(params.limit ?? 30));
+    return req<ChatMediaResponse>(`/v1/chats/${chatId}/media?${qs.toString()}`);
+  },
 
   sendMessage: (
     chatId: string,

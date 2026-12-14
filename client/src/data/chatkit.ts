@@ -201,6 +201,8 @@ export interface ChatEnvelopeHeader {
   nonce: string;
   clientId?: string;
   edited?: boolean;
+  /** Опрос (kind='poll'): hub-visible метаданные; результаты Hub подмешивает при отдаче. */
+  poll?: { question: string; options: string[]; multiple: boolean; anonymous: boolean; closed?: boolean };
 }
 
 /** Расшифрованные серверные ключи в памяти: `${chatId}:${version}`. */

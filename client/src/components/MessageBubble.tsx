@@ -21,6 +21,7 @@ import Reanimated, {
 } from 'react-native-reanimated';
 import type { ViewMessage } from '../data/messaging';
 import { MediaMessage, isGifFile, type VoiceTransfer } from './chat/MediaMessage';
+import { PollMessage } from './chat/PollMessage';
 import { HeartBurst } from './chat/HeartBurst';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
@@ -209,6 +210,7 @@ function MessageBubbleBase({
   overlay = false,
   plate = false,
   onDoubleTap,
+  chatId,
 }: {
   item: ViewMessage;
   group?: BubbleGroup;
@@ -265,6 +267,8 @@ function MessageBubbleBase({
   overlay?: boolean;
   /** Двойное нажатие — быстрая реакция. */
   onDoubleTap?: () => void;
+  /** Чат сообщения: нужен опросу (kind='poll') для vote/close. */
+  chatId?: string;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -640,7 +644,9 @@ function MessageBubbleBase({
             </Pressable>
           ) : null}
 
-          {item.kind === 'media' ? (
+          {item.kind === 'poll' ? (
+            <PollMessage item={item} chatId={chatId} overlay={overlay} />
+          ) : item.kind === 'media' ? (
             <View>
               {item.text && !(item.longRef && !item.file) ? richText(
                 item.text,
@@ -1016,6 +1022,8 @@ function EmojiBubble(props: BubbleProps) {
 }
 
 export function MessageBubble(props: BubbleProps) {
+  // Опрос с вопросом-эмодзи не должен уезжать в EmojiBubble/StickerBubble.
+  if (props.item.kind === 'poll') return <MessageBubbleBase {...props} />;
   const st = props.item.kind !== 'media' ? parseStickerText(props.item.text) : null;
   if (st) return <StickerBubble {...props} stickerId={st.id} emoji={st.emoji} />;
   if (props.item.kind !== 'media' && !(props.item.forward && !props.item.forward.hidden) && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;

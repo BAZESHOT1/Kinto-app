@@ -5,6 +5,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { miniImageUrl, MINI_CATEGORY_LIST, type MiniApp } from '../../data/api';
 import { toggleMiniAdded, useMiniAdded } from '../../state/miniAdded';
+import { toggleMiniFavorite, useMiniFavorites } from '../../state/miniHome';
 import { useTheme } from '../../theme/useTheme';
 import { AppIcon } from './AppIcon';
 
@@ -94,7 +95,28 @@ export function BannerCarousel({ banners, onOpen }: { banners: MiniApp[]; onOpen
   );
 }
 
-/** Строка приложения: иконка, название, категория, описание, кнопка запуска. */
+/** Звезда «Избранного»: переключает приложение в sg:mini-favorites-v1, запуск карточки не трогает. */
+export function FavoriteStar({ app }: { app: MiniApp }) {
+  const theme = useTheme();
+  const fav = useMiniFavorites().includes(app.id);
+  return (
+    <Pressable
+      onPress={(e) => {
+        e.stopPropagation();
+        toggleMiniFavorite(app.id);
+      }}
+      accessibilityRole="button"
+      accessibilityState={{ selected: fav }}
+      accessibilityLabel={fav ? `Убрать ${app.name} из избранного` : `Добавить ${app.name} в избранное`}
+      hitSlop={8}
+      style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}
+    >
+      <Ionicons name={fav ? 'star' : 'star-outline'} size={22} color={fav ? theme.accent : theme.textDisabled} />
+    </Pressable>
+  );
+}
+
+/** Строка приложения: иконка, название, категория, описание, звезда избранного и кнопка запуска. */
 export function AppRow({ app, onOpen, width }: { app: MiniApp; onOpen: (a: MiniApp) => void; width?: number }) {
   const theme = useTheme();
   return (
@@ -106,6 +128,7 @@ export function AppRow({ app, onOpen, width }: { app: MiniApp; onOpen: (a: MiniA
         <Text style={{ color: theme.textDisabled, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{catLabel(app.category)}</Text>
         <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }} numberOfLines={1}>{app.description || 'Без описания'}</Text>
       </View>
+      <FavoriteStar app={app} />
       <View style={{ height: 32, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Открыть</Text>
       </View>

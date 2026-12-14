@@ -46,12 +46,15 @@ export interface Tokens {
   shadow: { shadowColor: string; shadowOpacity: number; shadowRadius: number; shadowOffset: { width: number; height: number }; elevation: number };
 }
 
+// Подложка с NEON-оттенком: тёмная — фиолетово-чёрная, светлая — тёплая с лавандой.
+// Оттенок сдвинут по hue при почти той же яркости, что и прежние нейтральные токены,
+// чтобы контраст пар text*/background|surface не ухудшался (textDisabled и так ниже AA).
 const dark: Tokens = {
   dark: true,
-  background: '#000000',
-  surface: '#101012',
-  surfaceElevated: '#161618',
-  surfacePressed: '#242426',
+  background: '#08080E',
+  surface: '#12111B',
+  surfaceElevated: '#1A1926',
+  surfacePressed: '#262534',
   line: 'rgba(255,255,255,0.10)',
   textPrimary: '#FFFFFF',
   textSecondary: '#8E8E93',
@@ -67,11 +70,11 @@ const dark: Tokens = {
   dangerSoft: 'rgba(255,69,58,0.16)',
   ringModule: '#30D158',
   ringNode: '#FFD60A',
-  bubbleOther: '#121214',
+  bubbleOther: '#151423',
   bubbleMine: '#E9820C',
   overlay: 'rgba(0,0,0,0.86)',
-  glass: 'rgba(10,10,12,0.88)',
-  glassStrong: 'rgba(10,10,12,0.97)',
+  glass: 'rgba(13,13,21,0.88)',
+  glassStrong: 'rgba(13,13,21,0.97)',
   glassBorder: 'rgba(255,255,255,0.10)',
   glassShadow: 'rgba(0,0,0,0.72)',
   shadow: { shadowColor: '#000', shadowOpacity: 0.55, shadowRadius: 22, shadowOffset: { width: 0, height: 10 }, elevation: 10 },
@@ -79,11 +82,12 @@ const dark: Tokens = {
 
 const light: Tokens = {
   dark: false,
-  background: '#F8FAFD',
+  // surface/surfaceElevated остаются чисто белыми: карточки отделяются от тёплой подложки, контраст на них неизменен.
+  background: '#FAF8F5',
   surface: '#FFFFFF',
   surfaceElevated: '#FFFFFF',
-  surfacePressed: '#F0F4FA',
-  line: '#E8EDF5',
+  surfacePressed: '#F8F3F5',
+  line: '#F1EAED',
   textPrimary: '#101828',
   textSecondary: '#667085',
   textDisabled: '#98A2B3',
@@ -98,11 +102,11 @@ const light: Tokens = {
   dangerSoft: 'rgba(240,68,56,0.12)',
   ringModule: '#12B76A',
   ringNode: '#F79009',
-  bubbleOther: '#F7F9FC',
+  bubbleOther: '#F9F7F4',
   bubbleMine: '#E8850C',
   overlay: 'rgba(16,24,40,0.38)',
-  glass: 'rgba(255,255,255,0.90)',
-  glassStrong: 'rgba(255,255,255,0.98)',
+  glass: 'rgba(255,251,248,0.90)',
+  glassStrong: 'rgba(255,251,248,0.98)',
   glassBorder: 'rgba(16,24,40,0.06)',
   glassShadow: 'rgba(16,24,40,0.16)',
   shadow: { shadowColor: '#101828', shadowOpacity: 0.10, shadowRadius: 18, shadowOffset: { width: 0, height: 8 }, elevation: 6 },

@@ -4,7 +4,7 @@
  */
 import { isGeoEnabled, setGeoEnabled } from '../../../src/geo/geoCollector';
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../../src/theme/useTheme';
@@ -28,6 +28,7 @@ import {
   humanError,
 } from '../../../src/data/queries';
 import { useStore } from '../../../src/state/useStore';
+import { ApiError, downloadMyExport } from '../../../src/data/api';
 
 /** Кто может добавлять пользователя в группы и каналы напрямую. */
 type InvitePrivacy = 'everyone' | 'shared' | 'chat' | 'nobody';
@@ -87,6 +88,77 @@ function GeoConsentSection() {
           </Text>
           {note ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{note}</Text> : null}
         </View>
+      </GlassCard>
+    </SettingsSection>
+  );
+}
+
+/**
+ * Сохранение экспортного JSON — по образцу saveToDevice (src/data/files.ts):
+ * web — скачивание blob через anchor, нативные — файл в кэше expo-file-system.
+ * expo-sharing в проекте нет, поэтому нативно показываем путь (как saveToDevice).
+ */
+async function saveExportFile(filename: string, text: string): Promise<void> {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (Platform.OS === 'web') {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    return;
+  }
+  const mod: any = await import('expo-file-system');
+  const dir = mod.cacheDirectory ?? '';
+  const path = `${dir}${safeName}`;
+  await mod.writeAsStringAsync(path, text, { encoding: mod.EncodingType?.UTF8 ?? 'utf8' });
+  Alert.alert('Данные экспортированы', `Сохранено в кэше устройства:\n${path}`);
+}
+
+function ExportDataSection() {
+  const theme = useTheme();
+  const pushToast = useStore((s) => s.pushToast);
+  const [busy, setBusy] = React.useState(false);
+
+  async function onExport() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const { text, filename } = await downloadMyExport();
+      await saveExportFile(filename, text);
+      pushToast({ kind: 'success', message: 'Данные экспортированы' });
+    } catch (e: unknown) {
+      if (e instanceof ApiError && e.code === 'export_too_large') {
+        const count = (e.details as { count?: number } | undefined)?.count;
+        pushToast({
+          kind: 'error',
+          message: count
+            ? `Экспорт слишком большой: ${count} сообщений (лимит 100 000)`
+            : 'Экспорт слишком большой: больше 100 000 сообщений',
+        });
+      } else {
+        pushToast({ kind: 'error', message: humanError(e) });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SettingsSection title="Мои данные" delay={180}>
+      <GlassCard>
+        <SettingsRow
+          icon="download-outline"
+          title="Экспортировать мои данные"
+          subtitle="JSON со всеми вашими чатами и сообщениями"
+          disabled={busy}
+          onPress={() => void onExport()}
+          right={busy ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
+        />
       </GlassCard>
     </SettingsSection>
   );
@@ -324,6 +396,8 @@ export default function PrivacyScreen() {
       </SettingsSection>
 
       <GeoConsentSection />
+
+      <ExportDataSection />
 
       <SettingsSection title="Как это работает" delay={200}>
         <GlassCard>

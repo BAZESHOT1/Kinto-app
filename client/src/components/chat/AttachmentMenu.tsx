@@ -6,6 +6,7 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import type { PickedFile } from '../file';
 import { fromB64 } from '../../crypto/core';
+import { PollComposer, type PollDraft } from './PollMessage';
 
 const WebInput = 'input' as unknown as React.FC<
   React.DetailedHTMLProps<React.InputHTMLAttributes<HTMLInputElement>, HTMLInputElement> & { ref?: React.Ref<HTMLInputElement> }
@@ -42,15 +43,24 @@ export function AttachmentMenu({
   onClose,
   onPicked,
   onError,
+  onPollCreate,
+  pollDisabled = false,
+  pollDisabledHint,
 }: {
   visible: boolean;
   onClose: () => void;
   onPicked: (files: PickedFile | PickedFile[]) => void;
   /** Ошибка выбора (например, нет доступа к галерее). */
   onError?: (message: string) => void;
+  /** Создать опрос (kind='poll'); без обработчика пункт скрыт. */
+  onPollCreate?: (draft: PollDraft) => void | Promise<void>;
+  /** E2E-чат: опросы недоступны (метаданные header.poll видны Hub). */
+  pollDisabled?: boolean;
+  pollDisabledHint?: string;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const [pollOpen, setPollOpen] = React.useState(false);
   const photoRef = React.useRef<HTMLInputElement | null>(null);
   const fileRef = React.useRef<HTMLInputElement | null>(null);
   const cameraRef = React.useRef<HTMLInputElement | null>(null);
@@ -93,6 +103,7 @@ export function AttachmentMenu({
   };
 
   return (
+    <>
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.root}>
         <Pressable
@@ -140,6 +151,22 @@ export function AttachmentMenu({
               onPress={() => cameraRef.current?.click()}
             />
           ) : null}
+          {onPollCreate ? (
+            <AttachItem
+              icon="stats-chart-outline"
+              label="Опрос"
+              hint={pollDisabled ? pollDisabledHint ?? 'Недоступно в этом чате' : 'Вопрос с вариантами ответов'}
+              color={pollDisabled ? theme.textDisabled : theme.accent}
+              onPress={() => {
+                if (pollDisabled) {
+                  onError?.(pollDisabledHint ?? 'Опросы недоступны в этом чате');
+                  return;
+                }
+                onClose();
+                setPollOpen(true);
+              }}
+            />
+          ) : null}
 
           {web ? (
             <>
@@ -158,6 +185,16 @@ export function AttachmentMenu({
         </MotiView>
       </View>
     </Modal>
+    {onPollCreate ? (
+      <PollComposer
+        visible={pollOpen}
+        onClose={() => setPollOpen(false)}
+        onSubmit={async (draft) => {
+          await onPollCreate(draft);
+        }}
+      />
+    ) : null}
+    </>
   );
 }
 

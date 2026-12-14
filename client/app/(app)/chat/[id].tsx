@@ -80,17 +80,22 @@ import { AttachmentsGallery } from '../../../src/components/chat/AttachmentsGall
 import { CommentsSheet, type CommentsPost } from '../../../src/components/chat/CommentsSheet';
 import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
+import type { PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
 import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage } from '../../../src/data/queries';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   attachManyAndSendWithProgress,
+  cancelScheduledMessage,
   decryptEnvelopeAuto,
   decryptMany,
+  loadScheduledMessages,
   retryOutboxItem,
+  scheduleMessage,
   sendMessage,
   type ViewMessage,
 } from '../../../src/data/messaging';
+import { SchedulePicker, formatScheduledBadge, formatScheduledFull } from '../../../src/components/chat/SchedulePicker';
 
 /** Уже подгруженные старые страницы по чатам: повторный вход и прокрутка вверх — без сети. */
 const olderCache = new Map<string, ViewMessage[]>();
@@ -235,6 +240,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const fwdDraft = useForwardDraft((s) => (s.draft && s.draft.targetChatId === chatId ? s.draft : null));
   const [editing, setEditing] = useState<ViewMessage | null>(null);
   const [deleteChoice, setDeleteChoice] = useState<{ message: ViewMessage; buttons: Array<{ text: string; onPress: () => void }> } | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduledCancelTarget, setScheduledCancelTarget] = useState<ViewMessage | null>(null);
   const [sheetMessage, setSheetMessage] = useState<ViewMessage | null>(null);
   const [reactionTarget, setReactionTarget] = useState<ViewMessage | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
@@ -474,6 +481,25 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     });
   }, []);
 
+  // Отложенные свои сообщения: при входе в чат тянем с Hub и держим как optimistic пузыри
+  // (при доставке серверная копия с тем же clientId их заменит — см. эффект arrived ниже).
+  const scheduledLoadedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chatId || !chat || !myUsername || !transportOnline) return;
+    const key = `${chatId}:${myUsername}`;
+    if (scheduledLoadedForRef.current === key) return;
+    scheduledLoadedForRef.current = key;
+    let alive = true;
+    void loadScheduledMessages(chat, myUsername)
+      .then((list) => {
+        if (alive) list.forEach((m) => upsertOptimistic(m));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [chatId, chat, myUsername, transportOnline, upsertOptimistic]);
+
   /**
    * Склейка истории: older (пагинация) + серверные data + локальные optimistic.
    * Дубликаты убираются по clientId (сервер вернул то же сообщение) и по id.
@@ -531,13 +557,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   );
 
   // Сохраняем ленту на диск: 40 прочитанных + 40 непрочитанных, не больше.
+  // Отложенные пузыри в кэш/превью не кладём: их берём с Hub при входе (loadScheduledMessages).
   useEffect(() => {    if (!chatId || !allMessages.length) return;
     const lastRead = Number(chat?.lastReadSeq ?? 0);
-    const read = allMessages.filter((m) => Number(m.seq) > 0 && Number(m.seq) <= lastRead).slice(-40);
-    const unread = allMessages.filter((m) => Number(m.seq) > lastRead).slice(-40);
-    const keep = read.length || unread.length ? [...read, ...unread] : allMessages.slice(-80);
+    const visible = allMessages.filter((m) => !m.scheduledId);
+    const read = visible.filter((m) => Number(m.seq) > 0 && Number(m.seq) <= lastRead).slice(-40);
+    const unread = visible.filter((m) => Number(m.seq) > lastRead).slice(-40);
+    const keep = read.length || unread.length ? [...read, ...unread] : visible.slice(-80);
     saveMessages(chatId, keep);
-    const last = allMessages[allMessages.length - 1];
+    const last = visible[visible.length - 1];
     if (last && (last.text || last.kind !== 'text')) {
       useStore.getState().setChatPreview(chatId, {
         id: last.id,
@@ -1558,6 +1586,199 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     proceed();
   }
 
+  /* --- отложенная отправка: только онлайн, без локальной очереди --- */
+  function scheduledErrorText(e: unknown): string {
+    const code = (e as { code?: string }).code;
+    if (code === 'send_at_in_past') return 'Время отправки уже прошло — выберите другое.';
+    if (code === 'send_at_too_far') return 'Нельзя запланировать дальше чем на год.';
+    if (code === 'invalid_send_at') return 'Некорректное время отправки.';
+    if (code === 'too_many_scheduled') return 'Слишком много отложенных сообщений.';
+    if (e instanceof Error && e.message && e.message !== 'device_keys_missing') return e.message;
+    return humanError(e);
+  }
+
+  function openSchedulePicker() {
+    if (editing) {
+      pushToast({ kind: 'error', message: 'Отредактированное сообщение нельзя запланировать — отправьте как есть или отмените правку.' });
+      return;
+    }
+    if (fwdDraft) {
+      pushToast({ kind: 'error', message: 'Отложенная пересылка пока недоступна.' });
+      return;
+    }
+    if (!text.trim() && pendingFiles.length === 0) return;
+    if (!canCompose) {
+      setError(!chat ? 'Чат ещё загружается. Подождите пару секунд.' : 'Ключ чата ещё не получен. Подключитесь к Hub или модулю и повторите.');
+      return;
+    }
+    if (!transportOnline) {
+      pushToast({
+        kind: 'error',
+        message: 'Отложенные сообщения требуют интернет-соединения. Сейчас нет связи с сервером — сообщение не запланировано.',
+      });
+      return;
+    }
+    setScheduleOpen(true);
+  }
+
+  async function onScheduleConfirm(date: Date) {
+    setScheduleOpen(false);
+    if (!transportOnline) {
+      pushToast({
+        kind: 'error',
+        message: 'Отложенные сообщения требуют интернет-соединения. Сейчас нет связи с сервером — сообщение не запланировано.',
+      });
+      return;
+    }
+    const sendAt = date.toISOString();
+    const body = text.trim();
+    const attached = pendingFiles;
+    const clientId = makeClientId();
+    const replyId = replyTo?.id;
+    const prevReply = replyTo;
+    const postAsChannel = isChannel;
+    setSending(true);
+    setError('');
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setNewCount(0);
+    pendingScrollRef.current = true;
+    try {
+      sounds.send();
+      haptics.send();
+    } catch {
+      /* звук не критичен */
+    }
+
+    if (attached.length) {
+      const attachments = attached.map((f) => ({
+        id: '',
+        key: '',
+        name: f.name,
+        mime: f.mime,
+        size: f.bytes.length,
+        duration: f.duration,
+        ...(f.gif ? { gif: true } : {}),
+      }));
+      const firstImg = attached.find((f) => f.mime.toLowerCase().startsWith('image/'));
+      upsertOptimistic({
+        id: clientId,
+        clientId,
+        seq: Number.MAX_SAFE_INTEGER,
+        senderUsername: myUsername,
+        mine: true,
+        createdAt: new Date().toISOString(),
+        kind: 'media',
+        text: body || undefined,
+        file: attachments[0],
+        files: attachments,
+        replyTo: replyId ?? null,
+        scheme: isE2e ? 'e2e' : 'server',
+        reactions: [],
+        delivered: false,
+        failed: false,
+        pending: true,
+        asChannel: postAsChannel,
+        scheduledAt: sendAt,
+        uploadStage: 'compress',
+        uploadProgress: 0,
+        localPreview: firstImg ? bytesToDataUri(firstImg.bytes, firstImg.mime) : undefined,
+      });
+      hardClearInput();
+      setPendingFiles([]);
+      setReplyTo(null);
+      try {
+        const vm = await attachManyAndSendWithProgress(chatId, attached, body, myUsername, {
+          clientId,
+          replyTo: replyId,
+          asChannel: postAsChannel,
+          scheduledAt: sendAt,
+        }, {
+          onPreview: (dataUri) => patchOptimistic(clientId, { localPreview: dataUri }),
+          onStage: (stage) => patchOptimistic(clientId, { uploadStage: stage, pending: true, failed: false }),
+          onProgress: (progress) => patchOptimistic(clientId, { uploadProgress: progress }),
+        });
+        upsertOptimistic({ ...vm, clientId: vm.clientId ?? clientId, uploadStage: null, uploadProgress: 1 });
+        pushToast({ kind: 'success', message: `Запланировано на ${formatScheduledFull(sendAt)}` });
+      } catch (e: unknown) {
+        removeOptimistic(clientId);
+        setPendingFiles(attached);
+        setText(body);
+        setTimeout(() => setText(body), 320);
+        if (prevReply) setReplyTo(prevReply);
+        pushToast({ kind: 'error', message: scheduledErrorText(e) });
+        haptics.error();
+        sounds.error();
+      }
+      setSending(false);
+      return;
+    }
+
+    upsertOptimistic({
+      id: clientId,
+      clientId,
+      seq: Number.MAX_SAFE_INTEGER,
+      senderUsername: myUsername,
+      mine: true,
+      createdAt: new Date().toISOString(),
+      kind: 'text',
+      text: body,
+      replyTo: replyId ?? null,
+      scheme: isE2e ? 'e2e' : 'server',
+      reactions: [],
+      delivered: false,
+      failed: false,
+      pending: true,
+      asChannel: postAsChannel,
+      scheduledAt: sendAt,
+    });
+    hardClearInput();
+    setReplyTo(null);
+    try {
+      const vm = await scheduleMessage(chatId, { text: body }, 'text', myUsername, {
+        sendAt,
+        replyTo: replyId,
+        clientId,
+        asChannel: postAsChannel,
+      });
+      upsertOptimistic(vm);
+      pushToast({ kind: 'success', message: `Запланировано на ${formatScheduledFull(sendAt)}` });
+    } catch (e: unknown) {
+      removeOptimistic(clientId);
+      setText(body);
+      setTimeout(() => setText(body), 320);
+      if (prevReply) setReplyTo(prevReply);
+      pushToast({ kind: 'error', message: scheduledErrorText(e) });
+      haptics.error();
+      sounds.error();
+    }
+    setSending(false);
+  }
+
+  async function confirmCancelScheduled() {
+    const m = scheduledCancelTarget;
+    setScheduledCancelTarget(null);
+    if (!m) return;
+    const key = m.clientId ?? m.id;
+    if (!m.scheduledId) {
+      removeOptimistic(key);
+      return;
+    }
+    try {
+      await cancelScheduledMessage(m.scheduledId);
+      removeOptimistic(key);
+      pushToast({ kind: 'success', message: 'Отложенная отправка отменена' });
+    } catch (e: unknown) {
+      if ((e as { status?: number }).status === 404) {
+        removeOptimistic(key);
+        pushToast({ kind: 'error', message: 'Сообщение уже отправлено или отменено' });
+        void chatQuery.refetch().catch(() => undefined);
+        return;
+      }
+      pushToast({ kind: 'error', message: scheduledErrorText(e) });
+    }
+  }
+
   // Панель эмодзи/стикеров/GIF (на ПК она в оболочке и общается с диалогом через шину).
   // Поле пусто — стикер/эмодзи/GIF уходят сразу и без фона; в поле есть текст — вставляются в него.
   const panelRef = useRef<{
@@ -1766,6 +1987,60 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setPendingFiles((prev) => [...prev, ...files].slice(0, 10));
     setError('');
     setTimeout(() => inputRef.current?.focus(), 60);
+  }
+
+  /** Опрос: kind='poll', text=вопрос, метаданные — в header.poll (только серверные чаты). */
+  async function sendPoll(draft: PollDraft) {
+    if (isE2e) {
+      pushToast({ kind: 'error', message: 'Опросы недоступны в секретных чатах' });
+      return;
+    }
+    if (!canCompose) {
+      pushToast({ kind: 'error', message: 'Чат ещё загружается — попробуйте через мгновение.' });
+      return;
+    }
+    const clientId = makeClientId();
+    const postAsChannel = isChannel;
+    const poll = { question: draft.question, options: draft.options, multiple: draft.multiple, anonymous: draft.anonymous };
+    const optimistic: ViewMessage = {
+      id: clientId,
+      clientId,
+      seq: Number.MAX_SAFE_INTEGER,
+      senderUsername: myUsername,
+      mine: true,
+      createdAt: new Date().toISOString(),
+      kind: 'poll',
+      text: draft.question,
+      poll: { ...poll, closed: false, results: { counts: draft.options.map(() => 0), voters: 0, myChoices: null, closed: false } },
+      replyTo: replyTo?.id ?? null,
+      scheme: 'server',
+      reactions: [],
+      delivered: false,
+      failed: false,
+      pending: true,
+      asChannel: postAsChannel,
+    };
+    upsertOptimistic(optimistic);
+    setReplyTo(null);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    pendingScrollRef.current = true;
+    try {
+      const vm = await sendMessage(chatId, { text: draft.question }, 'poll', myUsername, {
+        clientId,
+        replyTo: optimistic.replyTo ?? undefined,
+        asChannel: postAsChannel,
+        scheme: 'server',
+        poll,
+      });
+      upsertOptimistic({ ...vm, poll: vm.poll ?? optimistic.poll, clientId: vm.clientId ?? clientId });
+      if (vm.delivered && !String(vm.id).startsWith('loc-')) commitToCache({ ...vm, poll: vm.poll ?? optimistic.poll, clientId: vm.clientId ?? clientId });
+      await chatQuery.refetch().catch(() => undefined);
+      if (vm.delivered) scheduleOptimisticCleanup(clientId);
+    } catch (e: unknown) {
+      patchOptimistic(clientId, { pending: false, failed: true });
+      pushToast({ kind: 'error', message: humanError(e) });
+    }
   }
 
   /** Голосовое уходит сразу по окончании записи, без черновика. */
@@ -2264,6 +2539,36 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     [flashIds, viewCounts, searchActive, searchQuery, highlightedId, secret, canPostAsChannel, isChannel, chat?.title, myRole, rolesByUsername, memberPresence, theme],
   );
   const renderRowRef = useRef<(info: { item: Row; index: number }) => React.ReactElement | null>(() => null);
+  // Бейдж отложенного пузыря: тап открывает лист отмены (long-press пузыря — тоже).
+  const renderScheduledBadge = (m: ViewMessage) => {
+    if (!m.scheduledId || !m.scheduledAt) return null;
+    return (
+      <Pressable
+        onPress={() => setScheduledCancelTarget(m)}
+        accessibilityRole="button"
+        accessibilityLabel={`Запланировано на ${formatScheduledFull(m.scheduledAt)}. Нажмите, чтобы отменить отправку`}
+        style={({ pressed }) => ({
+          alignSelf: m.mine ? 'flex-end' : 'flex-start',
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 5,
+          marginTop: 4,
+          marginRight: m.mine ? 12 : 0,
+          marginLeft: m.mine ? 0 : 12,
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          borderRadius: 12,
+          backgroundColor: theme.accentSoft,
+          opacity: pressed ? 0.75 : 1,
+        })}
+      >
+        <Ionicons name="time-outline" size={12} color={theme.accent} />
+        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+          {`Отправка в ${formatScheduledBadge(m.scheduledAt)}`}
+        </Text>
+      </Pressable>
+    );
+  };
   renderRowRef.current = ({ item: row, index }) => {
     if (row.divider) {
       return (
@@ -2292,9 +2597,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onUsernamePress={(username) => void captureOrigin(avatarRef as never).then(() => router.push(`/user/${username}` as never))}
                     />
                   ) : row.albumFiles ? (
+                    <>
                     <MediaAlbum
                       messages={row.albumFiles}
                       onOpenMenu={(frame) => {
+                        if (row.m.scheduledId) {
+                          setScheduledCancelTarget(row.m);
+                          return;
+                        }
                         setMenuAnchor(frame);
                         setReactionTarget(row.m);
                         setSheetMessage(row.m);
@@ -2333,9 +2643,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                           : undefined
                       }
                     />
+                    {renderScheduledBadge(row.m)}
+                    </>
                   ) : (
+                    <>
                     <MessageBubble
                       item={row.m}
+                      chatId={chatId}
                       group={row.group}
                       plate={chat?.type === 'direct'}
                       post={isChannel}
@@ -2343,6 +2657,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onReply={() => startReply(row.m)}
                       onDelete={() => confirmDelete(row.m)}
                       onOpenMenu={(frame) => {
+                        if (row.m.scheduledId) {
+                          setScheduledCancelTarget(row.m);
+                          return;
+                        }
                         if (Platform.OS === 'web') (globalThis as { getSelection?: () => Selection | null }).getSelection?.()?.removeAllRanges();
                         setMenuAnchor(frame);
                         // Оба меню открываются ОДНОВРЕМЕННО: реакции над
@@ -2400,6 +2718,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onRetryUpload={uploadsRef.current.has(row.m.id) ? () => retryUpload(row.m.id) : undefined}
                       onCancelUpload={uploadsRef.current.has(row.m.id) ? () => cancelUpload(row.m.id) : undefined}
                     />
+                    {renderScheduledBadge(row.m)}
+                    </>
                   )}
                 </View>
 
@@ -2845,15 +3165,32 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               maxSeconds={channel === 'internet' ? 3600 : 60}
             />
           ) : null}
+          {(text.trim() || pendingFiles.length > 0) && !editing && !fwdDraft ? (
+            <Pressable
+              onPress={openSchedulePicker}
+              accessibilityRole="button"
+              accessibilityLabel="Запланировать отправку"
+              hitSlop={6}
+              style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
+            >
+              <Glass radius={26} fill={GLASS_FILL_BUTTON} intensity={72} style={styles.attach}>
+                <Ionicons name="time-outline" size={25} color={theme.accent} />
+              </Glass>
+            </Pressable>
+          ) : null}
           {text.trim() || editing || pendingFiles.length || fwdDraft ? (
           <Animated.View style={{ transform: [{ scale: sendScale }] }}>
             <Pressable
               onPress={() => void onSend()}
+              onLongPress={() => {
+                if (!editing && !fwdDraft) openSchedulePicker();
+              }}
+              delayLongPress={450}
               onPressIn={() => pressSend(true)}
               onPressOut={() => pressSend(false)}
               disabled={(!text.trim() && pendingFiles.length === 0 && !fwdDraft) || (sending && Boolean(editing))}
               accessibilityRole="button"
-              accessibilityLabel={editing ? 'Сохранить изменения' : 'Отправить'}
+              accessibilityLabel={editing ? 'Сохранить изменения' : 'Отправить. Долгое нажатие — запланировать отправку'}
               style={({ pressed }) => [
                 {
                   opacity: !canCompose || (!text.trim() && pendingFiles.length === 0 && !fwdDraft) || (sending && Boolean(editing)) ? 0.45 : pressed ? 0.85 : 1,
@@ -2894,7 +3231,59 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onClose={() => setAttachOpen(false)}
           onPicked={onAttach}
           onError={(message) => pushToast({ kind: 'error', message })}
+          onPollCreate={(draft) => void sendPoll(draft)}
+          pollDisabled={isE2e || !transportOnline}
+          pollDisabledHint={isE2e ? 'Опросы недоступны в секретных чатах' : 'Опросы доступны только с интернетом'}
         />
+
+        <SchedulePicker
+          visible={scheduleOpen}
+          onClose={() => setScheduleOpen(false)}
+          onConfirm={(d) => void onScheduleConfirm(d)}
+        />
+
+        <Modal visible={Boolean(scheduledCancelTarget)} transparent animationType="fade" onRequestClose={() => setScheduledCancelTarget(null)}>
+          <Pressable
+            style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 24 }}
+            onPress={() => setScheduledCancelTarget(null)}
+          >
+            <Pressable
+              onPress={(e) => e.stopPropagation()}
+              style={{ width: '100%', maxWidth: 360, borderRadius: 22, padding: 18, gap: 10, backgroundColor: theme.surfaceElevated, borderWidth: 1, borderColor: theme.line }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons name="time-outline" size={19} color={theme.accent} />
+                <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>Отложенное сообщение</Text>
+              </View>
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+                {scheduledCancelTarget?.scheduledAt
+                  ? `Будет отправлено ${formatScheduledFull(scheduledCancelTarget.scheduledAt)}`
+                  : 'Запланированная отправка'}
+              </Text>
+              {scheduledCancelTarget?.text ? (
+                <Text style={{ color: theme.textPrimary, fontSize: 14 }} numberOfLines={4}>
+                  {scheduledCancelTarget.text}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Отменить отправку"
+                onPress={() => void confirmCancelScheduled()}
+                style={({ pressed }) => ({ paddingVertical: 13, borderRadius: 14, alignItems: 'center', backgroundColor: theme.dangerSoft, opacity: pressed ? 0.8 : 1 })}
+              >
+                <Text style={{ color: theme.danger, fontSize: 15, fontWeight: '700' }}>Отменить отправку</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Закрыть"
+                onPress={() => setScheduledCancelTarget(null)}
+                style={({ pressed }) => ({ paddingVertical: 13, borderRadius: 14, alignItems: 'center', backgroundColor: theme.surfaceElevated, opacity: pressed ? 0.8 : 1 })}
+              >
+                <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '600' }}>Оставить</Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
 
         <ChatMenu
           visible={menuOpen}

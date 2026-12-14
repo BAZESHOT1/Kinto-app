@@ -847,6 +847,16 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           </InfoSection>
         )}
 
+        <InfoSection>
+          <InfoRow
+            icon="folder-outline"
+            value="Общие медиа"
+            label="Медиа, файлы, ссылки и голосовые"
+            trailing="chevron-forward"
+            onPress={() => router.push(`/chat/${chatId}/media` as never)}
+          />
+        </InfoSection>
+
         {backgroundOpen && chat.canSetBackground ? (
           <GlassCard style={{ marginTop: 10, padding: 14 }}>
             <BackgroundSetting

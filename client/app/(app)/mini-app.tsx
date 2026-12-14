@@ -8,6 +8,7 @@ import { useTheme } from '../../src/theme/useTheme';
 import { MiniFrame, type MiniInit, type MiniRpcResult } from '../../src/components/mini/MiniFrame';
 import { ConsentSheet, type ConsentRequest } from '../../src/components/mini/ConsentSheet';
 import { loadAvatar } from '../../src/components/Avatar';
+import { recordMiniLaunch } from '../../src/state/miniHome';
 
 type ConsentResult = { allow: string[]; deny: string[] } | null;
 const METHODS = new Set(['user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history']);
@@ -53,6 +54,7 @@ export default function MiniAppScreen() {
         }
         const l = await api.api.miniLaunch(id);
         if (!alive) return;
+        recordMiniLaunch(id);
         first.current = l;
         state.current = { ...state.current, declared: l.declared, granted: l.granted, denied: l.denied };
         setInfo({ url: l.url, origin: l.origin });
@@ -64,7 +66,8 @@ export default function MiniAppScreen() {
   }, [id, ask, close]);
 
   const getInit = React.useCallback(async (): Promise<MiniInit> => {
-    const l = first.current ?? (await api.api.miniLaunch(id));
+    // Повторный запуск эндпоинта (перезагрузка фрейма) — тоже успешный запуск для «Недавних».
+    const l = first.current ?? (await api.api.miniLaunch(id).then((v) => { recordMiniLaunch(id); return v; }));
     first.current = null;
     state.current = { ...state.current, declared: l.declared, granted: l.granted, denied: l.denied };
     return { ticket: l.ticket, declared: l.declared, granted: l.granted, denied: l.denied };

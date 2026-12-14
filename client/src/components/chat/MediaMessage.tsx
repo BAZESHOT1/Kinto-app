@@ -25,6 +25,18 @@ import { useGifBlocked } from '../../data/stickers';
 import { retryLong, useLongProgress } from '../../data/longText';
 import { BlockedMark } from '../stickers/BlockedMark';
 import { cycleVoiceSpeed, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
+import { copyText } from '../../utils/clipboard';
+import {
+  getCachedTranscript,
+  getTranscriptionSupport,
+  TranscribeError,
+  transcribeVoice,
+  transcriptCacheKey,
+  TRANSCRIBE_UNAVAILABLE_MSG,
+  type TranscribeProgress,
+  type TranscribeResult,
+  type TranscriptionSupport,
+} from './transcribe';
 
 /** Состояние передачи голосового по kMesh/сети: заливка волны по мере отправки или докачки. */
 export interface VoiceTransfer {
@@ -465,7 +477,99 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
   const timeColor = theme.dark ? 'rgba(255,255,255,0.7)' : theme.textSecondary;
   const shown = playing || position > 0 ? position : duration;
 
+  /* Расшифровка голосового: кнопка под карточкой, результат — раскрывающийся текст под пузырём.
+     Видна только у готовых голосовых (не во время передачи по kMesh/сети). */
+  const showTranscribe = !transfer && Boolean(item.file?.id);
+  const transcriptKey = transcriptCacheKey(item);
+  const [transcript, setTranscript] = React.useState<TranscribeResult | null>(() => getCachedTranscript(transcriptKey));
+  const [transcribeBusy, setTranscribeBusy] = React.useState<TranscribeProgress['stage'] | null>(null);
+  const [downloadPct, setDownloadPct] = React.useState<number | undefined>(undefined);
+  const [transcribeError, setTranscribeError] = React.useState<string | null>(null);
+  const [transcribeErrorRetry, setTranscribeErrorRetry] = React.useState(true);
+  const [transcriptExpanded, setTranscriptExpanded] = React.useState(false);
+  const [transcriptCopied, setTranscriptCopied] = React.useState(false);
+  const [transcribeSupport, setTranscribeSupport] = React.useState<TranscriptionSupport | null>(null);
+  const transcribeRunRef = React.useRef(false);
+  // Экземпляр пузыря может переиспользоваться для другого сообщения: состояние расшифровки
+  // прежнего голосового не должно «переехать» на новое.
+  const currentTranscriptKeyRef = React.useRef(transcriptKey);
+  currentTranscriptKeyRef.current = transcriptKey;
+  const prevTranscriptKeyRef = React.useRef(transcriptKey);
+  React.useEffect(() => {
+    if (prevTranscriptKeyRef.current === transcriptKey) return;
+    prevTranscriptKeyRef.current = transcriptKey;
+    setTranscript(getCachedTranscript(transcriptKey));
+    setTranscribeBusy(null);
+    setTranscribeError(null);
+    setTranscriptExpanded(false);
+    setTranscriptCopied(false);
+    transcribeRunRef.current = false;
+  }, [transcriptKey]);
+
+  React.useEffect(() => {
+    if (!showTranscribe) return undefined;
+    let alive = true;
+    void getTranscriptionSupport()
+      .then((s) => {
+        if (alive) setTranscribeSupport(s);
+      })
+      .catch(() => {
+        if (alive) setTranscribeSupport({ available: false });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [showTranscribe, item.id]);
+
+  const runTranscribe = React.useCallback(() => {
+    if (transcribeRunRef.current) return;
+    transcribeRunRef.current = true;
+    setTranscribeError(null);
+    setTranscriptCopied(false);
+    setDownloadPct(undefined);
+    setTranscribeBusy('decode');
+    void (async () => {
+      try {
+        const result = await transcribeVoice(item, (p) => {
+          setTranscribeBusy(p.stage);
+          if (typeof p.pct === 'number') setDownloadPct(p.pct);
+        });
+        // Пока расшифровывалось, канва пузыря успела переиспользоваться — результат уже в кэше по ключу.
+        if (currentTranscriptKeyRef.current !== transcriptKey) return;
+        setTranscript(result);
+        setTranscriptExpanded(true);
+      } catch (e) {
+        if (currentTranscriptKeyRef.current !== transcriptKey) return;
+        setTranscribeErrorRetry(!(e instanceof TranscribeError && e.code === 'unavailable'));
+        setTranscribeError(e instanceof TranscribeError ? e.message : 'Расшифровка не удалась. Попробуйте ещё раз.');
+      } finally {
+        transcribeRunRef.current = false;
+        setTranscribeBusy(null);
+      }
+    })();
+  }, [item]);
+
+  const copyTranscript = React.useCallback(() => {
+    const text = transcript?.text;
+    if (!text) return;
+    void copyText(text).then((ok) => {
+      if (!ok) return;
+      setTranscriptCopied(true);
+      setTimeout(() => setTranscriptCopied(false), 1600);
+    });
+  }, [transcript]);
+
+  const transcribeBusyLabel =
+    transcribeBusy === 'download'
+      ? typeof downloadPct === 'number'
+        ? `Загрузка модели… ${Math.round(downloadPct * 100)}%`
+        : 'Загрузка модели…'
+      : transcribeBusy === 'decode'
+        ? 'Читаем аудио…'
+        : 'Расшифровываем…';
+
   return (
+    <View style={{ width: Math.min(width, 280) }}>
     <Pressable
       onPress={() =>
         delayedTap(() => {
@@ -476,7 +580,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
       disabled={busy}
       accessibilityRole="button"
       accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
-      style={({ pressed }) => [styles.audioCard, { width: Math.min(width, 280), opacity: pressed ? 0.85 : 1 }]}
+      style={({ pressed }) => [styles.audioCard, { width: '100%', opacity: pressed ? 0.85 : 1 }]}
     >
       <View style={[styles.audioPlay, { backgroundColor: theme.accent }]}>
         {transfer?.failed ? (
@@ -545,6 +649,78 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
         </View>
       </View>
     </Pressable>
+    {showTranscribe ? (
+      <View style={styles.transcriptWrap}>
+        {transcribeBusy ? (
+          <View style={styles.transcriptRow}>
+            <ActivityIndicator size="small" color={played} />
+            <Text style={[styles.transcriptBtnText, { color: timeColor }]}>{transcribeBusyLabel}</Text>
+          </View>
+        ) : transcript ? (
+          <>
+            <Pressable
+              onPress={() => setTranscriptExpanded((v) => !v)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={transcriptExpanded ? 'Скрыть расшифровку' : 'Показать расшифровку'}
+              style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
+            >
+              <Ionicons name={transcriptExpanded ? 'chevron-down' : 'chevron-forward'} size={13} color={played} />
+              <Text style={[styles.transcriptBtnText, { color: timeColor }]}>
+                Расшифровка{transcript.truncated ? ' · первые 10 минут' : ''}
+              </Text>
+            </Pressable>
+            {transcriptExpanded ? (
+              <View style={{ gap: 4 }}>
+                <Text selectable style={[styles.transcriptText, { color: timeColor }]}>
+                  {transcript.text}
+                </Text>
+                <Pressable
+                  onPress={copyTranscript}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Копировать расшифровку"
+                  style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
+                >
+                  <Ionicons name={transcriptCopied ? 'checkmark' : 'copy-outline'} size={13} color={played} />
+                  <Text style={[styles.transcriptBtnText, { color: timeColor }]}>{transcriptCopied ? 'Скопировано' : 'Копировать'}</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </>
+        ) : transcribeError ? (
+          <View style={{ gap: 3 }}>
+            <Text style={[styles.transcriptText, { color: theme.danger }]}>{transcribeError}</Text>
+            {transcribeErrorRetry ? (
+              <Pressable
+                onPress={runTranscribe}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Повторить расшифровку"
+                style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
+              >
+                <Ionicons name="refresh" size={13} color={played} />
+                <Text style={[styles.transcriptBtnText, { color: timeColor }]}>Повторить</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : transcribeSupport && !transcribeSupport.available ? (
+          <Text style={[styles.transcriptText, { color: timeColor }]}>{transcribeSupport.reason ?? TRANSCRIBE_UNAVAILABLE_MSG}</Text>
+        ) : (
+          <Pressable
+            onPress={runTranscribe}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Расшифровать голосовое сообщение"
+            style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
+          >
+            <Ionicons name="document-text-outline" size={14} color={played} />
+            <Text style={[styles.transcriptBtnText, { color: played }]}>Расшифровать</Text>
+          </Pressable>
+        )}
+      </View>
+    ) : null}
+    </View>
   );
 }
 
@@ -762,6 +938,10 @@ const styles = StyleSheet.create({
   audioPlay: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
   waveRow: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 26 },
   speedBtn: { marginLeft: 'auto', minWidth: 36, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  transcriptWrap: { marginTop: 3, paddingHorizontal: 2, gap: 3 },
+  transcriptRow: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start' },
+  transcriptBtnText: { fontSize: 12, fontWeight: '600' },
+  transcriptText: { fontSize: 12.5, lineHeight: 17 },
   docCard: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 9, borderRadius: 14, borderWidth: 1 },
   docIcon: { width: 38, height: 38, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   docDownload: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
