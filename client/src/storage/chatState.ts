@@ -1,6 +1,6 @@
 /**
  * Синхронное состояние чатов для мгновенного первого кадра:
- * last_read_msg_id, позиции скролла, черновики и кэш метаданных.
+ * last_read_msg_id, черновики и кэш метаданных.
  *
  * Черновики: локальный слой (syncKv, plaintext на устройстве) — кэш и офлайн-
  * фолбэк; поверх него кросс-девайсная синхронизация (нижняя часть файла):
@@ -13,7 +13,6 @@ import { getServerChatKey, loadChatKey } from '../data/chatkit';
 import { useStore } from '../state/useStore';
 
 const READ_PREFIX = 'chat:read:';
-const SCROLL_PREFIX = 'chat:scroll:';
 const DRAFT_PREFIX = 'chat:draft:';
 const DRAFT_META_PREFIX = 'chat:draft-meta:';
 const DRAFT_SYNC_PREFIX = 'chat:draft-sync:';
@@ -29,52 +28,12 @@ export function setLastReadMessageId(chatId: string, messageId: string): void {
   syncKv.setString(READ_PREFIX + chatId, messageId);
 }
 
-/** Сохранённая позиция ленты: абсолютный offset + якорное сообщение (верхний видимый) + время. */
-export interface SavedScroll {
-  offset: number;
-  anchorId: string | null;
-  ts: number;
-}
-
-/**
- * Читает новую JSON-форму ({offset, anchorId, ts}) и легаси-форму (простое число offset):
- * старые записи встречаются после обновления и у пользователей с долгой сессией.
+/*
+ * Сохранённой позиции скролла больше нет: открытие чата всегда встаёт по
+ * messenger-правилу (низ ленты / первое непрочитанное), а не на место, где
+ * пользователь остановился в прошлой сессии. Старые ключи `chat:scroll:*`
+ * в syncKv остаются осиротевшими — не читаются и не пишутся.
  */
-export function getSavedScroll(chatId: string): SavedScroll | null {
-  const raw = syncKv.getString(SCROLL_PREFIX + chatId);
-  if (raw === null) return null;
-  if (raw.trimStart().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(raw) as Partial<SavedScroll>;
-      const offset = Number(parsed.offset);
-      if (!Number.isFinite(offset)) return null;
-      return {
-        offset: Math.max(0, offset),
-        anchorId: typeof parsed.anchorId === 'string' && parsed.anchorId ? parsed.anchorId : null,
-        ts: Number(parsed.ts) || 0,
-      };
-    } catch {
-      return null;
-    }
-  }
-  const value = Number(raw);
-  return Number.isFinite(value) ? { offset: Math.max(0, value), anchorId: null, ts: 0 } : null;
-}
-
-export function getSavedScrollOffset(chatId: string): number | null {
-  return getSavedScroll(chatId)?.offset ?? null;
-}
-
-export function setSavedScroll(chatId: string, entry: { offset: number; anchorId?: string | null; ts?: number }): void {
-  syncKv.setString(
-    SCROLL_PREFIX + chatId,
-    JSON.stringify({ offset: Math.max(0, entry.offset), anchorId: entry.anchorId ?? null, ts: entry.ts ?? Date.now() }),
-  );
-}
-
-export function setSavedScrollOffset(chatId: string, offset: number): void {
-  setSavedScroll(chatId, { offset });
-}
 
 export function getDraft(chatId: string): string {
   return syncKv.getString(DRAFT_PREFIX + chatId) ?? '';
