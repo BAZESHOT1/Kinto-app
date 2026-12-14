@@ -383,6 +383,18 @@ export function manageError(e: unknown): string {
       case 'banned':
       case 'user_banned':
         return 'Доступ запрещён: пользователь заблокирован в этом чате.';
+      case 'slowmode': {
+        const retry = (e.details as { retryAfterSec?: number } | undefined)?.retryAfterSec;
+        return typeof retry === 'number' && retry > 0
+          ? `Пауза между сообщениями: подождите ${retry} с`
+          : 'Пауза между сообщениями в этой группе.';
+      }
+      case 'member_muted': {
+        const until = (e.details as { until?: string } | undefined)?.until;
+        return until && !Number.isNaN(Date.parse(until))
+          ? `Вы заглушены до ${new Date(until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+          : 'Вы заглушены: писать временно нельзя.';
+      }
       case 'cannot_remove_owner':
         return 'Нельзя исключить владельца чата.';
       case 'owner_required':
@@ -414,6 +426,11 @@ export const manageActions = {
         : {}),
     }),
   unbanMember: (chatId: string, userId: string) => callManageApi('unbanMember', chatId, userId),
+  muteMember: (chatId: string, userId: string, input: { minutes: number; reason?: string }) =>
+    callManageApi('muteMember', chatId, userId, input),
+  unmuteMember: (chatId: string, userId: string) => callManageApi('unmuteMember', chatId, userId),
+  setChatSlowmode: (chatId: string, slowmodeSeconds: number) =>
+    callManageApi('setChatSlowmode', chatId, slowmodeSeconds),
   transferOwnership: (chatId: string, userId: string) => callManageApi('transferOwnership', chatId, userId),
   patchChat: (chatId: string, patch: { title?: string; description?: string; visibility?: ChatVisibility }) =>
     callManageApi('patchChat', chatId, patch),

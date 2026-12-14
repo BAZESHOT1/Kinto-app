@@ -13,11 +13,26 @@
  * Веб не видит историю iframe (sandbox), поэтому controls.goBack() только шлёт
  * приложению {type:'back'} и возвращает true («поручено приложению»); если
  * приложение не поглотило 'back', SDK отвечает back-attempt с fromHost — тогда onBackAttempt(true).
+ *
+ * Устройство/ссылки/загрузки на вебе: iframe allow делегирует camera/microphone/geolocation
+ * всегда (промпт браузера — настоящий гейт, scopes — только намерение из согласия);
+ * загрузки разрешены sandbox allow-downloads и их ведёт браузер; клики по ссылкам внутри
+ * cross-origin iframe перехватить нельзя — санкционный выход наружу — SDK Kinto.openLink
+ * (bridge-вызов 'openLink', подтверждение показывает хост).
  */
 import React from 'react';
 
 export interface MiniInit {
-  ticket: string;
+  /**
+   * null — офлайн-запуск: Hub-выпуск тикета не было (например, сеть недоступна, а страница
+   * поднялась из HTTP-кэша кадра). Хост инжектит это через getInit, кадр пробрасывает как есть.
+   */
+  ticket: string | null;
+  /**
+   * true — запуск без сети: ticket=null, granted/denied — последний известный снапшот хоста.
+   * Вызовы моста при этом хост fast-fail'ит с error 'offline' (см. MiniAppHost).
+   */
+  offline?: boolean;
   declared: string[];
   granted: string[];
   denied: string[];
@@ -49,6 +64,19 @@ export interface MiniFrameProps {
   onBackAttempt?: (fromHost: boolean) => void;
   /** Native: WebView может идти назад. Web всегда false/не вызывается (история iframe невидима). */
   onNavState?: (canGoBack: boolean) => void;
+  /**
+   * Внешняя ссылка из приложения (SDK openLink / native top-frame навигация в чужой origin):
+   * хост показывает подтверждение «Открыть в браузере?» и открывает Linking-ом.
+   * Web-кадр этот колбэк не вызывает (клик внутри cross-origin iframe перехватить нельзя;
+   * target=_blank открывает браузер сам — см. allow-popups) — санкционный путь на вебе — SDK openLink.
+   */
+  onExternalLink?: (url: string) => void;
+  /**
+   * Native (iOS onFileDownload): страница отдала файл на скачивание — хост скачивает его в кэш.
+   * Web обрабатывает загрузки сам (sandbox allow-downloads), Android — внутренний
+   * DownloadManager WebView (JS-события скачивания в установленной версии нет).
+   */
+  onFileDownload?: (url: string) => void;
   /** Хост пишет сюда controls.goBack после монтирования кадра. */
   controlsRef?: React.MutableRefObject<MiniFrameControls | null>;
 }
@@ -160,9 +188,14 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     src: url,
     title: 'Mini',
     // Без allow-top-navigation и allow-popups-to-escape-sandbox: приложение не может увести пользователя со страницы.
-    sandbox: 'allow-scripts allow-forms allow-same-origin allow-popups',
+    // allow-downloads: загрузки страницой (blob/data/URL, <a download>) браузер обрабатывает сам.
+    sandbox: 'allow-scripts allow-forms allow-same-origin allow-popups allow-downloads',
     referrerPolicy: 'no-referrer',
-    allow: 'clipboard-write',
+    // Возможности устройства делегированы iframe всегда (как в Telegram WebApps): фактический
+    // доступ решает промпт браузера/OS для origin приложения. Право scopes camera/geolocation —
+    // только строка согласия в Kinto (намерение приложения), она не перехватывает getUserMedia/
+    // geolocation.watchPosition напрямую со страницы; bridge-доступ по-прежнему проверяется хостом.
+    allow: 'camera; microphone; geolocation; clipboard-write',
     onLoad: armWatchdog,
     onError: () => fail('load'),
     style: { border: 0, width: '100%', height: '100%', background: '#000' },

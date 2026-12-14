@@ -1252,19 +1252,22 @@ export default function RootLayout() {
   // failsafe 4 с гарантирует, что зависший kv/сессия не запрут пользователя за splash.
   const startupReady = (ready && themeReady) || startupTimedOut;
 
-  // Навигационная тема: фон прозрачный, чтобы единственным слоем был <body>.
+  // Навигационная тема: на web фон прозрачный (единственный слой — <body>, его красит useBodyBackground);
+  // на native — theme.background, чтобы подложка навигационного контейнера/экранов никогда не светилась
+  // системным светлым фоном окна вокруг контента приложения.
   const navTheme = React.useMemo(() => {
     const base = theme.dark ? DarkTheme : DefaultTheme;
+    const paint = Platform.OS !== 'web' ? theme.background : 'transparent';
     return {
       ...base,
       colors: {
         ...base.colors,
-        background: 'transparent',
-        card: 'transparent',
+        background: paint,
+        card: paint,
         border: 'transparent',
       },
     };
-  }, [theme.dark]);
+  }, [theme.dark, theme.background]);
 
   useEffect(() => {
     setMounted(true);
@@ -1501,7 +1504,7 @@ export default function RootLayout() {
   }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify]);
 
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: theme.background }}>
     <Head>
       <title>Kinto</title>
     </Head>

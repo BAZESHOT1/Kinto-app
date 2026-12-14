@@ -74,13 +74,6 @@ export function Glass({
       </View>
     );
   }
-  if (liquid && !perfReduced) {
-    return (
-      <LiquidGlass style={[{ borderRadius: radius }, style]} radius={radius} interactive scheme={theme.dark ? 'dark' : 'light'}>
-        {children}
-      </LiquidGlass>
-    );
-  }
   const web = Platform.OS === 'web';
   const light = !theme.dark;
   // Светлая тема: светлое стекло (белая заливка, светлое размытие, тёмная тонкая обводка).
@@ -93,6 +86,23 @@ export function Glass({
   const effFill = light ? lightFill(fill) : fill;
   const effBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.06)' : borderColor;
   const effTint = tint ?? (light ? 'light' : 'dark');
+  if (liquid && !perfReduced) {
+    // Паритет с фирменной веткой: та же разрешённая заливка и обводка поверх нативного
+    // стекла, иначе док/шапка в жидком варианте теряли fill/border и без тонировки подложки
+    // материалу не за что было зацепиться темой (белое стекло поверх светлой подложки).
+    // overflow: 'hidden' на обёртке обрезает заливку и стекло по радиусу капсулы.
+    return (
+      <LiquidGlass
+        style={[{ borderRadius: radius, borderWidth, borderColor: effBorder, overflow: 'hidden' }, style]}
+        radius={radius}
+        interactive
+        scheme={theme.dark ? 'dark' : 'light'}
+      >
+        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: effFill }]} />
+        {children}
+      </LiquidGlass>
+    );
+  }
   return (
     <View
       {...rest}

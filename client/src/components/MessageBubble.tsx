@@ -326,6 +326,7 @@ function MessageBubbleBase({
   plate = false,
   onDoubleTap,
   chatId,
+  animateEnter = false,
 }: {
   item: ViewMessage;
   group?: BubbleGroup;
@@ -386,6 +387,13 @@ function MessageBubbleBase({
   onDoubleTap?: () => void;
   /** Чат сообщения: нужен опросу (kind='poll') для vote/close. */
   chatId?: string;
+  /**
+   * Въездная анимация — только у свежеприбывших в хвост после открытия чата
+   * (флаг вычисляет rows-деривация экрана чата). По умолчанию false: пузырь
+   * сразу в финальном состоянии — история и рециклинг FlashList не переигрывают въезд.
+   * Копия в HoldOverlay флаг не получает: там анимирует сам оверлей.
+   */
+  animateEnter?: boolean;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -519,8 +527,6 @@ function MessageBubbleBase({
     Alert.alert('Сообщение', undefined, buttons);
   };
 
-  // Анимация въезда только у только что пришедших/отправленных: история и прокрутка без дёрганья.
-  const fresh = React.useMemo(() => Date.now() - new Date(item.createdAt).getTime() < 5000, [item.createdAt]);
   const glassBubbles = theme.dark;
   // Web: backdrop-filter на каждом пузыре убран (он пересчитывался на каждый кадр скролла) —
   // вместо «стеклянного» блюра пузыря плотные заливки токенов, см. webBubbleColor ниже.
@@ -641,9 +647,9 @@ function MessageBubbleBase({
         </Reanimated.View>
         <Reanimated.View style={swipeStyle}>
     <MotiView
-      from={reduced || !fresh ? { opacity: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
       animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.spring}
       style={[
         styles.row,
         item.mine && !post && styles.rowMine,
@@ -790,7 +796,7 @@ function MessageBubbleBase({
               item.mine ? onMine : theme.accent,
               item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
               item.mine,
-              overlay,
+              overlay && !secret,
             ) : null
           ) : item.text ? (
             richText(
@@ -800,7 +806,7 @@ function MessageBubbleBase({
               item.mine ? onMine : theme.accent,
               item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
               item.mine,
-              overlay,
+              overlay && !secret,
             )
           ) : (
             <Text style={[styles.text, { color: item.mine ? onMine : theme.textSecondary, fontStyle: 'italic' }]}>🔒 Зашифрованное сообщение</Text>
@@ -853,7 +859,7 @@ function MessageBubbleBase({
                 item.mine ? onMine : theme.accent,
                 item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
                 item.mine,
-                overlay,
+                overlay && !secret,
               )}
             </View>
           ) : null}
@@ -1123,8 +1129,9 @@ function MetaPill({ item, viewsCount, style }: { item: ViewMessage; viewsCount?:
 
 /** Сообщение-стикер: без пузыря, крупно; по долгому нажатию — обычное меню сообщения. */
 function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }) {
-  const { item, stickerId, emoji, onOpenMenu, overlay, viewsCount } = props;
+  const { item, stickerId, emoji, onOpenMenu, overlay, viewsCount, animateEnter = false } = props;
   const theme = useTheme();
+  const reduced = useReducedMotion();
   const forwardShown = item.forward && !item.forward.hidden ? item.forward : null;
   // Стикер помечен своим id (как фото в Avatar): если пузырь переиспользовали под другой
   // стикер — прежняя картинка не мелькает, пока грузится новая, сразу видна эмодзи-заглушка.
@@ -1140,7 +1147,12 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
     };
   }, [stickerId, epoch]);
   return (
-    <View style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
+    <MotiView
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
+      animate={{ opacity: 1, translateY: 0, scale: 1 }}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.spring}
+      style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
+    >
       {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}
       <Pressable
         onPress={overlay ? undefined : () => sticker && openPreview({ kind: 'sticker', sticker })}
@@ -1163,7 +1175,7 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
           <Text style={{ color: item.mine ? theme.onAccent : theme.textPrimary, fontSize: 15 }}>{item.caption}</Text>
         </View>
       ) : null}
-    </View>
+    </MotiView>
   );
 }
 

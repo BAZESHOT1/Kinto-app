@@ -21,6 +21,68 @@ import {
   type ManageChat,
 } from './ManageTypes';
 
+const SLOWMODE_OPTIONS = [
+  { value: '0', label: 'Выключен', hint: 'Сообщения без паузы' },
+  { value: '10', label: '10 секунд', hint: 'Пауза между сообщениями участника' },
+  { value: '30', label: '30 секунд', hint: 'Пауза между сообщениями участника' },
+  { value: '60', label: '1 минута', hint: 'Пауза между сообщениями участника' },
+  { value: '300', label: '5 минут', hint: 'Пауза между сообщениями участника' },
+  { value: '3600', label: '1 час', hint: 'Пауза между сообщениями участника' },
+];
+
+function SlowmodeSection({
+  chat,
+  canEdit,
+  onChanged,
+}: {
+  chat: ManageChat;
+  canEdit: boolean;
+  onChanged: () => Promise<void> | void;
+}) {
+  const theme = useTheme();
+  const pushToast = useStore((s) => s.pushToast);
+  const [busy, setBusy] = React.useState(false);
+  const current = String(chat.slowmodeSeconds ?? 0);
+
+  async function apply(value: string) {
+    if (busy || value === current) return;
+    setBusy(true);
+    try {
+      await manageActions.setChatSlowmode(chat.id, Number(value));
+      pushToast({
+        kind: 'success',
+        message: Number(value) === 0 ? 'Медленный режим выключен' : 'Медленный режим включён',
+      });
+      await onChanged();
+    } catch (e: unknown) {
+      pushToast({ kind: 'error', message: manageError(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ManageSection
+      icon="hourglass-outline"
+      title="Медленный режим"
+      subtitle="Минимальный интервал между сообщениями. Владелец и администраторы не ограничены."
+    >
+      <ManageChoice
+        options={SLOWMODE_OPTIONS}
+        value={current}
+        onChange={(v) => void apply(v)}
+        compact
+        disabled={!canEdit || busy}
+      />
+      {!canEdit ? (
+        <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginTop: 8 }}>
+          У вас нет права менять настройки группы.
+        </Text>
+      ) : null}
+    </ManageSection>
+  );
+}
+
 export function ManageInfo({
   chat,
   canEdit,
@@ -79,6 +141,11 @@ export function ManageInfo({
     <>
       {/* Аватар доступен владельцу и ролям с правом set_avatar. */}
       <ManageAvatar chat={chat} canEdit={canEdit} onChanged={onChanged} />
+
+      {/* Медленный режим: только группы, владелец/администраторы exempt на сервере. */}
+      {!isChannel ? (
+        <SlowmodeSection chat={chat} canEdit={canEdit} onChanged={onChanged} />
+      ) : null}
 
       <ManageSection
         icon="create-outline"

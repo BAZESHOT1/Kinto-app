@@ -18,9 +18,17 @@
  * «Повторить» только при ошибке загрузки; вручную — закрытие и повторный вход после
  * вытеснения из пула). Права на вызовы проверяет Hub на каждый вызов по актуальным
  * грантам, поэтому отзыв права пул не обходит даже до перезапуска кадра.
+ *
+ * Офлайн: успешный launch пишется в кэш запусков (miniLaunchCache, БЕЗ тикета — он живёт
+ * 120с, хранить нечего). Если consent/launch падает по сети (не ApiError — Hub не ответил)
+ * и запись кэша есть, активируется отдельная запись пула `${id}:offline` с кэшированным url
+ * и init {ticket:null, offline:true, гранты из кэша}; онлайн-запись и её тикет не трогаются,
+ * а страница внутри может подняться из HTTP-кэша WebView/iframe. Вызовы моста при признанном
+ * офлайне (нет ни WS-транспорта, ни mesh-шлюза; детали — bridgeLooksOffline) сразу получают
+ * {error:'offline'} вместо failover-таймаутов api.req.
  */
 import React from 'react';
-import { ActivityIndicator, BackHandler, Platform, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, Linking, Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import * as api from '../../data/api';
@@ -33,6 +41,7 @@ import { ConsentSheet, type ConsentRequest } from './ConsentSheet';
 import { AppIcon } from './AppIcon';
 import { loadAvatar } from '../Avatar';
 import { recordMiniLaunch } from '../../state/miniHome';
+import { getMiniLaunchCacheEntry, recordMiniLaunchCache } from '../../state/miniLaunchCache';
 import { ErrorBoundary } from '../ErrorBoundary';
 
 export interface MiniAppDesc {
@@ -41,6 +50,17 @@ export interface MiniAppDesc {
   iconUrl?: string | null;
   /** Параметр запуска (диплинк бота ?startapp=): уходит в launch-запрос и init.startParam. */
   startParam?: string;
+  /**
+   * Офлайн-запись пула (ключ `${id}:offline`): отдельный кадр с кэшированным url и
+   * init {ticket:null, offline:true}; consent/launch по сети не выполняется.
+   * Выставляется только хостом (офлайн-фолбэк), маршрут приложения её не создаёт.
+   */
+  offline?: boolean;
+}
+
+/** Ключ записи пула: офлайн-запись одного приложения не сталкивается с его онлайн-записью. */
+function poolKeyOf(e: MiniAppDesc): string {
+  return e.offline ? `${e.id}:offline` : e.id;
 }
 
 const MAX_POOLED = 3;
@@ -62,7 +82,8 @@ const getSnapshot = () => poolState;
 
 /** Экран /mini-app смонтирован: показать/ создать кадр приложения (LRU вверх). */
 export function activateMiniApp(desc: MiniAppDesc) {
-  const existing = poolState.entries.find((e) => e.id === desc.id);
+  const key = poolKeyOf(desc);
+  const existing = poolState.entries.find((e) => poolKeyOf(e) === key);
   const merged: MiniAppDesc = {
     ...(existing ?? desc),
     ...(desc.name ? { name: desc.name } : {}),
@@ -70,15 +91,87 @@ export function activateMiniApp(desc: MiniAppDesc) {
     // startParam перезаписывается каждым явным запуском (undefined — обычный вход без параметра).
     startParam: desc.startParam,
   };
-  const rest = poolState.entries.filter((e) => e.id !== desc.id);
+  const rest = poolState.entries.filter((e) => poolKeyOf(e) !== key);
   // Активная запись всегда первая — slice() вытесняет только самый старый неактивный хвост.
-  setPool({ entries: [merged, ...rest].slice(0, MAX_POOLED), activeId: desc.id });
+  setPool({ entries: [merged, ...rest].slice(0, MAX_POOLED), activeId: key });
 }
 
 /** Экран /mini-app размонтирован: кадр остаётся в пуле скрытым, но неактивным. */
 export function deactivateMiniApp(id: string) {
-  if (poolState.activeId !== id) return;
+  // Маршрут знает только id приложения; активной при этом может быть его офлайн-запись.
+  if (poolState.activeId !== id && poolState.activeId !== `${id}:offline`) return;
   setPool({ ...poolState, activeId: null });
+}
+
+/**
+ * Офлайн-фолбэк запуска: отдельная запись пула `${id}:offline` поверх онлайн-записи
+ * (онлайн-кадр и его состояние тикета остаются скрытыми как были). LRU — общий с пулом.
+ */
+function activateOfflineMiniApp(desc: MiniAppDesc) {
+  const key = `${desc.id}:offline`;
+  const existing = poolState.entries.find((e) => poolKeyOf(e) === key);
+  const merged: MiniAppDesc = {
+    ...(existing ?? {}),
+    id: desc.id,
+    offline: true,
+    ...(desc.name ? { name: desc.name } : {}),
+    ...(desc.iconUrl !== undefined ? { iconUrl: desc.iconUrl } : {}),
+    startParam: desc.startParam,
+  };
+  const rest = poolState.entries.filter((e) => poolKeyOf(e) !== key);
+  setPool({ entries: [merged, ...rest].slice(0, MAX_POOLED), activeId: key });
+}
+
+/**
+ * «Повторить» из офлайн-оверлея: офлайн-запись убирается из пула, снова активируется
+ * онлайн-запись — её эффект переактивации повторит путь consent -> launch.
+ */
+function reactivateOnlineMiniApp(id: string) {
+  const rest = poolState.entries.filter((e) => poolKeyOf(e) !== `${id}:offline`);
+  const online = rest.find((e) => poolKeyOf(e) === id);
+  const entries = online ? [online, ...rest.filter((e) => e !== online)] : [{ id }, ...rest];
+  setPool({ entries: entries.slice(0, MAX_POOLED), activeId: id });
+}
+
+/** Web: браузер сам говорит, что сети нет (тот же сигнал, что использует api.req). На native navigator.onLine недоступен. */
+function browserReportsOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+function browserReportsOnline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === true;
+}
+
+/**
+ * Запрос упал по сети, а не ответом Hub: api.req бросает не-ApiError только когда fetch
+ * не дошёл до Hub (отклонён/таймаут по кандидатам/mesh недоступен/'offline' от navigator).
+ * ApiError означает обратное — Hub достижим, офлайн-фолбэк не нужен.
+ */
+function isNetworkishLaunchError(e: unknown): boolean {
+  return !(e instanceof ApiError);
+}
+
+/**
+ * Признанный офлайн для fast-fail моста (см. onCall): нет WS-транспорта и нет mesh-шлюза.
+ * - transportOnline — основной сигнал стора: false = WS к Hub не поднят.
+ * - Mesh-шлюз (transportModule + transportGateway) может донести /call без WS — api.req там
+ *   сам уходит в meshHttp при !transportOnline && transportModule, резать такой вызов нельзя.
+ * - Web: navigator.onLine===true не гарантирует доступность Hub, но даёт HTTP обычный шанс
+ *   с его таймаутами (иначе старт до WS на вебе ложно резал бы вызовы); onLine===false — достоверный офлайн.
+ * - Native: navigator.onLine нет — остаётся transportOnline. Риск: в первые секунды после холодного
+ *   старта WS ещё не поднялся при живом HTTP — поэтому fast-fail в onCall дополнительно требует
+ *   (transportHasBeenOnline || browserReportsOffline() || офлайн-запись пула): до первого онлайна
+ *   сессии обычный путь api.req сохраняется.
+ */
+let transportHasBeenOnline = useStore.getState().transportOnline;
+useStore.subscribe((s) => {
+  if (s.transportOnline) transportHasBeenOnline = true;
+});
+function bridgeLooksOffline(): boolean {
+  const s = useStore.getState();
+  if (s.transportOnline) return false;
+  if (Boolean(s.transportModule) && s.transportGateway) return false;
+  if (browserReportsOnline()) return false;
+  return true;
 }
 
 /** Хост размонтирован (logout): пул умирает вместе с кадрами и тикетами. */
@@ -102,24 +195,27 @@ export function MiniAppHost() {
         position: 'absolute', top: shell.paddingTop, left: shell.paddingLeft, right: shell.paddingRight, bottom: 0, zIndex: 30,
       }}
     >
-      {s.entries.map((e) => (
-        <View
-          key={e.id}
-          style={s.activeId === e.id
-            ? { flex: 1 }
-            : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
-        >
-          <ErrorBoundary zone="mini" compact>
-            <MiniEntry desc={e} active={s.activeId === e.id} />
-          </ErrorBoundary>
-        </View>
-      ))}
+      {s.entries.map((e) => {
+        const key = poolKeyOf(e);
+        return (
+          <View
+            key={key}
+            style={s.activeId === key
+              ? { flex: 1 }
+              : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
+          >
+            <ErrorBoundary zone="mini" compact>
+              <MiniEntry desc={e} active={s.activeId === key} />
+            </ErrorBoundary>
+          </View>
+        );
+      })}
     </View>
   );
 }
 
 type ConsentResult = { allow: string[]; deny: string[] } | null;
-const METHODS = new Set(['user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history']);
+const METHODS = new Set(['user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history', 'storage.get', 'storage.set', 'storage.delete', 'storage.keys']);
 
 /**
  * Одно приложение в пуле. Жизнь: создаётся при первой активации, остаётся смонтированным
@@ -128,20 +224,40 @@ const METHODS = new Set(['user.get', 'modules.list', 'permissions.get', 'message
 function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const theme = useTheme();
   const id = desc.id;
-  const [info, setInfo] = React.useState<{ url: string; origin: string } | null>(null);
+  // Офлайн-запись пула: кадр и grants-снапшот поднимаются сразу из кэша запуска (без сети).
+  // Ключ записи фиксирован на жизнь инстанса (ключ в пуле), поэтому offline берём один раз при монтировании.
+  const offlineRef = React.useRef(Boolean(desc.offline));
+  const [info, setInfo] = React.useState<{ url: string; origin: string } | null>(() => {
+    if (!desc.offline) return null;
+    const c = getMiniLaunchCacheEntry(desc.id);
+    return c ? { url: c.url, origin: c.origin } : null;
+  });
   const [failed, setFailed] = React.useState<null | 'launch' | 'frame'>(null);
   const [ready, setReady] = React.useState(false);
-  const [appName, setAppName] = React.useState(desc.name ?? '');
+  const [appName, setAppName] = React.useState(() => {
+    if (desc.offline) {
+      const c = getMiniLaunchCacheEntry(desc.id);
+      if (c?.name) return c.name;
+    }
+    return desc.name ?? '';
+  });
   const [mountKey, setMountKey] = React.useState(0);
   const [attempt, setAttempt] = React.useState(0);
   const [consent, setConsent] = React.useState<ConsentRequest | null>(null);
 
   const resolver = React.useRef<((r: ConsentResult) => void) | null>(null);
   const first = React.useRef<api.MiniLaunch | null>(null);
-  const state = React.useRef({ declared: [] as string[], granted: [] as string[], denied: [] as string[], name: '', origin: '' });
+  const state = React.useRef((() => {
+    if (desc.offline) {
+      const c = getMiniLaunchCacheEntry(desc.id);
+      if (c) return { declared: c.declared, granted: c.granted, denied: c.denied, name: c.name, origin: c.origin };
+    }
+    return { declared: [] as string[], granted: [] as string[], denied: [] as string[], name: '', origin: '' };
+  })());
   const consentChain = React.useRef<Promise<unknown>>(Promise.resolve());
   const lastAsk = React.useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
   const toastAt = React.useRef(new Map<string, number>());
+  const downloadsInFlight = React.useRef(new Set<string>());
   const controls = React.useRef<MiniFrameControls | null>(null);
   const activeRef = React.useRef(active);
   activeRef.current = active;
@@ -150,6 +266,10 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const startParam = desc.startParam ?? '';
   const startParamRef = React.useRef(startParam);
   startParamRef.current = startParam;
+  const descNameRef = React.useRef(desc.name ?? '');
+  descNameRef.current = desc.name ?? '';
+  const iconUrlRef = React.useRef<string | null | undefined>(desc.iconUrl);
+  iconUrlRef.current = desc.iconUrl;
   const prevStartParamRef = React.useRef(startParam);
   const mountedRef = React.useRef(true);
   const readyRef = React.useRef(false);
@@ -211,6 +331,52 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setMountKey((k) => k + 1);
   }, []);
 
+  /**
+   * Успешный launch (тикет выдан): обновить кэш офлайн-запуска. Точка записи выбрана здесь,
+   * а не по факту загрузки кадра — выданный тикет доказывает, что Hub и origin были достижимы.
+   * Тикет в кэш не пишется (120с, одноразовый).
+   */
+  const rememberLaunch = React.useCallback((l: api.MiniLaunch) => {
+    recordMiniLaunchCache(id, {
+      url: l.url,
+      origin: l.origin,
+      name: state.current.name || descNameRef.current,
+      iconUrl: iconUrlRef.current ?? null,
+      declared: l.declared,
+      granted: l.granted,
+      denied: l.denied,
+    });
+  }, [id]);
+
+  /**
+   * Офлайн-init из кэша запуска: ticket null, права — последний известный снапшот
+   * (state мог устареть относительно кэша, синхронизируем из кэша, если он есть).
+   */
+  const offlineInitFromCache = React.useCallback((): MiniInit => {
+    const c = getMiniLaunchCacheEntry(id);
+    if (c) state.current = { ...state.current, declared: c.declared, granted: c.granted, denied: c.denied };
+    const s = state.current;
+    return {
+      ticket: null,
+      offline: true,
+      declared: s.declared,
+      granted: s.granted,
+      denied: s.denied,
+      ...(startParamRef.current ? { startParam: startParamRef.current } : {}),
+    };
+  }, [id]);
+
+  /** Перейти на отдельную офлайн-запись пула (текущая онлайн-запись останется скрытой как была). */
+  const activateOfflineFallback = React.useCallback(() => {
+    const name = state.current.name || descNameRef.current;
+    activateOfflineMiniApp({
+      id,
+      ...(name ? { name } : {}),
+      ...(iconUrlRef.current !== undefined ? { iconUrl: iconUrlRef.current } : {}),
+      ...(startParamRef.current ? { startParam: startParamRef.current } : {}),
+    });
+  }, [id]);
+
   // Первичная загрузка: согласие -> launch -> кадр. Повтор — по смене attempt (кнопка «Повторить»).
   // Смена startParam (диплинк бота поверх уже открытого приложения) перезапускает кадр со свежим launch.
   React.useEffect(() => {
@@ -218,7 +384,21 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     const startParamChanged = prevStartParamRef.current !== startParam;
     prevStartParamRef.current = startParam;
     (async () => {
+      // Офлайн-запись пула: consent/launch не выполняются — кадр поднялся из кэша при монтировании,
+      // getInit для него отдаёт офлайн-init. Кэша уже нет (вытеснен) — оверлей; его retry уводит в онлайн-запись.
+      if (offlineRef.current) {
+        if (alive && !infoRef.current) {
+          failedRef.current = true;
+          setFailed('launch');
+        }
+        return;
+      }
       try {
+        // Web достоверно без сети: не ждём failover api.req — сразу офлайн-фолбэк, если есть кэш запуска.
+        if (browserReportsOffline() && getMiniLaunchCacheEntry(id)) {
+          if (alive) activateOfflineFallback();
+          return;
+        }
         const c = await api.api.miniConsent(id);
         if (!alive) return;
         state.current = { declared: c.declared, granted: c.granted, denied: c.denied, name: c.app.name, origin: c.app.origin };
@@ -243,6 +423,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         const l = await api.api.miniLaunch(id, startParam || undefined);
         if (!alive) return;
         recordMiniLaunch(id);
+        rememberLaunch(l);
         first.current = l;
         state.current = { ...state.current, declared: l.declared, granted: l.granted, denied: l.denied };
         failedRef.current = false;
@@ -251,7 +432,13 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         setReady(false);
         setInfo({ url: l.url, origin: l.origin });
         if (startParamChanged && infoRef.current && mountedRef.current) setMountKey((k) => k + 1);
-      } catch {
+      } catch (e) {
+        // Сеть мёртва (не ApiError: Hub ответил — это не офлайн, а его явная ошибка) и есть кэш запуска →
+        // отдельная офлайн-запись пула; онлайн-запись/её тикет при этом не трогаются.
+        if (alive && isNetworkishLaunchError(e) && getMiniLaunchCacheEntry(id)) {
+          activateOfflineFallback();
+          return;
+        }
         if (alive) {
           failedRef.current = true;
           setFailed('launch');
@@ -259,7 +446,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       }
     })();
     return () => { alive = false; };
-  }, [id, attempt, startParam, askNow, enqueueConsent, close]);
+  }, [id, attempt, startParam, askNow, enqueueConsent, close, rememberLaunch, activateOfflineFallback]);
 
   /**
    * Переактивация пула (повторный вход без вытеснения): если права изменились, пока приложение
@@ -283,6 +470,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       return;
     }
     if (failedRef.current && mountedRef.current) setFailed('frame');
+    // Офлайн-запись пула: кадр остаётся как был, сетевой consent на переактивации не дёргаем.
+    if (offlineRef.current) return;
     let alive = true;
     (async () => {
       try {
@@ -323,11 +512,26 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   }, [active, id, askNow, enqueueConsent, relaunchFrame]);
 
   const getInit = React.useCallback(async (): Promise<MiniInit> => {
+    // Офлайн-запись пула: тикет не выпускался и не хранился — init из кэша запуска, страница уже на экране.
+    if (offlineRef.current) return offlineInitFromCache();
     // Повторный запуск эндпоинта (перезагрузка фрейма) — тоже успешный запуск для «Недавних».
     const cached = first.current;
-    const launch: api.MiniLaunch =
-      cached ??
-      (await api.api.miniLaunch(id, startParamRef.current || undefined).then((v) => { recordMiniLaunch(id); return v; }));
+    let launch: api.MiniLaunch;
+    if (cached) {
+      launch = cached;
+    } else {
+      try {
+        launch = await api.api.miniLaunch(id, startParamRef.current || undefined);
+      } catch (e) {
+        // Кадр уже загрузился с origin (страница на экране), а выпуск тикета у Hub упал по сети:
+        // отдаём офлайн-init из кэша вместо launch_failed — страница продолжит работу, мост будет
+        // fast-fail'иться. first.current пуст и остаётся пуст — онлайн-состояние тикета не отравлено.
+        if (isNetworkishLaunchError(e) && getMiniLaunchCacheEntry(id)) return offlineInitFromCache();
+        throw e;
+      }
+      recordMiniLaunch(id);
+      rememberLaunch(launch);
+    }
     first.current = null;
     state.current = { ...state.current, declared: launch.declared, granted: launch.granted, denied: launch.denied };
     const startParam = launch.startParam ?? (startParamRef.current || undefined);
@@ -338,7 +542,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       denied: launch.denied,
       ...(startParam ? { startParam } : {}),
     };
-  }, [id]);
+  }, [id, rememberLaunch, offlineInitFromCache]);
 
   /** Тосты хоста на коды RPC: permission_denied (с подписью права) и rate-limit; internal_error — только лог. */
   const toastRpcError = React.useCallback((code: string, scope?: string) => {
@@ -362,8 +566,108 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     useStore.getState().pushToast({ kind: 'error', message: msg });
   }, [id]);
 
+  /**
+   * Подтверждение внешней ссылки: только http/https, заголовок — домен (паттерн SharedMedia).
+   * Скрытое приложение пула диалоги не показывает: промис разрешается false.
+   */
+  const confirmExternalLink = React.useCallback((rawUrl: string): Promise<boolean> => new Promise<boolean>((resolve) => {
+    let url = rawUrl;
+    let domain = rawUrl;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') { resolve(false); return; }
+      url = u.href;
+      domain = u.hostname.replace(/^www\./, '') || url;
+    } catch {
+      resolve(false);
+      return;
+    }
+    if (!mountedRef.current || !activeRef.current) { resolve(false); return; }
+    Alert.alert(domain, url, [
+      { text: 'Отмена', style: 'cancel', onPress: () => resolve(false) },
+      { text: 'Открыть в браузере', onPress: () => resolve(true) },
+    ]);
+  }), []);
+
+  /** Native-переход в чужой origin / SDK openLink без ожидания результата: подтвердить -> Linking. */
+  const handleExternalLink = React.useCallback((url: string) => {
+    void confirmExternalLink(url).then((opened) => {
+      if (!opened) return;
+      void Linking.openURL(url).catch(() => useStore.getState().pushToast({ kind: 'error', message: 'Не удалось открыть ссылку' }));
+    });
+  }, [confirmExternalLink]);
+
+  /**
+   * Native iOS onFileDownload: скачивание в кэш устройства (expo-file-system, legacy API как
+   * в data/files.ts) с тостами прогресса; публичного шеринга нет (expo-sharing не подключён),
+   * поэтому финал — Alert с путём, как saveToDevice. Web загрузки ведёт браузер сам,
+   * Android — внутренний DownloadManager WebView (сюда не попадает).
+   */
+  const handleFileDownload = React.useCallback((rawUrl: string) => {
+    if (Platform.OS === 'web') return;
+    let url = rawUrl;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
+      url = u.href;
+    } catch {
+      useStore.getState().pushToast({ kind: 'error', message: 'Не удалось скачать файл' });
+      return;
+    }
+    if (downloadsInFlight.current.has(url)) return;
+    downloadsInFlight.current.add(url);
+    void (async () => {
+      const toast = (kind: 'info' | 'success' | 'error', message: string) => useStore.getState().pushToast({ kind, message });
+      try {
+        toast('info', 'Скачивание файла…');
+        const mod: any = await import('expo-file-system');
+        const dir: string = mod.cacheDirectory ?? mod.documentDirectory ?? '';
+        if (!dir || typeof mod.createDownloadResumable !== 'function') throw new Error('fs_unavailable');
+        let name = 'download';
+        try { name = decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop() ?? '') || name; } catch { /* имя по умолчанию */ }
+        name = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'download';
+        const path = `${dir}${name}`;
+        let lastPct = -1;
+        const task = mod.createDownloadResumable(url, path, {}, (pr: { totalBytesWritten: number; totalBytesExpectedToWrite: number }) => {
+          if (!(pr.totalBytesExpectedToWrite > 0)) return; // -1: сервер не дал Content-Length
+          const pct = Math.floor((pr.totalBytesWritten / pr.totalBytesExpectedToWrite) * 100);
+          if (pct >= lastPct + 25 && pct < 100) { lastPct = pct; toast('info', `Скачивание: ${pct}%`); }
+        });
+        const res = await task.downloadAsync();
+        if (!res || (typeof res.status === 'number' && res.status !== 200)) throw new Error('http');
+        toast('success', 'Файл загружен');
+        if (mountedRef.current && activeRef.current) Alert.alert('Файл загружен', `Сохранён в кэше устройства:\n${path}`);
+      } catch {
+        toast('error', 'Не удалось скачать файл');
+      } finally {
+        downloadsInFlight.current.delete(url);
+      }
+    })();
+  }, []);
+
   const onCall = React.useCallback(async (method: string, p: Record<string, unknown>): Promise<MiniRpcResult> => {
     try {
+      // SDK Kinto.openLink: хост подтверждает домен, браузер открывает только после согласия.
+      if (method === 'openLink') {
+        const url = typeof p.url === 'string' ? p.url : '';
+        const opened = await confirmExternalLink(url);
+        if (!opened) return { ok: true, data: { opened: false } };
+        try {
+          await Linking.openURL(url);
+          return { ok: true, data: { opened: true } };
+        } catch {
+          useStore.getState().pushToast({ kind: 'error', message: 'Не удалось открыть ссылку' });
+          return { ok: false, error: 'open_failed' };
+        }
+      }
+      // Fast-fail офлайн (см. bridgeLooksOffline): вызовы дальше идут в Hub через api.miniCall —
+      // не запускаем failover-цикл api.req (9с × кандидаты + mesh), SDK мгновенно получит
+      // {code:'offline'} вместо своего 15с timeout. Онлайн, но Hub недоступен — обычные таймауты req().
+      // До первого transportOnline в сессии (холодный старт, WS ещё не поднялся) не режем — кроме
+      // офлайн-записи пула и web-офлайна браузера, где сеть уже доказано мертва.
+      if (bridgeLooksOffline() && (offlineRef.current || transportHasBeenOnline || browserReportsOffline())) {
+        return { ok: false, error: 'offline' };
+      }
       if (method === 'permissions.request') {
         const want = Array.isArray(p.scopes) ? (p.scopes as unknown[]).map(String) : [];
         await enqueueConsent(async () => {
@@ -402,7 +706,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       toastRpcError('internal_error');
       return { ok: false, error: 'internal_error' };
     }
-  }, [id, askNow, enqueueConsent, toastRpcError]);
+  }, [id, askNow, enqueueConsent, toastRpcError, confirmExternalLink]);
 
   const onFrameReady = React.useCallback(() => {
     readyRef.current = true;
@@ -445,6 +749,11 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   }, [active]);
 
   const retry = React.useCallback(() => {
+    // Офлайн-запись: убрать её из пула и вернуться на онлайн-путь (consent -> launch по её переактивации).
+    if (offlineRef.current) {
+      reactivateOnlineMiniApp(id);
+      return;
+    }
     if (failed === 'launch' || !info) {
       failedRef.current = false;
       setFailed(null);
@@ -478,6 +787,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             onLoadError={onFrameError}
             onBackAttempt={onBackAttempt}
             onNavState={onNavState}
+            onExternalLink={handleExternalLink}
+            onFileDownload={handleFileDownload}
             controlsRef={controls}
           />
         ) : null}
@@ -485,7 +796,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
             <AppIcon app={iconApp} size={64} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{displayName}</Text>
-            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>Не удалось загрузить приложение</Text>
+            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>{desc.offline ? 'Не удалось загрузить приложение офлайн' : 'Не удалось загрузить приложение'}</Text>
             <Pressable onPress={retry} accessibilityRole="button" accessibilityLabel="Повторить загрузку"
               style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6, marginTop: 4 })}>
               <Ionicons name="refresh" size={17} color={theme.onAccent} />

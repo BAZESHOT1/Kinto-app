@@ -68,6 +68,26 @@ export function ManageBans({
     }
   }
 
+  const nowMs = Date.now();
+  const mutedMembers = (chat.members ?? []).filter(
+    (m) => m.mutedUntil && Date.parse(m.mutedUntil) > nowMs,
+  );
+  const [unmuteBusy, setUnmuteBusy] = React.useState('');
+
+  async function unmute(userId: string, name: string) {
+    if (unmuteBusy) return;
+    setUnmuteBusy(userId);
+    try {
+      await manageActions.unmuteMember(chat.id, userId);
+      pushToast({ kind: 'success', message: `Заглушение @${name} снято` });
+      await onChanged();
+    } catch (e: unknown) {
+      pushToast({ kind: 'error', message: manageError(e) });
+    } finally {
+      setUnmuteBusy('');
+    }
+  }
+
   async function unban(userId: string, name: string) {
     if (unbanBusy) return;
     setUnbanBusy(userId);
@@ -162,6 +182,53 @@ export function ManageBans({
                     Причина: {item.reason}
                   </Text>
                 ) : null}
+              </View>
+            ))}
+          </View>
+        )}
+      </ManageSection>
+
+      <ManageSection
+        icon="volume-mute-outline"
+        title="Заглушения"
+        subtitle="Заглушённый участник не может писать, но остаётся в чате и видит историю. Заглушить — в меню участника во вкладке «Участники»."
+        right={<ManageBadge text={String(mutedMembers.length)} tone={mutedMembers.length ? 'warning' : 'neutral'} />}
+      >
+        {mutedMembers.length === 0 ? (
+          <ManageEmpty icon="checkmark-circle-outline" text="Активных заглушений нет." />
+        ) : (
+          <View style={{ gap: 8 }}>
+            {mutedMembers.map((item) => (
+              <View
+                key={item.userId}
+                style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
+                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} hasNode={false} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
+                      {item.displayName || item.username}
+                    </Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
+                      @{item.username} · до {formatWhen(item.mutedUntil)}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => void unmute(item.userId, item.username)}
+                    disabled={unmuteBusy === item.userId}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Снять заглушение с @${item.username}`}
+                    style={({ pressed }) => [
+                      styles.unban,
+                      { borderColor: theme.success, backgroundColor: theme.successSoft, opacity: pressed ? 0.7 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="volume-high-outline" size={13} color={theme.success} />
+                    <Text style={{ color: theme.success, fontSize: 11.5, fontWeight: '700' }}>
+                      {unmuteBusy === item.userId ? '…' : 'Снять'}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             ))}
           </View>

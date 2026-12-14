@@ -42,6 +42,8 @@ export interface ManageChatExtra {
   permissions?: ChatPermissions | Record<string, unknown> | null;
   myRole?: ChatRole;
   pendingRequests?: number;
+  /** Медленный режим группы в секундах (0 — выключен). */
+  slowmodeSeconds?: number;
 }
 
 export type ManageChat = Chat & ManageChatExtra;
@@ -263,6 +265,9 @@ export const AUDIT_ACTION_LABEL: Record<string, string> = {
   ban: 'заблокировал участника',
   member_unbanned: 'разблокировал участника',
   unban: 'разблокировал участника',
+  member_muted: 'заглушил участника',
+  member_unmuted: 'снял заглушение',
+  slowmode_changed: 'изменил медленный режим',
   ownership_transferred: 'передал владение',
   transfer_ownership: 'передал владение',
 };

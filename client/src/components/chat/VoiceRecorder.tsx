@@ -1,7 +1,8 @@
 /**
  * Кнопка голосового сообщения (как в Telegram):
- *  - удержание — запись, отпускание — отправка;
- *  - над кнопкой мигает стрелка вверх: повести палец вверх — запись фиксируется и идёт без удержания;
+ *  - удержание — запись, отпускание — отправка; плашка записи (оверлей на месте поля ввода)
+ *    показывает таймер/уровень и зоны «Отмена» (влево) и «Фиксация» (вверх);
+ *  - повести палец вверх — запись фиксируется и идёт без удержания (та же плашка, с удалением);
  *  - зафиксированную запись первое нажатие переводит в «черновик»: его можно прослушать
  *    и отправить/удалить чипом над композером (listen-before-send);
  *  - увести влево — отмена.
@@ -10,7 +11,7 @@
  * Web — MediaRecorder, iOS/Android — expo-av (m4a).
  */
 import React from 'react';
-import { Animated, AppState, PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, PanResponder, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
@@ -325,9 +326,11 @@ export function VoiceRecorder({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const { width: windowWidth } = useWindowDimensions();
   const [phase, setPhase] = React.useState<'idle' | 'holding' | 'locked'>('idle');
   const [seconds, setSeconds] = React.useState(0);
   const [cancelHint, setCancelHint] = React.useState(false);
+  const [lockHint, setLockHint] = React.useState(false);
   const engineRef = React.useRef<Engine | null>(null);
   const startingRef = React.useRef<Promise<void> | null>(null);
   const phaseRef = React.useRef(phase);
@@ -339,7 +342,6 @@ export function VoiceRecorder({
   const finishRef = React.useRef<(mode: FinishMode) => Promise<void>>(async () => undefined);
   const onDraftRef = React.useRef(onDraft);
   onDraftRef.current = onDraft;
-  const lift = React.useRef(new Animated.Value(0)).current;
 
   const callActive = useCallStore((s) => Boolean(s.incoming || s.session));
 
@@ -369,7 +371,7 @@ export function VoiceRecorder({
       startedAtRef.current = 0;
       setPhase('idle');
       setCancelHint(false);
-      lift.setValue(0);
+      setLockHint(false);
       if (!engine) {
         finishingRef.current = false;
         return;
@@ -403,7 +405,7 @@ export function VoiceRecorder({
         finishingRef.current = false;
       }
     },
-    [elapsedSec, lift, onError, onSend],
+    [elapsedSec, onError, onSend],
   );
   finishRef.current = finish;
 
@@ -441,6 +443,7 @@ export function VoiceRecorder({
     setPhase('holding');
     setSeconds(0);
     setCancelHint(false);
+    setLockHint(false);
     haptic('medium');
     startingRef.current = engine.start().then(
       () => {
@@ -513,12 +516,13 @@ export function VoiceRecorder({
         },
         onPanResponderMove: (_e, g) => {
           if (phaseRef.current !== 'holding') return;
-          lift.setValue(Math.max(LOCK_DY, Math.min(0, g.dy)));
           setCancelHint(g.dx < CANCEL_DX / 2);
+          // Половина пути к порогу фиксации — зона «Фиксация» в плашке подсвечивается заранее.
+          setLockHint(g.dy <= LOCK_DY / 2);
           if (g.dy <= LOCK_DY) {
             haptic('light');
+            setLockHint(false);
             setPhase('locked');
-            lift.setValue(0);
           }
         },
         onPanResponderRelease: (_e, g) => {
@@ -530,13 +534,54 @@ export function VoiceRecorder({
           if (phaseRef.current === 'holding') void finishRef.current('draft');
         },
       }),
-    [begin, disabled, haptic, lift],
+    [begin, disabled, haptic],
   );
 
   if (!supported()) return null;
   const recording = phase !== 'idle';
-  const capHint = mesh ? 'kMesh · до 60 с' : 'до 60 мин';
   const nearMeshCap = mesh && seconds >= MESH_WARN_AT;
+  // Плашка записи — оверлей слева от кнопки микрофона (поверх поля ввода): футпринт кнопки
+  // в композере не меняется, список/композер не прыгают. На телефоне — почти вся ширина
+  // композера (правый отступ композера 12 + зазор у микрофона), на широком экране ограничена.
+  const recBarWidth = Math.max(220, Math.min(windowWidth - 84, 340));
+  const meterHeights = reduced
+    ? [8, 13, 17, 12, 8]
+    : Array.from({ length: 5 }, (_, i) =>
+        Math.max(5, Math.min(17, Math.round(10 + 4 * Math.sin(seconds * 2.1 + i * 1.3) + 3 * Math.sin(seconds * 3.7 + i * 2.2)))),
+      );
+  const recordingCenter = (
+    <View style={styles.centerCol}>
+      <View style={styles.timerRow}>
+        <MotiView
+          from={{ opacity: 1 }}
+          animate={{ opacity: reduced ? 1 : 0.25 }}
+          transition={{ type: 'timing', duration: 600, loop: !reduced }}
+          style={[styles.dot, { backgroundColor: theme.danger }]}
+        />
+        <Text style={{ color: nearMeshCap ? theme.danger : theme.textPrimary, fontSize: 16, fontWeight: '800', fontVariant: ['tabular-nums'] }}>
+          {fmtSec(seconds)}
+        </Text>
+      </View>
+      {/* Кап канала — только внутри записи и только для mesh (60 с): у микрофона в покое подсказок нет. */}
+      {mesh ? (
+        <Text style={{ color: nearMeshCap ? theme.danger : theme.textSecondary, fontSize: 10, lineHeight: 12, marginTop: 1 }} numberOfLines={1}>
+          до 60 с по kMesh
+        </Text>
+      ) : null}
+    </View>
+  );
+  const meter = (
+    <View style={styles.meterRow} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      {meterHeights.map((h, i) => (
+        <MotiView
+          key={i}
+          animate={{ height: h }}
+          transition={{ type: 'timing', duration: reduced ? 0 : 160 }}
+          style={[styles.meterBar, { backgroundColor: theme.accent }]}
+        />
+      ))}
+    </View>
+  );
 
   return (
     <View style={styles.wrap}>
@@ -544,57 +589,47 @@ export function VoiceRecorder({
         <MotiView
           from={{ opacity: 0, translateY: 6 }}
           animate={{ opacity: 1, translateY: 0 }}
-          transition={{ type: 'timing', duration: 160 }}
-          // Кнопка при удержании увеличивается ×1.25 (выступает ещё на ~6 px с каждой стороны): плашка отодвигается, чтобы не уходить под неё.
-          style={[styles.timerPill, { right: phase === 'holding' ? 88 : 72 }]}
-          pointerEvents="box-none"
+          transition={{ type: 'timing', duration: reduced ? 0 : 160 }}
+          style={[styles.recBar, { width: recBarWidth, ...theme.shadow }]}
+          pointerEvents={phase === 'locked' ? 'auto' : 'none'}
         >
-          <Glass transparent radius={18} fill={GLASS_FILL_BUTTON} style={styles.timerInner}>
-            <MotiView
-              from={{ opacity: 1 }}
-              animate={{ opacity: reduced ? 1 : 0.25 }}
-              transition={{ type: 'timing', duration: 600, loop: !reduced }}
-              style={[styles.dot, { backgroundColor: theme.danger }]}
-            />
-            <Text style={{ color: nearMeshCap ? theme.danger : theme.textPrimary, fontSize: 14, fontWeight: '700', fontVariant: ['tabular-nums'] }}>{fmtSec(seconds)}</Text>
+          <Glass radius={22} fill={theme.glassStrong} borderColor={theme.line} style={styles.recInner}>
             {phase === 'locked' ? (
-              <Text
-                onPress={() => void finishRef.current('cancel')}
-                style={{ color: theme.danger, fontSize: 13, fontWeight: '700', marginLeft: 10, paddingVertical: 2 }}
-                accessibilityRole="button"
-                accessibilityLabel="Отменить запись голосового"
-              >
-                Отмена
-              </Text>
+              <>
+                <Pressable
+                  onPress={() => void finishRef.current('cancel')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Отменить запись голосового"
+                  style={({ pressed }) => [styles.deleteBtn, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
+                >
+                  <Ionicons name="trash-outline" size={20} color={theme.danger} />
+                </Pressable>
+                {recordingCenter}
+                {meter}
+                <View style={styles.lockSpacer} />
+              </>
             ) : (
-              <Text style={{ color: cancelHint ? theme.danger : theme.textSecondary, fontSize: 12.5, marginLeft: 6 }}>
-                {cancelHint ? 'Отпустите для отмены' : '‹ влево — отмена'}
-              </Text>
+              <>
+                <View style={[styles.zone, { backgroundColor: cancelHint ? theme.dangerSoft : 'transparent' }]}>
+                  <Ionicons name="trash-outline" size={17} color={cancelHint ? theme.danger : theme.textSecondary} />
+                  <Text style={{ color: cancelHint ? theme.danger : theme.textSecondary, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>
+                    Отмена
+                  </Text>
+                </View>
+                {recordingCenter}
+                {meter}
+                <View style={[styles.zone, { backgroundColor: lockHint ? theme.accentSoft : 'transparent' }]}>
+                  <Ionicons name={lockHint ? 'lock-closed-outline' : 'lock-open-outline'} size={16} color={lockHint ? theme.accent : theme.textSecondary} />
+                  {windowWidth >= 360 ? (
+                    <Text style={{ color: lockHint ? theme.accent : theme.textSecondary, fontSize: 11.5, fontWeight: '700' }} numberOfLines={1}>
+                      Фиксация
+                    </Text>
+                  ) : null}
+                </View>
+              </>
             )}
           </Glass>
         </MotiView>
-      ) : disabled ? null : (
-        // Кап канала виден ДО записи: у микрофона не должно быть сюрпризов про 60 секунд.
-        <View pointerEvents="none" style={styles.capHint}>
-          <Glass transparent radius={10} fill={GLASS_FILL_BUTTON} style={styles.capInner}>
-            <Text style={{ color: theme.textSecondary, fontSize: 10, fontWeight: '600' }}>{capHint}</Text>
-          </Glass>
-        </View>
-      )}
-
-      {phase === 'holding' ? (
-        <Animated.View style={[styles.lockHint, { transform: [{ translateY: lift }] }]} pointerEvents="none">
-          <Glass transparent radius={18} fill={GLASS_FILL_BUTTON} style={styles.lockInner}>
-            <Ionicons name="lock-open-outline" size={15} color={theme.textPrimary} />
-            <MotiView
-              from={{ translateY: 3, opacity: 0.5 }}
-              animate={{ translateY: -3, opacity: 1 }}
-              transition={{ type: 'timing', duration: 520, loop: !reduced }}
-            >
-              <Ionicons name="chevron-up" size={16} color={theme.textPrimary} />
-            </MotiView>
-          </Glass>
-        </Animated.View>
       ) : null}
 
       <View
@@ -746,7 +781,7 @@ export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; o
   );
 
   return (
-    <View style={[styles.draftWrap, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+    <View style={[styles.draftWrap, { backgroundColor: theme.surfaceElevated, borderColor: theme.line, ...theme.shadow }]}>
       <Pressable
         onPress={() => void toggle()}
         accessibilityRole="button"
@@ -756,16 +791,21 @@ export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; o
         <Ionicons name={playing ? 'pause' : 'play'} size={18} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
       </Pressable>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
+        <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] }} numberOfLines={1}>
           Черновик голосового · {fmtSec(file.duration ?? 0)}
         </Text>
         <View style={styles.waveRow}>
           {bars.map((v, i) => (
-            <View key={i} style={{ flex: 1, maxWidth: 3, borderRadius: 2, height: Math.round(3 + v * 14), backgroundColor: theme.accentSoft }} />
+            <View key={i} style={{ flex: 1, maxWidth: 3, borderRadius: 2, height: Math.round(3 + v * 14), backgroundColor: theme.accent }} />
           ))}
         </View>
       </View>
-      <Pressable onPress={onDelete} hitSlop={8} accessibilityRole="button" accessibilityLabel="Удалить черновик голосового" style={styles.draftBtn}>
+      <Pressable
+        onPress={onDelete}
+        accessibilityRole="button"
+        accessibilityLabel="Удалить черновик голосового"
+        style={({ pressed }) => [styles.draftBtn, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
+      >
         <Ionicons name="trash-outline" size={20} color={theme.danger} />
       </Pressable>
       <Pressable
@@ -784,16 +824,58 @@ export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; o
 const styles = StyleSheet.create({
   wrap: { position: 'relative', alignItems: 'center', justifyContent: 'flex-end' },
   btn: { width: 52, height: 52, alignItems: 'center', justifyContent: 'center' },
-  timerPill: { position: 'absolute', bottom: 8, right: 72, zIndex: 20 },
-  timerInner: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8 },
-  capHint: { position: 'absolute', bottom: 58, right: 0, zIndex: 19 },
-  capInner: { paddingHorizontal: 7, paddingVertical: 3 },
+  // Плашка записи: абсолютный оверлей слева от микрофона (52 + зазор 8), высота чуть больше кнопки.
+  recBar: { position: 'absolute', right: 60, bottom: -2, zIndex: 20 },
+  recInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    minHeight: 56,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  zone: {
+    flex: 1,
+    minWidth: 64,
+    height: 44,
+    borderRadius: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 6,
+  },
+  centerCol: { alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  timerRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   dot: { width: 9, height: 9, borderRadius: 5 },
-  lockHint: { position: 'absolute', bottom: 80, alignSelf: 'center', zIndex: 21 },
-  lockInner: { alignItems: 'center', paddingHorizontal: 8, paddingVertical: 8, gap: 1 },
-  draftWrap: { flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 14, marginBottom: 6, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 16, borderWidth: 1 },
-  draftPlay: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
-  draftBtn: { padding: 4, alignItems: 'center', justifyContent: 'center' },
-  draftSend: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 19 },
+  meterRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 2, width: 23, height: 19, flexShrink: 0 },
+  meterBar: { width: 3, borderRadius: 2, height: 8 },
+  deleteBtn: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  lockSpacer: { width: 44, flexShrink: 0 },
+  draftWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 12,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 20,
+    borderWidth: 1,
+  },
+  draftPlay: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  draftBtn: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  draftSend: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    minHeight: 44,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 22,
+    flexShrink: 0,
+  },
   waveRow: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 20, marginTop: 3 },
 });

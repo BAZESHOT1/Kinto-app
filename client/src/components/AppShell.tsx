@@ -1,6 +1,8 @@
 import React from 'react';
-import { View, StyleSheet } from 'react-native';
+import { View, StyleSheet, Text } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useTheme, useNativeBarStyle } from '../theme/useTheme';
+import { useSecretPrivacyBlurVisible } from '../security/secretGuard';
 import { usePerfMonitor } from '../theme/perf';
 import { useIsWide } from '../theme/useIsWide';
 import { useLayoutInsets, type LayoutInsets } from '../theme/useLayoutInsets';
@@ -67,21 +69,16 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
   return (
     <ShellMetricsContext.Provider value={metrics}>
       <TourProvider>
-      <View
-        style={[
-          styles.root,
-          {
-            backgroundColor: theme.background,
-            paddingTop,
-            paddingLeft,
-            paddingRight,
-            paddingBottom: 0,
-          },
-        ]}
-      >
+      <View style={[styles.root, { backgroundColor: theme.background }]}>
+        {/* Полная заливка истинного корня (без отступов): явный absoluteFill-слой под всем,
+            чтобы фон не зависел от того, как рендерер красит padding-box паддрованного родителя,
+            а NEON-градиент был absoluteFill именно истинного корня, а не паддрованного ребёнка. */}
+        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: theme.background }]} />
         {/* NEON-подложка: первый ребёнок — под всем контентом; null в perf-reduced (плоский theme.background выше). */}
         <NeonBackground />
-        {children}
+        <View style={[styles.content, { paddingTop, paddingLeft, paddingRight, paddingBottom: 0 }]}>
+          {children}
+        </View>
         {split ? (
           <View
             style={[
@@ -106,14 +103,47 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
         <SuspendedOverlay />
         {/* Блокировка приложения (PIN/биометрия): UI-оверлей поверх всего, фоновая синхронизация не останавливается. */}
         <AppLockOverlay />
+        {/* Размытие секретного чата при сворачивании: миниатюра переключателя
+            приложений и фоновая вкладка на web не должны показывать содержимое
+            E2E-чата. Ниже блокировки приложения (unlock по PIN важнее). */}
+        <SecretPrivacyBlur />
       </View>
       </TourProvider>
     </ShellMetricsContext.Provider>
   );
 }
 
+/**
+ * Непрозрачная завеса поверх всего при AppState != 'active' (native) или
+ * скрытой вкладке (web), пока открыт секретный чат. pointerEvents выключены:
+ * на возврат в active даётся 150 мс (см. useSecretPrivacyBlurVisible), и в
+ * это окно тапы должны проходить как обычно.
+ */
+function SecretPrivacyBlur() {
+  const theme = useTheme();
+  const visible = useSecretPrivacyBlurVisible();
+  if (!visible) return null;
+  return (
+    <View
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={[StyleSheet.absoluteFill, styles.secretBlur, { backgroundColor: theme.surface, zIndex: 1500, elevation: 1500 }]}
+    >
+      <View style={[styles.secretBlurBadge, { backgroundColor: theme.surfaceElevated }]}>
+        <Ionicons name="lock-closed" size={30} color={theme.accent} />
+      </View>
+      <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>Kinto</Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Секретный чат</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  content: { flex: 1 },
   rightPane: { position: 'absolute', top: 0, bottom: 0, right: 0, zIndex: 20, borderLeftWidth: 1 },
   pane: { position: 'absolute', top: 0, bottom: 0, zIndex: 20, paddingHorizontal: 12 },
+  secretBlur: { alignItems: 'center', justifyContent: 'center', gap: 10 },
+  secretBlurBadge: { width: 64, height: 64, borderRadius: 32, alignItems: 'center', justifyContent: 'center' },
 });

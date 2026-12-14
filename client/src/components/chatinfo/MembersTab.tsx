@@ -23,7 +23,15 @@ export interface ChatMemberRow {
   nodeOnline?: boolean;
   /** Онлайн-модуль участника (зелёная обводка). */
   moduleOnline?: boolean;
+  /** Активное заглушение (ISO until); сервер отдаёт модераторам и самому участнику. */
+  mutedUntil?: string | null;
 }
+
+const MUTE_OPTIONS: { minutes: number; label: string; hint: string }[] = [
+  { minutes: 10, label: 'Заглушить на 10 минут', hint: 'Писать временно нельзя, история доступна' },
+  { minutes: 60, label: 'Заглушить на 1 час', hint: 'Писать временно нельзя, история доступна' },
+  { minutes: 1440, label: 'Заглушить на 1 день', hint: 'Писать временно нельзя, история доступна' },
+];
 
 type MemberRole = 'admin' | 'moderator' | 'member';
 
@@ -44,6 +52,8 @@ export function MembersTab({
   onChangeRole,
   onRemove,
   onInviteOverride,
+  onMute,
+  onUnmute,
 }: {
   members: ChatMemberRow[];
   myUsername: string;
@@ -57,6 +67,10 @@ export function MembersTab({
   onRemove?: (member: ChatMemberRow) => Promise<void>;
   /** Разрешить / запретить конкретному участнику приглашать (null — по политике чата). */
   onInviteOverride?: (member: ChatMemberRow, value: 'allow' | 'deny' | null) => Promise<void>;
+  /** Временно заглушить участника на N минут (право manageBans). */
+  onMute?: (member: ChatMemberRow, minutes: number) => Promise<void>;
+  /** Снять заглушение досрочно. */
+  onUnmute?: (member: ChatMemberRow) => Promise<void>;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -71,7 +85,11 @@ export function MembersTab({
   });
 
   const canEditMember = (m: ChatMemberRow) =>
-    Boolean(canManage && (onChangeRole || onInviteOverride)) && m.role !== 'owner' && m.username !== myUsername;
+    Boolean((canManage && (onChangeRole || onInviteOverride)) || onMute) &&
+    m.role !== 'owner' &&
+    m.username !== myUsername;
+
+  const isMuted = (m: ChatMemberRow) => Boolean(m.mutedUntil && Date.parse(m.mutedUntil) > Date.now());
 
   async function changeRole(role: MemberRole) {
     if (!actionMember || !onChangeRole || busyUser) return;
@@ -96,6 +114,34 @@ export function MembersTab({
       setActionMember(null);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Не удалось изменить право приглашать');
+    } finally {
+      setBusyUser('');
+    }
+  }
+
+  async function mute(minutes: number) {
+    if (!actionMember || !onMute || busyUser) return;
+    setBusyUser(actionMember.username);
+    setError('');
+    try {
+      await onMute(actionMember, minutes);
+      setActionMember(null);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Не удалось заглушить участника');
+    } finally {
+      setBusyUser('');
+    }
+  }
+
+  async function unmute() {
+    if (!actionMember || !onUnmute || busyUser) return;
+    setBusyUser(actionMember.username);
+    setError('');
+    try {
+      await onUnmute(actionMember);
+      setActionMember(null);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Не удалось снять заглушение');
     } finally {
       setBusyUser('');
     }
@@ -156,6 +202,9 @@ export function MembersTab({
                   </View>
                   <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
                     @{m.username}
+                    {isMuted(m)
+                      ? ` · заглушен до ${new Date(m.mutedUntil as string).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+                      : ''}
                   </Text>
                 </View>
                 <View style={[styles.role, { backgroundColor: m.role === 'owner' ? theme.accentSoft : theme.surfacePressed }]}>
@@ -247,6 +296,61 @@ export function MembersTab({
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600', flex: 1 }}>{o.label}</Text>
               </Pressable>
             ))}
+          </View>
+        ) : null}
+        {onMute ? (
+          <View style={{ gap: 6, marginTop: 10 }}>
+            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700', paddingHorizontal: 2 }}>
+              Заглушение{actionMember && isMuted(actionMember) ? ' · активно' : ''}
+            </Text>
+            {MUTE_OPTIONS.map((o) => (
+              <Pressable
+                key={o.minutes}
+                onPress={() => void mute(o.minutes)}
+                disabled={Boolean(busyUser)}
+                accessibilityRole="button"
+                accessibilityLabel={o.label}
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  {
+                    borderColor: theme.line,
+                    backgroundColor: pressed ? theme.surfacePressed : theme.surface,
+                    opacity: busyUser ? 0.55 : 1,
+                  },
+                ]}
+              >
+                <View style={[styles.optionIcon, { backgroundColor: theme.accentSoft }]}>
+                  <Ionicons name="volume-mute-outline" size={16} color={theme.accent} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }}>{o.label}</Text>
+                  <Text style={{ color: theme.textSecondary, fontSize: 11, marginTop: 1 }}>{o.hint}</Text>
+                </View>
+              </Pressable>
+            ))}
+            {onUnmute && actionMember && isMuted(actionMember) ? (
+              <Pressable
+                onPress={() => void unmute()}
+                disabled={Boolean(busyUser)}
+                accessibilityRole="button"
+                accessibilityLabel="Снять заглушение"
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  {
+                    borderColor: theme.line,
+                    backgroundColor: pressed ? theme.surfacePressed : theme.surface,
+                    opacity: busyUser ? 0.55 : 1,
+                  },
+                ]}
+              >
+                <View style={[styles.optionIcon, { backgroundColor: theme.accentSoft }]}>
+                  <Ionicons name="volume-high-outline" size={16} color={theme.accent} />
+                </View>
+                <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600', flex: 1 }}>
+                  Снять заглушение
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
         <View style={{ marginTop: 10 }}>

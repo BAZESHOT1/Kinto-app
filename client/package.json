@@ -1,6 +1,6 @@
 {
   "name": "@klinto/client",
-  "version": "1.32.11",
+  "version": "1.32.13",
   "private": true,
   "main": "index.js",
   "scripts": {
@@ -58,6 +58,7 @@
     "expo-local-authentication": "~15.0.2",
     "expo-location": "~18.0.10",
     "expo-router": "^4.0.22",
+    "expo-screen-capture": "~7.0.1",
     "expo-speech-recognition": "^1.1.1",
     "expo-splash-screen": "~0.29.24",
     "expo-sqlite": "~15.1.4",

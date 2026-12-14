@@ -2,10 +2,21 @@
  * Kinto Mini SDK v2. Подключение: <script src="https://<kinto>/kinto-mini.js"></script>
  *
  *   const k = await Kinto.ready();        // { ticket, declared, granted, denied, theme }
+ *   // офлайн-запуск: { ticket: null, offline: true, ... } — свои серверные вызовы недоступны,
+ *   // вызовы Kinto отклоняются сразу с code 'offline'
  *   const me = await Kinto.user.get();    // только разрешённые поля: username, email, name, avatar (data:-URL), birthday, city
  *   await Kinto.modules.list();           // право kmesh.modules
+ *   await Kinto.storage.set('settings', { lang: 'ru' });  // право storage: значение хранится в Kinto
+ *   const settings = await Kinto.storage.get('settings'); // то же значение с любого устройства, или null
  *   await Kinto.permissions.request(['avatar','city']);   // повторный запрос (окно покажет Kinto)
  *   Kinto.close();
+ *
+ * Хранилище (Kinto.storage, право storage): ключ — строка до 128 символов, значение — любой
+ * JSON (до 64 КБ в JSON-представлении, до 200 ключей на пользователя). Значения синхронизируются
+ * между устройствами пользователя (хранятся в Hub); кеша в SDK нет — каждый get ходит в Hub.
+ * set() отклоняется TypeError при несериализуемом значении (цикл, undefined, функция и т.п.);
+ * превышение размера — KintoError {code:'value_too_large'}, исчерпание ключей — {code:'storage_full'}.
+ * Сервер приложения к хранилищу доступа не имеет (v1): только эти вызовы из страницы приложения.
  *
  * Если пользователь запретил право, вызов отклоняется: ошибка KintoError {code:'permission_denied', scope}.
  * Приложение само решает: работать без права, повторно запросить его или закрыться.
@@ -35,6 +46,24 @@
  * history.length монотонна и popstate у корня не отличить от обычной страницы,
  * поэтому кнопка браузера «назад» внутри iframe не перехватывается — вызывайте
  * Kinto.back() из своей кнопки «назад».
+ *
+ * Внешние ссылки: Kinto.openLink(url) — санкционный выход наружу (только http/https):
+ * Kinto покажет пользователю домен и подтверждение «Открыть в браузере?», при согласии
+ * откроет ссылку снаружи; промис разрешится {opened: true|false}. Обычные ссылки на свой
+ * origin работают как обычно; чужие http(s)-переходы в native блокируются с тем же
+ * подтверждением, на вебе target=_blank браузер открывает сам (без подтверждения Kinto) —
+ * для предсказуемого UX используйте openLink.
+ *
+ * Камера/геопозиция/микрофон: это нативные API страницы, отдельного SDK-метода нет —
+ * navigator.mediaDevices.getUserMedia(...) и navigator.geolocation.watchPosition(...)
+ * контейнер разрешает всегда, а фактический доступ решает промпт браузера/OS.
+ * Права scopes 'camera'/'geolocation' при этом — только строка согласия (намерение
+ * приложения): запросите их через Kinto.permissions.request(['camera','geolocation']),
+ * чтобы пользователь видел запрос в Kinto до системного промпта.
+ *
+ * Загрузки файлов: SDK-метода нет — обычные загрузки страницы (<a download>, blob:-URL,
+ * ответы с Content-Disposition: attachment). На вебе их ведёт браузер; в native скачивание
+ * перехватывает контейнер (iOS — в кэш устройства с уведомлением, Android — DownloadManager).
  */
 (function () {
   var native = typeof window.ReactNativeWebView !== 'undefined';
@@ -87,6 +116,10 @@
       state = d.error ? { error: d.error } : {
         ticket: d.ticket, declared: d.declared || [], granted: d.granted || [], denied: d.denied || [], theme: d.theme || 'dark'
       };
+      // Офлайн-запуск (сеть недоступна, страница поднялась из кэша): ticket=null, offline=true —
+      // ready() разрешается обычным init, presence тикета SDK не проверяет; вызовы хост отклоняет
+      // мгновенно с code 'offline'. Серверную сессию по такому ticket строить нельзя.
+      if (!state.error && d.offline) state.offline = true;
       waiting.splice(0).forEach(function (w) {
         if (w.timer) clearTimeout(w.timer);
         if (state.error) w.reject(KintoError(state.error));
@@ -121,6 +154,12 @@
     onBack: function (handler) {
       if (typeof handler === 'function') backHandlers.push(handler);
     },
+    openLink: function (url) {
+      var u;
+      try { u = new URL(String(url)); } catch (_) { return Promise.reject(KintoError('invalid_url')); }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return Promise.reject(KintoError('invalid_url'));
+      return call('openLink', { url: u.href }).then(function (d) { return { opened: Boolean(d && d.opened) }; });
+    },
     user: { get: function () { return call('user.get'); } },
     modules: { list: function () { return call('modules.list'); } },
     permissions: {
@@ -130,6 +169,27 @@
     messages: {
       send: function (text) { return call('messages.send', { text: text }); },
       history: function () { return call('messages.history'); }
+    },
+    storage: {
+      get: function (key) {
+        return call('storage.get', { key: key }).then(function (d) { return d && 'value' in d ? d.value : null; });
+      },
+      set: function (key, value) {
+        var serialized;
+        try { serialized = JSON.stringify(value); } catch (_) {
+          return Promise.reject(new TypeError('Kinto.storage.set: value must be JSON-serializable'));
+        }
+        if (serialized === undefined) {
+          return Promise.reject(new TypeError('Kinto.storage.set: value must be JSON-serializable'));
+        }
+        return call('storage.set', { key: key, value: value }).then(function () { return undefined; });
+      },
+      delete: function (key) {
+        return call('storage.delete', { key: key }).then(function (d) { return Boolean(d && d.deleted); });
+      },
+      keys: function () {
+        return call('storage.keys').then(function (d) { return (d && d.keys) || []; });
+      }
     }
   };
 })();

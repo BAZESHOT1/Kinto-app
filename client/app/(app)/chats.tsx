@@ -909,13 +909,16 @@ export function ChatsList() {
     return () => setChatSearchActive(false);
   }, [search]);
   const searchExpanded = searchFocused || Boolean(search.trim());
-  // Мобильная стеклянная шапка (<900px): локальный запрос «открыть поиск»
-  // (тап по поисковой пилюле или лупе у капсулы соединения). Сбрасывается,
-  // когда фокус ушёл и запрос пуст; на широкой раскладке не используется.
+  // Мобильная стеклянная шапка (<900px): «открыть поиск» — явное состояние
+  // (тап по пилюле/лупе), закрывается только явно: кнопка «назад» шапки,
+  // Esc (web) или уход в результат. Фокус/клавиатура на него НЕ влияют:
+  // dismiss клавиатуры (свайп/Back) или blur после него поиск не сворачивают.
+  // Раньше auto-clear «!focused && пустой запрос» закрывал поиск при любом
+  // dismiss клавиатуры — эффект убран; широкая раскладка им не пользовалась.
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  useEffect(() => {
-    if (!searchFocused && !search.trim()) setMobileSearchOpen(false);
-  }, [searchFocused, search]);
+  // Страховка на время открытого поиска: непустой запрос держит шапку
+  // раскрытой, даже если mobileSearchOpen по какой-то причине сброшен.
+  const mobileSearchActive = mobileSearchOpen || Boolean(search.trim());
   const searchProgress = useSharedValue(0);
   useEffect(() => {
     searchProgress.value = withTiming(searchExpanded ? 1 : 0, { duration: 200 });
@@ -1058,9 +1061,102 @@ export function ChatsList() {
   const historyRef = useRef<SearchHistoryEntry[]>([]);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  /* Мобильный поиск: зеркала состояния для таймеров вне рендера и ретраи
+   * фокуса. Программный focus() сразу после тапа по пилюле на iOS/Android
+   * ненадёжен: слой ввода только кроссфейдится (240мс, pointerEvents
+   * переключается коммитом), первый rAF может опередить коммит — поле
+   * остаётся без клавиатуры. Поэтому фокус повторяем до ~600мс с токеном
+   * поколения: закрытие поиска/успешный onFocus инвалидируют попытку. */
+  const mobileSearchOpenRef = useRef(false);
+  const searchFocusedRef = useRef(false);
+  const keyboardVisibleRef = useRef(false);
+  const mobileFocusTokenRef = useRef(0);
+  const mobileFocusTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const mobileFocusRafRef = useRef<number | null>(null);
+  useEffect(() => {
+    searchFocusedRef.current = searchFocused;
+  }, [searchFocused]);
+
+  const cancelMobileFocusRetries = useCallback(() => {
+    mobileFocusTokenRef.current += 1;
+    for (const t of mobileFocusTimersRef.current) clearTimeout(t);
+    mobileFocusTimersRef.current = [];
+    if (mobileFocusRafRef.current !== null) {
+      cancelAnimationFrame(mobileFocusRafRef.current);
+      mobileFocusRafRef.current = null;
+    }
+  }, []);
+
+  const scheduleMobileSearchFocus = useCallback(() => {
+    for (const t of mobileFocusTimersRef.current) clearTimeout(t);
+    mobileFocusTimersRef.current = [];
+    if (mobileFocusRafRef.current !== null) cancelAnimationFrame(mobileFocusRafRef.current);
+    const token = (mobileFocusTokenRef.current += 1);
+    const attempt = () => {
+      if (token !== mobileFocusTokenRef.current) return;
+      if (!mobileSearchOpenRef.current) return;
+      if (searchFocusedRef.current && keyboardVisibleRef.current) return;
+      searchRef.current?.focus();
+    };
+    mobileFocusRafRef.current = requestAnimationFrame(attempt);
+    mobileFocusTimersRef.current = [80, 180, 300, 450, 600].map((d) => setTimeout(attempt, d));
+  }, []);
+
+  useEffect(() => () => cancelMobileFocusRetries(), [cancelMobileFocusRetries]);
+
+  const handleSearchFocus = useCallback(() => {
+    if (blurTimer.current) clearTimeout(blurTimer.current);
+    searchFocusedRef.current = true;
+    setSearchFocused(true);
+    setSearchHiddenAnimated(false);
+    // Фокус получен — ретраи больше не нужны.
+    cancelMobileFocusRetries();
+  }, [setSearchHiddenAnimated, cancelMobileFocusRetries]);
+
+  const handleSearchBlur = useCallback(() => {
+    if (blurTimer.current) clearTimeout(blurTimer.current);
+    searchFocusedRef.current = false;
+    // Таймер лишь чистит внутренний focused-флаг (семантика широкой
+    // раскладки). Мобильный поиск от него больше не зависит и не закрывается.
+    blurTimer.current = setTimeout(() => setSearchFocused(false), 160);
+  }, []);
+
+  // Скрытие клавиатуры (свайп-down / Back) ≠ закрытие поиска: окно и запрос
+  // сохраняются. На iOS поле при interactive-dismiss может остаться
+  // first-responder при скрытой клавиатуре — тогда повторный тап фокус не
+  // вызовет; resign'им, чтобы тап был честным фокусом с клавиатурой.
+  useEffect(() => {
+    if (wide) return undefined;
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    // iOS: именно DidHide, а не WillHide — interactive dismiss можно отменить
+    // (клавиатура возвращается), и resign в этом случае убил бы её зря.
+    const hideEvent = 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => {
+      keyboardVisibleRef.current = true;
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      keyboardVisibleRef.current = false;
+      if (mobileSearchOpenRef.current && searchFocusedRef.current) searchRef.current?.blur();
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [wide]);
+
+  // Повторный тап по полю при скрытой клавиатуре всегда возвращает клавиатуру
+  // и никогда не закрывает поиск. Клавиатура поднята — ничего не трогаем:
+  // нативный тап сам ставит каретку (blur+focus сбил бы её в конец).
+  const handleMobileFieldPressIn = useCallback(() => {
+    if (wide || keyboardVisibleRef.current) return;
+    if (searchFocusedRef.current) searchRef.current?.blur();
+    scheduleMobileSearchFocus();
+  }, [wide, scheduleMobileSearchFocus]);
+
   const blurSearch = useCallback(() => {
     searchRef.current?.blur();
     Keyboard.dismiss();
+    searchFocusedRef.current = false;
     setSearchFocused(false);
   }, []);
 
@@ -1809,6 +1905,17 @@ export function ChatsList() {
     }
   }, []);
 
+  /** Мобильный ✕: только очистка текста. Поиск остаётся открытым, клавиатура
+   *  тоже: тап по ✕ мог увести фокус — schedule вернёт его (no-op ретраев,
+   *  если фокус и клавиатура на месте). Выход из поиска — кнопка «назад». */
+  const clearMobileSearch = useCallback(() => {
+    setSearch('');
+    setDebounced('');
+    setSelectedKey(null);
+    setFilter('all');
+    scheduleMobileSearchFocus();
+  }, [scheduleMobileSearchFocus]);
+
   const collapseSearch = useCallback(() => {
     setSearch('');
     setDebounced('');
@@ -1818,17 +1925,26 @@ export function ChatsList() {
     Keyboard.dismiss();
   }, []);
 
-  /** Мобильная шапка: открыть поиск из капсулы соединения или поисковой пилюли. */
+  /** Мобильная шапка: открыть поиск из капсулы соединения или поисковой пилюли.
+   *  Клавиатура: ретраи фокуса до ~600мс (rAF + таймауты поверх кроссфейда
+   *  240мс), пока не придёт onFocus с поднятой клавиатурой. */
   const openMobileSearch = useCallback(() => {
+    mobileSearchOpenRef.current = true;
     setMobileSearchOpen(true);
     setSearchHiddenAnimated(false);
-    requestAnimationFrame(() => searchRef.current?.focus());
-  }, [setSearchHiddenAnimated]);
+    scheduleMobileSearchFocus();
+  }, [scheduleMobileSearchFocus, setSearchHiddenAnimated]);
 
   const closeMobileSearch = useCallback(() => {
+    // Сначала инвалидируем ретраи: запоздалый focus() не должен поднять
+    // клавиатуру после явного закрытия. collapseSearch чистит запрос и
+    // клавиатуру (dismiss) — выход полный.
+    mobileSearchOpenRef.current = false;
+    cancelMobileFocusRetries();
+    searchRef.current?.blur();
     setMobileSearchOpen(false);
     collapseSearch();
-  }, [collapseSearch]);
+  }, [cancelMobileFocusRetries, collapseSearch]);
 
   // Esc из GlobalHotkeys: сворачиваем активный поиск (cancelable-событие —
   // предотвратить его значит «поиск был активен и закрыт», GlobalHotkeys
@@ -2210,8 +2326,12 @@ export function ChatsList() {
     }
   }, [archivedQ, chats, me, qc, refreshing, stats, subs]);
 
-  // Панель истории — только когда поиск в фокусе и строка пустая.
-  const historyOpen = searchFocused && !search.trim() && history.length > 0;
+  // Панель истории — при пустой строке. На широкой раскладке только в фокусе;
+  // на мобильной — пока открыт поиск: скрытая клавиатура историю не сворачивает.
+  const historyOpen = !search.trim() && history.length > 0 && (wide ? searchFocused : mobileSearchActive);
+  // Слой результатов/истории: широкая — от фокуса/запроса (как раньше),
+  // мобильная — от явного mobileSearchActive, не от фокуса.
+  const searchLayerVisible = wide ? searchExpanded : mobileSearchActive;
 
   /* ------------------------------------------------------------------ рендер */
 
@@ -2385,15 +2505,8 @@ export function ChatsList() {
             }}
             onClear={clearSearch}
             onClose={collapseSearch}
-            onFocus={() => {
-              if (blurTimer.current) clearTimeout(blurTimer.current);
-              setSearchFocused(true);
-              setSearchHiddenAnimated(false);
-            }}
-            onBlur={() => {
-              if (blurTimer.current) clearTimeout(blurTimer.current);
-              blurTimer.current = setTimeout(() => setSearchFocused(false), 160);
-            }}
+            onFocus={handleSearchFocus}
+            onBlur={handleSearchBlur}
             onSubmit={() => {
               if (selectedKey) {
                 const row = selectableRows.find((r) => rowKey(r) === selectedKey);
@@ -2413,7 +2526,7 @@ export function ChatsList() {
         ) : (
           <MobileChatHeader
             phase={connectionPhase}
-            searchOpen={mobileSearchOpen || searchExpanded}
+            searchOpen={mobileSearchActive}
             onOpenSearch={openMobileSearch}
             onCloseSearch={closeMobileSearch}
             searchField={
@@ -2426,17 +2539,10 @@ export function ChatsList() {
                   setSearch(t);
                   setFilter('all');
                 }}
-                onClear={clearSearch}
-                onClose={closeMobileSearch}
-                onFocus={() => {
-                  if (blurTimer.current) clearTimeout(blurTimer.current);
-                  setSearchFocused(true);
-                  setSearchHiddenAnimated(false);
-                }}
-                onBlur={() => {
-                  if (blurTimer.current) clearTimeout(blurTimer.current);
-                  blurTimer.current = setTimeout(() => setSearchFocused(false), 160);
-                }}
+                onClear={clearMobileSearch}
+                onFieldPressIn={handleMobileFieldPressIn}
+                onFocus={handleSearchFocus}
+                onBlur={handleSearchBlur}
                 onSubmit={() => {
                   if (selectedKey) {
                     const row = selectableRows.find((r) => rowKey(r) === selectedKey);
@@ -2633,9 +2739,10 @@ export function ChatsList() {
 
 
       {/* Поиск поверх списка чатов: всё под ним размыто (история и результаты). */}
-      {searchExpanded ? (
+      {searchLayerVisible ? (
         <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom }]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel="Закрыть поиск">
+          {/* На мобильной тап по подложке лишь прячет клавиатуру — окно поиска не закрывает (выход — кнопка «назад»). */}
+          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel={wide ? 'Закрыть поиск' : 'Скрыть клавиатуру'}>
             <Glass radius={0} borderWidth={0} intensity={60} fill={theme.dark ? 'rgba(0,0,0,0.55)' : 'rgba(255,255,255,0.55)'} style={StyleSheet.absoluteFill} />
           </Pressable>
           {search.trim() ? (
@@ -2785,8 +2892,10 @@ const SearchField = React.forwardRef<
     /** Мобильная шапка: иконка и текст слева при стандартной высоте 42 (без 48 у leftAligned). */
     compact?: boolean;
     onClose?: () => void;
+    /** Только mobile compact: тап по полю (повторный подъём клавиатуры). */
+    onFieldPressIn?: () => void;
   }
->(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, leftAligned, compact, onClose }, ref) {
+>(function SearchField({ value, onChange, onClear, onFocus, onBlur, onSubmit, placeholder, expanded, leftAligned, compact, onClose, onFieldPressIn }, ref) {
   const theme = useTheme();
   return (
     <Glass
@@ -2806,6 +2915,7 @@ const SearchField = React.forwardRef<
         ref={ref}
         value={value}
         onChangeText={onChange}
+        onPressIn={onFieldPressIn}
         onFocus={onFocus}
         onBlur={onBlur}
         onSubmitEditing={onSubmit}
@@ -2817,7 +2927,13 @@ const SearchField = React.forwardRef<
         autoCorrect={false}
         style={[styles.searchInput, { color: theme.textPrimary, textAlign: value || leftAligned || compact ? 'left' : 'center', fontSize: leftAligned ? 18 : 15 }]}
       />
-      {expanded && onClose ? (
+      {compact && value ? (
+        // Mobile compact: ✕ только чистит текст (поиск и клавиатура остаются);
+        // явный выход из поиска — кнопка «назад» в шапке, не эта кнопка.
+        <Pressable onPress={onClear} accessibilityRole="button" accessibilityLabel="Очистить поиск" hitSlop={8} style={styles.searchClear}>
+          <Ionicons name="close-circle" size={18} color={theme.textDisabled} />
+        </Pressable>
+      ) : expanded && onClose && !compact ? (
         <Pressable
           onPress={onClose}
           accessibilityRole="button"

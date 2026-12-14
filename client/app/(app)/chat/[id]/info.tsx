@@ -218,6 +218,8 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   const manageAvailable = canOpenManage(chat, myUsername);
   const canManagePeople =
     !isDirect && (myRole === 'owner' || (myRole === 'admin' && hasRight(chat, myUsername, 'manageMembers')));
+  const canMutePeople =
+    !isDirect && type !== 'saved' && (myRole === 'owner' || hasRight(chat, myUsername, 'manageBans'));
   const managePending = chat?.pendingRequests ?? 0;
   // Топики группы: выключены по умолчанию, включает владелец/админ/модератор.
   const topicsQ = useQuery({
@@ -405,6 +407,34 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
               ? `@${member.username} не может приглашать`
               : 'Право приглашать сброшено',
       });
+      await loadChat();
+      void qc.invalidateQueries({ queryKey: ['chats'] });
+    } catch (e: unknown) {
+      const message = manageError(e);
+      pushToast({ kind: 'error', message });
+      throw new Error(message);
+    }
+  }
+
+  /** Временное заглушение участника (право manageBans, как у банов). */
+  async function muteChatMember(member: ChatMemberRow, minutes: number) {
+    try {
+      await manageActions.muteMember(chatId, member.userId, { minutes });
+      pushToast({ kind: 'success', message: `@${member.username} заглушён(а)` });
+      await loadChat();
+      void qc.invalidateQueries({ queryKey: ['chats'] });
+    } catch (e: unknown) {
+      const message = manageError(e);
+      pushToast({ kind: 'error', message });
+      throw new Error(message);
+    }
+  }
+
+  /** Снятие заглушения досрочно. */
+  async function unmuteChatMember(member: ChatMemberRow) {
+    try {
+      await manageActions.unmuteMember(chatId, member.userId);
+      pushToast({ kind: 'success', message: `Заглушение @${member.username} снято` });
       await loadChat();
       void qc.invalidateQueries({ queryKey: ['chats'] });
     } catch (e: unknown) {
@@ -927,6 +957,8 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
                 onChangeRole={canManagePeople ? changeMemberRole : undefined}
                 onRemove={removeChatMember}
                 onInviteOverride={canManagePeople ? changeInviteOverride : undefined}
+                onMute={canMutePeople ? muteChatMember : undefined}
+                onUnmute={canMutePeople ? unmuteChatMember : undefined}
                 onOpenUser={(u) => router.push(`/user/${u}` as never)}
               />
             </>

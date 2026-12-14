@@ -171,6 +171,7 @@ export function MediaAlbum({
   moduleOnline,
   post = false,
   onOpenMenu,
+  animateEnter = false,
 }: {
   messages: ViewMessage[];
   mine: boolean;
@@ -188,6 +189,12 @@ export function MediaAlbum({
   post?: boolean;
   /** Долгое нажатие по плитке: меню сообщения (анкер — рамка сетки). */
   onOpenMenu?: (frame: { x: number; y: number; width: number; height: number }) => void;
+  /**
+   * Въездная анимация — только свежее прибытие хвоста после открытия чата
+   * (флаг rows экрана чата; ключ seen — по первому сообщению альбома).
+   * По умолчанию false: альбом сразу в финальном состоянии, без переигрывания при рециклинге.
+   */
+  animateEnter?: boolean;
 }) {
   const gridRef = React.useRef<View>(null);
   const theme = useTheme();
@@ -230,9 +237,9 @@ export function MediaAlbum({
   // Длительность видео (если в альбоме есть видео) недоступна без загрузки — показываем только фото.
   return (
     <MotiView
-      from={reduced ? { opacity: 1 } : { opacity: 0, translateY: mine ? 18 : 8 }}
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: mine ? 18 : 8 }}
       animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { type: 'spring', damping: 24, stiffness: 260 }}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : { type: 'spring', damping: 24, stiffness: 260 }}
       style={[styles.row, mine && !post ? styles.rowMine : null, post && { justifyContent: 'center' as const }]}
     >
       {!mine ? (

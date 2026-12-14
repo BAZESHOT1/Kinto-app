@@ -699,6 +699,16 @@ export interface ChatBanInfo {
   createdAt: string;
 }
 
+/** Активное заглушение участника (GET /chats/:id/mutes). */
+export interface ChatMuteInfo {
+  userId: string;
+  username: string;
+  displayName: string;
+  reason: string;
+  until: string;
+  createdAt: string;
+}
+
 /** Запись журнала действий чата. */
 export interface ChatAuditEntry {
   id: number;
@@ -937,6 +947,8 @@ export interface ChatMember {
   /** Привязанное мини-приложение бота-участника. */
   miniAppId?: string | null;
   mini_app_id?: string | null;
+  /** Активное заглушение (ISO until): видно модераторам и самому участнику, иначе null. */
+  mutedUntil?: string | null;
 }
 
 /** Пользователь из поиска. */
@@ -961,6 +973,8 @@ export interface Chat {
   visibility: ChatVisibility;
   description: string;
   permissions?: ChatPermissions;
+  /** Медленный режим группы в секундах (0 — выключен). */
+  slowmodeSeconds?: number;
   myRole?: ChatRole;
   /** Есть ли у текущего пользователя право публиковать (в канале — «от имени канала»). */
   canPublish?: boolean;
@@ -1375,6 +1389,11 @@ export const MINI_SCOPES: { id: string; label: string; hint: string; locked: boo
   { id: 'kmesh.modules', label: 'Модули kMesh', hint: 'Список ваших модулей (без MAC-адресов)', locked: false },
   { id: 'messages.send', label: 'Писать вам сообщения', hint: 'Приложение сможет отправлять вам сообщения', locked: false },
   { id: 'messages.read', label: 'Получать ваши сообщения', hint: 'Приложение будет получать сообщения, которые вы ему пишете', locked: false },
+  { id: 'storage', label: 'Хранилище', hint: 'Сохранять данные приложения, синхронизируются между устройствами', locked: false },
+  // Камера/геопозиция — нативные API страницы (getUserMedia/watchPosition), а не bridge-вызовы:
+  // эта строка согласия показывает намерение приложения; фактический доступ решает промпт браузера/OS.
+  { id: 'camera', label: 'Камера', hint: 'Приложение сможет запрашивать доступ к камере; браузер или система спросят разрешение отдельно', locked: false },
+  { id: 'geolocation', label: 'Геопозиция', hint: 'Приложение сможет запрашивать ваше местоположение; браузер или система спросят разрешение отдельно', locked: false },
 ];
 export const MINI_SCOPE_LABELS: Record<string, string> = Object.fromEntries(MINI_SCOPES.map((s) => [s.id, s.label]));
 export interface MiniConsent {
@@ -1897,6 +1916,9 @@ export const api = {
   /* ---- группы/каналы: настройки, права, роли ---- */
   patchChat: (id: string, input: { title?: string; description?: string; visibility?: ChatVisibility }) =>
     req<Chat>(`/v1/chats/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
+  /** Медленный режим группы (PATCH /chats/:id/settings, только группы). */
+  setChatSlowmode: (id: string, slowmodeSeconds: number) =>
+    req<Chat>(`/v1/chats/${id}/settings`, { method: 'PATCH', body: JSON.stringify({ slowmodeSeconds }) }),
   getChatPermissions: (id: string) => req<ChatPermissions & { myRole: ChatRole }>(`/v1/chats/${id}/permissions`),
   setChatPermissions: (
     id: string,
@@ -1984,6 +2006,15 @@ export const api = {
     req<{ ok: true }>(`/v1/chats/${id}/bans`, { method: 'POST', body: JSON.stringify(input) }),
   unbanMember: (id: string, userId: string) =>
     req<{ ok: true }>(`/v1/chats/${id}/bans/${userId}`, { method: 'DELETE' }),
+  /* ---- заглушения (mute) ---- */
+  chatMutes: (id: string) => req<ChatMuteInfo[]>(`/v1/chats/${id}/mutes`),
+  muteMember: (id: string, userId: string, input: { minutes: number; reason?: string }) =>
+    req<{ ok: true; userId: string; until: string }>(`/v1/chats/${id}/members/${userId}/mute`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  unmuteMember: (id: string, userId: string) =>
+    req<{ ok: true; userId: string }>(`/v1/chats/${id}/members/${userId}/mute`, { method: 'DELETE' }),
   chatAudit: (id: string) => req<ChatAuditEntry[]>(`/v1/chats/${id}/audit`),
 
   listMessages: (chatId: string, params: { before?: number; after?: number; limit?: number } = {}) => {
