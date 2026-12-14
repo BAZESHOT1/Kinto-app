@@ -901,6 +901,12 @@ export interface MessageReactor {
   displayName: string;
 }
 
+/** Расшифровка голосового с Hub (только серверные чаты; POST .../transcript). */
+export interface MessageTranscript {
+  text: string;
+  lang?: string | null;
+}
+
 /** Группа отреагировавших под одним эмодзи. */
 export interface MessageReactorGroup {
   emoji: string;
@@ -965,6 +971,12 @@ export interface SearchUser {
   mini_app_id?: string | null;
 }
 
+/** Telegram ReplyKeyboardMarkup из chatInfo: последняя клавиатура бота в чате (null/отсутствует — нет). */
+export interface ReplyKeyboard {
+  botId: string;
+  rows: string[][];
+}
+
 export interface Chat {
   id: string;
   type: ChatKind;
@@ -1005,6 +1017,8 @@ export interface Chat {
   pinnedMessage: PinnedMessageMeta | null;
   members: ChatMember[];
   lastMessage: { id: string; seq: number; kind: string; createdAt: string; senderUserId: string; senderUsername: string } | null;
+  /** Reply-клавиатура бота (chatInfo.replyKeyboard): рендерится над композером, если Hub её отдаёт. */
+  replyKeyboard?: ReplyKeyboard | null;
 }
 
 export interface Envelope {
@@ -1027,6 +1041,8 @@ export interface Envelope {
   reactions?: MessageReaction[];
   /** Опрос (kind='poll'): метаданные из header.poll (+ результаты с Hub). */
   poll?: PollHeader;
+  /** Расшифровка голосового с Hub (серверные чаты; пустое/отсутствует — нет). */
+  transcript?: MessageTranscript;
   /** Инлайн-кнопки бота (kind любого): нормализованные Hub строки кнопок; основной источник — header.inlineButtons. */
   inlineButtons?: unknown;
   /** Число комментариев (только для постов каналов). */
@@ -1476,6 +1492,35 @@ export function botMiniAppIdOf(x: unknown): string | null {
     if (typeof id === 'string' && id) return id;
   }
   return null;
+}
+
+/**
+ * Нормализация replyKeyboard из chatInfo (Hub-контракт может ещё не приземлиться —
+ * отсутствие поля/null/мусор дают null, экран просто не рендерит клавиатуру).
+ * Строки принимаем строками или объектами {text}; пустые выкидываем, потолки щедрые.
+ */
+export function normalizeReplyKeyboard(raw: unknown): ReplyKeyboard | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const rawRows = Array.isArray(r.rows) ? r.rows : Array.isArray(r.keyboard) ? (r.keyboard as unknown[]) : null;
+  if (!rawRows?.length) return null;
+  const rows: string[][] = [];
+  for (const row of rawRows.slice(0, 20)) {
+    if (!Array.isArray(row)) continue;
+    const cells: string[] = [];
+    for (const cell of row.slice(0, 8)) {
+      const text =
+        typeof cell === 'string'
+          ? cell
+          : cell && typeof cell === 'object' && typeof (cell as Record<string, unknown>).text === 'string'
+            ? ((cell as Record<string, unknown>).text as string)
+            : '';
+      if (text) cells.push(text.slice(0, 128));
+    }
+    if (cells.length) rows.push(cells);
+  }
+  if (!rows.length) return null;
+  return { botId: typeof r.botId === 'string' ? r.botId : '', rows };
 }
 
 export function normalizeBotCommand(raw: unknown): BotCommand | null {
@@ -2059,6 +2104,13 @@ export const api = {
   /** Голосовое прослушано (≥90%): отдельная квитанция, не «прочитано». */
   markPlayed: (chatId: string, messageId: string) =>
     req(`/v1/chats/${chatId}/messages/${messageId}/played`, { method: 'POST', body: JSON.stringify({}) }),
+
+  /** Поделиться локально сделанной расшифровкой голосового (только серверные чаты). */
+  postMessageTranscript: (chatId: string, messageId: string, body: { text: string; lang?: string }) =>
+    req<{ ok: true }>(`/v1/chats/${chatId}/messages/${messageId}/transcript`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   /** Отметить сообщение просмотренным; возвращает актуальное число просмотров. */
   markMessageView: (chatId: string, messageId: string) =>

@@ -618,6 +618,18 @@ function RealtimeBridge() {
               ? patchMessage(event.chatId, messageId, (m: any) => ({ ...m, played: true }))
               : false;
             if (!patched) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'message_transcript') {
+            // Участник поделился локальной расшифровкой: патчим сообщение — получатель
+            // увидит текст без собственной расшифровки (MediaMessage подхватит из item).
+            const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+            const text = typeof event.text === 'string' ? event.text : '';
+            const patched = messageId && text
+              ? patchMessage(event.chatId, messageId, (m: any) => ({
+                  ...m,
+                  transcript: { text, lang: typeof event.lang === 'string' ? event.lang : undefined },
+                }))
+              : false;
+            if (!patched && event.chatId) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
           } else if (event.type === 'callback_answer' || event.type === 'message_callback_answer') {
             // Ответ бота на нажатие инлайн-кнопки: всплывающий текст (Telegram showAlert-аналог).
             const answerText =

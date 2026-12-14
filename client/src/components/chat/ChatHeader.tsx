@@ -12,6 +12,7 @@ import { motion } from '../../theme/motion';
 import { getMotionScale } from '../../theme/perf';
 import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
+import { SCREEN_TRANSITION_ENTER_MS } from '../transitions/ScreenTransition';
 import { plural } from './roles';
 import { BotBadge } from './BotBadge';
 import { coerceTypingMap, useStore } from '../../state/useStore';
@@ -310,13 +311,22 @@ export function ChatHeader({
     let lastRect: ChatOpenRect | null = null;
     let stable = 0;
     const pollStartedAt = Date.now();
+    // Потолок поллинга 350мс (был 650): пружина стартует на ~60% въезда экрана
+    // (web — SCREEN_TRANSITION_ENTER_MS.slide, native — animationDuration стека
+    // 240мс из _layout), даже если рамка ещё едет; цель пружины (layout-рамка)
+    // при этом неподвижно завершает въезд, и аватарка доезжает точно в финал
+    // без позднего попа. Стабильность 2 кадра по-прежнему выигрывает гонку,
+    // если въезд кончился раньше.
+    const FLIP_POLL_CAP_MS = 350;
+    const slideMs = Platform.OS === 'web' ? SCREEN_TRANSITION_ENTER_MS.slide : 240;
+    const earlyStartAt = pollStartedAt + Math.round(slideMs * 0.6);
     const poll = () => {
       if (cancelled) return;
       const node = avatarRef.current as unknown as
         | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
         | null;
       if (!node?.measureInWindow) {
-        if (Date.now() - pollStartedAt > 650) {
+        if (Date.now() - pollStartedAt > FLIP_POLL_CAP_MS) {
           done();
           return;
         }
@@ -326,7 +336,7 @@ export function ChatHeader({
       node.measureInWindow((x, y, w, h) => {
         if (cancelled) return;
         if (w <= 0 || h <= 0) {
-          if (Date.now() - pollStartedAt > 650) done();
+          if (Date.now() - pollStartedAt > FLIP_POLL_CAP_MS) done();
           else raf = requestAnimationFrame(poll);
           return;
         }
@@ -336,7 +346,7 @@ export function ChatHeader({
             ? stable + 1
             : 0;
         lastRect = rect;
-        if (stable < 1 && Date.now() - pollStartedAt <= 650) {
+        if (stable < 1 && Date.now() - pollStartedAt <= FLIP_POLL_CAP_MS && Date.now() < earlyStartAt) {
           raf = requestAnimationFrame(poll);
           return;
         }
@@ -510,10 +520,15 @@ export function ChatHeader({
         >
           <Reanimated.View style={avatarFlipStyle}>
             <View ref={avatarRef as never} style={{ opacity: hideAvatar || flipActive ? 0 : 1 }}>
+              {/* Геометрия как в строке списка (54px; мобильный squircle r≈18,
+                  широкий r14): FLIP-scale стартует с ~1 и радиус не «прыгает»
+                  в момент settle. Раньше было 58/48 r13 — пружина масштабировала
+                  картинку, а радиус доводился скачком в конце. */}
               <Avatar
                 name={title || 'Диалог'}
-                size={wide ? 48 : 58}
-                radius={13}
+                size={54}
+                radius={wide ? 14 : undefined}
+                squircle={!wide}
                 ringSize={3}
                 nodeOnline={nodeOnline}
                 moduleOnline={moduleOnline}

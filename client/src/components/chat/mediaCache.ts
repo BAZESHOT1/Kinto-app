@@ -213,6 +213,25 @@ export function loadMediaUri(item: ViewMessage): Promise<string | null> {
   return task;
 }
 
+/**
+ * Фоновый прогрев кэша картинки без рендера (открытие чата): тот же
+ * loadMediaUri — хит только трогает LRU, промах качает/расшифровывает один
+ * раз на ключ, дубли ждут inflight. Некэшируемые (inline/pending) и не-картинки
+ * — false без сети. Политику трафика (dataSaver) здесь не проверяем: это
+ * решение вызывающего (префетч), как и у прямых вызовов loadMediaUri в рендере.
+ */
+export async function warmMediaCache(item: ViewMessage): Promise<boolean> {
+  const mime = (item.file?.mime ?? '').toLowerCase();
+  if (!mime.startsWith('image/')) return false;
+  if (!mediaCacheKey(item)) return false;
+  if (getCachedMediaUri(item)) return true;
+  try {
+    return Boolean(await loadMediaUri(item));
+  } catch {
+    return false;
+  }
+}
+
 /** Сбросить запись по сообщению (например, после инвалидации файла на сервере). */
 export function invalidateMedia(item: ViewMessage): void {
   const key = mediaCacheKey(item);

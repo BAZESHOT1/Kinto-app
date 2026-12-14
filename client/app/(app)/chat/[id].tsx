@@ -51,7 +51,7 @@ import { ScreenTransition } from '../../../src/components/transitions/ScreenTran
 import { captureOrigin } from '../../../src/components/transitions/transitionState';
 import { setComposerHandlers } from '../../../src/state/composerBus';
 import { EMOJI_PANEL_SLOT_H, EmojiPanel } from '../../../src/components/stickers/EmojiPanel';
-import { isEmojiOnly, makeStickerText, parseStickerText, loadStickerInfo, checkGifBlocked } from '../../../src/data/stickers';
+import { isEmojiOnly, makeStickerText, parseStickerText, loadStickerInfo, checkGifBlocked, loadStickerBytes, peekStickerBytes } from '../../../src/data/stickers';
 import { BLOCKED_TEXT } from '../../../src/components/stickers/BlockedMark';
 import { ForwardPicker, type ForwardTarget } from '../../../src/components/chat/ForwardPicker';
 import { ForwardBar } from '../../../src/components/chat/ForwardBar';
@@ -60,7 +60,19 @@ import { useTheme } from '../../../src/theme/useTheme';
 import { copyText } from '../../../src/utils/clipboard';
 import { bytesToDataUri, isGifFile } from '../../../src/components/chat/MediaMessage';
 import { useIsWide } from '../../../src/theme/useIsWide';
-import { MessageBubble, SystemMessage, type BubbleGroup, type QuotedMessage } from '../../../src/components/MessageBubble';
+import {
+  MessageBubble,
+  SystemMessage,
+  BUBBLE_MEDIA_PAD_V,
+  BUBBLE_PAD_TOP_FIRST,
+  BUBBLE_PAD_V,
+  BUBBLE_ROW_MARGIN_FIRST,
+  BUBBLE_ROW_MARGIN_NEXT,
+  BUBBLE_STICKER_MARGIN_TOP,
+  BUBBLE_SYSTEM_MARGIN_V,
+  type BubbleGroup,
+  type QuotedMessage,
+} from '../../../src/components/MessageBubble';
 import { SecretBanner } from '../../../src/components/chat/SecretBanner';
 import {
   appendSecretNotice,
@@ -87,7 +99,9 @@ import { clearPendingBotStart, getPendingBotStart, setPendingBotStart, type Pend
 import { ChatMenu } from '../../../src/components/chat/ChatMenu';
 import { ChatSearchBar } from '../../../src/components/chat/ChatSearchBar';
 import { PinnedBanner } from '../../../src/components/chat/PinnedBanner';
+import { AUDIO_CAPSULE_COLLAPSED_H, AudioCapsule } from '../../../src/components/chat/AudioCapsule';
 import { ReplyBar } from '../../../src/components/chat/ReplyBar';
+import { ReplyKeyboard } from '../../../src/components/chat/ReplyKeyboard';
 import { ScrollToBottom } from '../../../src/components/chat/ScrollToBottom';
 import { ensureLong } from '../../../src/data/longText';
 import { findCachedChat, getCachedMessages, loadCachedMessages, saveMessages } from '../../../src/data/cache';
@@ -143,7 +157,9 @@ import {
   setLastReadMessageId,
   setSavedScroll,
 } from '../../../src/storage/chatState';
-import { onVoicePlayed, setVoiceQueue, stopVoice } from '../../../src/components/chat/voicePlayback';
+import { onVoicePlayed, setVoiceQueue, stopVoice, useVoiceCapsuleVisible, warmVoiceCache } from '../../../src/components/chat/voicePlayback';
+import { warmMediaCache } from '../../../src/components/chat/mediaCache';
+import { isDataSaverActive } from '../../../src/data/dataSaver';
 import { previewTextOf } from '../../../src/data/voiceLabel';
 
 /** Chat + новые поля контракта (data-слой реализует параллельно). */
@@ -307,7 +323,9 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
   if (type === 'divider-unread') return 46; // paddingVertical 10×2 + пилюля ~26
   const scheduled = m.scheduledId && m.scheduledAt && type !== 'system' ? EST_SCHEDULED_H : 0;
   const first = row.group === 'single' || row.group === 'first';
-  const groupMargin = first ? 8 : 2; // MessageBubble row marginTop
+  const groupMargin = first ? BUBBLE_ROW_MARGIN_FIRST : BUBBLE_ROW_MARGIN_NEXT; // MessageBubble row marginTop (общие константы ритма)
+  // Суммарный вертикальный паддинг текстового пузыря: BUBBLE_PAD_V×2 (+дельта первого — paddingTop BUBBLE_PAD_TOP_FIRST).
+  const bubblePadV = BUBBLE_PAD_V * 2 + (first ? BUBBLE_PAD_TOP_FIRST - BUBBLE_PAD_V : 0);
   const win = windowW > 0 ? windowW : 390;
   const listW = Math.max(200, Math.min(paneW > 0 ? paneW : win, 900));
   const who = first && !m.mine && type !== 'system' ? 19 : 0; // whoRow: строка ~16 + marginBottom 3
@@ -324,14 +342,14 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
   switch (type) {
     case 'system': {
       const w = Math.max(140, Math.min(win, 560) - 56);
-      return 14 + 14 + estTextLines(m.text, w, 7.2) * 17 + 16; // marginVertical + Plate padding + time
+      return BUBBLE_SYSTEM_MARGIN_V * 2 + 14 + estTextLines(m.text, w, 7.2) * 17 + 16; // marginVertical + Plate padding + time
     }
     case 'sticker': {
       const caption = m.caption ? 4 + 14 + estTextLines(m.caption, 236, 8) * 21 : 0;
-      return 4 + forwardShown + 160 + caption; // StickerBubble: marginTop 4, стикер 160
+      return BUBBLE_STICKER_MARGIN_TOP + forwardShown + 160 + caption; // StickerBubble: marginTop-ритм, стикер 160
     }
     case 'emoji-big':
-      return 4 + 70; // EmojiBubble: marginTop 4 + lineHeight 70
+      return BUBBLE_STICKER_MARGIN_TOP + 70; // EmojiBubble: marginTop-ритм + lineHeight 70
     case 'album': {
       const files = row.albumFiles ?? [];
       const albumW = Math.min(300, Math.max(190, win - 104)); // MediaAlbum
@@ -343,7 +361,7 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
     }
     case 'poll': {
       const options = m.poll?.options ?? [];
-      if (!options.length) return groupMargin + 15 + who + forwardShown + quote + textLines(m.text, 24) + meta + reactions + comments + scheduled;
+      if (!options.length) return groupMargin + bubblePadV + who + forwardShown + quote + textLines(m.text, 24) + meta + reactions + comments + scheduled;
       const closed = Boolean(m.poll?.closed || m.poll?.results?.closed);
       const optH = options.reduce(
         (sum, o) => sum + Math.max(40, Math.min(3, Math.ceil(o.length / 28)) * 19 + 16),
@@ -351,8 +369,8 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
       ) + Math.max(0, options.length - 1) * 6; // option minHeight 40, gap 6, текст до 3 строк
       const question = (m.poll?.question || m.text) ? estTextLines(m.poll?.question || m.text, 252, 8.4) * 21 + 8 : 0;
       const closeBtn = m.mine && !closed ? 27 : 0; // closeBtn marginTop 7 + padding 3×2 + строка
-      // poll: headRow ~19 + question + options + footer ~23 + closeBtn; пузырь padding 14 (+1 first)
-      return groupMargin + 15 + who + forwardShown + quote + 19 + question + optH + 23 + closeBtn + meta + reactions + comments + scheduled;
+      // poll: headRow ~19 + question + options + footer ~23 + closeBtn; пузырь padding — bubblePadV выше
+      return groupMargin + bubblePadV + who + forwardShown + quote + 19 + question + optH + 23 + closeBtn + meta + reactions + comments + scheduled;
     }
     case 'voice':
     case 'media-single':
@@ -370,12 +388,13 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
       }
       const captionText = (m.text ? textLines(m.text, 34) : 0) + (m.caption ? 12 + textLines(m.caption, 34) : 0);
       const mediaMeta = bare ? 0 : meta; // у bare-GIF время — абсолютная MetaPill поверх
-      return groupMargin + (first ? 11 : 10) + who + forwardShown + quote + captionText + body + mediaMeta + reactions + comments + failed + scheduled;
+      // bubbleMedia перекрывает bubbleFirst (порядок в style-массиве): паддинг медиа одинаков у first/subsequent.
+      return groupMargin + BUBBLE_MEDIA_PAD_V * 2 + who + forwardShown + quote + captionText + body + mediaMeta + reactions + comments + failed + scheduled;
     }
     default: {
-      // text: пузырь paddingVertical 7×2 (+1 у first), строки 21px, мета, реакции/обсуждение
+      // text: пузырь — bubblePadV выше, строки 21px, мета, реакции/обсуждение
       const caption = m.caption ? 12 + textLines(m.caption, 24) : 0;
-      return groupMargin + 15 + who + forwardShown + quote + textLines(m.text, 24) + caption + meta + reactions + comments + failed + scheduled;
+      return groupMargin + bubblePadV + who + forwardShown + quote + textLines(m.text, 24) + caption + meta + reactions + comments + failed + scheduled;
     }
   }
 }
@@ -843,6 +862,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
   /** Прерванная запись голосового: живёт только в этой сессии экрана, чипом над композером. */
   const [voiceDraft, setVoiceDraft] = useState<PickedFile | null>(null);
+  /** Слот аудиокапсулы в резерве верха: высота от капсулы (onHeightChange), пол — константа свёрнутой. */
+  const [audioSlotH, setAudioSlotH] = useState(0);
+  const audioVisible = useVoiceCapsuleVisible();
   useEffect(() => setVoiceDraft(null), [chatId]);
   const [panelOpen, setPanelOpen] = useState(false);
   const titleRef = useRef<View | null>(null);
@@ -1279,6 +1301,115 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   useEffect(() => setVoiceQueue(allMessages), [allMessages]);
   useEffect(() => () => stopVoice(), [chatId]);
 
+  /* ---- прогрев медиа открытого чата (низкий приоритет, один раз на чат) ----
+   * Через ~900 мс + settle-опрос ленты (см. сигнатуру внутри) тёплим кэши
+   * последних 50 загруженных сообщений: картинки — mediaCache.warmMediaCache
+   * (полноразмерные data-URI в LRU с лимитом «Хранилища»), голосовые —
+   * voicePlayback.warmVoiceCache (тот же openMessageFile+decrypt в байтовый
+   * LRU), стикеры — loadStickerInfo/loadStickerBytes в существующий filesDone.
+   * Видео сознательно пропускаем: полноразмерная докачка ради превью не
+   * нужна (постер — blurhash из payload, само видео рендер грузит по нажатию).
+   * Порядок — от новых к старым (низ ленты виден первым). Параллельность ≤3,
+   * между задачами воркера пауза 60 мс; отмена смены чата/размонтирования —
+   * флаг + поколение (уже летящие загрузки не прерываем: у openMessageFile
+   * нет AbortSignal, результат просто ляжет в кэш). Экономия трафика:
+   * isDataSaverActive проверяется на старте и перед каждой задачей —
+   * включение saver посреди прогрева останавливает новые запуски.
+   * Срабатывает один раз на chatId: догрузка старых страниц прогрева не повторяет.
+   */
+  const mediaPrefetchGenRef = useRef(0);
+  const mediaPrefetchDoneRef = useRef<string | null>(null);
+  useEffect(() => {
+    const gen = ++mediaPrefetchGenRef.current;
+    if (!chatId || mediaPrefetchDoneRef.current === chatId) return undefined;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (cancelled || gen !== mediaPrefetchGenRef.current) return;
+        if (mediaPrefetchDoneRef.current === chatId) return;
+        if (isDataSaverActive()) return;
+        // Settle: ждём непустую ленту, чья сигнатура (длина + крайние id)
+        // не меняется между опросами (до ~5 с). Эффект зависит только от
+        // chatId, поэтому новое сообщение посреди прогрева его не отменяет —
+        // останавливает только смена чата/размонтирование (cleanup ниже).
+        const deadline = Date.now() + 5000;
+        let prevSig = '';
+        while (!cancelled && gen === mediaPrefetchGenRef.current && Date.now() < deadline) {
+          const snap = allMessagesRef.current;
+          const sig = `${snap.length}:${snap[0]?.id ?? ''}:${snap[snap.length - 1]?.id ?? ''}`;
+          if (snap.length && sig === prevSig) break;
+          prevSig = sig;
+          await sleepMs(250);
+        }
+        if (cancelled || gen !== mediaPrefetchGenRef.current) return;
+        if (mediaPrefetchDoneRef.current === chatId) return;
+        if (isDataSaverActive()) return;
+        const recent = allMessagesRef.current.slice(-50);
+        if (!recent.length) return;
+        mediaPrefetchDoneRef.current = chatId;
+        const tasks: Array<() => Promise<unknown>> = [];
+        const seenFiles = new Set<string>();
+        const seenStickers = new Set<string>();
+        for (let i = recent.length - 1; i >= 0; i -= 1) {
+          const m = recent[i]!;
+          if (m.pending || m.failed) continue;
+          const sticker = m.kind !== 'media' ? parseStickerText(m.text) : null;
+          if (sticker) {
+            if (!seenStickers.has(sticker.id)) {
+              seenStickers.add(sticker.id);
+              const sid = sticker.id;
+              tasks.push(async () => {
+                const info = await loadStickerInfo(sid);
+                if (peekStickerBytes(info.objectId)) return;
+                await loadStickerBytes(info.objectId, info.key);
+              });
+            }
+            continue;
+          }
+          if (estIsVoice(m)) {
+            const fk = `v:${m.file?.id ?? m.id}`;
+            if (!seenFiles.has(fk)) {
+              seenFiles.add(fk);
+              const item = m;
+              tasks.push(() => warmVoiceCache(item));
+            }
+            continue;
+          }
+          const files = m.files?.length ? m.files : m.file ? [m.file] : [];
+          for (const f of files) {
+            if (!(f.mime ?? '').toLowerCase().startsWith('image/')) continue;
+            const fk = `f:${f.id}:${f.key ?? ''}`;
+            if (seenFiles.has(fk)) continue;
+            seenFiles.add(fk);
+            const pseudo: ViewMessage = { ...m, file: f };
+            tasks.push(() => warmMediaCache(pseudo));
+          }
+        }
+        let next = 0;
+        const worker = async () => {
+          while (!cancelled && gen === mediaPrefetchGenRef.current) {
+            if (isDataSaverActive()) return;
+            const idx = next;
+            next += 1;
+            if (idx >= tasks.length) return;
+            try {
+              await tasks[idx]!();
+            } catch {
+              /* прогрев не критичен */
+            }
+            if (!cancelled) await sleepMs(60);
+          }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+      })();
+    }, 900);
+    return () => {
+      cancelled = true;
+      mediaPrefetchGenRef.current += 1;
+      clearTimeout(timer);
+    };
+  }, [chatId]);
+
   useEffect(() => {
     messageIndexRef.current = new Map(allMessages.map((m, index) => [m.id, index]));
     // Чистка стабильных хендлеров строк: ключ — clientId ?? id живого сообщения.
@@ -1619,6 +1750,35 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /** Своё заглушение из chatInfo (сервер отдаёт mutedUntil самому участнику). */
   const myMutedUntil = chat?.members?.find((m) => m.username === myUsername)?.mutedUntil ?? null;
   const mutedNow = Boolean(myMutedUntil && Date.parse(myMutedUntil) > Date.now());
+
+  /* ---------------- боты UX v2: reply-клавиатура и Start CTA ----------------
+   * ReplyKeyboard: chatInfo.replyKeyboard (Hub пока может не отдавать поле —
+   * normalizeReplyKeyboard даёт null, клавиатуры просто нет). Тап = обычное
+   * сообщение пользователя через sendMutation (sendQuickBotText ниже).
+   *
+   * Start CTA (Telegram START) вместо композера в прямом чате с ботом, пока
+   * пользователь ничего не писал. Правило «не запущен»:
+   *  - ни одного mine в загруженном окне (последние 60 + догруженные страницы), И
+   *  - одно из: есть pendingStart из диплинка; ИЛИ в чате вообще нет сообщений
+   *    (chatInfo.lastMessage пуст); ИЛИ история загружена целиком (!hasMore —
+   *    окно = весь чат, mine нет нигде); ИЛИ lastReadSeq===0 при наличии более старой истории
+   *    дальше окна (пользователь ничего не читал — трактуем как незапущенный;
+   *    ложное срабатывание безобидно: повторный /start боту).
+   * Если mine есть в окне — диалог начат, CTA гаснет и появляется композер.
+   */
+  const replyKeyboard = useMemo(
+    () => api.normalizeReplyKeyboard((chat as ChatExt | null)?.replyKeyboard ?? null),
+    [chat],
+  );
+  const hasMineInLoaded = allMessages.some((m) => m.mine);
+  const lastChatMessage = chat?.lastMessage ?? null;
+  const chatHasAnyMessage = Boolean(lastChatMessage && Number(lastChatMessage.seq) > 0);
+  const showBotStartCta = Boolean(
+    isBotDirect &&
+      canCompose &&
+      !hasMineInLoaded &&
+      (pendingStart || !chatHasAnyMessage || !hasMore || Number(chat?.lastReadSeq ?? 0) === 0),
+  );
 
   // Для stable onViewableItemsChanged (ref, чтобы не пересоздавать колбэк).
   const isChannelRef = useRef(isChannel);
@@ -2266,6 +2426,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         ? allMessages
             .filter((m) => {
               if ((m.text ?? '').toLowerCase().includes(normalizedQuery)) return true;
+              if ((m.transcript?.text ?? '').toLowerCase().includes(normalizedQuery)) return true;
               const names = [m.file?.name, ...(m.files ?? []).map((f) => f.name)].filter(Boolean);
               return names.some((n) => String(n).toLowerCase().includes(normalizedQuery));
             })
@@ -3148,15 +3309,28 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     proceed();
   }
 
-  /** Кнопка «Запустить» из диплинка /bot/<username>?start=<payload>: шлём /start <payload> обычным путём. */
-  function sendPendingStart() {
-    if (!pendingStart || !directBotPeer || sending) return;
-    const payload = pendingStart.payload.trim();
+  /**
+   * Start CTA незапущенного бота: шлём `/start` (+ payload из pendingStart
+   * диплинка /bot/<username>?start=…, если он был; kv чистим только при успехе
+   * отправки постановки — при ошибке возвращаем pending обратно). Обычный путь
+   * sendMutation: после постановки optimistic mine появляется в ленте, CTA
+   * гаснет (hasMineInLoaded) и вместо него встаёт композер.
+   */
+  function sendBotStart() {
+    if (!directBotPeer || sending) return;
+    if (mutedNow || slowWaitSec > 0) {
+      pushToast({ kind: 'error', message: mutedNow ? 'Вы заглушены: писать временно нельзя.' : `Пауза между сообщениями: подождите ${slowWaitSec} с` });
+      return;
+    }
+    const payload = pendingStart?.payload.trim() ?? '';
     const body = payload ? `/start ${payload}` : '/start';
     const botId = directBotPeer.userId;
     const pending = pendingStart;
-    setPendingStart(null);
-    void clearPendingBotStart(botId);
+    if (pending) {
+      setPendingStart(null);
+      void clearPendingBotStart(botId);
+    }
+    stopTypingSignal();
     hardClearInput();
     setReplyTo(null);
     atBottomRef.current = true;
@@ -3174,14 +3348,49 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       { body, clientId: makeClientId(), myUsername, replyId: undefined, asChannel: false, scheme: isE2e ? 'e2e' : 'server' },
       {
         onError: (err) => {
-          const code = (err as { code?: string }).code;
-          if (code === 'slowmode' || code === 'member_muted') {
-            pushToast({ kind: 'error', message: sendErrorText(err) });
-          }
+          pushToast({ kind: 'error', message: sendErrorText(err) });
           setText(body);
           setTimeout(() => setText(body), 320);
-          setPendingStart(pending);
-          void setPendingBotStart(botId, pending.payload);
+          if (pending) {
+            setPendingStart(pending);
+            void setPendingBotStart(botId, pending.payload);
+          }
+          haptics.error();
+          sounds.error();
+        },
+      },
+    );
+  }
+
+  /**
+   * Тап по reply-кнопке бота: текст кнопки уходит обычным сообщением пользователя
+   * (тот же sendMutation, что у набранного текста: шифрование/mesh-путь внутри).
+   * Черновик композера и цитата не трогаем; клавиатуру не прячем (ею рулит бот).
+   */
+  function sendQuickBotText(value: string) {
+    const body = value.trim();
+    if (!body || sending || !canCompose) return;
+    if (mutedNow || slowWaitSec > 0) {
+      pushToast({ kind: 'error', message: mutedNow ? 'Вы заглушены: писать временно нельзя.' : `Пауза между сообщениями: подождите ${slowWaitSec} с` });
+      return;
+    }
+    stopTypingSignal();
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setNewCount(0);
+    armPendingScrollToEnd();
+    try {
+      sounds.send();
+      haptics.send();
+    } catch {
+      /* звук не критичен */
+    }
+    setError('');
+    sendMutation.mutate(
+      { body, clientId: makeClientId(), myUsername, replyId: undefined, asChannel: false, scheme: isE2e ? 'e2e' : 'server' },
+      {
+        onError: (err) => {
+          pushToast({ kind: 'error', message: sendErrorText(err) });
           haptics.error();
           sounds.error();
         },
@@ -4606,7 +4815,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     (searchOpen ? TOP_SEARCH_SLOT_H + (normalizedQuery ? TOP_SEARCH_HINT_H : 0) : 0) +
     (seeking ? TOP_SEEK_SLOT_H : 0) +
     (error ? TOP_NOTICE_SLOT_H : 0) +
-    (status ? TOP_NOTICE_SLOT_H : 0);
+    (status ? TOP_NOTICE_SLOT_H : 0) +
+    (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0);
   // overrideItemLayout (FlashList 1.7): размеры из известных данных строки.
   // paneW — ширина колонки диалога для процентных ширин пузырей; media/album
   // внутри оценки считают от windowW, как их собственные компоненты.
@@ -4764,6 +4974,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : null}
 
+        <AudioCapsule onHeightChange={setAudioSlotH} />
+
         {seeking ? (
           <View style={[styles.seekPill, { backgroundColor: theme.surfaceElevated, borderColor: theme.accent }]} accessibilityLabel="Переход к сообщению">
             <ActivityIndicator size="small" color={theme.accent} />
@@ -4829,7 +5041,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               ListHeaderComponent={LIST_INVERTED ? null : olderSpinner}
               ListFooterComponent={LIST_INVERTED ? olderSpinner : null}
               contentContainerStyle={{
-                padding: wide ? 24 : 10,
+                // Горизонталь: экран диалога full-bleed (marginLeft/Right = −shell.padding*),
+                // поэтому инсет пузыря от края экрана = paddingHorizontal списка + row 6:
+                // было 10+6=16 (моб.) / 24+6=30 (шир.), стало 6+6=12 / 20+6=26 (−4 с каждой стороны).
+                paddingHorizontal: wide ? 20 : 6,
+                paddingVertical: wide ? 24 : 10,
                 // Inverted: FlashList-спейсеры paddingTop/Bottom лежат у data-старта/конца,
                 // после flip'а визуальный верх = paddingBottom, визуальный низ = paddingTop —
                 // значения просто поменяны местами против не-inverted варианта (web ниже).
@@ -5037,6 +5253,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               sendVoice(f);
             }}
             onDelete={() => setVoiceDraft(null)}
+            onSendText={(t) => {
+              // kMesh-черновик стал текстом: обычным текстовым путём (mesh-текст быстр).
+              // В мьюте/slowmode не отправляем — текст падает в композер на правку.
+              setVoiceDraft(null);
+              if (mutedNow || slowWaitSec > 0) {
+                setText(t);
+                inputRef.current?.focus();
+                return;
+              }
+              sendPlain(t);
+            }}
           />
         ) : null}
 
@@ -5051,25 +5278,33 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : null}
 
-        {isBotDirect && pendingStart && !allMessages.some((m) => m.mine) ? (
-          <View style={{ alignItems: 'center', paddingHorizontal: 14, paddingBottom: 8 }}>
+        {showBotStartCta ? (
+          <View style={{ alignItems: 'center', paddingHorizontal: 14, paddingBottom: 8, gap: 8 }}>
             <Pressable
-              onPress={sendPendingStart}
+              onPress={sendBotStart}
               disabled={sending}
               accessibilityRole="button"
-              accessibilityLabel="Запустить бота"
+              accessibilityLabel="Старт: начать диалог с ботом"
               style={({ pressed }) => ({
-                height: 44,
-                paddingHorizontal: 30,
-                borderRadius: 22,
+                height: 50,
+                width: '100%',
+                maxWidth: contentWidth.chat,
+                borderRadius: 25,
                 backgroundColor: pressed ? theme.surfacePressed : theme.accent,
                 alignItems: 'center',
                 justifyContent: 'center',
+                flexDirection: 'row',
+                gap: 8,
                 opacity: sending ? 0.6 : 1,
+                transform: [{ scale: pressed ? 0.98 : 1 }],
               })}
             >
-              <Text style={{ color: theme.onAccent, fontSize: 15, fontWeight: '800' }}>Запустить</Text>
+              <Ionicons name="rocket-outline" size={19} color={theme.onAccent} />
+              <Text style={{ color: theme.onAccent, fontSize: 16, fontWeight: '800' }}>Старт</Text>
             </Pressable>
+            <Text style={{ color: theme.textSecondary, fontSize: 12, textAlign: 'center' }}>
+              Нажмите «Старт», чтобы начать диалог с ботом
+            </Text>
           </View>
         ) : null}
 
@@ -5083,6 +5318,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </View>
         ) : null}
 
+        {!showBotStartCta && replyKeyboard ? (
+          <ReplyKeyboard keyboard={replyKeyboard} onPress={sendQuickBotText} disabled={sending || mutedNow || slowWaitSec > 0} />
+        ) : null}
+
+        {showBotStartCta ? null : (
+        <>
         <View
           style={[
             styles.composer,
@@ -5228,7 +5469,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </Animated.View>
           ) : null}
         </View>
-        {panelOpen && !wide ? (
+        </>
+        )}
+        {panelOpen && !wide && !showBotStartCta ? (
           // Фиксированный слот (item 6): высота меняется один раз при открытии
           // (bottomH-коммит ≥2px), панель внутри только translateY-слайдит —
           // paddingBottom списка не меняется покадрово. Drag-to-close внутри панели.

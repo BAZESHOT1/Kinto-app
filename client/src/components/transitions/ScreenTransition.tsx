@@ -17,6 +17,14 @@ import { consumeOrigin, registerExit, type Rect } from './transitionState';
 const EASE_OUT = Easing.bezier(0.2, 0.8, 0.2, 1);
 const EASE_IN = Easing.bezier(0.4, 0, 1, 1);
 
+/**
+ * Длительности входных/выходных анимаций (мс) — единый источник: FLIP-переход
+ * аватарки в ChatHeader стартует пружину на ~60% slide-въезда по этой шкале,
+ * а не ждёт полной стабилизации рамки.
+ */
+export const SCREEN_TRANSITION_ENTER_MS = { slide: 280, pane: 280, origin: 360 } as const;
+export const SCREEN_TRANSITION_EXIT_MS = { slide: 220, pane: 220, origin: 280 } as const;
+
 export type TransitionKind = 'slide' | 'pane' | 'origin';
 
 export function ScreenTransition({
@@ -40,10 +48,10 @@ export function ScreenTransition({
     // Старт после двух кадров: тяжёлая первая отрисовка экрана не попадает внутрь анимации (иначе рывки).
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 16);
     raf(() => raf(() => {
-      p.value = withTiming(1, { duration: kind === 'origin' ? 360 : 280, easing: EASE_OUT });
+      p.value = withTiming(1, { duration: SCREEN_TRANSITION_ENTER_MS[kind], easing: EASE_OUT });
     }));
     return registerExit((done) => {
-      p.value = withTiming(0, { duration: kind === 'origin' ? 280 : 220, easing: EASE_IN }, (finished) => {
+      p.value = withTiming(0, { duration: SCREEN_TRANSITION_EXIT_MS[kind], easing: EASE_IN }, (finished) => {
         if (finished) runOnJS(done)();
       });
     });

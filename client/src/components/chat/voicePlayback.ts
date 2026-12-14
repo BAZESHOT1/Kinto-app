@@ -345,6 +345,42 @@ export function clearVoiceCache(): void {
   }
 }
 
+/**
+ * Фоновый прогрев байтового кэша голосового без плеера (открытие чата):
+ * тот же openMessageFile + cachePut, что и в start(), но НИКАКИХ побочных
+ * эффектов воспроизведения — currentItem/generation/состояние не трогаются,
+ * битым запись не помечает (неудача = просто false, повторный тап попробует
+ * сам). Тихие/крошечные WAV в кэш не кладём (start их тоже выбрасывает).
+ * Дедупа против одновременного start() нет — как и у двух быстрых нажатий
+ * подряд: worst case лишняя загрузка того же файла, cachePut идемпотентен.
+ * Политику трафика (dataSaver) не проверяем — решение вызывающего.
+ */
+const warmInflight = new Map<string, Promise<boolean>>();
+
+export function warmVoiceCache(item: ViewMessage): Promise<boolean> {
+  if (!isVoiceMessage(item)) return Promise.resolve(false);
+  const key = fileKey(item);
+  if (brokenKeys.has(key) || brokenKeys.has(voiceKey(item))) return Promise.resolve(false);
+  if (cacheGet(key)) return Promise.resolve(true);
+  const pending = warmInflight.get(key);
+  if (pending) return pending;
+  const task = (async (): Promise<boolean> => {
+    try {
+      const opened = await openMessageFile(item);
+      if (!opened) return false;
+      if (isSilentOrShortWav(opened.bytes, opened.mime)) return false;
+      cachePut(key, { bytes: opened.bytes, mime: opened.mime, name: opened.name });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      warmInflight.delete(key);
+    }
+  })();
+  warmInflight.set(key, task);
+  return task;
+}
+
 /** Битые WAV (нулевой/крошечный PCM — например, Opus-нули у mesh) не должны «играть тишину»: помечаем битыми сразу. */
 function isSilentOrShortWav(bytes: Uint8Array, mime: string): boolean {
   if (!mime.toLowerCase().includes('wav')) return false;
@@ -623,4 +659,59 @@ export function useVoiceState(item: ViewMessage): VoiceState {
     read,
     read,
   );
+}
+
+/* ------------------------------------------ глобальное состояние (капсула) --- */
+
+/** Снимок глобального плеера целиком: текущий элемент (или null) + его состояние. */
+export interface GlobalVoiceState extends VoiceState {
+  item: ViewMessage | null;
+  key: string | null;
+}
+
+let globalSnap: GlobalVoiceState | null = null;
+let globalSnapItem: ViewMessage | null = null;
+let globalSnapState: VoiceState | null = null;
+
+/**
+ * Кэшированный снимок для useSyncExternalStore: пересоздаётся только при смене
+ * элемента/состояния, между тиками позиции ссылка стабильна — подписчики не
+ * зацикливаются и не рендерятся без изменений.
+ */
+function readGlobalVoiceState(): GlobalVoiceState {
+  if (globalSnap && globalSnapItem === currentItem && globalSnapState === state) return globalSnap;
+  globalSnap = { ...state, item: currentItem, key: currentKey };
+  globalSnapItem = currentItem;
+  globalSnapState = state;
+  return globalSnap;
+}
+
+const subscribeGlobalVoice = (fn: () => void): (() => void) => {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+};
+
+/** Текущий снимок глобального плеера без подписки (для разовых чтений вне рендера). */
+export function getGlobalVoiceState(): GlobalVoiceState {
+  return readGlobalVoiceState();
+}
+
+/**
+ * Подписка на глобальный плеер целиком (для AudioCapsule): рендерит на каждом
+ * тике позиции — только для маленьких компонентов, НЕ для больших экранов.
+ */
+export function useGlobalVoiceState(): GlobalVoiceState {
+  return React.useSyncExternalStore(subscribeGlobalVoice, readGlobalVoiceState, readGlobalVoiceState);
+}
+
+/**
+ * Булева видимость капсулы (элемент загружен и не битый). Снимок-примитив:
+ * экраны (диалог/список чатов) подписаны на это и НЕ перерендериваются на тиках
+ * позиции — ссылка boolean стабильна между эмитами.
+ */
+export function useVoiceCapsuleVisible(): boolean {
+  const read = () => currentItem != null && !state.broken;
+  return React.useSyncExternalStore(subscribeGlobalVoice, read, read);
 }

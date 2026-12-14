@@ -29,7 +29,7 @@ import {
   type NativeSyntheticEvent,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { Gesture, GestureDetector, type GestureType } from 'react-native-gesture-handler';
 import { router } from 'expo-router';
 import { useLayoutInsets } from '../../src/theme/useLayoutInsets';
 import { CONTENT_BOTTOM_PAD, listBottomReserve } from '../../src/theme/layout';
@@ -64,6 +64,8 @@ import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
 import { BotBadge } from '../../src/components/chat/BotBadge';
 import { MobileChatHeader, type ChatFolderKey, type ChatFoldersConfig } from '../../src/components/chat/MobileChatHeader';
+import { AUDIO_CAPSULE_COLLAPSED_H, AudioCapsule } from '../../src/components/chat/AudioCapsule';
+import { useVoiceCapsuleVisible } from '../../src/components/chat/voicePlayback';
 import { syncKv } from '../../src/storage/kv';
 import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
 import { beginChatOpenTransition, clearChatOpenTransition, useChatOpenTransition } from '../../src/components/chat/chatOpenTransition';
@@ -108,6 +110,16 @@ import {
 /* ------------------------------------------------------------------ утилиты */
 
 const HISTORY_KEY = 'sg:search-history';
+
+/**
+ * Память скролла основного списка (только web): экран «Чаты» на телефоне —
+ * отдельный экран стека под диалогом, при перемонтировании список на web
+ * стартует сверху и с начальной страницы (30). Offset пишется из onScroll,
+ * страница — при подгрузке; восстановление — в ChatsList (scrollToOffset
+ * после монтирования). На native стек экран не размонтирует — память не нужна,
+ * но и не вредит (restore только web).
+ */
+const chatsListScrollMemory = { offset: 0, page: 30 };
 
 /** Кэш/ответ API может быть повреждён — приводим к массиву без падения. */
 function asArray<T>(value: unknown): T[] {
@@ -334,6 +346,36 @@ function loadChatFolders(): ChatFoldersConfig {
   }
 }
 
+/**
+ * Закреплённые чаты: зеркало в syncKv рядом с основным `pinned_chats` в db.
+ * Холодный старт: секция «Закреплённые» видна в первом кадре (syncKv читается
+ * синхронно), а не появляется скачком после асинхронного dbGet в эффекте.
+ * Запись db остаётся источником для старых установок без зеркала (см. загрузку ниже).
+ */
+const PINNED_SYNC_KEY = 'sg:pinned-chats-v1';
+
+function loadPinnedSync(): Record<string, boolean> {
+  try {
+    const raw = syncKv.getJSON<unknown>(PINNED_SYNC_KEY);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === 'boolean') out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function hasPinnedSyncMirror(): boolean {
+  try {
+    return syncKv.getJSON<unknown>(PINNED_SYNC_KEY) != null;
+  } catch {
+    return false;
+  }
+}
+
 const FILTERS: { key: SearchFilter; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
   { key: 'all', label: 'Все', icon: 'apps' },
   { key: 'people', label: 'Люди', icon: 'people' },
@@ -459,8 +501,29 @@ function Highlight({
 
 /* ------------------------------------------------------------- свайп-ряд */
 
-const ACTION_WIDTH = 76;
-const ACTIONS_WIDTH = ACTION_WIDTH * 3;
+/* Геометрия свайп-кнопок: отдельные сквирклы (не блоки на всю высоту),
+ * плавающие над фоном списка с зазорами; зона действий = кнопки + зазоры +
+ * правый отступ 10px (выровнен по краю контента строки). */
+const SWIPE_BUTTON_W = 64;
+const SWIPE_BUTTON_H = 52;
+const SWIPE_BUTTON_RADIUS = 16;
+const SWIPE_BUTTON_GAP = 8;
+const SWIPE_RIGHT_PAD = 10;
+/** Полная ширина зоны: pad + n*кнопка + (n-1)*зазор (3 кнопки — 218, 2 — 146). */
+const swipeActionsWidth = (count: number) =>
+  SWIPE_RIGHT_PAD + count * SWIPE_BUTTON_W + Math.max(0, count - 1) * SWIPE_BUTTON_GAP;
+
+/* Нелинейный rubber-band: дисплейная дистанция — НЕ 1:1 за пальцем, а кривая
+ * от СЫРОЙ (raw) дистанции пальца u=|raw|/W ∈ [0, 1.3]:
+ *   u ≤ 0.6:  d = u                       (1:1, пороги 40%/60% не меняются)
+ *   u > 0.6:  t=(u-0.6)/0.7 ∈ [0,1],
+ *             d = 0.6 + 0.4*f(t), f(t)=0.45t³−1.2t²+1.75t (кубический Эрмит:
+ *             f(0)=0, f(1)=1, наклон по u: 1.0 в точке 0.6 → ~0.39 у 1.22 → 0.4 в 1.3)
+ * Итог: d(0.75)≈0.73, d(1.0)≈0.88, d(1.3)=1.0 — палец дальше номинала
+ * «сжимается»: ряд асимптотически подходит к краю зоны (display clamp = W),
+ * а сырой ход разрешён до 1.3W ради тактильности. Снап/пороги на release —
+ * по СЫРОЙ дистанции (75% full-swipe, 40%/60% окна), не по дисплейной.
+ * Числа кривой продублированы инлайн в ворклетах жеста (Reanimated). */
 
 const SWIPE_SPRING = {
   damping: motion.softSpring.damping,
@@ -471,14 +534,17 @@ const SWIPE_SPRING = {
 /** Ряд чата со свайпом влево: закрепить, без звука, удалить. Только смартфон.
  *  Жест: Gesture.Pan (активация только по горизонтали, вертикальный скролл
  *  списка выигрывает сразу через failOffsetY), движение — только shared
- *  values на UI-потоке, clamp [−actionWidth, 0] (1:1 за пальцем, без friction).
+ *  values на UI-потоке. Дисплей = кривая от сырой дистанции (см. шапку выше):
+ *  до 60% зоны 1:1 за пальцем, дальше прогрессивное сопротивление,
+ *  сырой ход до 1.3W, дисплейный clamp [−actionWidth, 0].
  *  Родитель владеет openRowId (один открытый ряд): этот ряд лишь уведомляет
  *  родителя РАЗ на release/terminate; программные закрытия (скролл списка,
  *  открытие соседнего ряда) приходят обратно пропом `open` и анимируются
  *  здесь же, общего состояния во время драга никто не дёргает.
- *  Full-swipe (консервативно): быстрый флинг влево, отпущенный глубже 75%
- *  зоны действий, выполняет первичное действие (pin). Медленный драг до
- *  конца зоны — просто открытие, без случайных срабатываний. */
+ *  Full-swipe (консервативно): быстрый флинг влево (vel ≤ −450), отпущенный
+ *  при СЫРОЙ дистанции ≥75% зоны, выполняет первичное действие (pin); точка
+ *  75% по пути туда даёт сильный тактильный отклик и подсветку pin, но сама
+ *  по себе (медленный драг до конца) лишь открывает ряд. */
 function SwipeChatRow(props: {
   chat: Chat;
   title: string;
@@ -511,14 +577,33 @@ function SwipeChatRow(props: {
   const canRemove = chat.type !== 'support' && chat.type !== 'saved';
   const dangerLabel = leave ? 'Выйти' : 'Удалить';
   const dangerA11y = leave ? `Выйти из чата ${title}` : `Удалить чат ${title}`;
-  const actionWidth = canRemove ? ACTIONS_WIDTH : ACTION_WIDTH * 2;
   const actionCount = canRemove ? 3 : 2;
+  const actionWidth = swipeActionsWidth(actionCount);
+  /* Старт reveal-окна каждой кнопки: дистанция от правого края зоны до
+   * ПРАВОГО края кнопки (центр кнопки − ширина/2). Кнопка проявляется, пока
+   * правый край ряда проходит её ширину: segLocal=(display−start)/BUTTON_W.
+   * Delete (idx справа) — первой, Pin (слева) — последней. */
+  const pinRevealStart = SWIPE_RIGHT_PAD + (actionCount - 1) * (SWIPE_BUTTON_W + SWIPE_BUTTON_GAP);
+  const muteRevealStart = SWIPE_RIGHT_PAD + Math.max(0, actionCount - 2) * (SWIPE_BUTTON_W + SWIPE_BUTTON_GAP);
+  const deleteRevealStart = SWIPE_RIGHT_PAD;
+  // Локальный примитив для ворклетов reveal-стилей (захват по значению).
+  const btnW = SWIPE_BUTTON_W;
 
-  /* Движение — только shared values (UI-поток): ни одного setState в onUpdate. */
+  /* Движение — только shared values (UI-поток): ни одного setState в onUpdate.
+   * tx — ДИСПЛЕЙНАЯ позиция ряда [−W,0] (её анимируют пружины снапа и читают
+   * reveal-стили кнопок); rawTx/startRawTx — СЫРАЯ дистанция пальца [−1.3W,0]
+   * (её читают пороги release и armed-состояние pin). */
   const tx = useSharedValue(0);
   const startTx = useSharedValue(0);
-  const velShared = useSharedValue(0);
+  const rawTx = useSharedValue(0);
+  const startRawTx = useSharedValue(0);
   const pastThreshold = useSharedValue(false);
+  // Full-swipe armed: отдельная визуальная величина 0..1 (сброс на release —
+   // в покое открытый ряд не «светится») + булев гистерезис для тактильного отклика.
+  const pinArm = useSharedValue(0);
+  const armed = useSharedValue(false);
+  // Драг начался из закрытого ряда → full-swipe вообще возможен (иначе armed глушим).
+  const fullSwipeEligible = useSharedValue(false);
   const gestureActive = useSharedValue(false);
   const settled = useSharedValue(true);
   // Примитивы для ворклета: стабильно захватываются по значению.
@@ -591,13 +676,29 @@ function SwipeChatRow(props: {
   useLayoutEffect(() => {
     tx.value = 0;
     startTx.value = 0;
-    velShared.value = 0;
+    rawTx.value = 0;
+    startRawTx.value = 0;
     pastThreshold.value = false;
+    pinArm.value = 0;
+    armed.value = false;
+    fullSwipeEligible.value = false;
     gestureActive.value = false;
     settled.value = true;
     targetPxRef.current = 0;
     swipeActiveRef.current = false;
-  }, [chat.id, tx, startTx, velShared, pastThreshold, gestureActive, settled]);
+  }, [
+    chat.id,
+    tx,
+    startTx,
+    rawTx,
+    startRawTx,
+    pastThreshold,
+    pinArm,
+    armed,
+    fullSwipeEligible,
+    gestureActive,
+    settled,
+  ]);
 
   // Программное открытие/закрытие: скролл списка, соседний ряд, pin/mute снаружи.
   // Если цель уже достигнута или мы сами её выставили в release — не дёргаем пружину.
@@ -624,6 +725,11 @@ function SwipeChatRow(props: {
   // иначе мемоизированный жест пересоздавался бы на каждый рендер строки.
   const tickHaptic = useCallback(() => {
     hapticsRef.current.tap();
+  }, []);
+  // Сильнее, чем tick: пересечение armed-точки full-swipe (native — medium
+  // impact, web — двойной паттерн; тот же существующий useHaptics).
+  const armedHaptic = useCallback(() => {
+    hapticsRef.current.receive();
   }, []);
   const handleSwipeStart = useCallback(() => {
     swipeActiveRef.current = true;
@@ -667,36 +773,38 @@ function SwipeChatRow(props: {
     transform: [{ translateX: tx.value }],
   }));
 
-  // Кнопки под рядом неподвижны; проявляются по сегментам зоны
-  // по мере открытия (первой — крайняя справа), с лёгким scale. У pin —
-  // дополнительная подсветка на быстром флинге глубже 75% зоны (full-swipe armed).
+  // Кнопки под рядом неподвижны; проявляются, когда правый край ряда проходит
+  // их геометрию (см. *RevealStart выше): segLocal — проход по ширине кнопки,
+  // scale 0.7→1 + opacity. На закрытии тот же tx идёт назад — stagger
+  // разворачивается сам. У pin поверх — armed-подсветка (pinArm из сырого хода).
   const pinActionStyle = useAnimatedStyle(() => {
-    const progress = Math.min(1, Math.max(0, -tx.value / actionWidth));
-    const segStart = (actionCount - 1) / actionCount;
-    const segLocal = Math.min(1, Math.max(0, (progress - segStart) * actionCount));
-    const armedByVelocity = Math.min(1, Math.max(0, (-velShared.value - 450) / 450));
-    const armed = progress >= 0.75 ? armedByVelocity : 0;
+    const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
+    const segLocal = Math.min(1, Math.max(0, (displayMag - pinRevealStart) / btnW));
     return {
       opacity: segLocal,
-      transform: [{ scale: (0.8 + 0.2 * segLocal) * (1 + 0.18 * armed) }],
+      transform: [{ scale: (0.7 + 0.3 * segLocal) * (1 + 0.12 * pinArm.value) }],
     };
   });
+  // Иконка pin отдельно: 1→1.25 по мере сырого хода 75%→100%+ зоны.
+  const pinIconStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 + 0.25 * pinArm.value }],
+  }));
+  // «Glow»: акцентный оверлей поверх accentSoft, opacity 0→0.28 с armed.
+  const pinGlowStyle = useAnimatedStyle(() => ({ opacity: 0.28 * pinArm.value }));
   const muteActionStyle = useAnimatedStyle(() => {
-    const progress = Math.min(1, Math.max(0, -tx.value / actionWidth));
-    const segStart = (actionCount - 2) / actionCount;
-    const segLocal = Math.min(1, Math.max(0, (progress - segStart) * actionCount));
+    const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
+    const segLocal = Math.min(1, Math.max(0, (displayMag - muteRevealStart) / btnW));
     return {
       opacity: segLocal,
-      transform: [{ scale: 0.8 + 0.2 * segLocal }],
+      transform: [{ scale: 0.7 + 0.3 * segLocal }],
     };
   });
   const deleteActionStyle = useAnimatedStyle(() => {
-    const progress = Math.min(1, Math.max(0, -tx.value / actionWidth));
-    const segStart = (actionCount - 3) / actionCount;
-    const segLocal = Math.min(1, Math.max(0, (progress - segStart) * actionCount));
+    const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
+    const segLocal = Math.min(1, Math.max(0, (displayMag - deleteRevealStart) / btnW));
     return {
       opacity: segLocal,
-      transform: [{ scale: 0.8 + 0.2 * segLocal }],
+      transform: [{ scale: 0.7 + 0.3 * segLocal }],
     };
   });
 
@@ -711,35 +819,84 @@ function SwipeChatRow(props: {
       gestureActive.value = true;
       settled.value = false;
       startTx.value = tx.value;
-      velShared.value = 0;
       pastThreshold.value = tx.value <= -actionWidth * 0.4;
+      // Сырой старт для кривой: обратная функция дисплейной позиции на старте
+      // (ряд мог остановиться посреди пружины; для settled-открытого это 1.3W).
+      // Инверсия кубического участка — бисекция по t (12 итераций, один раз).
+      const startDisplayMag = Math.max(0, Math.min(actionWidth, -tx.value));
+      let startRawMag = startDisplayMag;
+      if (startDisplayMag > actionWidth * 0.6) {
+        const targetNorm = startDisplayMag / actionWidth;
+        let lo = 0;
+        let hi = 1;
+        for (let i = 0; i < 12; i += 1) {
+          const mid = (lo + hi) / 2;
+          const f = 0.45 * mid * mid * mid - 1.2 * mid * mid + 1.75 * mid;
+          if (0.6 + 0.4 * f < targetNorm) lo = mid;
+          else hi = mid;
+        }
+        startRawMag = actionWidth * (0.6 + 0.7 * ((lo + hi) / 2));
+      }
+      startRawTx.value = -startRawMag;
+      rawTx.value = -startRawMag;
+      // Armed возможен только из закрытого ряда; старт посреди пружины глубже
+      // 40% уже числится «открытым» (как startedOpen в onEnd) — без подсветки.
+      fullSwipeEligible.value = tx.value > -actionWidth * 0.4;
+      pinArm.value = 0;
+      armed.value = fullSwipeEligible.value && startRawMag >= actionWidth * 0.75;
       runOnJS(handleSwipeStart)();
     })
     .onUpdate((event) => {
-      const raw = startTx.value + event.translationX;
-      tx.value = Math.max(-actionWidth, Math.min(0, raw));
-      velShared.value = event.velocityX;
-      if (!pastThreshold.value && tx.value <= -actionWidth * 0.4) {
+      // Сырой ход пальца: clamp [−1.3W, 0]; дисплей — кривая от него (см. шапку).
+      const raw = Math.max(-actionWidth * 1.3, Math.min(0, startRawTx.value + event.translationX));
+      rawTx.value = raw;
+      const rawMag = -raw;
+      let displayMag = rawMag;
+      if (rawMag > actionWidth * 0.6) {
+        const t = Math.min(1, (rawMag / actionWidth - 0.6) / 0.7);
+        const f = 0.45 * t * t * t - 1.2 * t * t + 1.75 * t;
+        displayMag = actionWidth * (0.6 + 0.4 * f);
+      }
+      tx.value = -Math.min(actionWidth, displayMag);
+      // Tick на пороге открытия 40% сырого хода (до 60% raw=display), сброс <25%.
+      if (!pastThreshold.value && rawMag >= actionWidth * 0.4) {
         pastThreshold.value = true;
         runOnJS(tickHaptic)();
-      } else if (pastThreshold.value && tx.value >= -actionWidth * 0.25) {
+      } else if (pastThreshold.value && rawMag <= actionWidth * 0.25) {
         pastThreshold.value = false;
+      }
+      // Full-swipe armed: визуалка pinArm — сырой ход 75%→100% (насыщение выше),
+      // тактильность — пересечения с гистерезисом ±3%: взвод ≥75%, сброс ≤72%.
+      if (fullSwipeEligible.value) {
+        pinArm.value = Math.min(1, Math.max(0, (rawMag / actionWidth - 0.75) / 0.25));
+        if (!armed.value && rawMag >= actionWidth * 0.75) {
+          armed.value = true;
+          runOnJS(armedHaptic)();
+        } else if (armed.value && rawMag <= actionWidth * 0.72) {
+          armed.value = false;
+          runOnJS(tickHaptic)();
+        }
       }
     })
     .onEnd((event) => {
       settled.value = true;
+      pinArm.value = 0;
+      armed.value = false;
       const startedOpen = startTx.value <= -actionWidth * 0.4;
+      const rawMag = -rawTx.value;
       const vel = event.velocityX;
-      if (!startedOpen && tx.value <= -actionWidth * 0.75 && vel <= -450) {
+      // Full-swipe pin: только быстрый флинг, отпущенный при сырых ≥75% зоны.
+      if (!startedOpen && rawMag >= actionWidth * 0.75 && vel <= -450) {
         tx.value = instant ? 0 : withSpring(0, { damping: springDamping, stiffness: springStiffness, mass: springMass });
         runOnJS(handleFullSwipe)();
         return;
       }
+      // Снап — по СЫРОЙ дистанции (пороги прежние: vel ±400, окна 40%/60%).
       let shouldOpen = false;
       if (vel <= -400) shouldOpen = true;
       else if (vel >= 400) shouldOpen = false;
-      else if (startedOpen) shouldOpen = tx.value < -actionWidth * 0.6;
-      else shouldOpen = tx.value < -actionWidth * 0.4;
+      else if (startedOpen) shouldOpen = rawMag > actionWidth * 0.6;
+      else shouldOpen = rawMag > actionWidth * 0.4;
       const target = shouldOpen ? -actionWidth : 0;
       tx.value = instant ? target : withSpring(target, { damping: springDamping, stiffness: springStiffness, mass: springMass });
       runOnJS(notifySettled)(shouldOpen);
@@ -753,6 +910,8 @@ function SwipeChatRow(props: {
         tx.value = instant ? target : withSpring(target, { damping: springDamping, stiffness: springStiffness, mass: springMass });
         runOnJS(notifySettled)(startedOpen);
       }
+      pinArm.value = 0;
+      armed.value = false;
       gestureActive.value = false;
       runOnJS(handleSwipeEnd)();
     }),
@@ -765,11 +924,16 @@ function SwipeChatRow(props: {
       springMass,
       tx,
       startTx,
-      velShared,
+      rawTx,
+      startRawTx,
       pastThreshold,
+      pinArm,
+      armed,
+      fullSwipeEligible,
       gestureActive,
       settled,
       tickHaptic,
+      armedHaptic,
       handleSwipeStart,
       handleSwipeEnd,
       handleFullSwipe,
@@ -783,45 +947,73 @@ function SwipeChatRow(props: {
         <View
           style={[
             styles.swipeActions,
-            { width: actionWidth, borderRadius: 0, position: 'absolute', right: 0, top: 0, bottom: 0 },
+            { width: actionWidth, position: 'absolute', right: 0, top: 0, bottom: 0 },
           ]}
         >
-          <Reanimated.View style={[pinActionStyle, { width: ACTION_WIDTH, height: '100%' }]}>
+          {/* Сквирклы плавают в прозрачной зоне (виден фон списка): двухтоновые —
+              мягкий тинт фона + насыщенная иконка/подпись, тач-цель ≥44 (64×52). */}
+          <Reanimated.View style={[pinActionStyle, styles.swipeActionSlot]}>
             <Pressable
               onPress={() => runAction(onTogglePin)}
               accessibilityRole="button"
               accessibilityLabel={pinned ? 'Открепить чат' : 'Закрепить чат'}
-              style={({ pressed }) => [styles.swipeAction, { backgroundColor: theme.accentSoft, opacity: pressed ? 0.7 : 1 }]}
+              style={({ pressed }) => [
+                styles.swipeAction,
+                { backgroundColor: theme.accentSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+              ]}
             >
-              <Ionicons name={pinned ? 'pin-outline' : 'pin'} size={18} color={theme.accent} />
-              <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '600', marginTop: 3 }}>
+              <Reanimated.View
+                pointerEvents="none"
+                style={[pinGlowStyle, styles.swipePinGlow, { backgroundColor: theme.accent }]}
+              />
+              <Reanimated.View style={pinIconStyle}>
+                <Ionicons name={pinned ? 'pin-outline' : 'pin'} size={18} color={theme.accent} />
+              </Reanimated.View>
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.accent, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+              >
                 {pinned ? 'Открепить' : 'Закрепить'}
               </Text>
             </Pressable>
           </Reanimated.View>
-          <Reanimated.View style={[muteActionStyle, { width: ACTION_WIDTH, height: '100%' }]}>
+          <Reanimated.View style={[muteActionStyle, styles.swipeActionSlot]}>
             <Pressable
               onPress={() => runAction(onToggleMute)}
               accessibilityRole="button"
               accessibilityLabel={muted ? 'Включить звук' : 'Без звука'}
-              style={({ pressed }) => [styles.swipeAction, { backgroundColor: theme.surfacePressed, opacity: pressed ? 0.7 : 1 }]}
+              style={({ pressed }) => [
+                styles.swipeAction,
+                { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+              ]}
             >
-              <Ionicons name={muted ? 'volume-high-outline' : 'notifications-off-outline'} size={18} color={theme.textSecondary} />
-              <Text style={{ color: theme.textSecondary, fontSize: 10.5, fontWeight: '600', marginTop: 3 }}>
+              <Ionicons name={muted ? 'volume-high-outline' : 'notifications-off-outline'} size={18} color={theme.textPrimary} />
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.textPrimary, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+              >
                 {muted ? 'Со звуком' : 'Без звука'}
               </Text>
             </Pressable>
           </Reanimated.View>
           {canRemove ? (
-            <Reanimated.View style={[deleteActionStyle, { width: ACTION_WIDTH, height: '100%' }]}>
+            <Reanimated.View style={[deleteActionStyle, styles.swipeActionSlot]}>
               <Pressable
                 onPress={() => runAction(onDelete)}
                 accessibilityRole="button"
                 accessibilityLabel={dangerA11y}
-                style={({ pressed }) => [styles.swipeAction, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
+                style={({ pressed }) => [
+                  styles.swipeAction,
+                  { backgroundColor: theme.dangerSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                ]}
               >
                 <Ionicons name={leave ? 'exit-outline' : 'trash-outline'} size={18} color={theme.danger} />
-                <Text style={{ color: theme.danger, fontSize: 10.5, fontWeight: '600', marginTop: 3 }}>{dangerLabel}</Text>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.danger, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                >
+                  {dangerLabel}
+                </Text>
               </Pressable>
             </Reanimated.View>
           ) : null}
@@ -836,6 +1028,7 @@ function SwipeChatRow(props: {
             muted={muted}
             onOpen={handleRowPress}
             onMenu={onMenu}
+            swipeGesture={panGesture}
           />
         </Reanimated.View>
       </View>
@@ -878,7 +1071,39 @@ export function ChatsList() {
   const searchHiddenRef = useRef(false);
   const [searchHeight, setSearchHeight] = useState(44);
   const [searchHidden, setSearchHidden] = useState(false);
-  const listScrollYRef = useRef(0);
+  const listScrollYRef = useRef(chatsListScrollMemory.offset);
+  const chatsListRef = useRef<FlashList<ChatListRow> | null>(null);
+  const chatsScrollRestoredRef = useRef(false);
+  // Web-only восстановление позиции списка после перемонтирования под диалогом:
+  // scrollToOffset повторяем, пока FlashList не смонтируется (скелетон во время
+  // загрузки данных) и контент не вырастет до сохранённого offset (страница
+  // списка инициализируется из памяти — высота есть сразу после монтирования).
+  useEffect(() => {
+    if (chatsScrollRestoredRef.current || Platform.OS !== 'web') return undefined;
+    chatsScrollRestoredRef.current = true;
+    const target = chatsListScrollMemory.offset;
+    if (target <= 0) return undefined;
+    let cancelled = false;
+    let frames = 0;
+    let applied = 0;
+    const attempt = () => {
+      if (cancelled) return;
+      frames += 1;
+      if (chatsListRef.current && applied < 3) {
+        try {
+          chatsListRef.current.scrollToOffset({ offset: target, animated: false });
+          applied += 1;
+        } catch {
+          /* список ещё не готов — повторим в следующем кадре */
+        }
+      }
+      if (applied < 3 && frames < 90) requestAnimationFrame(attempt);
+    };
+    requestAnimationFrame(attempt);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const lastScrollTickRef = useRef(0);
 
   const setSearchHiddenAnimated = useCallback(
@@ -901,6 +1126,9 @@ export function ChatsList() {
   const [debounced, setDebounced] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [headerBottom, setHeaderBottom] = useState(56);
+  /** Слот аудиокапсулы под шапкой: высота от капсулы (onHeightChange); видна — boolean-примитив без тиков позиции. */
+  const [audioSlotH, setAudioSlotH] = useState(0);
+  const audioVisible = useVoiceCapsuleVisible();
   useEffect(() => {
     setChatSearchActive(Boolean(search.trim()));
     return () => setChatSearchActive(false);
@@ -975,8 +1203,11 @@ export function ChatsList() {
   const [meshRefreshing, setMeshRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [busyUser, setBusyUser] = useState('');
-  const [pinned, setPinned] = useState<Record<string, boolean>>({});
-  const [chatPage, setChatPage] = useState(30);
+  const [pinned, setPinned] = useState<Record<string, boolean>>(loadPinnedSync);
+  const [chatPage, setChatPage] = useState(chatsListScrollMemory.page);
+  useEffect(() => {
+    chatsListScrollMemory.page = chatPage;
+  }, [chatPage]);
   const [openRowId, setOpenRowId] = useState<string | null>(null);
   const swipingRef = useRef(false);
   const swipeCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1164,7 +1395,21 @@ export function ChatsList() {
       const saved = await dbGet('pinned_chats').catch(() => null);
       if (saved) {
         try {
-          setPinned(JSON.parse(saved));
+          // Зеркало syncKv — то же значение, уже в state с первого кадра;
+          // db применяем только на установках без зеркала (легаси). Проверка
+          // в момент ответа: тоггл во время чтения уже пишет зеркало и не
+          // должен откатываться поздним db-ответом.
+          if (!hasPinnedSyncMirror()) {
+            const parsed: unknown = JSON.parse(saved);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              setPinned(parsed as Record<string, boolean>);
+              try {
+                syncKv.setJSON(PINNED_SYNC_KEY, parsed);
+              } catch {
+                /* зеркало не критично */
+              }
+            }
+          }
         } catch {
           /* ignore */
         }
@@ -1536,6 +1781,11 @@ export function ChatsList() {
 
   const persistPinned = (next: Record<string, boolean>) => {
     void dbSet('pinned_chats', JSON.stringify(next)).catch(() => undefined);
+    try {
+      syncKv.setJSON(PINNED_SYNC_KEY, next);
+    } catch {
+      /* зеркало не критично: db остаётся источником */
+    }
   };
 
   const togglePin = useCallback((id: string) => {
@@ -2012,6 +2262,9 @@ export function ChatsList() {
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (openRowId) setOpenRowId(null);
       const y = Math.max(0, e.nativeEvent.contentOffset.y);
+      // Память позиции пишем до троттлинга ниже: последнее resting-положение
+      // обязано попасть в chatsListScrollMemory даже между тиками 80мс.
+      chatsListScrollMemory.offset = y;
       const now = Date.now();
       if (now - lastScrollTickRef.current < SEARCH_SCROLL_THROTTLE_MS) return;
       lastScrollTickRef.current = now;
@@ -2460,6 +2713,10 @@ export function ChatsList() {
         )}
       </View>
 
+      {/* Аудиокапсула под шапкой и поиском (в потоке: её высота и есть резерв —
+          список ниже сдвигается один раз при старте воспроизведения). */}
+      <AudioCapsule onHeightChange={setAudioSlotH} />
+
       {wide && !selecting && showListFilterRow ? (
         <View ref={tourAnchorRef('chips')} onLayout={tourAnchorLayout('chips')}>
           <ListFilterChips theme={theme} filters={visibleListFilters} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
@@ -2578,6 +2835,7 @@ export function ChatsList() {
       ) : (
         <View style={{ flex: 1 }}>
           <FlashList
+            ref={chatsListRef}
             data={chatRows}
             keyExtractor={chatListKey}
             onEndReached={() => setChatPage((n) => n + 30)}
@@ -2624,7 +2882,7 @@ export function ChatsList() {
 
       {/* Поиск поверх списка чатов: всё под ним размыто (история и результаты). */}
       {searchLayerVisible ? (
-        <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom }]}>
+        <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom + (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0) }]}>
           {/* На мобильной тап по подложке лишь прячет клавиатуру — окно поиска не закрывает (выход — кнопка «назад»). */}
           <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel={wide ? 'Закрыть поиск' : 'Скрыть клавиатуру'}>
             <Glass radius={0} borderWidth={0} intensity={60} fill={theme.dark ? 'rgba(0,0,0,0.55)' : 'rgba(255,255,255,0.55)'} style={StyleSheet.absoluteFill} />
@@ -3362,6 +3620,7 @@ export function ChatRow({
   onToggleSelect,
   onMenu,
   onOpen,
+  swipeGesture,
 }: {
   chat: Chat;
   title: string;
@@ -3376,6 +3635,12 @@ export function ChatRow({
   onToggleSelect?: () => void;
   onMenu?: () => void;
   onOpen: () => void;
+  /**
+   * Пан-жест свайпа родителя (SwipeChatRow): тап/лонгпресс строки объявляются
+   * simultaneous с ним, иначе внутренний распознаватель блокировал бы начало
+   * свайпа. Без родителя-свайпа (wide/selecting/архив/поиск) — undefined.
+   */
+  swipeGesture?: GestureType;
 }) {
   const theme = useTheme();
   const qc = useQueryClient();
@@ -3536,48 +3801,110 @@ export function ChatRow({
         } as object)
       : {};
 
+  /* Жесты строки (RNGH) вместо Pressable onPress/onLongPress: тап открывается
+   * по отпусканию (maxDistance 10 — уехал палец/скролл листа, тап отменён),
+   * лонгпресс (320мс, как прежний delayLongPress) — меню; Exclusive: что первым
+   * активировалось, то и работает. simultaneousWithExternalGesture(swipePan):
+   * внешний свайп родителя стартует свободно, а внутренний тап при горизонтальном
+   * уводе отменяется по maxDistance. Подсветка — shared value: Began/Start → 1,
+   * Finalize (End/Cancel/Fail) → 0, поэтому скролл FlashList больше не оставляет
+   * строку подсвеченной «нажатой», как прежний Pressable pressed. Pressable ниже —
+   * только хост доступности/ховера (pressed-состояние не используется). */
+  const haptics = useHaptics();
+  const hapticsRef = useRef(haptics);
+  hapticsRef.current = haptics;
+  const rowActionRef = useRef({ selecting, onToggleSelect, onMenu, handleOpen });
+  rowActionRef.current = { selecting, onToggleSelect, onMenu, handleOpen };
+  const runRowTap = useCallback(() => {
+    hapticsRef.current.tap();
+    const a = rowActionRef.current;
+    if (a.selecting) a.onToggleSelect?.();
+    else a.handleOpen();
+  }, []);
+  const runRowLongPress = useCallback(() => {
+    const a = rowActionRef.current;
+    if (a.selecting) a.onToggleSelect?.();
+    else a.onMenu?.();
+  }, []);
+  const pressSV = useSharedValue(0);
+  // Переиспользование ячейки FlashList: подсветка чужой строки не наследуется.
+  useEffect(() => {
+    pressSV.value = 0;
+  }, [chat.id, pressSV]);
+  const rowGesture = useMemo(() => {
+    const tap = Gesture.Tap()
+      .maxDistance(10)
+      .shouldCancelWhenOutside(true)
+      .onBegin(() => {
+        pressSV.value = withTiming(1, { duration: 90 });
+      })
+      .onEnd((_event, success) => {
+        if (success) runOnJS(runRowTap)();
+      })
+      .onFinalize(() => {
+        pressSV.value = withTiming(0, { duration: 130 });
+      });
+    const longPress = Gesture.LongPress()
+      .minDuration(320)
+      .maxDistance(12)
+      .shouldCancelWhenOutside(true)
+      .onStart(() => {
+        pressSV.value = withTiming(1, { duration: 90 });
+        runOnJS(runRowLongPress)();
+      })
+      .onFinalize(() => {
+        pressSV.value = withTiming(0, { duration: 130 });
+      });
+    // simultaneousWithExternalGesture — на обоих жестах до Exclusive (у ExclusiveGesture метода нет):
+    // свайп родителя не блокируется ни тапом, ни лонгпрессом; увод >maxDistance отменяет их сам.
+    const tapExt = swipeGesture ? tap.simultaneousWithExternalGesture(swipeGesture) : tap;
+    const longPressExt = swipeGesture ? longPress.simultaneousWithExternalGesture(swipeGesture) : longPress;
+    return Gesture.Exclusive(longPressExt, tapExt);
+  }, [pressSV, runRowTap, runRowLongPress, swipeGesture]);
+  const pressOverlayStyle = useAnimatedStyle(() => ({ opacity: pressSV.value }));
+
   return (
-    <PressableScale
-      pressedScale={0.985}
+    <Pressable
       onHoverIn={warmUp}
-      onPress={() => {
-        if (selecting) onToggleSelect?.();
-        else handleOpen();
-      }}
-      onLongPress={() => {
-        if (selecting) onToggleSelect?.();
-        else onMenu?.();
-      }}
-      delayLongPress={320}
       accessibilityRole="button"
       accessibilityLabel={`${selecting ? (selected ? 'Снять выбор с ' : 'Выбрать ') : 'Открыть '}${title}${
         unread ? `, непрочитанных ${unread}` : ''
       }${muted ? ', без звука' : ''}${pinned ? ', закреплён' : ''}`}
       accessibilityHint={selecting ? 'Долгое нажатие — выбрать чат' : onMenu ? 'Долгое нажатие — меню чата' : undefined}
-      style={({ pressed, hovered }) => [
-        styles.row,
-        {
-          backgroundColor: selected || active
-            ? theme.accentSoft
-            : pressed
-              ? theme.surfacePressed
-              : hovered
-                ? theme.surface
-                : 'transparent',
-          // Граница всегда 1px (прозрачная у неактивных): переключение подсветки
-          // не двигает содержимое строки.
-          borderWidth: 1,
-          borderColor: active || selected ? theme.accent : 'transparent',
-          borderRadius: active || selected ? 16 : 0,
-          overflow: active || selected ? 'hidden' : undefined,
-          // Компактно только на мобильном: 54px аватар + 2×7 padding = 68px строка
-          // (было 74px при minHeight 74 и paddingVertical 10 из styles.row).
-          ...(mobileCompact ? { paddingVertical: 7, minHeight: 68 } : null),
-          ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
-        },
-      ]}
       {...(webMenu as {})}
     >
+      {({ hovered }) => (
+        <GestureDetector gesture={rowGesture}>
+          <View
+            style={[
+              styles.row,
+              {
+                backgroundColor: selected || active ? theme.accentSoft : hovered ? theme.surface : 'transparent',
+                // Граница всегда 1px (прозрачная у неактивных): переключение подсветки
+                // не двигает содержимое строки.
+                borderWidth: 1,
+                borderColor: active || selected ? theme.accent : 'transparent',
+                borderRadius: active || selected ? 16 : 0,
+                overflow: active || selected ? 'hidden' : undefined,
+                // Компактно только на мобильном: 54px аватар + 2×7 padding = 68px строка
+                // (было 74px при minHeight 74 и paddingVertical 10 из styles.row).
+                ...(mobileCompact ? { paddingVertical: 7, minHeight: 68 } : null),
+                ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
+              },
+            ]}
+          >
+            {/* Жестовая подсветка нажатия: тёмная тема — осветление белым 5%, светлая — затемнение чёрным 4%. */}
+            <Reanimated.View
+              pointerEvents="none"
+              style={[
+                styles.pressOverlay,
+                {
+                  backgroundColor: theme.dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)',
+                  borderRadius: active || selected ? 16 : 0,
+                },
+                pressOverlayStyle,
+              ]}
+            />
       {selecting ? (
         <View
           style={[
@@ -3751,7 +4078,10 @@ export function ChatRow({
           ...(mobileCompact ? [{ left: selecting ? 112 : 78 }] : []),
         ]}
       />
-    </PressableScale>
+          </View>
+        </GestureDetector>
+      )}
+    </Pressable>
   );
 }
 
@@ -4098,16 +4428,31 @@ const styles = StyleSheet.create({
     height: StyleSheet.hairlineWidth,
     backgroundColor: 'rgba(255,255,255,0.08)',
   },
+  pressOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
   staticRow: { marginBottom: 0 },
   swipeWrap: { marginBottom: 0, borderRadius: 0, overflow: 'hidden', position: 'relative' },
+  // Прозрачная зона: кнопки центрированы по высоте, прижаты вправо с отступом
+  // 10px и зазорами 8px — между сквирклами виден фон списка.
   swipeActions: {
-    width: ACTIONS_WIDTH,
     flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: SWIPE_BUTTON_GAP,
+    paddingRight: SWIPE_RIGHT_PAD,
     height: '100%',
-    borderRadius: 16,
+  },
+  swipeActionSlot: { width: SWIPE_BUTTON_W, height: SWIPE_BUTTON_H },
+  swipeAction: {
+    width: SWIPE_BUTTON_W,
+    height: SWIPE_BUTTON_H,
+    borderRadius: SWIPE_BUTTON_RADIUS,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
     overflow: 'hidden',
   },
-  swipeAction: { width: ACTION_WIDTH, height: '100%', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 },
+  swipePinGlow: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderRadius: SWIPE_BUTTON_RADIUS },
   onboarding: { marginHorizontal: 24, marginBottom: 24, padding: 14, borderRadius: 18, borderWidth: 1 },
   onboardingTile: { flex: 1, alignItems: 'center', paddingVertical: 10, paddingHorizontal: 6, borderRadius: 14, borderWidth: 1, minHeight: 76 },
   typeBadge: {

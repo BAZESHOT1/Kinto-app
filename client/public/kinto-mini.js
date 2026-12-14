@@ -64,6 +64,13 @@
  * Загрузки файлов: SDK-метода нет — обычные загрузки страницы (<a download>, blob:-URL,
  * ответы с Content-Disposition: attachment). На вебе их ведёт браузер; в native скачивание
  * перехватывает контейнер (iOS — в кэш устройства с уведомлением, Android — DownloadManager).
+ *
+ * Боты/мини (Kinto.bots.*, Kinto.minis.*): управление своими ботами из father
+ * mini-приложения — list/create/rotateToken/patch/setCommands/linkMini/
+ * unlinkMini/setSuspended и minis.list/create. Диспетчер живёт на Hub и
+ * доступен только father-приложению; параметры — как у REST-эндпоинтов владельца
+ * (bots.create {username, displayName|name, description|bio}, patch — поля
+ * canReadAllMessages/webhookUrl/webhookSecret/description/commands и т.п.).
  */
 (function () {
   var native = typeof window.ReactNativeWebView !== 'undefined';
@@ -190,6 +197,28 @@
       keys: function () {
         return call('storage.keys').then(function (d) { return (d && d.keys) || []; });
       }
+    },
+    // Управление своими ботами/мини-приложениями (только father mini-app @kintobots_app;
+    // Hub проверяет владельца на каждый вызов). Все методы — промисы как storage.*:
+    // ошибки KintoError {code} (permission_denied/unknown_method/…), пока не приземлился
+    // hub-диспетчер /call, приложение обязано показывать их пользователю тостом.
+    bots: {
+      list: function () { return call('bots.list'); },
+      create: function (params) { return call('bots.create', params || {}); },
+      rotateToken: function (botId) { return call('bots.rotateToken', { botId: botId }); },
+      patch: function (botId, patch) {
+        var p = { botId: botId };
+        if (patch) for (var k in patch) { if (Object.prototype.hasOwnProperty.call(patch, k)) p[k] = patch[k]; }
+        return call('bots.patch', p);
+      },
+      setCommands: function (botId, commands) { return call('bots.setCommands', { botId: botId, commands: commands }); },
+      linkMini: function (botId, miniAppId) { return call('bots.linkMini', { botId: botId, miniAppId: miniAppId }); },
+      unlinkMini: function (botId) { return call('bots.unlinkMini', { botId: botId }); },
+      setSuspended: function (botId, suspended) { return call('bots.setSuspended', { botId: botId, suspended: Boolean(suspended) }); }
+    },
+    minis: {
+      list: function () { return call('minis.list'); },
+      create: function (params) { return call('minis.create', params || {}); }
     }
   };
 })();

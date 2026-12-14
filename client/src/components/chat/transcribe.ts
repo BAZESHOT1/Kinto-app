@@ -17,6 +17,7 @@
 import { Platform } from 'react-native';
 import { AudioEncodingAndroid, ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
+import { useStore } from '../../state/useStore';
 import {
   cacheTranscript,
   TRANSCRIBE_UNAVAILABLE_MSG,
@@ -24,13 +25,50 @@ import {
   transcriptCacheKey,
   type TranscribeProgressFn,
   type TranscribeResult,
+  type TranscriptionModelStatus,
   type TranscriptionSupport,
 } from './transcribeShared';
 
-export { getCachedTranscript, transcriptCacheKey, TranscribeError, TRANSCRIBE_UNAVAILABLE_MSG } from './transcribeShared';
-export type { TranscribeProgress, TranscribeResult, TranscriptionSupport } from './transcribeShared';
+export {
+  cacheServerTranscript,
+  getCachedTranscript,
+  transcriptCacheKey,
+  transcriptLangLabel,
+  TranscribeError,
+  TRANSCRIBE_UNAVAILABLE_MSG,
+} from './transcribeShared';
+export type {
+  TranscribeChunk,
+  TranscribeProgress,
+  TranscribeResult,
+  TranscriptionModelStatus,
+  TranscriptionSupport,
+} from './transcribeShared';
 
-const LANG = 'ru-RU';
+/**
+ * Локаль распознавателя по локали приложения. В expo-speech-recognition 1.1.1
+ * опция называется `lang` (ExpoSpeechRecognitionOptions.lang, проверено по типам
+ * в node_modules; дефолт библиотеки — en-US). RU-локаль приложения → 'ru-RU';
+ * EN → 'en-US'; прочее — undefined (дефолт библиотеки/устройства).
+ */
+function recogLang(): { lang?: string; short?: string } {
+  let locale = '';
+  try {
+    locale = useStore.getState().locale ?? '';
+  } catch {
+    locale = '';
+  }
+  const l = locale.toLowerCase();
+  if (l.startsWith('ru')) return { lang: 'ru-RU', short: 'ru' };
+  if (l.startsWith('en')) return { lang: 'en-US', short: 'en' };
+  return {};
+}
+
+/** Статус модели для паритета с web: OS-распознаватель готов или недоступен (своей загрузки нет). */
+export async function getTranscriptionModelStatus(): Promise<TranscriptionModelStatus> {
+  const support = await getTranscriptionSupport();
+  return support.available ? 'ready' : 'unavailable';
+}
 const RECOGNITION_TIMEOUT_MS = 300_000;
 
 function unavailable(reason: string = TRANSCRIBE_UNAVAILABLE_MSG): TranscriptionSupport {
@@ -63,9 +101,17 @@ export function getTranscriptionSupport(): Promise<TranscriptionSupport> {
         try {
           const { installedLocales } = await ExpoSpeechRecognitionModule.getSupportedLocales({});
           // Пустой список = сервис не отдаёт установленные локали; не делаю из этого ложного отказа —
-          // финальную проверку сделает сам распознаватель. Непустой без «ru» = модель не скачана.
-          if (installedLocales.length > 0 && !installedLocales.some((l) => normLocale(l).startsWith('ru'))) {
-            return unavailable();
+          // финальную проверку сделает сам распознаватель. Непустой без целевой локали = модель не скачана.
+          const target = recogLang().short ?? 'ru';
+          if (installedLocales.length > 0 && !installedLocales.some((l) => normLocale(l).startsWith(target))) {
+            // Библиотека умеет androidTriggerOfflineModelDownload({locale}) — сами НЕ
+            // докачиваем (диалог системы/молчаливая загрузка без жеста — не наш сценарий):
+            // только честно говорим, что модель можно скачать в настройках Android.
+            return unavailable(
+              target === 'ru'
+                ? 'Локальная расшифровка недоступна: офлайн-модель русского языка не скачана на устройство. Её можно скачать в настройках распознавания речи Android — или откройте расшифровку в веб-версии Kinto'
+                : TRANSCRIBE_UNAVAILABLE_MSG,
+            );
           }
         } catch {
           /* локали не спросились — полагаемся на общие пробы выше */
@@ -158,8 +204,9 @@ export async function transcribeVoice(item: ViewMessage, onProgress?: Transcribe
     }
 
     onProgress?.({ stage: 'transcribe' });
-    const text = await recognizeFile(path, format);
-    const result: TranscribeResult = { text, truncated: false };
+    const recog = recogLang();
+    const text = await recognizeFile(path, format, recog.lang);
+    const result: TranscribeResult = { text, truncated: false, lang: recog.short };
     cacheTranscript(transcriptCacheKey(item), result);
     return result;
   } finally {
@@ -167,7 +214,7 @@ export async function transcribeVoice(item: ViewMessage, onProgress?: Transcribe
   }
 }
 
-function recognizeFile(path: string, format: VoiceFileFormat): Promise<string> {
+function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     const subs: { remove: () => void }[] = [];
@@ -241,7 +288,7 @@ function recognizeFile(path: string, format: VoiceFileFormat): Promise<string> {
 
     try {
       ExpoSpeechRecognitionModule.start({
-        lang: LANG,
+        lang,
         interimResults: false,
         requiresOnDeviceRecognition: true,
         addsPunctuation: true,

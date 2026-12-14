@@ -11,7 +11,7 @@
  * Web — MediaRecorder, iOS/Android — expo-av (m4a).
  */
 import React from 'react';
-import { AppState, PanResponder, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, AppState, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
@@ -23,6 +23,15 @@ import { createVoiceLeveler } from '../../call/voiceDsp';
 import { useCallStore } from '../../call/callStore';
 import { useStore } from '../../state/useStore';
 import { stopVoice } from './voicePlayback';
+import type { ViewMessage } from '../../data/messaging';
+import {
+  getTranscriptionModelStatus,
+  getTranscriptionSupport,
+  TranscribeError,
+  transcribeVoice,
+  type TranscribeProgress,
+} from './transcribe';
+import { toB64u } from '../../crypto/core';
 
 const fmtSec = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 const LOCK_DY = -60;
@@ -665,7 +674,18 @@ export function VoiceRecorder({
  * Прерванная/зафиксированная запись живёт в состоянии экрана чата (байты в памяти;
  * при убийстве приложения теряется — v1). Отсюда её можно прослушать, отправить или удалить.
  */
-export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; onSend: () => void; onDelete: () => void }) {
+export function VoiceDraftChip({
+  file,
+  onSend,
+  onDelete,
+  onSendText,
+}: {
+  file: PickedFile;
+  onSend: () => void;
+  onDelete: () => void;
+  /** kMesh-черновик → текст: расшифровать локально и отправить обычным текстовым путём (быстро по mesh). */
+  onSendText?: (text: string) => void;
+}) {
   const theme = useTheme();
   const [playing, setPlaying] = React.useState(false);
   const webAudioRef = React.useRef<HTMLAudioElement | null>(null);
@@ -675,6 +695,125 @@ export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; o
   const tempPathRef = React.useRef<string | null>(null);
   const fileRef = React.useRef(file);
   fileRef.current = file;
+
+  /* --- «Текст вместо голосового» (kMesh): предложение видно только у mesh-черновика
+     (mime CODEC2 — маркер mesh-движка записи; у PickedFile поля mesh нет) и только
+     когда локальная модель расшифровки готова (проба движка: web — статус кэша
+     модели, native — доступность on-device распознавателя). Интернет-голосовым
+     предложение не нужно: файл уходит сам. --- */
+  const isMeshDraft = file.mime === MESH_VOICE_MIME;
+  const onSendTextRef = React.useRef(onSendText);
+  onSendTextRef.current = onSendText;
+  const [offerReady, setOfferReady] = React.useState(false);
+  const [textMode, setTextMode] = React.useState(false);
+  const [draftText, setDraftText] = React.useState('');
+  const [transcribing, setTranscribing] = React.useState<TranscribeProgress['stage'] | null>(null);
+  const [downloadPct, setDownloadPct] = React.useState<number | undefined>(undefined);
+  const transcribingRef = React.useRef(false);
+  const prevFileRef = React.useRef(file);
+
+  React.useEffect(() => {
+    if (prevFileRef.current === file) return;
+    prevFileRef.current = file;
+    setTextMode(false);
+    setDraftText('');
+    setTranscribing(null);
+    setDownloadPct(undefined);
+    setOfferReady(false);
+    transcribingRef.current = false;
+  }, [file]);
+
+  React.useEffect(() => {
+    if (!isMeshDraft || !onSendTextRef.current) return undefined;
+    let alive = true;
+    void (async () => {
+      try {
+        const [status, sup] = await Promise.all([
+          getTranscriptionModelStatus().catch(() => 'unavailable' as const),
+          getTranscriptionSupport().catch(() => ({ available: false })),
+        ]);
+        if (alive) setOfferReady(status === 'ready' && sup.available);
+      } catch {
+        if (alive) setOfferReady(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file.name]);
+
+  const runTextOffer = React.useCallback(async () => {
+    if (transcribingRef.current) return;
+    const f = fileRef.current;
+    transcribingRef.current = true;
+    setTranscribing('decode');
+    setDownloadPct(undefined);
+    // Прослушивание черновика не должно играть поверх расшифровки.
+    try {
+      webAudioRef.current?.pause();
+    } catch {
+      /* уже остановлен */
+    }
+    setPlaying(false);
+    try {
+      await soundRef.current?.pauseAsync?.();
+    } catch {
+      /* звука нет */
+    }
+    // Движок ест ViewMessage: mesh-байты черновика — inline-fail с data (openMessageFile
+    // развернёт Codec2→WAV тем же путём, что и у полученных mesh-голосовых).
+    const item: ViewMessage = {
+      id: `voice-draft-${f.name}`,
+      seq: 0,
+      senderUsername: '',
+      mine: true,
+      createdAt: '',
+      kind: 'voice',
+      delivered: false,
+      failed: false,
+      pending: false,
+      file: {
+        id: 'inline',
+        key: '',
+        name: f.name,
+        mime: MESH_VOICE_MIME,
+        size: f.bytes.length,
+        duration: f.duration,
+        data: toB64u(f.bytes),
+      },
+    };
+    try {
+      const result = await transcribeVoice(item, (p) => {
+        if (fileRef.current !== f) return;
+        setTranscribing(p.stage);
+        if (typeof p.pct === 'number') setDownloadPct(p.pct);
+      });
+      if (fileRef.current !== f) return;
+      setDraftText(result.text);
+      setTextMode(true);
+    } catch (e) {
+      if (fileRef.current === f) {
+        useStore.getState().pushToast({
+          kind: 'error',
+          message: e instanceof TranscribeError ? e.message : 'Не удалось расшифровать голосовое черновика',
+        });
+      }
+    } finally {
+      transcribingRef.current = false;
+      setTranscribing(null);
+    }
+  }, []);
+
+  const offerVisible = isMeshDraft && Boolean(onSendText) && offerReady;
+  const transcribingLabel =
+    transcribing === 'download'
+      ? typeof downloadPct === 'number'
+        ? `Загрузка модели… ${Math.round(downloadPct * 100)}%`
+        : 'Загрузка модели…'
+      : transcribing === 'decode'
+        ? 'Читаем аудио…'
+        : 'Расшифровываем…';
 
   const bars = React.useMemo(() => {
     const p = file.peaks;
@@ -782,41 +921,109 @@ export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; o
 
   return (
     <View style={[styles.draftWrap, { backgroundColor: theme.surfaceElevated, borderColor: theme.line, ...theme.shadow }]}>
-      <Pressable
-        onPress={() => void toggle()}
-        accessibilityRole="button"
-        accessibilityLabel={playing ? 'Остановить прослушивание черновика' : 'Прослушать черновик голосового'}
-        style={[styles.draftPlay, { backgroundColor: theme.accent }]}
-      >
-        <Ionicons name={playing ? 'pause' : 'play'} size={18} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
-      </Pressable>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] }} numberOfLines={1}>
-          Черновик голосового · {fmtSec(file.duration ?? 0)}
-        </Text>
-        <View style={styles.waveRow}>
-          {bars.map((v, i) => (
-            <View key={i} style={{ flex: 1, maxWidth: 3, borderRadius: 2, height: Math.round(3 + v * 14), backgroundColor: theme.accent }} />
-          ))}
+      <View style={styles.draftMain}>
+        <Pressable
+          onPress={() => void toggle()}
+          accessibilityRole="button"
+          accessibilityLabel={playing ? 'Остановить прослушивание черновика' : 'Прослушать черновик голосового'}
+          style={[styles.draftPlay, { backgroundColor: theme.accent }]}
+        >
+          <Ionicons name={playing ? 'pause' : 'play'} size={18} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
+        </Pressable>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] }} numberOfLines={1}>
+            Черновик голосового · {fmtSec(file.duration ?? 0)}
+          </Text>
+          <View style={styles.waveRow}>
+            {bars.map((v, i) => (
+              <View key={i} style={{ flex: 1, maxWidth: 3, borderRadius: 2, height: Math.round(3 + v * 14), backgroundColor: theme.accent }} />
+            ))}
+          </View>
         </View>
+        <Pressable
+          onPress={onDelete}
+          accessibilityRole="button"
+          accessibilityLabel="Удалить черновик голосового"
+          style={({ pressed }) => [styles.draftBtn, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
+        >
+          <Ionicons name="trash-outline" size={20} color={theme.danger} />
+        </Pressable>
+        {textMode ? null : (
+          <Pressable
+            onPress={onSend}
+            accessibilityRole="button"
+            accessibilityLabel="Отправить черновик голосового"
+            style={[styles.draftSend, { backgroundColor: theme.accent }]}
+          >
+            <Ionicons name="arrow-up" size={17} color={theme.onAccent} />
+            <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '700' }}>Отправить</Text>
+          </Pressable>
+        )}
       </View>
-      <Pressable
-        onPress={onDelete}
-        accessibilityRole="button"
-        accessibilityLabel="Удалить черновик голосового"
-        style={({ pressed }) => [styles.draftBtn, { backgroundColor: theme.dangerSoft, opacity: pressed ? 0.7 : 1 }]}
-      >
-        <Ionicons name="trash-outline" size={20} color={theme.danger} />
-      </Pressable>
-      <Pressable
-        onPress={onSend}
-        accessibilityRole="button"
-        accessibilityLabel="Отправить черновик голосового"
-        style={[styles.draftSend, { backgroundColor: theme.accent }]}
-      >
-        <Ionicons name="arrow-up" size={17} color={theme.onAccent} />
-        <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '700' }}>Отправить</Text>
-      </Pressable>
+
+      {textMode ? (
+        <>
+          <View style={[styles.textOffer, { borderTopColor: theme.line }]}>
+            <Ionicons name="document-text-outline" size={16} color={theme.accent} style={styles.textOfferIcon} />
+            <TextInput
+              value={draftText}
+              onChangeText={setDraftText}
+              multiline
+              maxLength={10000}
+              placeholder="Текст вместо голосового"
+              placeholderTextColor={theme.textSecondary}
+              accessibilityLabel="Текст расшифровки — можно исправить перед отправкой"
+              style={[styles.textOfferInput, { color: theme.textPrimary, backgroundColor: theme.surfacePressed }]}
+            />
+          </View>
+          <View style={styles.textOfferActions}>
+            <Pressable
+              onPress={() => {
+                const t = draftText.trim();
+                if (t && onSendText) onSendText(t);
+              }}
+              disabled={!draftText.trim()}
+              accessibilityRole="button"
+              accessibilityLabel="Отправить расшифровку текстом по kMesh"
+              style={({ pressed }) => [
+                styles.textOfferBtn,
+                { backgroundColor: theme.accent, opacity: !draftText.trim() ? 0.5 : pressed ? 0.8 : 1 },
+              ]}
+            >
+              <Ionicons name="arrow-up" size={16} color={theme.onAccent} />
+              <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '700' }}>Отправить текстом</Text>
+            </Pressable>
+            <Pressable
+              onPress={onSend}
+              accessibilityRole="button"
+              accessibilityLabel="Отправить черновик голосовым сообщением"
+              style={({ pressed }) => [styles.textOfferBtn, { backgroundColor: theme.surfacePressed, opacity: pressed ? 0.75 : 1 }]}
+            >
+              <Ionicons name="mic-outline" size={16} color={theme.textPrimary} />
+              <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>Отправить голосовое</Text>
+            </Pressable>
+          </View>
+        </>
+      ) : offerVisible || transcribing ? (
+        <View style={[styles.offerRow, { borderTopColor: theme.line }]}>
+          {transcribing ? (
+            <>
+              <ActivityIndicator size="small" color={theme.accent} />
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>{transcribingLabel}</Text>
+            </>
+          ) : (
+            <Pressable
+              onPress={() => void runTextOffer()}
+              accessibilityRole="button"
+              accessibilityLabel="Расшифровать черновик голосового и отправить текстом по kMesh"
+              style={({ pressed }) => [styles.offerBtn, { backgroundColor: theme.accentSoft, opacity: pressed ? 0.75 : 1 }]}
+            >
+              <Ionicons name="document-text-outline" size={16} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>Текст вместо голосового</Text>
+            </Pressable>
+          )}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -854,15 +1061,60 @@ const styles = StyleSheet.create({
   deleteBtn: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   lockSpacer: { width: 44, flexShrink: 0 },
   draftWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
     marginHorizontal: 12,
     marginBottom: 8,
     paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 20,
     borderWidth: 1,
+  },
+  draftMain: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  offerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  offerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+  },
+  textOffer: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  textOfferIcon: { marginTop: 12 },
+  textOfferInput: {
+    flex: 1,
+    minHeight: 44,
+    maxHeight: 110,
+    fontSize: 14,
+    lineHeight: 19,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  textOfferActions: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  textOfferBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 22,
   },
   draftPlay: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   draftBtn: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },

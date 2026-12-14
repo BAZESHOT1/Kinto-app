@@ -47,6 +47,20 @@ const STAGE_LABEL: Record<'compress' | 'encrypt' | 'upload' | 'register', string
 /** Позиция сообщения внутри группы одного отправителя (Telegram-style). */
 export type BubbleGroup = 'single' | 'first' | 'middle' | 'last';
 
+/**
+ * Вертикальный ритм пузыря: прежние 8/2 (marginTop строки), 7 (paddingVertical),
+ * 8 (paddingTop первого), 5 (медиа), 7 (системные), 4 (стикер/эмодзи) × 1.05.
+ * Единый источник: оценки высот FlashList в chat/[id].tsx импортируют те же
+ * константы — overrideItemLayout не разойдётся с реальной разметкой.
+ */
+export const BUBBLE_ROW_MARGIN_FIRST = 8.4;
+export const BUBBLE_ROW_MARGIN_NEXT = 2.1;
+export const BUBBLE_PAD_V = 7.35;
+export const BUBBLE_PAD_TOP_FIRST = 8.4;
+export const BUBBLE_MEDIA_PAD_V = 5.25;
+export const BUBBLE_SYSTEM_MARGIN_V = 7.35;
+export const BUBBLE_STICKER_MARGIN_TOP = 4.2;
+
 /** Дополнительные поля ViewMessage из нового контракта data-слоя. */
 type ViewMessageExt = ViewMessage & {
   replyTo?: string | null;
@@ -654,7 +668,7 @@ function MessageBubbleBase({
         styles.row,
         item.mine && !post && styles.rowMine,
         post && { justifyContent: 'center' as const },
-        { marginTop: first ? 8 : 2 },
+        { marginTop: first ? BUBBLE_ROW_MARGIN_FIRST : BUBBLE_ROW_MARGIN_NEXT },
       ]}
     >
       {showAvatar ? (
@@ -992,7 +1006,7 @@ function MessageBubbleBase({
 }
 
 const styles = StyleSheet.create({
-  systemRow: { alignItems: 'center', paddingHorizontal: 28, marginVertical: 7 },
+  systemRow: { alignItems: 'center', paddingHorizontal: 28, marginVertical: BUBBLE_SYSTEM_MARGIN_V },
   systemPress: { alignItems: 'center', maxWidth: 560 },
   systemText: { fontSize: 12.5, lineHeight: 17, textAlign: 'center' },
   systemTime: { fontSize: 10.5, marginTop: 2, opacity: 0.75 },
@@ -1021,13 +1035,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   bubble: {
-    paddingVertical: 7,
+    paddingVertical: BUBBLE_PAD_V,
     paddingHorizontal: 12,
     minWidth: 64,
     borderWidth: 1,
   },
-  bubbleFirst: { paddingTop: 8 },
-  bubbleMedia: { paddingVertical: 5, paddingHorizontal: 5, minWidth: 0 },
+  bubbleFirst: { paddingTop: BUBBLE_PAD_TOP_FIRST },
+  bubbleMedia: { paddingVertical: BUBBLE_MEDIA_PAD_V, paddingHorizontal: 5, minWidth: 0 },
   whoRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
   who: { fontSize: 12.5, fontWeight: '700' },
   text: { fontSize: 15.5, lineHeight: 21 },
@@ -1151,7 +1165,7 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
       from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
       animate={{ opacity: 1, translateY: 0, scale: 1 }}
       transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.spring}
-      style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
+      style={{ paddingHorizontal: 12, marginTop: BUBBLE_STICKER_MARGIN_TOP, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
     >
       {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}
       <Pressable
@@ -1183,7 +1197,7 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
 function EmojiBubble(props: BubbleProps) {
   const { item, onOpenMenu, overlay } = props;
   return (
-    <View style={{ paddingHorizontal: 12, marginTop: 4, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
+    <View style={{ paddingHorizontal: 12, marginTop: BUBBLE_STICKER_MARGIN_TOP, alignItems: item.mine ? 'flex-end' : 'flex-start' }}>
       <Pressable
         onPress={overlay ? undefined : () => openPreview({ kind: 'emoji', emoji: (item.text ?? '').trim(), sender: item.senderUsername })}
         onLongPress={overlay ? undefined : () => onOpenMenu?.({ x: 0, y: 120, width: 120, height: 80 })}

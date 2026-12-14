@@ -215,7 +215,14 @@ export function MiniAppHost() {
 }
 
 type ConsentResult = { allow: string[]; deny: string[] } | null;
-const METHODS = new Set(['user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history', 'storage.get', 'storage.set', 'storage.delete', 'storage.keys']);
+const METHODS = new Set([
+  'user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history',
+  'storage.get', 'storage.set', 'storage.delete', 'storage.keys',
+  // Father mini-app (управление ботами): диспетчер на Hub — параллельный агент;
+  // до его приземления вызовы честно падают unknown_method и приложение тостит ошибку.
+  'bots.list', 'bots.create', 'bots.rotateToken', 'bots.patch', 'bots.setCommands',
+  'bots.linkMini', 'bots.unlinkMini', 'bots.setSuspended', 'minis.list', 'minis.create',
+]);
 
 /**
  * Одно приложение в пуле. Жизнь: создаётся при первой активации, остаётся смонтированным

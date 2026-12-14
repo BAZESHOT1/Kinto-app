@@ -33,16 +33,20 @@ import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mi
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
 import {
+  cacheServerTranscript,
   getCachedTranscript,
   getTranscriptionSupport,
   TranscribeError,
   transcribeVoice,
   transcriptCacheKey,
+  transcriptLangLabel,
   TRANSCRIBE_UNAVAILABLE_MSG,
   type TranscribeProgress,
   type TranscribeResult,
   type TranscriptionSupport,
 } from './transcribe';
+import * as api from '../../data/api';
+import { useStore } from '../../state/useStore';
 
 /** Состояние передачи голосового по kMesh/сети: заливка волны по мере отправки или докачки. */
 export interface VoiceTransfer {
@@ -605,8 +609,9 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
     [],
   );
 
-  /* Расшифровка голосового: кнопка под карточкой, результат — раскрывающийся текст под пузырём.
-     Видна только у готовых голосовых (не во время передачи по kMesh/сети). */
+  /* Расшифровка голосового: squircle-кнопка справа в строке длительности/скорости,
+     результат — раскрывающийся текст под карточкой. Видна только у готовых голосовых
+     (не во время передачи по kMesh/сети); ошибки расшифровки не трогают воспроизведение. */
   const showTranscribe = !transfer && Boolean(item.file?.id);
   const transcriptKey = transcriptCacheKey(item);
   const [transcript, setTranscript] = React.useState<TranscribeResult | null>(() => getCachedTranscript(transcriptKey));
@@ -633,6 +638,50 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
     setTranscriptCopied(false);
     transcribeRunRef.current = false;
   }, [transcriptKey]);
+
+  /* Серверная расшифровка главнее локальной: пришла в конверте/realtime — показываем её,
+     а заодно сеем в персистентный кэш (переживёт и офлайн, и перезапуск). */
+  const serverTranscriptText = item.transcript?.text ?? '';
+  const serverTranscriptLang = item.transcript?.lang ?? undefined;
+  const shownTranscript: TranscribeResult | null = serverTranscriptText
+    ? { text: serverTranscriptText, lang: serverTranscriptLang, truncated: false }
+    : transcript;
+  const shownLangLabel = transcriptLangLabel(shownTranscript?.lang);
+  React.useEffect(() => {
+    if (serverTranscriptText) {
+      cacheServerTranscript(transcriptKey, serverTranscriptText, serverTranscriptLang);
+    }
+  }, [transcriptKey, serverTranscriptText, serverTranscriptLang]);
+
+  /* Progressive reveal по чанкам web-Whisper (если движок отдал тайминги): при раскрытии
+     текст нарастает фрагментами; без чанков/reduced motion — сразу целиком. */
+  const chunkList = shownTranscript?.chunks;
+  const [revealCount, setRevealCount] = React.useState(0);
+  const shownTextKey = shownTranscript?.text ?? '';
+  React.useEffect(() => {
+    if (!transcriptExpanded) return undefined;
+    if (!chunkList?.length || reduced) {
+      setRevealCount(chunkList?.length ?? 0);
+      return undefined;
+    }
+    setRevealCount(0);
+    const total = chunkList.length;
+    const timer = setInterval(() => {
+      setRevealCount((c) => {
+        if (c >= total) {
+          clearInterval(timer);
+          return c;
+        }
+        return c + 1;
+      });
+    }, 450);
+    return () => clearInterval(timer);
+  }, [transcriptExpanded, chunkList, reduced, shownTextKey, transcriptKey]);
+  const visibleTranscriptText = !shownTranscript
+    ? ''
+    : chunkList?.length
+      ? chunkList.slice(0, Math.max(revealCount, 0)).map((c) => c.text).join(' ')
+      : shownTranscript.text;
 
   React.useEffect(() => {
     if (!showTranscribe) return undefined;
@@ -662,6 +711,20 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
           setTranscribeBusy(p.stage);
           if (typeof p.pct === 'number') setDownloadPct(p.pct);
         });
+        // Делимся с сервером (fire-and-forget): только онлайн, только серверные чаты
+        // (e2e — transcript_e2e_local_only, клиент туда и не стучится), только если
+        // серверного текста ещё не было. Ошибка глушится: локальный кэш уже сохранён.
+        if (useStore.getState().transportOnline && item.scheme !== 'e2e' && !item.transcript?.text) {
+          const activeChatId = useStore.getState().activeChat?.id;
+          if (activeChatId) {
+            void api.api
+              .postMessageTranscript(activeChatId, item.id, {
+                text: result.text.slice(0, 20_000),
+                ...(result.lang ? { lang: result.lang } : {}),
+              })
+              .catch(() => undefined);
+          }
+        }
         // Пока расшифровывалось, канва пузыря успела переиспользоваться — результат уже в кэше по ключу.
         if (currentTranscriptKeyRef.current !== transcriptKey) return;
         setTranscript(result);
@@ -678,14 +741,25 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
   }, [item]);
 
   const copyTranscript = React.useCallback(() => {
-    const text = transcript?.text;
+    const text = shownTranscript?.text;
     if (!text) return;
     void copyText(text).then((ok) => {
       if (!ok) return;
       setTranscriptCopied(true);
       setTimeout(() => setTranscriptCopied(false), 1600);
     });
-  }, [transcript]);
+  }, [shownTranscript]);
+
+  const transcribeUnsupported = Boolean(transcribeSupport && !transcribeSupport.available);
+  const onTranscribeButton = React.useCallback(() => {
+    if (transcribeBusy) return;
+    if (shownTranscript) {
+      setTranscriptExpanded((v) => !v);
+      return;
+    }
+    if (transcribeError && !transcribeErrorRetry) return;
+    runTranscribe();
+  }, [transcribeBusy, shownTranscript, transcribeError, transcribeErrorRetry, runTranscribe]);
 
   const transcribeBusyLabel =
     transcribeBusy === 'download'
@@ -793,17 +867,61 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
               </Text>
             </Pressable>
           ) : null}
+          {showTranscribe ? (
+            <Pressable
+              onPress={onTranscribeButton}
+              disabled={Boolean(transcribeBusy) || transcribeUnsupported}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={
+                shownTranscript
+                  ? transcriptExpanded
+                    ? 'Скрыть расшифровку'
+                    : 'Показать расшифровку'
+                  : transcribeError
+                    ? 'Повторить расшифровку голосового сообщения'
+                    : 'Расшифровать голосовое сообщение'
+              }
+              accessibilityHint={
+                transcribeUnsupported
+                  ? (transcribeSupport?.reason ?? TRANSCRIBE_UNAVAILABLE_MSG)
+                  : shownTranscript
+                    ? undefined
+                    : 'Первая расшифровка загрузит языковую модель (~76 МБ), дальше она берётся из кэша браузера'
+              }
+              accessibilityState={{
+                disabled: Boolean(transcribeBusy) || transcribeUnsupported,
+                busy: Boolean(transcribeBusy),
+                ...(shownTranscript ? { expanded: transcriptExpanded } : {}),
+              }}
+              style={({ pressed }) => [
+                styles.transcriptIconBtn,
+                {
+                  backgroundColor:
+                    transcribeError && !shownTranscript ? theme.dangerSoft : shownTranscript || transcriptExpanded ? theme.accentSoft : theme.surfacePressed,
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}
+            >
+              {transcribeBusy ? (
+                <ActivityIndicator size="small" color={theme.accent} />
+              ) : (
+                <Ionicons
+                  name="language-outline"
+                  size={18}
+                  color={transcribeError && !shownTranscript ? theme.danger : shownTranscript ? theme.accent : timeColor}
+                />
+              )}
+            </Pressable>
+          ) : null}
         </View>
       </View>
     </View>
     {showTranscribe ? (
       <View style={styles.transcriptWrap}>
         {transcribeBusy ? (
-          <View style={styles.transcriptRow}>
-            <ActivityIndicator size="small" color={played} />
-            <Text style={[styles.transcriptBtnText, { color: timeColor }]}>{transcribeBusyLabel}</Text>
-          </View>
-        ) : transcript ? (
+          <Text style={[styles.transcriptBtnText, { color: timeColor }]}>{transcribeBusyLabel}</Text>
+        ) : shownTranscript ? (
           <>
             <Pressable
               onPress={() => setTranscriptExpanded((v) => !v)}
@@ -815,13 +933,13 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
             >
               <Ionicons name={transcriptExpanded ? 'chevron-down' : 'chevron-forward'} size={13} color={played} />
               <Text style={[styles.transcriptBtnText, { color: timeColor }]}>
-                Расшифровка{transcript.truncated ? ' · первые 10 минут' : ''}
+                Расшифровка{shownLangLabel ? ` · ${shownLangLabel}` : ''}{shownTranscript.truncated ? ' · первые 10 минут' : ''}
               </Text>
             </Pressable>
             {transcriptExpanded ? (
               <View style={{ gap: 4 }}>
                 <Text selectable style={[styles.transcriptText, { color: timeColor }]}>
-                  {transcript.text}
+                  {visibleTranscriptText}
                 </Text>
                 <Pressable
                   onPress={copyTranscript}
@@ -852,20 +970,9 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
               </Pressable>
             ) : null}
           </View>
-        ) : transcribeSupport && !transcribeSupport.available ? (
-          <Text style={[styles.transcriptText, { color: timeColor }]}>{transcribeSupport.reason ?? TRANSCRIBE_UNAVAILABLE_MSG}</Text>
-        ) : (
-          <Pressable
-            onPress={runTranscribe}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel="Расшифровать голосовое сообщение"
-            style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
-          >
-            <Ionicons name="document-text-outline" size={14} color={played} />
-            <Text style={[styles.transcriptBtnText, { color: played }]}>Расшифровать</Text>
-          </Pressable>
-        )}
+        ) : transcribeUnsupported ? (
+          <Text style={[styles.transcriptText, { color: timeColor }]}>{transcribeSupport?.reason ?? TRANSCRIBE_UNAVAILABLE_MSG}</Text>
+        ) : null}
       </View>
     ) : null}
     </View>
@@ -1082,6 +1189,7 @@ const styles = StyleSheet.create({
   audioPlay: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
   waveRow: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 26 },
   speedBtn: { marginLeft: 'auto', minWidth: 36, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  transcriptIconBtn: { width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
   transcriptWrap: { marginTop: 3, paddingHorizontal: 2, gap: 3 },
   transcriptRow: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start' },
   transcriptBtnText: { fontSize: 12, fontWeight: '600' },

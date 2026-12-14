@@ -7,7 +7,7 @@
 import { stickerFallback } from './stickers';
 import { getSendTopic } from './topicContext';
 import * as api from './api';
-import type { Chat, ChatEncryption, Envelope, InlineButton, MessageReaction, PollHeader } from './api';
+import type { Chat, ChatEncryption, Envelope, InlineButton, MessageReaction, MessageTranscript, PollHeader } from './api';
 import {
   decryptPayload,
   encryptForChat,
@@ -97,6 +97,8 @@ export interface ViewMessage {
   read?: boolean;
   /** Голосовое прослушано получателем (свои сообщения): значок в карточке голосового. */
   played?: boolean;
+  /** Расшифровка голосового с Hub (серверные чаты): текст+язык для показа и поиска. */
+  transcript?: MessageTranscript;
   /** Состояние отправки через kMesh. */
   /** Длинное сообщение, тело которого ещё идёт по kMesh. */
   longRef?: LongRef;
@@ -1158,9 +1160,12 @@ function overlayFreshMeta(cached: ViewMessage, env: Envelope): ViewMessage {
   const topicId = typeof envHeader.topicId === 'string' ? envHeader.topicId : undefined;
   const sameReactions = reactionsValueEqual(cached.reactions, meta.reactions);
   const samePoll = pollValueEqual(cached.poll, poll);
+  const sameTranscript =
+    cached.transcript?.text === env.transcript?.text && cached.transcript?.lang === env.transcript?.lang;
   if (
     sameReactions &&
     samePoll &&
+    sameTranscript &&
     cached.edited === meta.edited &&
     cached.replyTo === meta.replyTo &&
     cached.clientId === clientId &&
@@ -1182,6 +1187,7 @@ function overlayFreshMeta(cached: ViewMessage, env: Envelope): ViewMessage {
     viewsCount: envExt.viewsCount,
     asChannel,
     topicId,
+    transcript: sameTranscript ? cached.transcript : env.transcript?.text ? env.transcript : undefined,
     reactions: sameReactions ? cached.reactions : meta.reactions,
     ...(env.kind === 'poll' ? { poll: samePoll ? cached.poll : poll } : {}),
   };
@@ -1240,6 +1246,7 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
     edited: meta.edited,
     reactions: meta.reactions,
     ...(env.kind === 'poll' ? { poll: parsePollHeader(envHeader, (env as Envelope).poll) } : {}),
+    ...(env.transcript?.text ? { transcript: env.transcript } : {}),
     ...((() => { const ib = parseInlineButtons(envHeader, (env as Envelope).inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     scheme: meta.scheme,
     commentsCount: env.commentsCount,
@@ -1517,7 +1524,9 @@ export async function searchMessagesAcrossChats(
           const message = await decryptEnvelopeAuto(env, chatStub, myUsername);
           const textMatch = (message.text ?? '').toLowerCase().includes(needle);
           const fileMatch = (message.file?.name ?? '').toLowerCase().includes(needle);
-          if (textMatch || fileMatch) {
+          // Серверная расшифровка голосового заходит в тот же поиск (конверт её несёт).
+          const transcriptMatch = (message.transcript?.text ?? '').toLowerCase().includes(needle);
+          if (textMatch || fileMatch || transcriptMatch) {
             hits.push({ chatId: chat.id, chatTitle: chat.title, message });
           }
         } catch {
@@ -1575,6 +1584,7 @@ export function envelopeToView(
     kind: env.kind,
     text: payload?.text ?? '',
     ...(env.kind === 'poll' ? { poll: parsePollHeader(env.header, env.poll) } : {}),
+    ...(env.transcript?.text ? { transcript: env.transcript } : {}),
     ...((() => { const ib = parseInlineButtons(env.header, env.inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     file: payload?.file,
     files: payload?.files,

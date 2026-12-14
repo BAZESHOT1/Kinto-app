@@ -11,6 +11,7 @@ import { AppIcon } from '../../src/components/mini/AppIcon';
 import { AddButton, AppRow, BannerCarousel, FavoriteStar, Shelf } from '../../src/components/mini/StoreParts';
 import { useMiniAdded } from '../../src/state/miniAdded';
 import { useMiniFavorites, useMiniRecents } from '../../src/state/miniHome';
+import { getCachedMiniSearchApps, getCachedMiniStore, miniSearchCacheKey, saveMiniSearchApps, saveMiniStore } from '../../src/data/queries';
 
 const SORTS = [['popular', 'Популярные'], ['new', 'Новые'], ['name', 'По алфавиту']] as const;
 /** Страница поиска: Hub поддерживает offset/limit (limit <= 100), длиннее списка — следующая страница по offset. */
@@ -30,17 +31,46 @@ function MiniScreen() {
     const t = setTimeout(() => setDebounced(q.trim()), 250);
     return () => clearTimeout(t);
   }, [q]);
-  const store = useQuery({ queryKey: ['mini', 'store'], queryFn: () => api.api.miniStore(), staleTime: 60_000 });
+  // Холодный старт (SWR): последний успешный ответ витрины лежит в syncKv
+  // (sg:mini-store-v1, queries.ts) — первый кадр рендерится из снимка,
+  // initialDataUpdatedAt: 0 заставляет сеть обновить его в фоне. Внутри
+  // сессии обычный кэш react-query и так отдаёт stale при ремаунте.
+  const store = useQuery({
+    queryKey: ['mini', 'store'],
+    queryFn: () => api.api.miniStore(),
+    staleTime: 60_000,
+    initialData: () => getCachedMiniStore() ?? undefined,
+    initialDataUpdatedAt: 0,
+    placeholderData: (prev) => prev ?? getCachedMiniStore() ?? undefined,
+  });
+  React.useEffect(() => {
+    // Только свежий сетевой ответ (dataUpdatedAt > 0): снимок сам себя не «омолаживает».
+    if (store.data && store.dataUpdatedAt > 0) saveMiniStore(store.data);
+  }, [store.data, store.dataUpdatedAt]);
   const searching = debounced.length > 0 || category !== '';
   // Поиск: бесконечная прокрутка страницами offset/limit. Полки витрины (/mini/store) — курируемые
   // списки сервера (LIMIT 12 и подборки целиком), их API пагинацию не отдаёт, показываем как есть.
+  // Первая страница поиска — тоже снимок в syncKv (карта ≤20 ключей
+  // запрос/категория/сортировка): повторный запрос после перезапуска
+  // рендерится мгновенно, сеть в фоне заменяет страницу свежей.
+  const searchCacheKey = miniSearchCacheKey(debounced, category, sort);
+  const cachedFirstApps = React.useMemo(
+    () => (searching ? getCachedMiniSearchApps(searchCacheKey) : null),
+    [searching, searchCacheKey],
+  );
   const results = useInfiniteQuery({
     queryKey: ['mini', 'apps', debounced, category, sort],
     queryFn: ({ pageParam }) => api.api.miniApps(debounced, category, pageParam, sort, PAGE),
     initialPageParam: 0,
     getNextPageParam: (last, pages) => (last.apps.length < PAGE ? undefined : pages.reduce((n, p) => n + p.apps.length, 0)),
     enabled: searching,
+    initialData: cachedFirstApps ? { pages: [{ apps: cachedFirstApps }], pageParams: [0] } : undefined,
+    initialDataUpdatedAt: 0,
   });
+  React.useEffect(() => {
+    const first = results.data?.pages[0];
+    if (searching && first && results.dataUpdatedAt > 0) saveMiniSearchApps(searchCacheKey, first.apps);
+  }, [results.data, results.dataUpdatedAt, searching, searchCacheKey]);
   const resultApps = React.useMemo(() => {
     const seen = new Set<string>();
     const out: MiniApp[] = [];

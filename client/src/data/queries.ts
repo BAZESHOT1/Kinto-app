@@ -6,13 +6,15 @@ import * as React from 'react';
 import { useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import * as api from './api';
-import type { Chat, Envelope, UserProfile } from './api';
+import type { Chat, Envelope, MiniApp, MiniStore, UserProfile } from './api';
+import { syncKv } from '../storage/kv';
 import { loadChatMessages, sendMessage, type ViewMessage } from './messaging';
 import { kmeshV1List } from './db';
 import { storage } from '../crypto/core';
 import { useStore } from '../state/useStore';
 import { getServerChatKey, loadChatKey, peekServerChatKey } from './chatkit';
 import {
+  getCachedArchivedChats,
   getCachedChats,
   getCachedChannelSubs,
   getCachedMe,
@@ -20,6 +22,7 @@ import {
   loadCachedProfile,
   getCachedMessages,
   loadCachedMessages,
+  saveArchivedChats,
   saveChannelSubs,
   saveMessages,
   saveChats,
@@ -152,17 +155,42 @@ export function useChats() {
   return query;
 }
 
-/** Архивные чаты текущего пользователя. */
+/**
+ * Архивные чаты текущего пользователя.
+ * Холодный старт: снимок из cache.ts — initialData сразу (секция «Архив» не
+ * появляется скачком после сети), `initialDataUpdatedAt: 0` заставляет
+ * react-query в фоне перечитать сеть. Инвалидации по префиксу
+ * `[CHATS_KEY, 'archived']` продолжают матчиться на ключ с username.
+ */
 export function useArchivedChats() {
   const me = useStore((s) => s.me);
-  return useQuery({
-    queryKey: [CHATS_KEY, 'archived'],
-    queryFn: async () => onlyChatsWithLocalKeys(await api.api.listChats(true)),
+  const username = me?.username;
+  const query = useQuery({
+    queryKey: [CHATS_KEY, 'archived', username],
+    queryFn: async () => {
+      try {
+        return await onlyChatsWithLocalKeys(await api.api.listChats(true));
+      } catch (error) {
+        const cached = username ? getCachedArchivedChats(username) : null;
+        if (cached) return onlyChatsWithLocalKeys(cached);
+        if (!useStore.getState().transportOnline) return [];
+        throw error;
+      }
+    },
     enabled: Boolean(me),
     staleTime: STALE.chats,
     gcTime: 30 * 60_000,
-    placeholderData: (prev) => prev,
+    initialData: () => (username ? getCachedArchivedChats(username) ?? undefined : undefined),
+    initialDataUpdatedAt: 0,
+    placeholderData: (prev) => prev ?? (username ? getCachedArchivedChats(username) ?? undefined : undefined),
   });
+
+  const data = query.data;
+  useEffect(() => {
+    if (username && data) saveArchivedChats(username, data);
+  }, [username, data]);
+
+  return query;
 }
 
 /**
@@ -1204,6 +1232,170 @@ export function useSearchGroups(search: string) {
 }
 
 export const usePendingEnvelope = (envelope: Envelope | null) => envelope;
+
+/* --------------------------------- магазин Mini: холодный снимок (SWR) ----
+ * React-query кэш внутри сессии и так отдаёт stale-данные при ремаунте,
+ * но после перезапуска приложения он пуст — экран магазина показывал
+ * «Загрузка…». Снимки последнего успешного ответа живут в syncKv
+ * (синхронное чтение: web — hydrated Map, native — MMKV), поэтому
+ * initialData срабатывает в первом кадре, а сеть в фоне перезаписывает
+ * снимок. Капы: витрина ~500 КБ (хвосты полок режутся с конца), поиск —
+ * карта на 20 ключей «запрос/категория/сортировка», тоже ~500 КБ
+ * суммарно (вытеснение по at, старейшие первыми). Снимок никогда не
+ * «протухает» молча: initialDataUpdatedAt: 0 у вызывающего запроса
+ * всегда заставляет фоновый рефетч.
+ */
+export const MINI_STORE_SNAPSHOT_KEY = 'sg:mini-store-v1';
+export const MINI_SEARCH_CACHE_KEY = 'sg:mini-search-v1';
+const MINI_SNAPSHOT_MAX_CHARS = 500_000;
+const MINI_SEARCH_CACHE_MAX = 20;
+
+interface MiniStoreSnapshot {
+  at: number;
+  store: MiniStore;
+}
+
+interface MiniSearchSnapshotEntry {
+  at: number;
+  apps: MiniApp[];
+}
+
+type MiniSearchSnapshotMap = Record<string, MiniSearchSnapshotEntry>;
+
+const isMiniAppLike = (v: unknown): v is MiniApp =>
+  typeof v === 'object' && v !== null &&
+  typeof (v as { id?: unknown }).id === 'string' && Boolean((v as { id?: unknown }).id) &&
+  typeof (v as { name?: unknown }).name === 'string';
+
+/** Очистка витрины до валидной формы; null — форма не та (битый/старый снимок). */
+function sanitizeMiniStore(raw: unknown): MiniStore | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  if (!Array.isArray(s.banners) || !Array.isArray(s.top) || !Array.isArray(s.fresh) || !Array.isArray(s.categories) || !Array.isArray(s.collections)) {
+    return null;
+  }
+  const apps = (list: unknown[]): MiniApp[] => list.filter(isMiniAppLike);
+  const collections: MiniStore['collections'] = [];
+  for (const c of s.collections) {
+    if (typeof c !== 'object' || c === null || !Array.isArray((c as { apps?: unknown }).apps)) continue;
+    const col = c as { id?: unknown; title?: unknown; subtitle?: unknown; apps: unknown[] };
+    collections.push({
+      id: typeof col.id === 'string' ? col.id : '',
+      title: typeof col.title === 'string' ? col.title : '',
+      subtitle: typeof col.subtitle === 'string' ? col.subtitle : '',
+      apps: apps(col.apps),
+    });
+  }
+  return {
+    banners: apps(s.banners),
+    collections,
+    categories: s.categories.filter((c): c is MiniStore['categories'][number] =>
+      typeof c === 'object' && c !== null && typeof (c as { id?: unknown }).id === 'string'),
+    top: apps(s.top),
+    fresh: apps(s.fresh),
+  };
+}
+
+/** Последний успешный ответ /mini/store из syncKv (синхронно, для initialData). */
+export function getCachedMiniStore(): MiniStore | null {
+  try {
+    const raw = syncKv.getJSON<MiniStoreSnapshot>(MINI_STORE_SNAPSHOT_KEY);
+    if (!raw || typeof raw !== 'object') return null;
+    return sanitizeMiniStore((raw as MiniStoreSnapshot).store);
+  } catch {
+    return null;
+  }
+}
+
+/** Сохранить витрину в syncKv; при >~500 КБ хвосты полок/подборок режутся с конца. */
+export function saveMiniStore(store: MiniStore | null | undefined): void {
+  try {
+    const clean = sanitizeMiniStore(store);
+    if (!clean) return;
+    const at = Date.now();
+    let payload = JSON.stringify({ at, store: clean } satisfies MiniStoreSnapshot);
+    while (payload.length > MINI_SNAPSHOT_MAX_CHARS) {
+      const biggest = clean.collections.reduce<MiniStore['collections'][number] | undefined>(
+        (acc, c) => (!acc || c.apps.length > acc.apps.length ? c : acc),
+        undefined,
+      );
+      if (biggest && biggest.apps.length) biggest.apps.pop();
+      else if (clean.top.length) clean.top.pop();
+      else if (clean.fresh.length) clean.fresh.pop();
+      else if (clean.banners.length) clean.banners.pop();
+      else if (clean.collections.length) clean.collections.pop();
+      else return; // даже пустая форма не влезает — снимок не пишем
+      payload = JSON.stringify({ at, store: clean } satisfies MiniStoreSnapshot);
+    }
+    syncKv.setString(MINI_STORE_SNAPSHOT_KEY, payload);
+  } catch {
+    /* хранилище недоступно — снимок просто не обновится */
+  }
+}
+
+const MINI_KEY_SEP = String.fromCharCode(31);
+export const miniSearchCacheKey = (q: string, category: string, sort: string): string =>
+  [q, category, sort].join(MINI_KEY_SEP);
+
+function readMiniSearchMap(): MiniSearchSnapshotMap {
+  try {
+    const raw = syncKv.getJSON<MiniSearchSnapshotMap>(MINI_SEARCH_CACHE_KEY);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: MiniSearchSnapshotMap = {};
+    for (const [key, entry] of Object.entries(raw)) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.apps)) continue;
+      out[key] = {
+        at: typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : 0,
+        apps: entry.apps.filter(isMiniAppLike),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Первая страница поиска магазина из syncKv по ключу запроса.
+ * null — снимка нет; [] — снимок есть, результатов не было (валидный ответ).
+ */
+export function getCachedMiniSearchApps(key: string): MiniApp[] | null {
+  if (!key) return null;
+  const entry = readMiniSearchMap()[key];
+  return entry ? entry.apps : null;
+}
+
+/** Сохранить первую страницу поиска: карта ≤20 ключей (LRU по at), суммарно ≤~500 КБ. */
+export function saveMiniSearchApps(key: string, apps: MiniApp[] | null | undefined): void {
+  try {
+    if (!key || !Array.isArray(apps)) return;
+    const map = readMiniSearchMap();
+    map[key] = { at: Date.now(), apps: apps.filter(isMiniAppLike) };
+    const keep = Object.entries(map)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, MINI_SEARCH_CACHE_MAX);
+    const out: MiniSearchSnapshotMap = Object.fromEntries(keep);
+    let payload = JSON.stringify(out);
+    while (payload.length > MINI_SNAPSHOT_MAX_CHARS) {
+      const keys = Object.keys(out);
+      if (!keys.length) return;
+      if (keys.length === 1) {
+        const only = out[keys[0]!];
+        if (!only!.apps.length) return;
+        only!.apps.pop();
+      } else {
+        // Вытесняем самую старую запись целиком.
+        let oldest = keys[0]!;
+        for (const k of keys) if (out[k]!.at < out[oldest]!.at) oldest = k;
+        delete out[oldest];
+      }
+      payload = JSON.stringify(out);
+    }
+    syncKv.setString(MINI_SEARCH_CACHE_KEY, payload);
+  } catch {
+    /* хранилище недоступно — снимок просто не обновится */
+  }
+}
 
 /** Русский перевод типовых ошибок бэкенда. */
 export function humanError(err: unknown): string {

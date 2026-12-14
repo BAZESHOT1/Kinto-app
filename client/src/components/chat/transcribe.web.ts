@@ -16,8 +16,14 @@
  * transformers.js по умолчанию берёт тоже с jsDelivr-Дистрибутива пакета).
  * Версия в URL обязана совпадать с @huggingface/transformers в package.json
  * (пакет оставлен в зависимостях как источник типов и пина версии).
- * Модель Xenova/whisper-tiny (мультиязычная, ~40 МБ q8) качается с CDN Hugging Face
- * в Cache API браузера при первой расшифровке, дальше — из кэша.
+ * Модель Xenova/whisper-base (мультиязычная, q8) качается с CDN Hugging Face
+ * в Cache API браузера при первой расшифровке, дальше — из кэша. Размеры q8
+ * сверены HEAD-запросами к resolve/CDN HF (2026-12): encoder 22.13 МиБ +
+ * decoder_merged 51.22 МиБ + токенизатор/конфиги ~2.65 МиБ ≈ 76 МиБ первая
+ * загрузка; whisper-tiny q8 — ~42 МиБ, whisper-small q8 — ~240 МиБ (слишком
+ * велико для WASM/Safari первой загрузки — small отклонён). Base — точка
+ * качества/размера для русского; tiny остаётся автозапасом: если base не
+ * загрузилась (сеть/отсутствующие файлы), пайплайн повторяется с tiny.
  *
  * КАК ИМЕННО грузится модуль (CSP!): раньше тут был `new Function('u','return import(u)')`
  * — Function-конструктор требует 'unsafe-eval' в CSP, которого в проде нет (nginx отдаёт
@@ -32,19 +38,40 @@
  * Function("return this") в ort-glue недостижим при живом globalThis (тернарник).
  */
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
+import { useStore } from '../../state/useStore';
 import {
   cacheTranscript,
   TranscribeError,
   transcriptCacheKey,
+  type TranscribeChunk,
   type TranscribeProgressFn,
   type TranscribeResult,
+  type TranscriptionModelStatus,
   type TranscriptionSupport,
 } from './transcribeShared';
 
-export { getCachedTranscript, transcriptCacheKey, TranscribeError, TRANSCRIBE_UNAVAILABLE_MSG } from './transcribeShared';
-export type { TranscribeProgress, TranscribeResult, TranscriptionSupport } from './transcribeShared';
+export {
+  cacheServerTranscript,
+  getCachedTranscript,
+  transcriptCacheKey,
+  transcriptLangLabel,
+  TranscribeError,
+  TRANSCRIBE_UNAVAILABLE_MSG,
+} from './transcribeShared';
+export type {
+  TranscribeChunk,
+  TranscribeProgress,
+  TranscribeResult,
+  TranscriptionModelStatus,
+  TranscriptionSupport,
+} from './transcribeShared';
 
-const MODEL_ID = 'Xenova/whisper-tiny';
+/** Основная модель: whisper-base q8 (мультиязычная, заметно лучше tiny на русском). */
+const MODEL_ID = 'Xenova/whisper-base';
+/** Автозапас, если основная не загрузилась: прежний whisper-tiny q8 (~42 МиБ). */
+const FALLBACK_MODEL_ID = 'Xenova/whisper-tiny';
+/** Размер первой загрузки основной модели, МиБ (для UX-текстов; сверено по HF CDN). */
+export const TRANSCRIBE_MODEL_SIZE_MB = 76;
 /** ESM-сборка той же версии, что в package.json (Metro не умеет собирать пакет сам, см. шапку). */
 const TRANSFORMERS_CDN_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/+esm';
 /** Лимит длины расшифровки, с: дольше — берём первые 10 минут и честно помечаем. */
@@ -55,6 +82,10 @@ type AsrPipeline = (audio: Float32Array, options?: Record<string, unknown>) => P
 type ProgressInfo = { status?: string; file?: string; progress?: number; loaded?: number; total?: number };
 
 let pipelinePromise: Promise<AsrPipeline> | null = null;
+/** Состояние модели для getTranscriptionModelStatus (UI без загрузки пайплайна). */
+let modelStatus: TranscriptionModelStatus = 'not-downloaded';
+/** Пайплайн уже успешно загружен в этой сессии (modelStatus='ready' может дать и проба кэша). */
+let pipelineReady = false;
 
 /* ------------------------------------- CSP-дружелюбная загрузка +esm-модуля --- */
 
@@ -135,18 +166,28 @@ function loadTransformersModule(): Promise<TransformersModule> {
 
 function loadPipeline(onProgress?: TranscribeProgressFn): Promise<AsrPipeline> {
   if (pipelinePromise) return pipelinePromise;
+  modelStatus = 'downloading';
   pipelinePromise = (async () => {
     let mod: TransformersModule;
     try {
       mod = await loadTransformersModule();
     } catch {
+      modelStatus = 'unavailable';
       throw new TranscribeError(
         'model',
         'Не удалось загрузить движок расшифровки. Проверьте соединение и попробуйте ещё раз.',
       );
     }
-    // Модели — только с CDN Hugging Face (локальных файлов в сборке нет), кэш — Cache API браузера.
+    // Модели — только с CDN Hugging Face (локальных файлов в сборке нет), кэш — Cache API
+    // браузера. В v3 useBrowserCache по умолчанию true, если Cache API доступен (env.d.ts:
+    // «By default, it is true if available»; кэш — caches.open('transformers-cache'), ключи —
+    // remoteURL файлов модели); ставим явно, чтобы Safari/политики не могли молча отключить.
+    // env.cacheDir на web не используется (это FS-кэш Node) — персист даёт именно Cache API.
     mod.env.allowLocalModels = false;
+    mod.env.allowRemoteModels = true;
+    // Явно включаем Cache API, но только когда он реально доступен: в не-secure
+    // окружении transformers.js с useBrowserCache=true бросает вместо загрузки без кэша.
+    mod.env.useBrowserCache = typeof caches !== 'undefined';
     // Только WASM-бэкенд и один поток: без воркеров/SharedArrayBuffer (Safari, CSP worker-src)
     // и без JS-fallback путей ort, которым нужен eval. wasmPaths/proxy=false transformers.js
     // выставляет сам (jsDelivr-дистрибутив пакета) — их не трогаем.
@@ -177,25 +218,72 @@ function loadPipeline(onProgress?: TranscribeProgressFn): Promise<AsrPipeline> {
       }
     };
 
-    try {
-      // device: 'wasm' — явный WASM-провайдер ort (не WebGPU/WebGL и не cpu-JS fallback).
-      const transcriber = await mod.pipeline('automatic-speech-recognition', MODEL_ID, {
+    // device: 'wasm' — явный WASM-провайдер ort (не WebGPU/WebGL и не cpu-JS fallback);
+    // dtype 'q8' — квантованные ONNX как в репозиториях Xenova (для wasm это и дефолт
+    // transformers.js: DEFAULT_DEVICE_DTYPE_MAPPING wasm→q8; проставлено явно).
+    const create = (modelId: string) =>
+      mod.pipeline('automatic-speech-recognition', modelId, {
         device: 'wasm',
+        dtype: 'q8',
         progress_callback: aggregate,
       });
+    try {
+      const transcriber = await create(MODEL_ID);
+      pipelineReady = true;
+      modelStatus = 'ready';
       return transcriber as unknown as AsrPipeline;
     } catch {
-      throw new TranscribeError(
-        'model',
-        'Не удалось загрузить модель расшифровки. Для первой загрузки нужен интернет (~40 МБ), дальше она берётся из кэша браузера. Попробуйте ещё раз.',
-      );
+      // Основная модель не загрузилась (сеть/файлы/память) — автомат-повтор меньшей tiny.
+      try {
+        const transcriber = await create(FALLBACK_MODEL_ID);
+        pipelineReady = true;
+        modelStatus = 'ready';
+        return transcriber as unknown as AsrPipeline;
+      } catch {
+        modelStatus = 'unavailable';
+        throw new TranscribeError(
+          'model',
+          'Не удалось загрузить модель расшифровки. Для первой загрузки нужен интернет (~76 МБ), дальше она берётся из кэша браузера. Попробуйте ещё раз.',
+        );
+      }
     }
   })();
   // Неудачная загрузка не должна навсегда отравлять синглтон: следующее нажатие повторит попытку.
   pipelinePromise.catch(() => {
     pipelinePromise = null;
+    if (!pipelineReady) modelStatus = 'unavailable';
   });
   return pipelinePromise;
+}
+
+/**
+ * Статус модели без загрузки пайплайна (для kMesh-подсказок/UI): сессионное
+ * состояние загрузки → проба Cache Storage ('transformers-cache', ключи —
+ * remoteURL вида …/Xenova/whisper-base/resolve/main/onnx/…_quantized.onnx).
+ * Лучшая попытка: нет Cache API — 'unavailable', файлов в кэше нет — 'not-downloaded'.
+ */
+export async function getTranscriptionModelStatus(): Promise<TranscriptionModelStatus> {
+  if (pipelineReady || modelStatus === 'ready') return 'ready';
+  if (modelStatus === 'downloading') return 'downloading';
+  if (typeof caches === 'undefined') return 'unavailable';
+  try {
+    const cache = await caches.open('transformers-cache');
+    const keys = await cache.keys();
+    const urls = keys.map((k) => k.url);
+    const has = (model: string, file: string) => urls.some((u) => u.includes(`${model}/`) && u.includes(file));
+    const ready =
+      (has(MODEL_ID, 'encoder_model_quantized.onnx') && has(MODEL_ID, 'decoder_model_merged_quantized.onnx')) ||
+      (has(FALLBACK_MODEL_ID, 'encoder_model_quantized.onnx') &&
+        has(FALLBACK_MODEL_ID, 'decoder_model_merged_quantized.onnx'));
+    if (ready) {
+      modelStatus = 'ready';
+      return 'ready';
+    }
+    if (modelStatus !== 'unavailable') modelStatus = 'not-downloaded';
+    return modelStatus;
+  } catch {
+    return 'unavailable';
+  }
 }
 
 /** Линейный ресемпл в 16 кГц, если OfflineAudioContext это не сделал (старые Safari). */
@@ -268,23 +356,54 @@ export async function transcribeVoice(
   const transcriber = await loadPipeline(onProgress);
 
   onProgress?.({ stage: 'transcribe' });
+  // Язык: локаль приложения ru → явно 'ru' (Whisper не гадает); иначе язык не задаём —
+  // модель определяет сама, а распознанный язык выводим эвристикой по тексту ниже
+  // (пайплайн transformers.js язык в выходе не отдаёт).
+  const appLocale = useStore.getState().locale ?? '';
+  const forcedLang = appLocale.toLowerCase().startsWith('ru') ? 'ru' : undefined;
+  const langOption = forcedLang ? { language: forcedLang, task: 'transcribe' } : {};
   let output: unknown;
   try {
-    // Длинным записям — чанкинг по 30 с с перекрытием (стандартный приём transformers.js для Whisper).
+    // return_timestamps: true всегда — чанки для progressive reveal; длинным записям
+    // дополнительно чанкинг по 30 с с перекрытием (стандартный приём transformers.js).
     output =
       durationSec > 32
-        ? await transcriber(samples, { chunk_length_s: 30, stride_length_s: 5, return_timestamps: false })
-        : await transcriber(samples, { return_timestamps: false });
+        ? await transcriber(samples, { ...langOption, chunk_length_s: 30, stride_length_s: 5, return_timestamps: true })
+        : await transcriber(samples, { ...langOption, return_timestamps: true });
   } catch {
     throw new TranscribeError('failed', 'Расшифровка не удалась. Попробуйте ещё раз чуть позже.');
   }
 
   const text = extractText(output);
   if (!text) throw new TranscribeError('failed', 'В голосовом не удалось распознать речь.');
+  const chunks = extractChunks(output);
+  const lang = forcedLang ?? (/[а-яё]/i.test(text) ? 'ru' : undefined);
 
-  const result: TranscribeResult = { text, truncated };
+  const result: TranscribeResult = { text, truncated, lang, chunks: chunks.length ? chunks : undefined };
   cacheTranscript(key, result);
   return result;
+}
+
+/** Чанки Whisper ({timestamp:[start,end], text}) → {text,start,end}; мусор отбрасываем. */
+function extractChunks(output: unknown): TranscribeChunk[] {
+  const parts: unknown[] = Array.isArray(output) ? output : [output];
+  const out: TranscribeChunk[] = [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object' || !('chunks' in part)) continue;
+    const raw = (part as { chunks?: unknown }).chunks;
+    if (!Array.isArray(raw)) continue;
+    for (const c of raw) {
+      if (!c || typeof c !== 'object') continue;
+      const text = String((c as { text?: unknown }).text ?? '').trim();
+      const ts = (c as { timestamp?: unknown }).timestamp;
+      if (!text || !Array.isArray(ts)) continue;
+      const start = Number(ts[0]);
+      const end = Number(ts[1]);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      out.push({ text, start, end });
+    }
+  }
+  return out;
 }
 
 function extractText(output: unknown): string {

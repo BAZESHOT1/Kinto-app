@@ -48,6 +48,8 @@ const profileKey = (username: string) => `${PREFIX}profile:${username.trim().toL
 const chatsKey = (username: string) => `${PREFIX}chats:${username}`;
 /** Каналы: отдельный список подписок, потому что `/v1/chats` их не отдаёт. */
 const subsKey = (username: string) => `${PREFIX}channels:${username}`;
+/** Архив: `listChats()` без флага архивные не отдаёт — отдельный холодный снимок. */
+const archivedKey = (username: string) => `${PREFIX}archived:${username}`;
 const MESSAGE_INDEX_KEY = `${PREFIX}messages:index`;
 const previewsKey = (username: string) => `${PREFIX}previews:${username}`;
 
@@ -156,6 +158,23 @@ export function saveChannelSubs(username: string | null | undefined, chats: Chat
     const trimmed = chats.slice(0, MAX_CACHED_CHATS);
     memory.set(`channels:${username}`, trimmed);
     writeEntry(subsKey(username), trimmed);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function getCachedArchivedChats(username: string | null | undefined): Chat[] | null {
+  if (!username) return null;
+  const value = memory.get(`archived:${username}`);
+  return Array.isArray(value) ? (value as Chat[]) : null;
+}
+
+export function saveArchivedChats(username: string | null | undefined, chats: Chat[] | null | undefined): void {
+  if (!username || !Array.isArray(chats)) return;
+  try {
+    const trimmed = chats.slice(0, MAX_CACHED_CHATS);
+    memory.set(`archived:${username}`, trimmed);
+    writeEntry(archivedKey(username), trimmed);
   } catch {
     /* ignore */
   }
@@ -446,6 +465,7 @@ export function clearCaches(username?: string | null): void {
     void kv.remove(ME_KEY).catch(() => undefined);
     if (name) void kv.remove(chatsKey(name)).catch(() => undefined);
     if (name) void kv.remove(subsKey(name)).catch(() => undefined);
+    if (name) void kv.remove(archivedKey(name)).catch(() => undefined);
     if (name) void kv.remove(previewsKey(name)).catch(() => undefined);
     messageIndex.forEach((id) => void kv.remove(messageKey(id)).catch(() => undefined));
     messageIndex = [];
@@ -549,6 +569,8 @@ export async function loadCaches(username?: string | null): Promise<void> {
       if (Array.isArray(chats)) memory.set(`chats:${name}`, chats.slice(0, MAX_CACHED_CHATS));
       const channels = await readEntry<Chat[]>(subsKey(name));
       if (Array.isArray(channels)) memory.set(`channels:${name}`, channels.slice(0, MAX_CACHED_CHATS));
+      const archived = await readEntry<Chat[]>(archivedKey(name));
+      if (Array.isArray(archived)) memory.set(`archived:${name}`, archived.slice(0, MAX_CACHED_CHATS));
 
       const previews = await readEntry<Record<string, ChatPreview>>(previewsKey(name));
       if (isObject(previews)) memory.set(`previews:${name}`, previews);
