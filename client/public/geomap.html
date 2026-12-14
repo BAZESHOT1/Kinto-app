@@ -39,8 +39,17 @@
     if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
     return n.profile === 'public' || (!n.profile && !n.mine) ? 'public' : 'personal';
   }
-  /* Значок: цветной кружок с рисунком; обводка цвета акцента — своё устройство. */
-  function marker(kind, mine) {
+  var SALE_COLOR = '#F5A623';
+  function salePriceOf(n) {
+    var p = n.salePriceMilli != null ? n.salePriceMilli : (n.sale_price_milli != null ? n.sale_price_milli : n.priceMilli);
+    return (typeof p === 'number' && p > 0) ? p : 0;
+  }
+  function koinLabel(milli) {
+    return (milli / 1000).toLocaleString('ru-RU', { maximumFractionDigits: 3 }) + ' KOIN';
+  }
+  /* Значок: цветной кружок с рисунком; обводка цвета акцента — своё устройство.
+     Продаётся за KOIN: золотое кольцо + монетка «K» поверх. */
+  function marker(kind, mine, sale) {
     var c = document.createElement('canvas'); c.width = c.height = 64;
     var x = c.getContext('2d');
     x.beginPath(); x.arc(32, 32, 29, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
@@ -57,6 +66,13 @@
     } else {
       x.fillRect(22, 30, 20, 15);
       x.beginPath(); x.arc(32, 29, 6.5, 3.1416, 6.2832); x.stroke();
+    }
+    if (sale) {
+      x.beginPath(); x.arc(32, 32, 29, 0, 6.2832); x.strokeStyle = SALE_COLOR; x.lineWidth = 5; x.stroke();
+      x.beginPath(); x.arc(50, 14, 10, 0, 6.2832); x.fillStyle = SALE_COLOR; x.fill();
+      x.strokeStyle = '#ffffff'; x.lineWidth = 2; x.stroke();
+      x.fillStyle = '#1A1206'; x.font = 'bold 13px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText('K', 50, 14.5);
     }
     return x.getImageData(0, 0, 64, 64);
   }
@@ -113,7 +129,7 @@
       var credit = document.querySelector('.maplibregl-ctrl-attrib');
       if (credit) { credit.classList.remove('maplibregl-compact-show'); credit.removeAttribute('open'); }
       [0, 1, 2, 3].forEach(function (l) { map.addImage('hatch-' + l, hatch(COLORS[l]), { pixelRatio: 2 }); });
-      Object.keys(KIND_COLOR).forEach(function (k) { [false, true].forEach(function (m) { map.addImage('dev-' + k + (m ? '-mine' : ''), marker(k, m), { pixelRatio: 2 }); }); });
+      Object.keys(KIND_COLOR).forEach(function (k) { [false, true].forEach(function (m) { [false, true].forEach(function (s) { map.addImage('dev-' + k + (m ? '-mine' : '') + (s ? '-sale' : ''), marker(k, m, s), { pixelRatio: 2 }); }); }); });
       var fc = { type: 'FeatureCollection', features: [] };
       map.addSource('cov-espnow', { type: 'geojson', data: fc });
       map.addSource('cov-lora', { type: 'geojson', data: fc });
@@ -127,6 +143,8 @@
       map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 9, 0.75, 15, 1.05] }, paint: { 'icon-opacity': ['get', 'opacity'] } });
       if (styleJson && styleJson.glyphs) {
         map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 13, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-offset': [0, 1.7], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': DARK ? '#f3f4f6' : '#111827', 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.4 } });
+        // Цена продажи за KOIN под меткой (только выставленные модули).
+        map.addLayer({ id: 'pts-sale', type: 'symbol', source: 'pts', filter: ['==', ['get', 'sale'], true], layout: { 'text-field': ['get', 'saleLabel'], 'text-font': ['Noto Sans Regular'], 'text-size': 11.5, 'text-offset': [0, 1.05], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': SALE_COLOR, 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.6 } });
       }
       map.on('click', function (e) {
         var f = map.queryRenderedFeatures([[e.point.x - 14, e.point.y - 14], [e.point.x + 14, e.point.y + 14]], { layers: ['pts'] })[0];
@@ -153,7 +171,8 @@
     nodes.forEach(function (n) {
       var ageH = (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000;
       if (ageH > 24 * 7) return;
-      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, name: n.name || '', icon: 'dev-' + kindOf(n) + (n.mine ? '-mine' : ''), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId } });
+      var sp = salePriceOf(n);
+      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, name: n.name || '', icon: 'dev-' + kindOf(n) + (n.mine ? '-mine' : '') + (sp > 0 ? '-sale' : ''), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId, sale: sp > 0, saleLabel: sp > 0 ? koinLabel(sp) : '' } });
       ['espnow', 'lora'].filter(function (k) { return radio === 'all' || radio === k; }).forEach(function (k) {
         ((n.coverage && n.coverage[k]) || []).forEach(function (lv) {
           if (!lv.polygon || lv.polygon.length < 3) return;

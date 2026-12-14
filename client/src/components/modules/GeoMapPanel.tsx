@@ -4,7 +4,7 @@
  * в public/geomap.html.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useTheme } from '../../theme/useTheme';
@@ -18,6 +18,7 @@ import { GeoMap } from './GeoMap';
 import { nodeIdFromMac } from './ClusterMap';
 import { useKmesh } from './kmeshHome';
 import { kv } from '../../crypto/storage';
+import { useStore } from '../../state/useStore';
 
 type Kind = 'gateway' | 'public' | 'personal';
 type Filter = 'all' | 'gateway' | 'module' | 'mine';
@@ -34,6 +35,15 @@ const FILTERS: Array<[Filter, string]> = [['all', 'Все'], ['gateway', 'Шлю
 const RADIOS: Array<[Radio, string]> = [['all', 'Всё радио'], ['espnow', 'ESP-NOW'], ['lora', 'LoRa']];
 const CACHE_KEY = 'sg:geo-map-nodes';
 const ONLINE_MS = 30 * 60_000;
+
+type SaleInfo = { priceMilli: number; sellerUsername: string | null; mac: string | null };
+
+/** Продажа модуля за KOIN из полей geo-ответа Hub (имя поля может отличаться — читаем все варианты). */
+function saleOf(n: GeoNode, fallbackMac: string | null): SaleInfo | null {
+  const price = n.salePriceMilli ?? n.sale_price_milli ?? n.priceMilli ?? null;
+  if (price == null || !(price > 0)) return null;
+  return { priceMilli: price, sellerUsername: n.sellerUsername ?? null, mac: n.moduleMac ?? n.mac ?? fallbackMac };
+}
 
 export function kindOf(n: GeoNode): Kind {
   if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
@@ -81,6 +91,7 @@ export function GeoMapPanel() {
   const [details, setDetails] = React.useState(false);
   const [tilesError, setTilesError] = React.useState(false);
   const [sharing, setSharing] = React.useState(true);
+  const [buying, setBuying] = React.useState(false);
 
   const load = React.useCallback(async () => {
     try {
@@ -144,6 +155,39 @@ export function GeoMapPanel() {
     ? 'Не удаётся загрузить подложку карты.'
     : !sharing ? 'Геопозиция выключена: вы видите данные других участников.' : '';
   const mine = sel ? k.devices.find((d) => nodeIdFromMac(d.mac) === sel.nodeId) : undefined;
+  const sale = sel ? saleOf(sel, mine?.mac ?? null) : null;
+
+  async function buySaleModule(s: SaleInfo) {
+    if (!s.mac || buying) return;
+    setBuying(true);
+    try {
+      const res = await api.api.koinBuyModule(s.mac);
+      useStore.getState().pushToast({ kind: 'success', message: 'Сделка создана: KOIN в эскроу на 48 часов' });
+      const chatId = res.chatId ?? res.dealChatId ?? res.escrow?.chatId ?? res.escrow?.dealChatId ?? null;
+      const seller = s.sellerUsername ?? res.sellerUsername ?? res.escrow?.sellerUsername ?? null;
+      if (chatId) {
+        router.push(`/chat/${chatId}` as never);
+      } else if (seller) {
+        const created = await api.api.createChat({ type: 'direct', username: seller });
+        router.push(`/chat/${created.id}` as never);
+      }
+    } catch (e) {
+      useStore.getState().pushToast({ kind: 'error', message: api.koinErrorText(e) });
+    } finally {
+      setBuying(false);
+    }
+  }
+
+  function confirmBuy(s: SaleInfo) {
+    Alert.alert(
+      'Купить модуль',
+      `Цена: ${api.formatKoin(s.priceMilli)}.${s.sellerUsername ? `\nПродавец: @${s.sellerUsername}` : ''}\nДеньги уйдут в эскроу: продавец получит их после подтверждения передачи или автоматически через 48 часов.`,
+      [
+        { text: 'Отмена', style: 'cancel' },
+        { text: 'Купить', onPress: () => void buySaleModule(s) },
+      ],
+    );
+  }
 
   return (
     <View style={{ flex: 1, minHeight: 320, position: 'relative' }}>
@@ -180,8 +224,11 @@ export function GeoMapPanel() {
               ? <StatusBadge text="В сети" tone="success" />
               : <StatusBadge text={`Был в сети ${ago(sel.lastHeartbeatAt)}`} tone="neutral" />}
             {sel.official ? <StatusBadge text="Узел Kinto" tone="accent" /> : null}
+            {sale ? <StatusBadge text={`Продаётся · ${api.formatKoin(sale.priceMilli)}`} tone="accent" /> : null}
             {sel.hasLora ? <StatusBadge text="LoRa" tone="neutral" /> : null}
           </View>
+          {sale?.sellerUsername ? <Row label="Продавец" value={`@${sale.sellerUsername}`} /> : null}
+          {sale ? <Row label="Цена" value={api.formatKoin(sale.priceMilli)} /> : null}
           <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
           <Row label="Место на карте" value={`${sel.placed ? 'указано владельцем' : 'примерное'}, ±${sel.accuracyM} м`} />
           {sel.coverage?.espnow?.length || sel.coverage?.lora?.length ? null : <Row label="Зона покрытия" value="мало замеров: нужно 3 разных места" />}
@@ -199,6 +246,9 @@ export function GeoMapPanel() {
             <View style={{ flex: 1 }}><Btn title={details ? 'Скрыть' : 'Подробнее'} variant="ghost" size="s" onPress={() => setDetails((v) => !v)} /></View>
             {mine ? <View style={{ flex: 1 }}><Btn title="Открыть" size="s" onPress={() => router.push({ pathname: '/module-view', params: { mac: mine.mac } } as never)} /></View> : null}
           </View>
+          {sale && !sel.mine && sale.mac ? (
+            <Btn title={`Купить за ${api.formatKoin(sale.priceMilli)}`} size="s" loading={buying} disabled={buying} onPress={() => confirmBuy(sale)} />
+          ) : null}
         </View>
       ) : legend ? (
         <View style={card}>
@@ -216,6 +266,12 @@ export function GeoMapPanel() {
               <Text style={{ color: theme.textPrimary, fontSize: 13.5 }}>{KINDS[id].title}</Text>
             </View>
           ))}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <View style={{ width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F5A623' }}>
+              <Ionicons name="cash-outline" size={13} color="#1A1206" />
+            </View>
+            <Text style={{ color: theme.textPrimary, fontSize: 13.5 }}>Продаётся за KOIN (метка с ценой)</Text>
+          </View>
           <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Обводка цвета приложения — ваше устройство.</Text>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
             {LEVELS.map(([color, label]) => (

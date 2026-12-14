@@ -303,8 +303,155 @@ export type GeoNode = {
   hasEspnow: boolean;
   /** Штатный узел покрытия Kinto. */
   official: boolean;
+  /** Продажа модуля за KOIN: цена в милии KOIN (>0 — выставлен на продажу). Hub может
+   *  отдавать поле как salePriceMilli, sale_price_milli или priceMilli. */
+  salePriceMilli?: number | null;
+  sale_price_milli?: number | null;
+  priceMilli?: number | null;
+  /** Hub geo-карта: модуль выставлен на продажу (salePriceMilli > 0). */
+  saleEnabled?: boolean;
+  /** Продавец модуля (username), когда он выставлен на продажу. */
+  sellerUsername?: string | null;
+  /** MAC модуля на карте (нужен для покупки из карточки узла). */
+  moduleMac?: string | null;
+  mac?: string | null;
 };
 export type GeoMapResponse = { ok: true; consent: boolean; nodes: GeoNode[]; window?: { maxPerNode: number; maxObservers: number; ttlDays: number } };
+
+/* ---- Koin-кошелёк: типы и формат денег (милии KOIN; 1 KOIN = 1000 милии) ---- */
+export interface KoinMe {
+  ok?: true;
+  balanceMilli: number;
+  /** Деньги, замороженные в активных эскроу покупателя (Hub getKoinMe). */
+  pendingEscrowMilli?: number;
+  pendingMilli?: number;
+  escrowMilli?: number;
+  username?: string;
+  /** Id seeded wallet mini-app и username бота-кошелька (для кнопки из настроек). */
+  walletMiniAppId?: string | null;
+  walletBotUsername?: string | null;
+}
+export interface KoinLedgerEntry {
+  id: string;
+  kind: string;
+  /** Знаковая сумма в милии KOIN (+ приход, − расход); Hub отдаёт как deltaMilli. */
+  deltaMilli?: number;
+  amountMilli?: number;
+  balanceAfterMilli?: number | null;
+  balanceAfter?: number | null;
+  refType?: string | null;
+  refId?: string | null;
+  counterpartyUsername?: string | null;
+  username?: string | null;
+  note?: string | null;
+  createdAt?: string;
+  date?: string;
+}
+export type KoinEscrowStatus = 'held' | 'handed_over' | 'appealed' | 'released' | 'refunded' | (string & {});
+export interface KoinEscrow {
+  id: string;
+  status: KoinEscrowStatus;
+  amountMilli: number;
+  priceMilli?: number;
+  moduleMac?: string | null;
+  mac?: string | null;
+  moduleName?: string | null;
+  name?: string | null;
+  buyerUsername?: string | null;
+  sellerUsername?: string | null;
+  counterpartyUsername?: string | null;
+  role?: 'buyer' | 'seller' | string;
+  chatId?: string | null;
+  dealChatId?: string | null;
+  appealReason?: string | null;
+  createdAt?: string;
+}
+export interface KoinMarketModule {
+  /** Hub (listModulesForSale): moduleMac + mod6 + customName + salePriceMilli + seller{...}. */
+  moduleMac: string;
+  mac?: string;
+  mod6?: string;
+  name?: string | null;
+  customName?: string | null;
+  seller?: { id: string; username: string; displayName?: string | null } | null;
+  sellerUsername?: string | null;
+  priceMilli?: number;
+  salePriceMilli: number;
+}
+/** Сырой ответ покупки модуля: сделка (эскроу) + чат с продавцом, имена полей — как отдаст Hub. */
+export interface KoinBuyResult {
+  ok?: boolean;
+  duplicate?: boolean;
+  escrowId?: string;
+  escrow?: KoinEscrow;
+  chatId?: string | null;
+  dealChatId?: string | null;
+  sellerUsername?: string | null;
+}
+
+/** Идемпотентный clientId для денежных операций Hub (transfer/buyModule). */
+function koinClientId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Формат милии KOIN для UI: «1 234,5 KOIN». */
+export function formatKoin(milli: number | null | undefined): string {
+  if (milli == null || !Number.isFinite(milli)) return '0 KOIN';
+  const sign = milli < 0 ? '−' : '';
+  const abs = Math.abs(Math.round(milli));
+  const whole = Math.floor(abs / 1000);
+  const frac = abs % 1000;
+  const wholeStr = String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const fracStr = frac ? `,${String(frac).padStart(3, '0').replace(/0+$/, '')}` : '';
+  return `${sign}${wholeStr}${fracStr} KOIN`;
+}
+
+/** Парсинг суммы KOIN из ввода («12», «12.5», «12,50») в милии; null — невалидно. */
+export function parseKoinToMilli(text: string): number | null {
+  const t = text.trim().replace(/\s/g, '').replace(',', '.');
+  if (!/^\d+(\.\d{1,3})?$/.test(t)) return null;
+  const [whole, frac = ''] = t.split('.');
+  const milli = Number(whole) * 1000 + Number((frac + '000').slice(0, 3));
+  return Number.isSafeInteger(milli) ? milli : null;
+}
+
+/** Человеческий перевод кодов ошибок Koin (hub) для тостов. */
+export function koinErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'insufficient_funds': case 'insufficient_balance': case 'not_enough_koin':
+        return 'Недостаточно KOIN на балансе.';
+      case 'invalid_amount': return 'Некорректная сумма.';
+      case 'amount_too_large': return 'Сумма слишком большая.';
+      case 'invalid_price': case 'invalid_price_milli': return 'Некорректная цена.';
+      case 'price_too_large': return 'Цена слишком большая.';
+      case 'invalid_module_mac': return 'Некорректный MAC модуля.';
+      case 'user_not_found': case 'recipient_not_found': return 'Пользователь не найден.';
+      case 'self_transfer': return 'Нельзя отправить KOIN самому себе.';
+      case 'system_bot_recipient': return 'Системному боту переводить нельзя.';
+      case 'module_not_for_sale': case 'not_for_sale': case 'already_sold':
+        return 'Модуль уже не выставлен на продажу.';
+      case 'own_module': return 'Это ваш модуль.';
+      case 'module_not_found': case 'not_found': return 'Модуль не найден.';
+      case 'not_module_owner': return 'Модуль принадлежит другому пользователю.';
+      case 'module_sale_in_progress': return 'Модуль уже участвует в сделке.';
+      case 'module_owner_changed': return 'Владелец модуля изменился.';
+      case 'escrow_not_found': return 'Сделка не найдена.';
+      case 'invalid_escrow_id': return 'Некорректный id сделки.';
+      case 'escrow_not_held': return 'Сделка уже не в эскроу.';
+      case 'escrow_not_appealable': return 'Спор по этой сделке уже недоступен.';
+      case 'invalid_status': return 'Действие недоступно для текущего статуса сделки.';
+      case 'not_buyer': return 'Открыть спор может только покупатель.';
+      case 'not_seller': return 'Подтвердить передачу может только продавец.';
+      case 'unknown_method': return 'Кошелёк временно недоступен на сервере.';
+      case 'permission_denied': return 'Нет доступа: разрешите приложению права кошелька.';
+      case 'wallet_app_only': case 'father_app_only': return 'Доступ только из приложения «Koin-кошелёк».';
+      case 'offline': case 'timeout': return 'Нет связи с сервером. Попробуйте позже.';
+      default: return err.message || 'Что-то пошло не так.';
+    }
+  }
+  return err instanceof Error && err.message ? err.message : 'Что-то пошло не так. Попробуйте ещё раз.';
+}
 export type TopicsState = { ok: true; enabled: boolean; canManage?: boolean; topics: ChatTopic[] };
 
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -1174,6 +1321,8 @@ export interface ModuleRow {
   /** Текущий кластер mesh и признак border-ноды. */
   clusterId?: string;
   border?: boolean;
+  /** Цена продажи модуля в милии KOIN; >0 — выставлен на продажу. */
+  salePriceMilli?: number | null;
   /** Активные транспорты: wifi, lora, ble, usb. */
   transports?: string[];
   neighborsList?: { hardwareId?: string; publicId?: string; rssi?: number }[];
@@ -3004,6 +3153,39 @@ export const api = {
       body: JSON.stringify({ items }),
     }),
   geoMap: () => req<GeoMapResponse>('/v1/kmesh/v1/geo/map'),
+
+  /* ---- Koin-кошелёк (session REST; mini-app ходит bridge-вызовами wallet.*) ---- */
+  koinMe: () => req<KoinMe>('/v1/koin/me'),
+  koinHistory: (limit = 50) =>
+    req<{ ok: true; entries: KoinLedgerEntry[] }>(`/v1/koin/history?limit=${limit}`),
+  koinTransfer: (username: string, amountMilli: number, clientId: string = koinClientId('tx')) =>
+    req<{ ok: true; balanceMilli?: number }>('/v1/koin/transfer', {
+      method: 'POST',
+      body: JSON.stringify({ username, toUsername: username, amountMilli, amount_milli: amountMilli, clientId }),
+    }),
+  koinMarket: () =>
+    req<{ ok: true; modules: KoinMarketModule[] }>('/v1/koin/modules-for-sale'),
+  koinMyEscrows: () =>
+    req<{ ok: true; asBuyer?: KoinEscrow[]; asSeller?: KoinEscrow[]; escrows?: KoinEscrow[] }>('/v1/koin/escrows'),
+  koinConfirmHandover: (escrowId: string) =>
+    req<{ ok: true; status?: string }>(`/v1/koin/escrows/${encodeURIComponent(escrowId)}/confirm-handover`, { method: 'POST' }),
+  koinAppealEscrow: (escrowId: string, reason: string) =>
+    req<{ ok: true; status?: string }>(`/v1/koin/escrows/${encodeURIComponent(escrowId)}/appeal`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  /** Покупка выставленного модуля: деньги уходят в эскроу (48 ч), возвращается сделка и чат с продавцом. */
+  koinBuyModule: (moduleMac: string, clientId: string = koinClientId('buy')) =>
+    req<KoinBuyResult>(`/v1/modules/${encodeURIComponent(moduleMac)}/buy`, {
+      method: 'POST',
+      body: JSON.stringify({ clientId }),
+    }),
+  /** Цена продажи своего модуля в милии KOIN (0 — снять с продажи). */
+  koinSetModuleSale: (moduleMac: string, priceMilli: number) =>
+    req<{ ok: true; salePriceMilli?: number | null }>(`/v1/modules/${encodeURIComponent(moduleMac)}/sale`, {
+      method: 'PATCH',
+      body: JSON.stringify({ priceMilli, price_milli: priceMilli, salePriceMilli: priceMilli, sale_price_milli: priceMilli }),
+    }),
   kmeshBuildConfig: () => req<{ ok: true; hubUrl: string; bootKey: string }>('/v1/kmesh/v1/build-config'),
 
   kmeshV1Modules: () =>
@@ -3035,6 +3217,8 @@ export const api = {
         loraRssi?: number | null;
         espnowRssi?: number | null;
         loraNeighbors?: number;
+        /** Цена продажи в милии KOIN; >0 — модуль выставлен. */
+        salePriceMilli?: number | null;
       }>;
       incoming: Array<{
         id: string;

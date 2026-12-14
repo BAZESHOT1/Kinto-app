@@ -21,7 +21,6 @@
 import React from 'react';
 import { AccessibilityInfo, AppState, Platform } from 'react-native';
 import { create } from 'zustand';
-import { useFrameCallback, type FrameInfo } from 'react-native-reanimated';
 import { kv } from '../crypto/storage';
 import { createGovernor, governorFrame, resetGovernor, type GovernorState } from './perfGovernor';
 
@@ -170,13 +169,12 @@ export function usePerfMonitor(): void {
     if (next !== usePerfStore.getState().autoReduced) usePerfStore.getState().setAutoReduced(next);
   };
 
-  // Стабильная ссылка: useFrameCallback перерегистрирует колбэк при смене
-  // identity (см. исходник хука), а AppShell перерендерится часто.
-  const stableNativeCb = React.useRef((info: FrameInfo) => {
-    const delta = info.timeSincePreviousFrame;
-    if (delta != null) feedRef.current(delta);
-  }).current;
-  const frameCallback = useFrameCallback(stableNativeCb, false);
+  // ВАЖНО: НЕ используем Reanimated useFrameCallback — колбэк трогает JS-only
+  // состояние (feedRef/zustand), а не-worklet функция через useRef().current
+  // плагином не превращается в worklet и в release на UI-рантайме приходит как
+  // host-object → «Object is not a function» на первом активном кадре (краш
+  // 1.32.5–1.32.20 на Android после логина). Гувернёр работает на JS-потоке
+  // через rAF (эффект ниже) на всех платформах — таймингов RN rAF достаточно.
 
   const [foreground, setForeground] = React.useState<boolean>(() => readForeground());
   React.useEffect(() => {
@@ -196,9 +194,8 @@ export function usePerfMonitor(): void {
 
   const active = qualityMode === 'auto' && foreground;
 
-  // Native: кадры даёт Reanimated только пока монитор активен.
+  // Монитор неактивен → сбросить окно гувернёра и редьюс-флаг.
   React.useEffect(() => {
-    if (Platform.OS !== 'web') frameCallback.setActive(active);
     if (!active) {
       const governor = governorRef.current;
       if (governor) {
@@ -207,12 +204,12 @@ export function usePerfMonitor(): void {
       }
       if (usePerfStore.getState().autoReduced) usePerfStore.getState().setAutoReduced(false);
     }
-  }, [active, frameCallback]);
+  }, [active]);
 
-  // Web: rAF замирает на скрытой вкладке сам, но foreground-гард выше всё
-  // равно сбрасывает окно при возврате.
+  // rAF на JS-потоке (все платформы): на скрытой вкладке/в фоне rAF замирает
+  // сам, а foreground-гард выше сбрасывает окно при возврате.
   React.useEffect(() => {
-    if (Platform.OS !== 'web' || !active) return undefined;
+    if (!active) return undefined;
     let raf = 0;
     let last: number | null = null;
     const loop = (t: number) => {

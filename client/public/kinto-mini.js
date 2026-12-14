@@ -71,6 +71,25 @@
  * доступен только father-приложению; параметры — как у REST-эндпоинтов владельца
  * (bots.create {username, displayName|name, description|bio}, patch — поля
  * canReadAllMessages/webhookUrl/webhookSecret/description/commands и т.п.).
+ *
+ * Кошелёк Koin (Kinto.wallet.*, только wallet mini-app):
+ *   me()                       — баланс (balanceMilli), сумма в эскроу (pendingMilli), поля walletMiniAppId/walletBotUsername
+ *   history(params?)           — история ledger (entries[])
+ *   transfer(username, milli)  — перевод KOIN по username (amountMilli в милии KOIN)
+ *   market()                   — модули на продаже (modules[])
+ *   buyModule(mac)             — покупка: создаёт эскроу (48 ч), возвращает сделку и chatId чата с продавцом
+ *   myEscrows()                — мои сделки {buyer[], seller[]} или плоский список escrows[]
+ *   confirmHandover(escrowId)  — продавец подтверждает передачу модуля покупателю
+ *   appeal(escrowId, reason)   — покупатель открывает спор по сделке
+ *   setSalePrice(mac, milli)   — выставить свой модуль на продажу (0 — снять)
+ *   myModulesSale()            — мои модули с ценами продажи, если Hub их отдаёт этим методом
+ * Параметры шлются дублирующими именами (camel + snake_case): диспетчер Hub может
+ * читать любой вариант; суммы — только целые милии KOIN (1 KOIN = 1000 милии).
+ *
+ * Чаты: Kinto.openChat(chatId) — закрыть мини-экран и открыть чат в Kinto
+ * (хост навигирует на /chat/<id>, кадр мини остаётся в пуле скрытым);
+ * промис разрешается {opened: true}. Если передать username участника вместо
+ * id чата, хост создаст/откроет прямой чат с ним и вернёт его chatId.
  */
 (function () {
   var native = typeof window.ReactNativeWebView !== 'undefined';
@@ -141,6 +160,11 @@
       onBackFromHost();
     }
   });
+
+  // Идемпотентный clientId для денежных операций Hub (transfer/buyModule): один на вызов.
+  function newClientId(prefix) {
+    return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
 
   window.Kinto = {
     ready: function () {
@@ -219,6 +243,53 @@
     minis: {
       list: function () { return call('minis.list'); },
       create: function (params) { return call('minis.create', params || {}); }
+    },
+    // Koin-кошелёк (только wallet mini-app; Hub проверяет приложение на каждый вызов).
+    // Имена полей дублируются camel/snake_case — диспетчер на Hub читает любой вариант.
+    wallet: {
+      me: function () { return call('wallet.me'); },
+      history: function (params) { return call('wallet.history', params || {}); },
+      transfer: function (username, amountMilli) {
+        var u = String(username || '').replace(/^@/, '').trim().toLowerCase();
+        var m = Math.round(Number(amountMilli) || 0);
+        // Hub требует clientId (идемпотентность перевода) — генерируем на каждый вызов.
+        var cid = newClientId('tx');
+        return call('wallet.transfer', { username: u, toUsername: u, amountMilli: m, amount_milli: m, clientId: cid, client_id: cid });
+      },
+      market: function () { return call('wallet.market'); },
+      buyModule: function (mac) {
+        var id = String(mac || '');
+        var cid = newClientId('buy');
+        return call('wallet.buyModule', { mac: id, moduleMac: id, module_mac: id, clientId: cid, client_id: cid });
+      },
+      myEscrows: function () { return call('wallet.myEscrows'); },
+      confirmHandover: function (escrowId) {
+        var id = String(escrowId || '');
+        return call('wallet.confirmHandover', { escrowId: id, escrow_id: id, id: id });
+      },
+      appeal: function (escrowId, reason) {
+        var id = String(escrowId || '');
+        return call('wallet.appeal', { escrowId: id, escrow_id: id, id: id, reason: String(reason || '') });
+      },
+      setSalePrice: function (mac, priceMilli) {
+        var id = String(mac || '');
+        var m = Math.round(Number(priceMilli) || 0);
+        return call('wallet.setSalePrice', {
+          mac: id, moduleMac: id, module_mac: id,
+          priceMilli: m, price_milli: m, salePriceMilli: m, sale_price_milli: m
+        });
+      },
+      myModulesSale: function () { return call('wallet.myModulesSale'); }
+    },
+    // Открыть чат в Kinto из мини-приложения (напр. чат сделки с продавцом).
+    // Хост навигирует на /chat/<id> и прячет кадр (пул keep-alive не уничтожает):
+    // chatId — id чата; username участника — хост создаст прямой чат сам.
+    openChat: function (chatId) {
+      var id = String(chatId || '').trim();
+      if (!id) return Promise.reject(KintoError('invalid_chat'));
+      return call('openChat', { chatId: id }).then(function (d) {
+        return { opened: Boolean(d && d.opened), chatId: (d && d.chatId) || id };
+      });
     }
   };
 })();

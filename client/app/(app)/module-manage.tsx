@@ -30,6 +30,11 @@ export default function ModuleManageScreen() {
   const [saved, setSaved] = React.useState('');
   const [hwOpen, setHwOpen] = React.useState(false);
   const [wifiOpen, setWifiOpen] = React.useState(false);
+  const [saleText, setSaleText] = React.useState('');
+  const [saleTouched, setSaleTouched] = React.useState(false);
+  const [saleBusy, setSaleBusy] = React.useState(false);
+  const [saleOverride, setSaleOverride] = React.useState<number | null>(null);
+  const [saleMsg, setSaleMsg] = React.useState('');
 
   const key = (v: string) => v.toLowerCase().replace(/^esp32-/, '').replace(/[^0-9a-f]/g, '');
   const row = (modules.data ?? []).find((m) => key(m.hardwareId ?? m.boardUuid ?? m.board_uuid ?? '') === key(mac)) ?? null;
@@ -45,6 +50,40 @@ export default function ModuleManageScreen() {
     firmware: live?.firmware || row?.firmware || null,
     hops: null,
     roleLabel: moduleRoleLabel(live?.role ?? row?.role),
+  };
+
+  /** Текущая цена продажи из списка модулей (milli KOIN); >0 — выставлен. */
+  const salePriceMilli = saleOverride ?? row?.salePriceMilli ?? null;
+  // Подхватываем цену с сервера один раз, пока пользователь поле не трогал.
+  React.useEffect(() => {
+    if (!saleTouched && salePriceMilli != null && salePriceMilli > 0) {
+      setSaleText(api.formatKoin(salePriceMilli).replace(/ ?KOIN$/, '').replace(/\s/g, '').replace(',', '.'));
+    }
+  }, [salePriceMilli, saleTouched]);
+
+  const setSale = async (milli: number) => {
+    if (!mac || saleBusy) return;
+    setSaleBusy(true);
+    setSaleMsg('');
+    try {
+      await api.api.koinSetModuleSale(mac, milli);
+      setSaleMsg(milli > 0 ? 'Модуль выставлен на продажу' : 'Модуль снят с продажи');
+      setSaleOverride(milli);
+      setSaleTouched(false);
+    } catch (e) {
+      setSaleMsg(api.koinErrorText(e));
+    } finally {
+      setSaleBusy(false);
+    }
+  };
+
+  const applySalePrice = () => {
+    const milli = api.parseKoinToMilli(saleText);
+    if (milli == null || milli <= 0) {
+      setSaleMsg('Укажите цену в KOIN, например 12.5');
+      return;
+    }
+    void setSale(milli);
   };
 
   const rename = async () => {
@@ -72,6 +111,31 @@ export default function ModuleManageScreen() {
             />
             <Btn title="Сохранить название" size="s" onPress={() => void rename()} />
             {saved ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>{saved}</Text> : null}
+          </View>
+        </GlassCard>
+      </SettingsSection>
+
+      <SettingsSection title="Продажа модуля" delay={30}>
+        <GlassCard>
+          <View style={{ padding: 12, gap: 8 }}>
+            <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+              {salePriceMilli != null && salePriceMilli > 0
+                ? `Сейчас выставлен за ${api.formatKoin(salePriceMilli)}. Покупатель оплатит KOIN в эскроу, деньги придут после подтверждения передачи.`
+                : 'Выставьте цену в KOIN — модуль появится на карте и в кошельке «Рынок». Покупатель платит в эскроу (48 часов).'}
+            </Text>
+            <TextInput
+              value={saleText}
+              onChangeText={(v) => { setSaleText(v); setSaleTouched(true); }}
+              placeholder="Цена, KOIN (например 12.5)"
+              placeholderTextColor={theme.textDisabled}
+              keyboardType="decimal-pad"
+              style={{ color: theme.textPrimary, fontSize: 15, height: 40, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, borderColor: theme.line }}
+            />
+            <Btn title={salePriceMilli != null && salePriceMilli > 0 ? 'Обновить цену' : 'Выставить на продажу'} size="s" loading={saleBusy} disabled={saleBusy || !mac} onPress={applySalePrice} />
+            {salePriceMilli != null && salePriceMilli > 0 ? (
+              <Btn title="Снять с продажи" variant="danger" size="s" loading={saleBusy} disabled={saleBusy} onPress={() => void setSale(0)} />
+            ) : null}
+            {saleMsg ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>{saleMsg}</Text> : null}
           </View>
         </GlassCard>
       </SettingsSection>

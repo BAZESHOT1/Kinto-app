@@ -230,6 +230,11 @@ const METHODS = new Set([
   // до его приземления вызовы честно падают unknown_method и приложение тостит ошибку.
   'bots.list', 'bots.create', 'bots.rotateToken', 'bots.patch', 'bots.setCommands',
   'bots.linkMini', 'bots.unlinkMini', 'bots.setSuspended', 'minis.list', 'minis.create',
+  // Koin-кошелёк (wallet mini-app): диспетчер на Hub — параллельный агент;
+  // до его приземления вызовы честно падают unknown_method от Hub.
+  'wallet.me', 'wallet.history', 'wallet.transfer', 'wallet.buyModule',
+  'wallet.confirmHandover', 'wallet.appeal', 'wallet.myEscrows', 'wallet.market',
+  'wallet.setSalePrice', 'wallet.myModulesSale', 'openChat',
 ]);
 
 /**
@@ -675,6 +680,26 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           return { ok: true, data: { opened: true } };
         } catch {
           useStore.getState().pushToast({ kind: 'error', message: 'Не удалось открыть ссылку' });
+          return { ok: false, error: 'open_failed' };
+        }
+      }
+      // SDK Kinto.openChat (wallet mini-app): перейти в чат Kinto, кадр остаётся
+      // в пуле скрытым (экран /mini-app размонтируется — deactivateMiniApp).
+      // chatId — id чата; если пришло похожее на username значение (без дефисов
+      // uuid), хост создаёт/открывает прямой чат с этим участником сам.
+      if (method === 'openChat') {
+        const raw = typeof p.chatId === 'string' ? p.chatId.trim().replace(/^@/, '') : '';
+        if (!raw) return { ok: false, error: 'invalid_chat' };
+        try {
+          let chatId = raw;
+          if (/^[a-z0-9_]{3,32}$/i.test(raw) && !/^[0-9a-f-]{32,}$/i.test(raw)) {
+            const created = await api.api.createChat({ type: 'direct', username: raw });
+            chatId = created.id;
+          }
+          router.navigate(`/chat/${chatId}` as never);
+          return { ok: true, data: { opened: true, chatId } };
+        } catch {
+          useStore.getState().pushToast({ kind: 'error', message: 'Не удалось открыть чат' });
           return { ok: false, error: 'open_failed' };
         }
       }
