@@ -35,6 +35,7 @@ import { useTheme, useThemeHydrated, markThemeHydrated } from '../src/theme/useT
 import { SkeletonBlock, SkeletonChatList } from '../src/components/skeletons/Skeleton';
 import { ACCENTS, type AccentName } from '../src/theme/theme';
 import { useBodyBackground } from '../src/theme/useBodyBackground';
+import { NeonBackground } from '../src/components/NeonBackground';
 import { ToastHost } from '../src/components/Toast';
 import { InAppNotifications } from '../src/components/InAppNotifications';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
@@ -1252,25 +1253,24 @@ export default function RootLayout() {
   // failsafe 4 с гарантирует, что зависший kv/сессия не запрут пользователя за splash.
   const startupReady = (ready && themeReady) || startupTimedOut;
 
-  // Навигационная тема: ЕДИНЫЙ фон приложения на всех платформах. Раньше на web
-  // здесь был 'transparent' (фоном объявлялся только <body> из useBodyBackground),
-  // и любой слой, не покрытый <body> в первом кадре (SSR-разметка, контейнер
-  // навигации), светил собственной светлой подложкой вокруг тёмного контента.
-  // Теперь каждый слой навигации красится разрешённой темой приложения и
-  // обновляется вместе с ней (deps — resolved dark/background, не сырой ОС).
+  // Навигационная тема прозрачна: ЕДИНСТВЕННЫЙ фон приложения — корневой
+  // View ниже (плоский theme.background) + NeonBackground поверх него, первый
+  // ребёнок корня. Контейнер навигации краской не рисует, иначе он перекрывал
+  // бы градиент сплошным блоком в границах контентной колонки. Вспышки светлой
+  // подложки в первом кадре нет: под контейнером уже лежат корневой View с
+  // инлайн-фоном темы (SSR) и <body> с тем же токеном (useBodyBackground).
   const navTheme = React.useMemo(() => {
     const base = theme.dark ? DarkTheme : DefaultTheme;
-    const paint = theme.background;
     return {
       ...base,
       colors: {
         ...base.colors,
-        background: paint,
-        card: paint,
+        background: 'transparent',
+        card: 'transparent',
         border: 'transparent',
       },
     };
-  }, [theme.dark, theme.background]);
+  }, [theme.dark]);
 
   useEffect(() => {
     setMounted(true);
@@ -1513,6 +1513,10 @@ export default function RootLayout() {
     </Head>
     <KeyboardProvider>
     <View style={{ flex: 1, backgroundColor: theme.background }} suppressHydrationWarning>
+      {/* Единственный фон приложения: плоский токен корневого View + NEON-градиент
+          поверх него (null в perf-reduced). Над ним — прозрачные навигация и
+          экраны; сплошных подложек уровня страницы нигде не осталось. */}
+      <NeonBackground />
       <QueryClientProvider client={queryClient} suppressHydrationWarning>
         <ThemeProvider value={navTheme}>
         {/* Модуль восстанавливается сам при запуске; на экране логина не сканирует. */}
@@ -1522,7 +1526,7 @@ export default function RootLayout() {
             <>
               <RealtimeBridge />
               <GlobalHotkeys />
-              <Stack screenOptions={{ headerShown: false, presentation: 'card', contentStyle: { backgroundColor: theme.background } }}>
+              <Stack screenOptions={{ headerShown: false, presentation: 'card', contentStyle: { backgroundColor: 'transparent' } }}>
                 <Stack.Screen name="index" />
                 <Stack.Screen name="(auth)" />
                 <Stack.Screen name="(app)" />

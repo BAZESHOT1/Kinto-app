@@ -14,7 +14,6 @@ import { AppNavbar, SIDEBAR_WIDTH } from './AppNavbar';
 export const LIST_PANE_WIDTH = 430;
 /** Ширина правой панели эмодзи/стикеров/GIF рядом с диалогом (ПК). */
 export const RIGHT_PANE_WIDTH = 340;
-import { NeonBackground } from './NeonBackground';
 import { SuspendedOverlay } from './SuspendedOverlay';
 import { AppLockOverlay } from './AppLockOverlay';
 import { PreviewHost } from './stickers/PreviewHost';
@@ -69,13 +68,11 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
   return (
     <ShellMetricsContext.Provider value={metrics}>
       <TourProvider>
-      <View style={[styles.root, { backgroundColor: theme.background }]}>
-        {/* Полная заливка истинного корня (без отступов): явный absoluteFill-слой под всем,
-            чтобы фон не зависел от того, как рендерер красит padding-box паддрованного родителя,
-            а NEON-градиент был absoluteFill именно истинного корня, а не паддрованного ребёнка. */}
-        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: theme.background }]} />
-        {/* NEON-подложка: первый ребёнок — под всем контентом; null в perf-reduced (плоский theme.background выше). */}
-        <NeonBackground />
+      {/* Оболочка краской не рисует: единый фон приложения — корневой View в
+          app/_layout.tsx (theme.background) + NeonBackground поверх него.
+          Любой непрозрачный слой здесь перекрывал градиент блоком в границах
+          контентной колонки (паддрованный content ниже — не исключение). */}
+      <View style={styles.root}>
         <View style={[styles.content, { paddingTop, paddingLeft, paddingRight, paddingBottom: 0 }]}>
           {children}
         </View>
@@ -87,7 +84,7 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
                 left: (insets.left || 0) + SIDEBAR_WIDTH,
                 width: LIST_PANE_WIDTH,
                 paddingTop,
-                // Прозрачно: виден общий фон оболочки (плоский в perf-reduced / NEON-градиент иначе) без шва между панелями.
+                // Прозрачно: виден корневой фон приложения (плоский в perf-reduced / NEON-градиент иначе) без шва между панелями.
                 backgroundColor: 'transparent',
               },
             ]}

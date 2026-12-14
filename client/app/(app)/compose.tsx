@@ -117,7 +117,7 @@ export default function ComposeScreen() {
   ];
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.background }}>
+    <View style={{ flex: 1 }}>
       <View style={[styles.header, { borderBottomColor: theme.line }]}>
         <Pressable onPress={() => safeBack(router, '/chats')} accessibilityLabel="Назад" accessibilityRole="button" style={styles.back}>
           <Ionicons name="close" size={22} color={theme.textSecondary} />

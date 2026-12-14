@@ -1,9 +1,7 @@
 import React from 'react';
 import { Stack } from 'expo-router';
-import { useTheme } from '../../src/theme/useTheme';
 
-/** Группа экранов авторизации: без шапки, фон из темы (не прозрачный). */
+/** Группа экранов авторизации: без шапки, прозрачна — виден единый корневой фон (theme.background + NeonBackground в app/_layout.tsx). */
 export default function AuthLayout() {
-  const theme = useTheme();
-  return <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: theme.background } }} />;
+  return <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: 'transparent' } }} />;
 }

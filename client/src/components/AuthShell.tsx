@@ -26,7 +26,7 @@ export function AuthShell({ children, maxWidth = 460 }: { children: React.ReactN
 
   return (
     <ScrollView
-      style={{ flex: 1, backgroundColor: theme.background }}
+      style={{ flex: 1 }}
       contentContainerStyle={[
         styles.scroll,
         {

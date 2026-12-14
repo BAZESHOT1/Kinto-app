@@ -1,7 +1,6 @@
 import React from 'react';
 import { View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
-import { useTheme } from '../../src/theme/useTheme';
 import { activateMiniApp, deactivateMiniApp } from '../../src/components/mini/MiniAppHost';
 
 /**
@@ -11,7 +10,6 @@ import { activateMiniApp, deactivateMiniApp } from '../../src/components/mini/Mi
  * Параметры name/iconUrl (если передал магазин) нужны для splash до ответа Hub.
  */
 export default function MiniAppScreen() {
-  const theme = useTheme();
   const params = useLocalSearchParams<{ id: string; name?: string; iconUrl?: string; startParam?: string }>();
   const id = String(params.id ?? '');
   const name = params.name;
@@ -24,5 +22,5 @@ export default function MiniAppScreen() {
     return () => deactivateMiniApp(id);
   }, [id, name, iconUrl, startParam]);
 
-  return <View style={{ flex: 1, backgroundColor: theme.background }} />;
+  return <View style={{ flex: 1 }} />;
 }

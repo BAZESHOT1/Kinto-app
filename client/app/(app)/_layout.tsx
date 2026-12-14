@@ -101,17 +101,19 @@ export default function AppLayout() {
  * full-bleed фон (отрицательные margin на экранах чата и профиля) упирался в отступы оболочки и давал рамки.
  * Здесь сам стек растягивается на весь экран (отрицательные margin = отступы оболочки), а те же отступы
  * возвращаются экранам через contentStyle: раскладка содержимого не меняется, зато фон может доходить до краёв.
- * Обёртка непрозрачна (theme.background) и без радиуса/клипа: это тот же ЕДИНСТВЕННЫЙ фон приложения,
- * а не вторая подложка; экраны — обычные 'card' (push) во всю ширину окна, никаких modal-inset нет.
+ * Обёртка и contentStyle прозрачны: ЕДИНСТВЕННЫЙ фон приложения рисует корневой
+ * app/_layout.tsx (theme.background + NeonBackground) позади всего стека; непрозрачный
+ * экранный контейнер перекрывал градиент сплошным блоком в границах колонки.
+ * Экраны — обычные 'card' (push) во всю ширину окна, никаких modal-inset нет.
  */
 function AppStack() {
-  const theme = useTheme();
   const shell = useShellMetrics();
   const native = Platform.OS !== 'web';
   const pad = native ? { paddingTop: shell.paddingTop, paddingLeft: shell.paddingLeft, paddingRight: shell.paddingRight } : null;
-  const content = { backgroundColor: theme.background, ...pad };
+  const content = { backgroundColor: 'transparent' as const, ...pad };
   // Модальные экраны показываются поверх всего окна и своих отступов оболочки не имели.
-  const modalContent = { backgroundColor: theme.background };
+  // Прозрачно: модалка внутри стека внутри AppShell — под ней тот же корневой градиент.
+  const modalContent = { backgroundColor: 'transparent' as const };
   const stack = (
       <Stack
         screenOptions={{
@@ -166,7 +168,7 @@ function AppStack() {
   );
   if (!native) return stack;
   return (
-    <View style={{ flex: 1, marginTop: -shell.paddingTop, marginLeft: -shell.paddingLeft, marginRight: -shell.paddingRight, backgroundColor: theme.background }}>
+    <View style={{ flex: 1, marginTop: -shell.paddingTop, marginLeft: -shell.paddingLeft, marginRight: -shell.paddingRight }}>
       {stack}
     </View>
   );

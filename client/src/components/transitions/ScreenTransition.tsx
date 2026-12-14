@@ -11,7 +11,6 @@
 import React from 'react';
 import { Platform, StyleSheet, useWindowDimensions } from 'react-native';
 import Animated, { Easing, runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
-import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { consumeOrigin, registerExit, type Rect } from './transitionState';
 
@@ -30,7 +29,6 @@ export function ScreenTransition({
   children: React.ReactNode;
   webOnly?: boolean;
 }) {
-  const theme = useTheme();
   const reduced = useReducedMotion();
   const { width: W, height: H } = useWindowDimensions();
   const active = !(webOnly && Platform.OS !== 'web') && !reduced;
@@ -74,8 +72,9 @@ export function ScreenTransition({
     <Animated.View
       style={[
         styles.fill,
-        // Фон нужен «выезжающим» экранам; правая колонка ПК прозрачна (под ней обои диалога).
-        kind === 'pane' ? null : { backgroundColor: theme.background },
+        // Краской не рисует на всех видах: единый фон приложения — корневой
+        // NeonBackground позади стека. Непрозрачная подложка перехода перекрывала
+        // градиент блоком в границах контентной колонки.
         style,
         Platform.OS === 'web' ? ({ willChange: 'transform, opacity' } as object) : null,
       ]}

@@ -62,7 +62,7 @@ export default function BotDeepLinkScreen() {
 
   if (profileQuery.isError && !profile) {
     return (
-      <View style={{ flex: 1, backgroundColor: theme.background, justifyContent: 'center' }}>
+      <View style={{ flex: 1, justifyContent: 'center' }}>
         <EmptyState
           title="Бот не найден"
           subtitle="Возможно, username изменился или аккаунт удалён. Войдите в Kinto и проверьте ссылку."
@@ -74,7 +74,7 @@ export default function BotDeepLinkScreen() {
   }
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.background, alignItems: 'center', justifyContent: 'center', gap: 14, padding: 24 }}>
+    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 14, padding: 24 }}>
       <ActivityIndicator color={theme.accent} />
       <Text style={{ color: theme.textSecondary, fontSize: 14 }}>
         {chatError || `Открываем @${username}…`}
