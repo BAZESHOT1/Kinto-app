@@ -1,11 +1,18 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useLayoutEffect } from 'react';
 import { Platform } from 'react-native';
 import { useTheme } from '../theme/useTheme';
+
+/* Layout-эффект на клиенте: фон body/#root и theme-color выставляются ДО
+ * первой отрисовки React-кадра, а не в эффекте после неё — иначе при
+ * гидратации/смене темы кадр успевал показаться со старым фоном body
+ * (CSS-дефолт #08080E из +html или inline-стиль предыдущей темы).
+ * На сервере (SSR) остаётся обычный эффект — без предупреждений React. */
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 /** Синхронизирует фон <body> с темой (иначе под обводкой всех компонентов виден белый). */
 export function useBodyBackground(): void {
   const theme = useTheme();
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     if (Platform.OS !== 'web') return;
     const b = document.body;
     const h = document.documentElement;

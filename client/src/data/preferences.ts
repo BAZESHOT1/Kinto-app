@@ -14,6 +14,42 @@ import { kv } from '../crypto/storage';
 
 /** Пока true — изменения store пришли с сервера и не должны отправляться назад. */
 let applyingRemote = false;
+
+/**
+ * Локальный выбор темы, который ещё не подтверждён сервером (PATCH не ушёл
+ * или не успел до закрытия PWA — debounce 900 мс). Ключ kv «sg:theme-pending»
+ * переживает перезапуск: без него applyServerPreferences при повторном
+ * открытии молча откатывала явный локальный выбор к устаревшему серверному
+ * значению (и переписывала им локальные ключи) — приложение «вдруг» становилось
+ * светлым и оставалось таким до ручного переключения. Незакоммиченная локальная
+ * тема выигрывает у серверной; серверную догоняем повторной отправкой.
+ */
+const THEME_PENDING_KEY = 'sg:theme-pending';
+let localThemePending: ThemeName | null = null;
+/** Запланированная отправка из initPreferenceSync (для applyServerPreferences). */
+let schedulePushImpl: ((force?: boolean) => void) | null = null;
+
+function validTheme(v: unknown): ThemeName | null {
+  return v === 'dark' || v === 'light' || v === 'system' ? v : null;
+}
+
+/** Web: флаг читаем синхронно из localStorage — первый api.me() может прийти
+ *  раньше асинхронного kv.get (на native флаг догружается в initPreferenceSync). */
+function readThemePendingSync(): ThemeName | null {
+  try {
+    if (typeof localStorage !== 'undefined') return validTheme(localStorage.getItem(THEME_PENDING_KEY));
+  } catch {
+    /* хранилище недоступно */
+  }
+  return null;
+}
+localThemePending = readThemePendingSync();
+
+function clearThemePending(): void {
+  localThemePending = null;
+  void kv.remove(THEME_PENDING_KEY).catch(() => undefined);
+}
+
 /** Синхронизация включается после первого применения серверных настроек. */
 let syncReady = false;
 /** Активная подписка (initPreferenceSync должен вызываться один раз). */
@@ -105,7 +141,18 @@ export function applyServerPreferences(user: Partial<User> | null): void {
   applyingRemote = true;
   try {
     if (typeof user.themeName === 'string' && (THEMES as readonly string[]).includes(user.themeName)) {
-      useStore.getState().setThemeName(user.themeName as ThemeName);
+      const serverTheme = user.themeName as ThemeName;
+      const currentTheme = useStore.getState().themeName;
+      if (localThemePending && localThemePending === currentTheme) {
+        // Явный локальный выбор ещё не на сервере — не откатываем его к
+        // серверному значению, а отправляем локальное на сервер.
+        if (serverTheme === currentTheme) clearThemePending();
+        // Отложенно: schedulePush игнорирует вызовы при applyingRemote=true,
+        // а он ещё поднят на время этого apply (finally сбросит).
+        else setTimeout(() => schedulePushImpl?.(true), 0);
+      } else {
+        useStore.getState().setThemeName(serverTheme);
+      }
     }
     if (typeof user.accentName === 'string' && user.accentName in ACCENTS) {
       useStore.getState().setAccent(user.accentName as AccentName);
@@ -141,11 +188,10 @@ export function initPreferenceSync(): () => void {
   let last = snapshot();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const unsub = useStore.subscribe(() => {
-    // Серверные значения и ранний старт не отправляем.
+  const schedulePush = (force = false) => {
     if (!syncReady || applyingRemote) return;
     const next = snapshot();
-    if (samePrefs(next, last)) return;
+    if (!force && samePrefs(next, last)) return;
     last = next;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -161,12 +207,52 @@ export function initPreferenceSync(): () => void {
           mutedChats: current.mutedChats,
           searchHistory: current.searchHistory,
         })
+        .then(() => {
+          // Тема ушла на сервер и совпала с текущей — флаг «незакоммичено» снимаем.
+          // Не удалось (reject ниже) — флаг остаётся для следующего запуска.
+          if (localThemePending && localThemePending === current.themeName && useStore.getState().themeName === current.themeName) {
+            clearThemePending();
+          }
+        })
         .catch(() => undefined);
     }, 900);
+  };
+  schedulePushImpl = schedulePush;
+
+  // Native: синхронного localStorage нет — догружаем флаг из kv. На web он уже
+  // прочитан при загрузке модуля; повторная загрузка безвредна (тот же ключ).
+  void kv
+    .get(THEME_PENDING_KEY)
+    .then((v) => {
+      const pending = validTheme(v);
+      if (!pending) return;
+      if (pending === useStore.getState().themeName) {
+        localThemePending = pending;
+        schedulePush(true);
+      } else {
+        // Флаг устарел (тему с тех пор меняли/применяли с сервера) — чистим.
+        clearThemePending();
+      }
+    })
+    .catch(() => undefined);
+
+  const unsub = useStore.subscribe(() => {
+    // Серверные значения и ранний старт не отправляем.
+    if (!syncReady || applyingRemote) return;
+    const next = snapshot();
+    // Локальное переключение темы помечаем персистентно СРАЗУ: если приложение
+    // закроют до debounce-PATCH, флаг переживёт перезапуск и серверное значение
+    // не откатит выбор при следующем входе (см. applyServerPreferences).
+    if (next.themeName !== last.themeName) {
+      localThemePending = next.themeName;
+      void kv.set(THEME_PENDING_KEY, next.themeName).catch(() => undefined);
+    }
+    schedulePush();
   });
 
   const unsubscribe = () => {
     syncReady = false;
+    if (schedulePushImpl === schedulePush) schedulePushImpl = null;
     if (timer) clearTimeout(timer);
     timer = null;
     unsub();

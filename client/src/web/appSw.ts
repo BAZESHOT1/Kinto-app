@@ -23,6 +23,15 @@ let reloadingForUpdate = false;
  * работающей оболочки (после SKIP_WAITING — перезагрузка по controllerchange).
  */
 let hadControllerOnFirstRegister = false;
+/**
+ * Было ли взаимодействие пользователя с этой загрузкой страницы. Waiting-воркер,
+ * найденный ДО первого тапа/клавиши (типично: ожидание уже было на момент
+ * повторного открытия PWA), активируем сразу — перезагрузка по controllerchange
+ * происходит до того, как пользователь начал что-либо делать, и эквивалентна
+ * следующему холодному открытию. Обновление, найденное уже во время работы,
+ * по-прежнему только по тосту: посреди сессии страница не перезагружается.
+ */
+let userHasInteracted = false;
 
 function isSwSupported(): boolean {
   return (
@@ -36,6 +45,17 @@ function isSwSupported(): boolean {
 function promptUpdate(worker: ServiceWorker): void {
   if (updatePromptedFor === worker) return;
   updatePromptedFor = worker;
+  // Ещё не было ни одного тапа/клавиши в этой загрузке — активируем ожидание
+  // сразу (см. userHasInteracted): пользователь ещё не начал работу, которую
+  // перезагрузка по controllerchange могла бы оборвать.
+  if (!userHasInteracted) {
+    try {
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    } catch {
+      /* воркер уже ушёл — следующая загрузка подхватит обновление сама */
+    }
+    return;
+  }
   try {
     useStore.getState().pushToast({
       kind: 'info',
@@ -72,6 +92,13 @@ function trackInstallingWorker(worker: ServiceWorker): void {
 function attachUpdateHandling(registration: ServiceWorkerRegistration): void {
   if (updateHandlingAttached) return;
   updateHandlingAttached = true;
+
+  // Первый тап/клавиша этой загрузки: дальше обновления — только по тосту.
+  const markInteracted = () => {
+    userHasInteracted = true;
+  };
+  window.addEventListener('pointerdown', markInteracted, { once: true });
+  window.addEventListener('keydown', markInteracted, { once: true });
 
   // Уже ждущий воркер от прошлого визита + есть активный контроллер → обновление.
   if (registration.waiting && navigator.serviceWorker.controller) {

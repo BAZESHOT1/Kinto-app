@@ -542,6 +542,16 @@ async function start(item: ViewMessage, opts?: { autoNext?: boolean; seekTo?: nu
     await created.play();
     if (mine === generation) emit({ loading: false, playing: true });
   } catch (e) {
+    // Ошибка расшифровки (TranscribeError) не имеет права помечать карточку «битой»
+    // для воспроизведения: движок расшифровки живёт отдельно (transcribe.*), его сбой
+    // сюда попадать не должен; если когда-нибудь попадёт — гасим только загрузку.
+    // (Проверяем по name, чтобы не импортировать transcribeShared и не плодить цикл:
+    // transcribeShared сам импортирует отсюда voiceKey.)
+    if (e && typeof e === 'object' && (e as { name?: unknown }).name === 'TranscribeError') {
+      if (mine !== generation) return;
+      emit({ loading: false, playing: false, broken: false });
+      return;
+    }
     console.warn('[voice] playback failed', e);
     // Плеер создан, но запуск отклонён (iOS требует нового касания) — следующее нажатие сыграет.
     if (mine !== generation) return;

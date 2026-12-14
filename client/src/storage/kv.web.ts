@@ -21,19 +21,39 @@ function hydrate(): void {
 
 hydrate();
 
+/** Сброс Map в localStorage сейчас. Ошибка по одному ключу (quota) не должна
+ *  обрывать остальные: иначе ключ темы, оказавшийся в Map после «большой»
+ *  записи, мог не дойти до диска вовсе. */
+function flushNow(): void {
+  flushScheduled = false;
+  try {
+    for (const [key, value] of memory) {
+      try {
+        localStorage.setItem(PREFIX + key, value);
+      } catch {
+        /* quota по отдельному ключу — остальные пишем дальше */
+      }
+    }
+  } catch {
+    /* приватный режим */
+  }
+}
+
 function scheduleFlush(): void {
   if (flushScheduled) return;
   flushScheduled = true;
-  const run = () => {
-    flushScheduled = false;
-    try {
-      for (const [key, value] of memory) localStorage.setItem(PREFIX + key, value);
-    } catch {
-      /* quota */
-    }
-  };
-  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 500 });
-  else setTimeout(run, 0);
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(flushNow, { timeout: 500 });
+  else setTimeout(flushNow, 0);
+}
+
+/* Закрытие/перезапуск PWA может не дать idle-окна (≤500 мс) до выгрузки —
+ * на pagehide досбрасываем всё, что ещё не ушло на диск. */
+try {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushNow);
+  }
+} catch {
+  /* window недоступен */
 }
 
 export const syncKv = {
@@ -43,6 +63,10 @@ export const syncKv = {
   setString(key: string, value: string): void {
     memory.set(key, value);
     scheduleFlush();
+  },
+  /** Немедленный сброс на диск (важные редкие записи, например тема). */
+  flushSync(): void {
+    flushNow();
   },
   getNumber(key: string, fallback = 0): number {
     const raw = memory.get(key);

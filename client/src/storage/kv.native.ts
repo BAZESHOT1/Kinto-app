@@ -30,6 +30,10 @@ export const syncKv = {
       /* диск недоступен */
     }
   },
+  /** MMKV пишет синхронно в setString — досброс не нужен (паритет с web). */
+  flushSync(): void {
+    /* no-op */
+  },
   getNumber(key: string, fallbackValue = 0): number {
     const raw = this.getString(key);
     if (raw === null) return fallbackValue;

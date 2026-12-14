@@ -17,7 +17,9 @@
  * ?v=<версия приложения> к URL скрипта, но имя кэша внутри SW от этого
  * не зависит. При активации чужие 'klinto-shell-*' кэши удаляются.
  */
-const CACHE_VERSION = 1;
+/* v2: навигация при не-200 от сети падает в кэшированную оболочку вместо
+ * страницы ошибки (переоткрытие PWA в деплой-окне одного из серверов). */
+const CACHE_VERSION = 2;
 const CACHE_NAME = 'klinto-shell-v' + CACHE_VERSION;
 
 /** Минимальная оболочка для офлайн-старта (без API и пользовательских данных). */
@@ -113,8 +115,16 @@ async function navigationNetworkFirst(request, pathname) {
       } catch {
         /* не удалось сохранить оболочку — сеть уже ответила */
       }
+      return response;
     }
-    return response;
+    // Не-200 от сети (деплой-окно, один из серверов ещё не обновился, 503 от
+    // прокси): отдаём кэшированную оболочку целиком, а не страницу ошибки
+    // сети — связка «старый index + его хэшированные бандлы из runtime-кэша»
+    // самосогласована и приложение открывается, как при офлайне. Кэша нет —
+    // возвращаем исходный ответ сети как раньше.
+    const cachedOnError =
+      (await cache.match(request, { ignoreSearch: true })) || (await cache.match('/index.html'));
+    return cachedOnError || response;
   } catch {
     const cached =
       (await cache.match(request, { ignoreSearch: true })) || (await cache.match('/index.html'));

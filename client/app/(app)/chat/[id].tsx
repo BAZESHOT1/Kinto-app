@@ -564,6 +564,20 @@ const OLDER_PREFETCH_MAX_CHAIN_PAGES = 2;
 const OLDER_PREFETCH_VIEWABLE_NEAR_ITEMS = 15;
 /** Пауза после коммита страницы: дать layout/viewable отразить новую высоту перед повторной оценкой порога. */
 const OLDER_PREFETCH_SETTLE_MS = 48;
+/**
+ * Inverted-режим ленты — только native. На web FlashList 1.7.3 inverted ломает
+ * направление скролла: контейнер списка и каждая ячейка флипятся scaleY(-1)
+ * (FlashList.js getTransform() на StickyHeaderContainer + PlatformHelper.web
+ * translate+scaleY(-1) на ячейках), а web-скроллер RLV — обычный div без
+ * wheel-обработчика (ScrollViewer слушает только scroll/resize и ставит
+ * scrollTop как есть). Браузерное колесо/трекпад/клавиатура/скроллбар двигают
+ * scrollTop в НЕфлипнутых координатах дива, флипнутый предок показывает это
+ * движение зеркально: колесо вниз уводит ленту вверх по экрану. На native
+ * тот же паттерн работает (жест RN ScrollView считается в перевёрнутых
+ * координатах слоя), поэтому inverted остаётся там, а web идёт хронологическим
+ * путём: все конверсии ниже ветвятся по этому единственному флагу.
+ */
+const LIST_INVERTED = Platform.OS !== 'web';
 
 /** Максимальная высота многострочного ввода. */
 const INPUT_MAX = 120;
@@ -950,6 +964,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
    * а ячейки FlashList — внуки внутри AutoLayoutView (см. отчёт миграции).
    */
   const tailShiftCompRef = useRef<{ offset: number; contentH: number; seq: number; at: number } | null>(null);
+  /** Web (не inverted): старая страница — prepend в начало хронологических данных,
+   *  существующие строки сдвигаются на Δh вниз — снимок до коммита, offset+Δh в
+   *  onContentSizeChange возвращает те же строки (замена MVCP, который у
+   *  FlashList 1.7.3 no-op: RLV якорит только прямых детей контент-вью). */
+  const prependShiftCompRef = useRef<{ offset: number; contentH: number; seq: number; at: number; rows: number } | null>(null);
   const lastContentHRef = useRef(0);
   const prevIdsRef = useRef<Set<string> | null>(null);
   const initialScrollRef = useRef(false);
@@ -1327,6 +1346,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     programmaticScrollUntilRef.current = 0;
     programmaticScrollStartRef.current = 0;
     tailShiftCompRef.current = null;
+    prependShiftCompRef.current = null;
     lastContentHRef.current = 0;
     initialIndexRef.current = undefined;
     prevIdsRef.current = null;
@@ -1705,9 +1725,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // Верхнее видимое подтверждённое сообщение — якорь сохранения позиции (открытие в следующий раз).
     // Inverted: v.index — reversed-data (0 = новейшее, визуальный низ), поэтому
     // визуально верхняя строка = МАКСИМАЛЬНЫЙ reversed-индекс (chrono = total-1-index минимален).
-    let topVisibleIndex = -1;
+    // Web (не inverted): индекс хронологический — верхняя строка = минимальный.
+    let topVisibleIndex = LIST_INVERTED ? -1 : Infinity;
     for (const v of info.viewableItems) {
-      if (typeof v.index !== 'number' || v.index <= topVisibleIndex || !v.item) continue;
+      if (typeof v.index !== 'number' || !v.item) continue;
+      if (LIST_INVERTED ? v.index <= topVisibleIndex : v.index >= topVisibleIndex) continue;
       const row = v.item;
       const top = (row.album ?? [row.m]).find((m) => m?.id && !m.pending && Number(m.seq) > 0 && !m.id.startsWith(LOC_CLIENT_PREFIX));
       if (top?.id) {
@@ -1738,10 +1760,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // открытия чата в следующий раз (MMKV/localStorage).
     // Inverted: порядок viewableItems — по reversed-индексу (новейшее первым),
     // поэтому «последнее видимое» (визуальный низ) = минимальный reversed-индекс,
-    // а не последний элемент массива, как до инверсии.
-    let bottomVisibleIndex = Infinity;
+    // а не последний элемент массива, как до инверсии. Web: максимальный chrono-индекс.
+    let bottomVisibleIndex = LIST_INVERTED ? Infinity : -1;
     for (const v of info.viewableItems) {
-      if (typeof v.index !== 'number' || v.index >= bottomVisibleIndex || !v.item) continue;
+      if (typeof v.index !== 'number' || !v.item) continue;
+      if (LIST_INVERTED ? v.index >= bottomVisibleIndex : v.index <= bottomVisibleIndex) continue;
       const messages = v.item.album ?? (v.item.m ? [v.item.m] : []);
       const last = [...messages].reverse().find((m) => m?.id && !m.pending);
       if (last?.id) {
@@ -1758,13 +1781,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (!searchActiveRef.current) {
       const totalRows = visibleRowsRef.current.length;
       let maxViewableIndex = -1;
+      let minViewableIndex = Infinity;
       for (const v of info.viewableItems) {
-        if (typeof v.index === 'number' && v.index > maxViewableIndex) maxViewableIndex = v.index;
+        if (typeof v.index !== 'number') continue;
+        if (v.index > maxViewableIndex) maxViewableIndex = v.index;
+        if (v.index < minViewableIndex) minViewableIndex = v.index;
       }
+      // Inverted: верхняя видимая — макс. reversed-индекс у data-конца. Web: мин. chrono-индекс у начала.
       nearOldestByViewableRef.current =
         !atBottomRef.current &&
         totalRows > OLDER_PREFETCH_VIEWABLE_NEAR_ITEMS &&
-        maxViewableIndex >= totalRows - OLDER_PREFETCH_VIEWABLE_NEAR_ITEMS;
+        (LIST_INVERTED
+          ? maxViewableIndex >= totalRows - OLDER_PREFETCH_VIEWABLE_NEAR_ITEMS
+          : minViewableIndex < OLDER_PREFETCH_VIEWABLE_NEAR_ITEMS);
       void requestOlderPrefetchRef.current();
     }
     if (!isChannelRef.current) return;
@@ -2093,6 +2122,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         // relayoutFromIndex(oldSize): существующие y и offset не трогаются,
         // позиция стабильна без MVCP и без ручной компенсации (MVCP у FlashList
         // всё равно no-op: RN-helper якорит только прямых детей контент-вью).
+        // Web (не inverted): та же страница — prepend в начало хронологии, строки
+        // сдвигаются вниз на Δh: снимок offset/высоты ДО коммита, компенсация
+        // offset+Δh — в onContentSizeChange (prependShiftCompRef).
+        if (!LIST_INVERTED) {
+          prependShiftCompRef.current = { offset: lastScrollYRef.current, contentH: lastContentHRef.current, seq: userScrollSeqRef.current, at: Date.now(), rows: visibleRowsRef.current.length };
+        }
         setOlder((prev) => {
           const seen = new Set([...data, ...prev].map((m) => m.id));
           const fresh = decrypted.filter((m) => !seen.has(m.id));
@@ -2135,9 +2170,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       nearOldestByScrollRef.current = false;
       return false;
     }
-    const distance = contentH - (lastScrollYRef.current + vh);
+    // Inverted: до старого конца — от data-конца контента, гейт «не у низа» —
+    // y≥90. Web: до верха — сам offset от начала, гейт — не у нижнего края
+    // (contentH-(y+vh)≥90, тот же порог, что bottom в onScroll).
+    const y = lastScrollYRef.current;
+    const distance = LIST_INVERTED ? contentH - (y + vh) : y;
+    const notAtBottom = LIST_INVERTED ? y >= 90 : contentH - (y + vh) >= 90;
     nearOldestByScrollRef.current =
-      lastScrollYRef.current >= 90 &&
+      notAtBottom &&
       distance < Math.max(OLDER_PREFETCH_MIN_PX, Math.round(vh * OLDER_PREFETCH_VIEWPORT_MULT));
     return nearOldestByScrollRef.current;
   }
@@ -2255,13 +2295,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     ];
   }, [searchActive, matchedRows, rows, unreadCount, unreadReady]);
   visibleRowsRef.current = visibleRows;
-  // Inverted-граница: visibleRowsRef остаётся ХРОНОЛОГИЧЕСКИМ (вся логика выше — по нему),
-  // а FlashList получает reversed-копию: reversed[0] = новейшее. Разделитель «Новые» при
-  // реверсе автоматически оказывается ПОСЛЕ первого непрочитанного в data-порядке
+  // Граница режимов: visibleRowsRef остаётся ХРОНОЛОГИЧЕСКИМ (вся логика выше — по нему).
+  // Inverted (native): FlashList получает reversed-копию: reversed[0] = новейшее. Разделитель
+  // «Новые» при реверсе автоматически оказывается ПОСЛЕ первого непрочитанного в data-порядке
   // (визуально — перед ним, как раньше); ссылки на Row те же (шаринг и RLV stable-id целы).
-  const reversedVisibleRows = useMemo<Row[]>(() => [...visibleRows].reverse(), [visibleRows]);
-  // Первый кадр ленты сразу у последнего сообщения: в inverted это индекс 0.
-  if (initialIndexRef.current === undefined && visibleRows.length > 0) initialIndexRef.current = 0;
+  // Web: хронологический массив как есть (см. LIST_INVERTED выше).
+  const listData = useMemo<Row[]>(() => (LIST_INVERTED ? [...visibleRows].reverse() : visibleRows), [visibleRows]);
+  // Первый кадр ленты сразу у последнего сообщения: inverted — индекс 0, web — последний.
+  if (initialIndexRef.current === undefined && visibleRows.length > 0) {
+    initialIndexRef.current = LIST_INVERTED ? 0 : visibleRows.length - 1;
+  }
 
   useEffect(() => {
     setMatchIndex(normalizedQuery ? 0 : -1);
@@ -2338,7 +2381,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         if (atBottomRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) armPendingScrollToEnd();
         // Inverted, поднятая позиция: unshift хвоста сдвинет строки в data-координатах —
         // снимок для компенсации offset+delta в onContentSizeChange (у низа ведёт pending-автоскролл).
-        if (!atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
+        // Web: append хвоста строки не сдвигает — компенсация не нужна и не взводится.
+        if (LIST_INVERTED && !atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
           tailShiftCompRef.current = { offset: lastScrollYRef.current, contentH: lastContentHRef.current, seq: userScrollSeqRef.current, at: Date.now() };
         }
         if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -2370,14 +2414,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
    * внутри окна не считает себя пользовательским скроллом (иначе settle/seek
    * сами ставили userScrolledRef и отменяли/дублировали себя).
    *
-   * Inverted-координаты: FlashList data=0 — новейшее (визуальный низ, offset≈0).
-   * Все вызовы ниже принимают ХРОНОЛОГИЧЕСКИЕ индексы (visibleRows) и визуальные
-   * viewPosition (0=верх экрана, 1=низ) — конверсия в единственной точке здесь:
-   * toListIndex: reversed = total-1-chrono; viewPosition зеркалится (1-f),
+   * Координаты по режиму (LIST_INVERTED): native inverted — FlashList data=0 —
+   * новейшее (визуальный низ, offset≈0); web — хронология (data=0 — самое
+   * старое, offset растёт вниз). Все вызовы ниже принимают ХРОНОЛОГИЧЕСКИЕ
+   * индексы (visibleRows) и визуальные viewPosition (0=верх экрана, 1=низ) —
+   * конверсия в единственной точке здесь: toListIndex: inverted — reversed =
+   * total-1-chrono, web — тождество; viewPosition в inverted зеркалится (1-f),
    * т.к. FlashList считает offset от data-старта.
    */
   function toListIndex(chronoIdx: number, total = visibleRowsRef.current.length): number {
-    return total - 1 - chronoIdx;
+    return LIST_INVERTED ? total - 1 - chronoIdx : chronoIdx;
   }
   function markProgrammaticScroll(animated: boolean) {
     const now = Date.now();
@@ -2385,16 +2431,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     programmaticScrollUntilRef.current = now + (animated ? 1000 : 500);
   }
   function progScrollToEnd(animated: boolean) {
-    // «Конец ленты» в inverted — новейшее сообщение = индекс 0 (НЕ scrollToEnd:
-    // тот в data-координатах уводит к самому старому).
     markProgrammaticScroll(animated);
-    listRef.current?.scrollToIndex({ index: 0, animated, viewPosition: 0 });
+    if (LIST_INVERTED) {
+      // «Конец ленты» в inverted — новейшее сообщение = индекс 0 (НЕ scrollToEnd:
+      // тот в data-координатах уводит к самому старому).
+      listRef.current?.scrollToIndex({ index: 0, animated, viewPosition: 0 });
+    } else {
+      listRef.current?.scrollToEnd({ animated });
+    }
   }
   function progScrollToIndex(index: number, animated: boolean, viewPosition = 0.45) {
     markProgrammaticScroll(animated);
-    // index — уже reversed-индекс FlashList; viewPosition — визуальный (0 верх..1 низ),
-    // зеркалится под data-координаты inverted.
-    listRef.current?.scrollToIndex({ index, animated, viewPosition: 1 - viewPosition });
+    // index — уже data-индекс FlashList (reversed в inverted, chrono на web);
+    // viewPosition — визуальный (0 верх..1 низ), в inverted зеркалится под
+    // data-координаты, на web передаётся как есть.
+    listRef.current?.scrollToIndex({ index, animated, viewPosition: LIST_INVERTED ? 1 - viewPosition : viewPosition });
   }
   function progScrollToOffset(offset: number, animated: boolean) {
     markProgrammaticScroll(animated);
@@ -2473,10 +2524,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           ? visibleRowsRef.current.findIndex((r) => r.m.id === firstUnreadIdRef.current)
           : -1;
         const adjusted = boundary >= 0 && visibleIndex >= boundary ? visibleIndex + 1 : visibleIndex;
-        // Inverted: конверсия по ПОСЛЕразделительной длине. Строки от границы в
-        // reversed-координатах инвариантны к вставке разделителя (chrono и total
-        // растут синхронно), строки до границы сдвигаются на +1 — то же, что даёт
-        // adjusted+totalPost, поэтому прыжок точен ещё до перерендера с разделителем.
+        // Конверсия по ПОСЛЕразделительной длине (adjusted — уже пост-разделительный
+        // chrono-индекс): web берёт его как есть, inverted зеркалит от totalPost.
+        // Прыжок точен ещё до перерендера с разделителем в обоих режимах.
         const dividerWillInsert = !hasDivider && boundary > 0 && boundary < visibleRowsRef.current.length;
         const totalPost = visibleRowsRef.current.length + (dividerWillInsert ? 1 : 0);
         progScrollToIndex(toListIndex(Math.min(adjusted, totalPost - 1), totalPost), false, 0.85);
@@ -2526,7 +2576,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       revealList();
       return;
     }
-    // Inverted: прочитанный чат лента уже показывает с низа (индекс 0) — скролл к концу не нужен.
+    // Прочитанный чат: явно встаём у конца. Inverted лента и так стартует с
+    // индекса 0 (без вреда), web на initialScrollIndex=последний мог бы
+    // приземлиться по оценкам высот — scrollToEnd даёт точный низ.
+    progScrollToEnd(false);
     revealList();
   }
   settleRef.current = settleInitialPosition;
@@ -2558,8 +2611,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   function onScroll(e: NativeSyntheticEvent<NativeScrollEvent>) {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
     const y = contentOffset.y;
-    // Inverted: низ ленты (новейшее) — offset≈0 в data-координатах; верх (старое) — contentSize.
-    const bottom = y < 90;
+    // Низ ленты (новейшее): inverted — offset≈0 в data-координатах; web — остаток
+    // контента под вьюпортом < 90 (тот же порог, что до инверсии).
+    const bottom = LIST_INVERTED ? y < 90 : contentSize.height - (y + layoutMeasurement.height) < 90;
     // Сохраняем позицию с якорем (верхнее видимое сообщение); у самого низа якорь не нужен —
     // открытие в таком случае честно встаёт в конец, а не на сообщение у верхнего края.
     // До завершения settle не сохраняем: программные скроллы открытия — не выбор пользователя.
@@ -2614,8 +2668,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       }
     }
 
-    // Inverted: визуальный верх = дальний конец data (offset→contentSize);
-    // расстояние до верха — от конца контента. Префетч — раннер ниже (порог
+    // Расстояние до визуального верха (старого конца) считает recomputeNearOldestByScroll
+    // по режиму. Префетч — раннер ниже (порог
     // max(1600px, 2.5×viewport), single-flight и цепочка после коммита внутри
     // него), а не прямой loadOlder на каждое событие скролла.
     viewportHRef.current = layoutMeasurement.height;
@@ -4564,6 +4618,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     },
     [windowW, paneW, isChannel],
   );
+  // Спиннер догрузки истории — у визуального верха: inverted это ListFooter
+  // (data-конец), web — ListHeader. Высота зафиксирована всегда (индикатор
+  // внутри по флагу): появление/исчезновение шапки на web сдвигало бы строки
+  // prepend-списка и ломало компенсацию offset+Δh прыжком на высоту спиннера.
+  const olderSpinner = (
+    <View style={[styles.olderSpinner, { height: 44 }]} accessibilityLabel="Загружаем историю">
+      {loadingOlder ? <ActivityIndicator size="small" color={theme.textSecondary} /> : null}
+    </View>
+  );
   return (
     <Avoider
       style={{
@@ -4753,31 +4816,26 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             <View style={{ flex: 1, opacity: listShown ? 1 : 0 }}>
             <FlashList
               ref={listRef}
-              inverted
+              inverted={LIST_INVERTED}
               initialScrollIndex={initialIndexRef.current}
-              data={reversedVisibleRows}
+              data={listData}
               keyExtractor={chatRowKey}
               estimatedItemSize={72}
               drawDistance={1000}
               getItemType={chatRowItemType}
               overrideItemLayout={overrideChatRowLayout}
-              // Inverted: «шапка» предшествует новейшему в data-порядке и визуально
-              // оказывается ВНИЗУ — спиннер догрузки истории нужен у визуального верха = футер.
-              ListFooterComponent={
-                loadingOlder ? (
-                  <View style={styles.olderSpinner} accessibilityLabel="Загружаем историю">
-                    <ActivityIndicator size="small" color={theme.textSecondary} />
-                  </View>
-                ) : null
-              }
+              // Спиннер истории у визуального верха: inverted — футер (data-конец,
+              // «шапка» там предшествует новейшему и визуально внизу), web — шапка.
+              ListHeaderComponent={LIST_INVERTED ? null : olderSpinner}
+              ListFooterComponent={LIST_INVERTED ? olderSpinner : null}
               contentContainerStyle={{
                 padding: wide ? 24 : 10,
                 // Inverted: FlashList-спейсеры paddingTop/Bottom лежат у data-старта/конца,
                 // после flip'а визуальный верх = paddingBottom, визуальный низ = paddingTop —
-                // значения просто поменяны местами против не-inverted варианта.
+                // значения просто поменяны местами против не-inverted варианта (web ниже).
                 // Историю не прячем: сверху/снизу резерв под оверлеи (новейшее сообщение не оказывается под полем ввода).
-                paddingTop: bottomH + 12,
-                paddingBottom: topReserve + 12,
+                paddingTop: LIST_INVERTED ? bottomH + 12 : topReserve + 12,
+                paddingBottom: LIST_INVERTED ? topReserve + 12 : bottomH + 12,
                 ...({ maxWidth: contentWidth.chat, width: '100%', alignSelf: 'center' } as object),
               }}
               extraData={listExtraData}
@@ -4789,9 +4847,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               // MVCP намеренно НЕ передан: в FlashList 1.7.3/RLV это no-op (RN-helper
-              // якорит только прямых детей контент-вью; ячейки — внуки в AutoLayoutView),
-              // а в inverted старые страницы и так append'ятся в конец data без сдвига offset.
-              // Единственная компенсация — unshift хвоста при поднятой позиции (onContentSizeChange ниже).
+              // якорит только прямых детей контент-вью; ячейки — внуки в AutoLayoutView).
+              // Компенсации вместо него — обе в onContentSizeChange ниже: inverted —
+              // unshift хвоста при поднятой позиции, web — prepend старой страницы.
               onScrollBeginDrag={() => {
                 // Пользователь взял ленту: отменяем отложенный автоскролл, компенсацию
                 // сдвига хвоста и программные окна — дальше ведёт только его жест.
@@ -4799,13 +4857,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 userScrollSeqRef.current += 1;
                 clearPendingScroll();
                 tailShiftCompRef.current = null;
+                prependShiftCompRef.current = null;
                 programmaticScrollUntilRef.current = 0;
                 programmaticScrollStartRef.current = 0;
               }}
               onContentSizeChange={(_w, _h) => {
                 lastContentHRef.current = _h;
-                // Геометрия границы для префетча: коммит старой страницы в inverted
-                // растит contentSize в конце — латч пересчитывается здесь. Burst при
+                // Геометрия границы для префетча: коммит старой страницы растит
+                // contentSize (inverted — в конце data, web — в начале) — латч здесь. Burst при
                 // этом НЕ открывается по собственному коммиту (иначе кап ≤2 страниц
                 // обходится): следующую страницу в цепочке решает раннер после паузы
                 // на layout, а после капа — следующее событие скролла/viewable.
@@ -4823,8 +4882,22 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       progScrollToOffset(Math.max(0, comp.offset + (_h - comp.contentH)), false);
                     }
                   }
+                  // Web: компенсация prepend'а старой страницы (+Δh вниз по хронологии —
+                  // тот же знак, что у unshift'а хвоста в inverted data-координатах).
+                  // Гард по числу строк: страница без новых видимых строк (топик/поиск
+                  // без совпадений) высоту не растит, и чужой рост потом не применится.
+                  // При взведённом pending-автоскролле ветка else ниже снимок сбрасывает.
+                  const pcomp = prependShiftCompRef.current;
+                  if (pcomp && _h > pcomp.contentH) {
+                    prependShiftCompRef.current = null;
+                    const fresh = Date.now() - pcomp.at <= 750;
+                    if (fresh && pcomp.seq === userScrollSeqRef.current && visibleRowsRef.current.length > pcomp.rows) {
+                      progScrollToOffset(Math.max(0, pcomp.offset + (_h - pcomp.contentH)), false);
+                    }
+                  }
                 } else {
                   tailShiftCompRef.current = null;
+                  prependShiftCompRef.current = null;
                 }
                 // Автоскролл — только свежий явный запрос (своя отправка или
                 // входящее у достигнутого низа, armPendingScrollToEnd): старше

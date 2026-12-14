@@ -1365,7 +1365,10 @@ export default function RootLayout() {
     void (async () => {
       try {
         const savedTheme = await kv.get('sg:theme');
-        if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') useStore.getState().setThemeName(savedTheme);
+        // На web стор уже инициализирован этим же ключом синхронно (readStoredTheme)
+        // — повторный setThemeName только переписывал бы оба хранилища; применяем
+        // лишь когда kv расходится со стором (native: AsyncStorage vs MMKV-зеркало).
+        if ((savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') && savedTheme !== useStore.getState().themeName) useStore.getState().setThemeName(savedTheme);
         // Акцентная палитра хранится отдельно от темы; неизвестное значение игнорируем.
         const savedVariant = await kv.get('sg:ui-variant');
         if (savedVariant === 'liquid' || savedVariant === 'brand') useStore.setState({ uiVariant: savedVariant });

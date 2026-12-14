@@ -154,21 +154,25 @@ const MODULE_NOTIFY: ModuleNotify[] = ['all', 'inapp', 'requests', 'off'];
 
 /** Тема читается синхронно при старте (web), иначе первый кадр рисуется светлой темой и часть строк остаётся с тёмным текстом. */
 function readStoredTheme(): ThemeName {
-  // Синхронное зеркало (MMKV на native / localStorage на web через syncKv):
-  // первый кадр красится сразу в сохранённую тему, а не в 'system'→ОС до
-  // асинхронного чтения kv в RootLayout (иначе при ОС=светлая и теме=тёмная
-  // внешние слои успевают показаться кремовой подложкой светлой темы).
-  try {
-    const mirrored = syncKv.getString('sg:theme');
-    if (mirrored === 'dark' || mirrored === 'light' || mirrored === 'system') return mirrored;
-  } catch {
-    /* хранилище недоступно */
-  }
+  // Порядок чтения обязан совпадать с pre-paint скриптом в app/+html.tsx:
+  // сначала 'sg:theme' из kv (localStorage на web), и только потом syncKv-
+  // зеркало. Оба ключа пишет setThemeName одним вызовом, но kv-запись на web
+  // синхронна, а зеркало уходит на диск отложенно (idle ≤500 мс): при быстром
+  // закрытии PWA после переключения темы зеркало остаётся СТАРЫМ, и чтение
+  // зеркала первым давало на первом кадре чужую тему (при повторном открытии
+  // навбар/оболочка резко светлели при тёмной теме приложения). Зеркало —
+  // fallback (на native это MMKV, kv там асинхронный AsyncStorage).
   try {
     if (typeof localStorage !== 'undefined') {
       const v = localStorage.getItem('sg:theme');
       if (v === 'dark' || v === 'light' || v === 'system') return v;
     }
+  } catch {
+    /* хранилище недоступно */
+  }
+  try {
+    const mirrored = syncKv.getString('sg:theme');
+    if (mirrored === 'dark' || mirrored === 'light' || mirrored === 'system') return mirrored;
   } catch {
     /* хранилище недоступно */
   }
@@ -185,8 +189,11 @@ export const useStore = create<AppState>((set, get) => ({
   setThemeName: (themeName) => {
     set({ themeName });
     // Синхронное зеркало для первого кадра следующего запуска (см. readStoredTheme).
+    // flushSync сразу гонит зеркало на диск: отложенный idle-сброс не переживал
+    // быстрое закрытие PWA, и следующий запуск читал старую тему из зеркала.
     try {
       syncKv.setString('sg:theme', themeName);
+      syncKv.flushSync();
     } catch {
       /* зеркало необязательно: асинхронный kv ниже остаётся источником правды */
     }
