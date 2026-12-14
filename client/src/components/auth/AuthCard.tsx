@@ -147,7 +147,7 @@ function Field({
           {...(rest as object)}
         />
         {onToggleSecure ? (
-          <Pressable onPress={onToggleSecure} hitSlop={8} accessibilityRole="button" accessibilityLabel="Показать пароль" style={{ paddingHorizontal: 12 }}>
+          <Pressable onPress={onToggleSecure} hitSlop={8} accessibilityRole="button" accessibilityLabel={secure ? 'Показать пароль' : 'Скрыть пароль'} style={{ paddingHorizontal: 12 }}>
             <Ionicons name={secure ? 'eye-outline' : 'eye-off-outline'} size={19} color={theme.textSecondary} />
           </Pressable>
         ) : null}
@@ -317,6 +317,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
               onPress={() => setLocale(value)}
               accessibilityRole="button"
               accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
+              accessibilityState={{ selected: lang === value }}
               style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999, backgroundColor: lang === value ? theme.accentSoft : 'transparent' }}
             >
               <Text style={{ color: lang === value ? theme.accent : theme.textSecondary, fontSize: 10.5, fontWeight: '800' }}>
@@ -338,6 +339,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
               setError('');
             }}
             accessibilityRole="tab"
+            accessibilityLabel={value === 'login' ? t.login : t.register}
             accessibilityState={{ selected: mode === value }}
             style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 11, backgroundColor: mode === value ? theme.surfaceElevated : 'transparent' }}
           >
@@ -376,7 +378,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
               textContentType="password"
             />
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', marginTop: 12 }}>
-              <Pressable onPress={() => { setResetEmail(identifier.includes('@') ? identifier : ''); setResetOpen(true); }} hitSlop={6}>
+              <Pressable onPress={() => { setResetEmail(identifier.includes('@') ? identifier : ''); setResetOpen(true); }} hitSlop={6} accessibilityRole="button" accessibilityLabel={t.forgot}>
                 <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>{t.forgot}</Text>
               </Pressable>
             </View>
@@ -384,7 +386,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
             <View style={{ marginTop: 16 }}>
               <Btn title={t.submitLogin} loading={busy} disabled={!loginValid} onPress={() => void submitLogin()} />
             </View>
-            <Pressable onPress={() => { setMode('register'); setError(''); }} style={{ marginTop: 14, alignItems: 'center' }}>
+            <Pressable onPress={() => { setMode('register'); setError(''); }} accessibilityRole="button" accessibilityLabel={t.toRegister} style={{ marginTop: 14, alignItems: 'center' }}>
               <Text style={{ color: theme.accent, fontSize: 13.5 }}>{t.toRegister}</Text>
             </Pressable>
           </>
@@ -447,6 +449,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
             <Pressable
               onPress={() => setTerms((v) => !v)}
               accessibilityRole="checkbox"
+              accessibilityLabel={t.terms}
               accessibilityState={{ checked: terms }}
               style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginTop: 13 }}
             >
@@ -459,7 +462,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
             <View style={{ marginTop: 15 }}>
               <Btn title={t.submitRegister} loading={busy} disabled={!registerValid} onPress={() => void submitRegister()} />
             </View>
-            <Pressable onPress={() => { setMode('login'); setError(''); }} style={{ marginTop: 14, alignItems: 'center' }}>
+            <Pressable onPress={() => { setMode('login'); setError(''); }} accessibilityRole="button" accessibilityLabel={t.toLogin} style={{ marginTop: 14, alignItems: 'center' }}>
               <Text style={{ color: theme.accent, fontSize: 13.5 }}>{t.toLogin}</Text>
             </Pressable>
           </>
@@ -471,7 +474,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
       </Text>
 
       <Modal visible={resetOpen} transparent animationType="fade" onRequestClose={() => setResetOpen(false)}>
-        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 }} onPress={() => setResetOpen(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 }} onPress={() => setResetOpen(false)} accessibilityLabel="Закрыть восстановление доступа">
           <Pressable
             onPress={(e) => e.stopPropagation()}
             style={{ backgroundColor: theme.surfaceElevated, borderColor: theme.line, borderWidth: 1, borderRadius: 18, padding: 16 }}

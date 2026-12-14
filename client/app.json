@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.9",
+    "version": "1.32.11",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "automatic",
@@ -95,6 +95,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.pink-project.kintoapp",
+      "associatedDomains": ["applinks:kintoapp.xyz"],
       "buildNumber": "12022",
       "googleServicesFile": "./GoogleService-Info.plist",
       "entitlements": {
@@ -118,6 +119,13 @@
     },
     "android": {
       "package": "com.pink_project.kintoapp",
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [{ "scheme": "https", "host": "kintoapp.xyz", "pathPrefix": "/bot/" }]
+        }
+      ],
       "versionCode": 12022,
       "softwareKeyboardLayoutMode": "resize",
       "googleServicesFile": "./google-services.json",

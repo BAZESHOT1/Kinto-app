@@ -320,6 +320,99 @@ export function removeCachedAvatar(objectId: string | null | undefined): void {
   void kv.remove(AVATAR_PREFIX + objectId).catch(() => undefined);
 }
 
+/* ------------------------------------------- хранилище аватаров (экран «Хранилище») */
+
+/**
+ * Размер постоянного кэша аватаров (`sg:avatar:<objectId>` → data-URI).
+ * Web: ключи перечисляются в localStorage напрямую. Native: записи лежат в
+ * AsyncStorage — наш kv-интерфейс перечисления не умеет, поэтому читаем
+ * AsyncStorage напрямую (ленивый импорт, как в crypto/storage); при недоступности
+ * модуля — оценка по in-memory слою (source: 'memory').
+ */
+export interface AvatarCacheStats {
+  /** Длина хранимых data-URI (≈ размер на диске; сырые байты картинки ~на треть меньше). */
+  bytes: number;
+  count: number;
+  source: 'disk' | 'memory';
+}
+
+async function nativeStorageModule(): Promise<any | null> {
+  try {
+    const mod: any = await import('@react-native-async-storage/async-storage');
+    return mod.default ?? mod;
+  } catch {
+    return null;
+  }
+}
+
+function memoryAvatarStats(): AvatarCacheStats {
+  let bytes = 0;
+  avatarMemory.forEach((uri) => {
+    bytes += uri.length;
+  });
+  return { bytes, count: avatarMemory.size, source: 'memory' };
+}
+
+export async function getAvatarCacheStats(): Promise<AvatarCacheStats> {
+  if (Platform.OS === 'web') {
+    let bytes = 0;
+    let count = 0;
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith(AVATAR_PREFIX)) continue;
+        count += 1;
+        bytes += (localStorage.getItem(key) ?? '').length;
+      }
+      return { bytes, count, source: 'disk' };
+    } catch {
+      return memoryAvatarStats();
+    }
+  }
+  const storage = await nativeStorageModule();
+  try {
+    if (!storage?.getAllKeys || !storage?.multiGet) return memoryAvatarStats();
+    const keys: string[] = (await storage.getAllKeys()).filter((k: string) => k.startsWith(AVATAR_PREFIX));
+    if (!keys.length) return { bytes: 0, count: 0, source: 'disk' };
+    const pairs: Array<[string, string | null]> = await storage.multiGet(keys);
+    let bytes = 0;
+    for (const [, value] of pairs) bytes += value?.length ?? 0;
+    return { bytes, count: pairs.length, source: 'disk' };
+  } catch {
+    return memoryAvatarStats();
+  }
+}
+
+/**
+ * Удалить ВЕСЬ постоянный кэш аватаров + in-memory слой. Смонтированные Avatar держат
+ * своё состояние и не мигают; следующие загрузки покажут инициалы до скачивания фото заново.
+ * (Отдельный Map в Avatar.tsx чистится через invalidateAvatar() оттуда же.)
+ */
+export async function clearAllCachedAvatars(): Promise<void> {
+  avatarMemory.clear();
+  if (Platform.OS === 'web') {
+    try {
+      const keys: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(AVATAR_PREFIX)) keys.push(key);
+      }
+      for (const key of keys) localStorage.removeItem(key);
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  const storage = await nativeStorageModule();
+  try {
+    if (!storage?.getAllKeys || !storage?.multiRemove) return;
+    const keys: string[] = (await storage.getAllKeys()).filter((k: string) => k.startsWith(AVATAR_PREFIX));
+    if (keys.length) await storage.multiRemove(keys);
+  } catch {
+    /* ignore */
+  }
+}
+
 function rememberAvatar(objectId: string, uri: string): void {
   try {
     avatarMemory.set(objectId, uri);

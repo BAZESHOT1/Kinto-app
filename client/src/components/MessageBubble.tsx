@@ -2,7 +2,8 @@ import { Plate, plateFill } from './chat/Plate';
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
 import React from 'react';
-import { Alert, Animated, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Linking, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
+import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { MotiView } from 'moti';
@@ -28,7 +29,9 @@ import { StickerView } from './stickers/StickerView';
 import { ReactionRow } from './chat/ReactionRow';
 import { useMessageVisible } from '../state/visibleMessages';
 import { openPreview } from '../state/previewBus';
-import type { StickerInfo } from '../data/api';
+import type { InlineButton, StickerInfo } from '../data/api';
+import * as api from '../data/api';
+import { parseInlineButtons } from '../data/messaging';
 import { isEmojiOnly, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -52,6 +55,8 @@ type ViewMessageExt = ViewMessage & {
   scheme?: 'server' | 'e2e';
   viewsCount?: number;
   asChannel?: boolean;
+  /** Инлайн-кнопки бота (header.inlineButtons, парсит messaging). */
+  inlineButtons?: InlineButton[][];
 };
 
 /** Компактная цитата сообщения, на которое отвечают. */
@@ -93,6 +98,25 @@ function richText(text: string, query: string, baseColor: string, accent: string
       style={[styles.text, { color: baseColor }, selectable && Platform.OS === 'web' ? ({ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default', cursor: 'text' } as object) : null]}
     >
       {chunks.map((chunk, i) => {
+        // Ведущая бот-команда (/start и т.п.) — акцентным полужирным, как @упоминание.
+        if (i === 0 && chunk.startsWith('/')) {
+          const cmd = /^\/[A-Za-z0-9_]+/.exec(chunk)?.[0];
+          if (cmd) {
+            return (
+              <React.Fragment key={i}>
+                <Text
+                  style={{
+                    color: mine ? '#FFFFFF' : accent,
+                    fontWeight: '700',
+                  }}
+                >
+                  {cmd}
+                </Text>
+                {highlightChunk(chunk.slice(cmd.length), query, accent, accentSoft)}
+              </React.Fragment>
+            );
+          }
+        }
         if (i % 2 === 1 && chunk.length > 1) {
           return (
             <Text
@@ -176,6 +200,96 @@ export function SystemMessage({
     </View>
   );
 }
+
+/**
+ * Кнопки бота под пузырём (Telegram-стиль, на всю ширину пузыря):
+ * url — открыть ссылку, webApp — запустить мини-приложение бота,
+ * иначе callback — POST в Hub; ответ бота придёт realtime-событием
+ * message_callback_answer и тостом в _layout.
+ */
+function InlineButtons({ rows, chatId, messageId }: { rows: InlineButton[][]; chatId?: string; messageId: string }) {
+  const theme = useTheme();
+  const pushToast = useStore((s) => s.pushToast);
+  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+
+  const press = async (btn: InlineButton, row: number, col: number) => {
+    if (busyKey) return;
+    if (btn.url) {
+      void Linking.openURL(btn.url).catch(() => pushToast({ kind: 'error', message: 'Не удалось открыть ссылку' }));
+      return;
+    }
+    const webApp = btn.webApp;
+    const appId = webApp?.appId ?? webApp?.miniAppId ?? webApp?.id;
+    if (webApp && appId) {
+      const startParam = webApp.startParam ?? webApp.start_param;
+      router.push({ pathname: '/mini-app', params: { id: appId, ...(startParam ? { startParam } : {}) } } as never);
+      return;
+    }
+    if (!chatId) {
+      pushToast({ kind: 'error', message: 'Не удалось отправить нажатие боту' });
+      return;
+    }
+    const key = `${row}:${col}`;
+    setBusyKey(key);
+    try {
+      const res = await api.api.messageCallback(chatId, messageId, row, col);
+      if (res?.text) pushToast({ kind: 'info', message: res.text });
+    } catch {
+      pushToast({ kind: 'error', message: 'Бот не ответил на нажатие' });
+    } finally {
+      setBusyKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  return (
+    <View style={inlineStyles.wrap}>
+      {rows.map((row, r) => (
+        <View key={r} style={inlineStyles.row}>
+          {row.map((btn, c) => {
+            const busy = busyKey === `${r}:${c}`;
+            return (
+              <Pressable
+                key={c}
+                disabled={busy}
+                onPress={() => void press(btn, r, c)}
+                accessibilityRole="button"
+                accessibilityLabel={btn.text}
+                accessibilityState={{ busy, disabled: busy }}
+                style={({ pressed }) => [
+                  inlineStyles.btn,
+                  { backgroundColor: pressed ? theme.surfacePressed : theme.accentSoft, borderColor: theme.accent },
+                ]}
+              >
+                {busy ? (
+                  <ActivityIndicator size="small" color={theme.accent} />
+                ) : (
+                  <Text style={[inlineStyles.text, { color: theme.accent }]} numberOfLines={1}>
+                    {btn.text}
+                  </Text>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+const inlineStyles = StyleSheet.create({
+  wrap: { gap: 6, marginTop: 6 },
+  row: { flexDirection: 'row', gap: 6 },
+  btn: {
+    flex: 1,
+    height: 40,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  text: { fontSize: 13.5, fontWeight: '700' },
+});
 
 function MessageBubbleBase({
   item,
@@ -470,6 +584,10 @@ function MessageBubbleBase({
         };
 
   const reactions = ext.reactions ?? [];
+  // Кнопки — только у чужих (ботовых) сообщений; Hub срезает их у остальных.
+  const inlineRows: InlineButton[][] = !item.mine
+    ? (ext.inlineButtons ?? parseInlineButtons((item as unknown as { header?: unknown }).header) ?? [])
+    : [];
 
   // Двойной тап: переключаем ❤️ через тот же путь, что и реакции из меню (onDoubleTap у вызывающего).
   // Сердечки летят только при добавлении реакции; pulse — всегда (кроме reduced-motion/оверлея).
@@ -598,6 +716,7 @@ function MessageBubbleBase({
               : `Сообщение от ${senderName}, долгое нажатие меню`) +
             (!overlay && onDoubleTap ? ', двойное нажатие — реакция ❤️' : '')
           }
+          accessibilityHint="Долгое нажатие — действия с сообщением"
           style={({ pressed }) => [
             styles.bubble,
             Platform.OS === 'web' && !overlay ? styles.webNoSelect : null,
@@ -830,6 +949,8 @@ function MessageBubbleBase({
           <HeartBurst burstKey={heartBurstKey} />
         </Pressable>
         </Reanimated.View>
+
+        {inlineRows.length && !overlay ? <InlineButtons rows={inlineRows} chatId={chatId} messageId={item.id} /> : null}
 
         {reactions.length ? (
           <ReactionRow reactions={reactions} align={item.mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress} />

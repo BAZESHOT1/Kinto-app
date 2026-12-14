@@ -33,11 +33,14 @@ import { ConsentSheet, type ConsentRequest } from './ConsentSheet';
 import { AppIcon } from './AppIcon';
 import { loadAvatar } from '../Avatar';
 import { recordMiniLaunch } from '../../state/miniHome';
+import { ErrorBoundary } from '../ErrorBoundary';
 
 export interface MiniAppDesc {
   id: string;
   name?: string;
   iconUrl?: string | null;
+  /** Параметр запуска (диплинк бота ?startapp=): уходит в launch-запрос и init.startParam. */
+  startParam?: string;
 }
 
 const MAX_POOLED = 3;
@@ -64,6 +67,8 @@ export function activateMiniApp(desc: MiniAppDesc) {
     ...(existing ?? desc),
     ...(desc.name ? { name: desc.name } : {}),
     ...(desc.iconUrl !== undefined ? { iconUrl: desc.iconUrl } : {}),
+    // startParam перезаписывается каждым явным запуском (undefined — обычный вход без параметра).
+    startParam: desc.startParam,
   };
   const rest = poolState.entries.filter((e) => e.id !== desc.id);
   // Активная запись всегда первая — slice() вытесняет только самый старый неактивный хвост.
@@ -104,7 +109,9 @@ export function MiniAppHost() {
             ? { flex: 1 }
             : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
         >
-          <MiniEntry desc={e} active={s.activeId === e.id} />
+          <ErrorBoundary zone="mini" compact>
+            <MiniEntry desc={e} active={s.activeId === e.id} />
+          </ErrorBoundary>
         </View>
       ))}
     </View>
@@ -140,6 +147,10 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   activeRef.current = active;
   const consentRef = React.useRef<ConsentRequest | null>(null);
   consentRef.current = consent;
+  const startParam = desc.startParam ?? '';
+  const startParamRef = React.useRef(startParam);
+  startParamRef.current = startParam;
+  const prevStartParamRef = React.useRef(startParam);
   const mountedRef = React.useRef(true);
   const readyRef = React.useRef(false);
   const failedRef = React.useRef(false);
@@ -201,8 +212,11 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   }, []);
 
   // Первичная загрузка: согласие -> launch -> кадр. Повтор — по смене attempt (кнопка «Повторить»).
+  // Смена startParam (диплинк бота поверх уже открытого приложения) перезапускает кадр со свежим launch.
   React.useEffect(() => {
     let alive = true;
+    const startParamChanged = prevStartParamRef.current !== startParam;
+    prevStartParamRef.current = startParam;
     (async () => {
       try {
         const c = await api.api.miniConsent(id);
@@ -226,7 +240,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             state.current = { ...state.current, granted: saved.granted, denied: saved.denied };
           }
         }
-        const l = await api.api.miniLaunch(id);
+        const l = await api.api.miniLaunch(id, startParam || undefined);
         if (!alive) return;
         recordMiniLaunch(id);
         first.current = l;
@@ -236,6 +250,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         setFailed(null);
         setReady(false);
         setInfo({ url: l.url, origin: l.origin });
+        if (startParamChanged && infoRef.current && mountedRef.current) setMountKey((k) => k + 1);
       } catch {
         if (alive) {
           failedRef.current = true;
@@ -244,7 +259,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       }
     })();
     return () => { alive = false; };
-  }, [id, attempt, askNow, enqueueConsent, close]);
+  }, [id, attempt, startParam, askNow, enqueueConsent, close]);
 
   /**
    * Переактивация пула (повторный вход без вытеснения): если права изменились, пока приложение
@@ -310,10 +325,19 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const getInit = React.useCallback(async (): Promise<MiniInit> => {
     // Повторный запуск эндпоинта (перезагрузка фрейма) — тоже успешный запуск для «Недавних».
     const cached = first.current;
-    const launch: api.MiniLaunch = cached ?? (await api.api.miniLaunch(id).then((v) => { recordMiniLaunch(id); return v; }));
+    const launch: api.MiniLaunch =
+      cached ??
+      (await api.api.miniLaunch(id, startParamRef.current || undefined).then((v) => { recordMiniLaunch(id); return v; }));
     first.current = null;
     state.current = { ...state.current, declared: launch.declared, granted: launch.granted, denied: launch.denied };
-    return { ticket: launch.ticket, declared: launch.declared, granted: launch.granted, denied: launch.denied };
+    const startParam = launch.startParam ?? (startParamRef.current || undefined);
+    return {
+      ticket: launch.ticket,
+      declared: launch.declared,
+      granted: launch.granted,
+      denied: launch.denied,
+      ...(startParam ? { startParam } : {}),
+    };
   }, [id]);
 
   /** Тосты хоста на коды RPC: permission_denied (с подписью права) и rate-limit; internal_error — только лог. */

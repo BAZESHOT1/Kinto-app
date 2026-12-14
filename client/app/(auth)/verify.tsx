@@ -77,6 +77,7 @@ export default function VerifyScreen() {
         <Text
           onPress={canResend ? () => { setResendLeft(60); setTimesSent((c) => c + 1); setError(''); void apiMod.api.resendVerify(email).catch((e: unknown) => setError(humanError(e))); } : undefined}
           style={{ color: canResend ? theme.accent : theme.textDisabled, marginTop: 14, textAlign: 'center', fontSize: 13 }}
+          accessibilityRole="button"
           accessibilityLabel={canResend ? 'Отправить код заново' : `Повторная отправка доступна через ${resendLeft} секунд`}
         >
           {canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft} с`}
@@ -84,6 +85,7 @@ export default function VerifyScreen() {
         <Text
           onPress={() => { useStore.getState().setPendingVerifyEmail(null); void logout(); }}
           style={{ color: theme.textSecondary, marginTop: 10, textAlign: 'center', fontSize: 12 }}
+          accessibilityRole="button"
           accessibilityLabel="Выйти из аккаунта"
         >
           Выйти из аккаунта

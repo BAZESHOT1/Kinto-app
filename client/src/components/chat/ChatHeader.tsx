@@ -13,6 +13,7 @@ import { getMotionScale } from '../../theme/perf';
 import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
 import { plural } from './roles';
+import { BotBadge } from './BotBadge';
 import { coerceTypingMap, useStore } from '../../state/useStore';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
@@ -184,6 +185,9 @@ export function ChatHeader({
   membersCount,
   statusText,
   statusPhase,
+  isBot = false,
+  botMiniAppId,
+  onBotAppPress,
 }: {
   title: string;
   /** Id чата — по нему шапка берёт pending FLIP-переход из строки списка (chatOpenTransition). Без него берётся любой свежий pending. */
@@ -219,6 +223,11 @@ export function ChatHeader({
   membersCount?: number;
   /** Анимированный статус вместо имени: «Соединение» / «Обновление». */
   statusPhase?: ConnectionPhase;
+  /** Прямой чат с ботом: чип «бот» у имени, без presence-точки. */
+  isBot?: boolean;
+  /** Привязанное мини-приложение бота: кнопка-сетка запуска в шапке. */
+  botMiniAppId?: string | null;
+  onBotAppPress?: () => void;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -441,6 +450,11 @@ export function ChatHeader({
                   <Text numberOfLines={1} style={{ color: theme.textPrimary, fontWeight: '800', fontSize: titleSize, flexShrink: 1 }}>
                     {title || 'Диалог'}
                   </Text>
+                  {isBot ? (
+                    <View style={{ marginLeft: 6 }}>
+                      <BotBadge />
+                    </View>
+                  ) : null}
                 </MotiView>
               )}
             </View>
@@ -457,6 +471,20 @@ export function ChatHeader({
           </Glass>
         </PressableScale>
         </Reanimated.View>
+
+        {botMiniAppId && onBotAppPress ? (
+          <PressableScale
+            pressedScale={0.92}
+            onPress={onBotAppPress}
+            accessibilityRole="button"
+            accessibilityLabel="Открыть приложение бота"
+            hitSlop={6}
+          >
+            <Glass radius={23} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.round, wide ? { width: 46, height: 46 } : { width: 52, height: 52 }]}>
+              <Ionicons name="apps-outline" size={22} color={theme.textPrimary} />
+            </Glass>
+          </PressableScale>
+        ) : null}
 
         {onSearch ? (
           <PressableScale
@@ -478,6 +506,7 @@ export function ChatHeader({
           onLongPress={onMenu}
           accessibilityRole="button"
           accessibilityLabel={chatType === 'direct' ? 'Профиль собеседника' : 'Информация о чате'}
+          accessibilityHint="Долгое нажатие — меню чата"
         >
           <Reanimated.View style={avatarFlipStyle}>
             <View ref={avatarRef as never} style={{ opacity: hideAvatar || flipActive ? 0 : 1 }}>

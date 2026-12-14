@@ -82,6 +82,8 @@ export function SettingsRow({
   danger,
   disabled,
   accessibilityLabel,
+  accessibilityRole,
+  accessibilityState,
   delay = 0,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
@@ -92,6 +94,8 @@ export function SettingsRow({
   danger?: boolean;
   disabled?: boolean;
   accessibilityLabel?: string;
+  accessibilityRole?: 'button' | 'switch';
+  accessibilityState?: { checked?: boolean; disabled?: boolean; selected?: boolean };
   /** Задержка появления строки (stagger внутри карточки). */
   delay?: number;
 }) {
@@ -129,8 +133,9 @@ export function SettingsRow({
         <PressableScale
           onPress={disabled ? undefined : onPress}
           disabled={disabled}
-          accessibilityRole="button"
-          accessibilityLabel={accessibilityLabel ?? title}
+          accessibilityRole={accessibilityRole ?? 'button'}
+          accessibilityLabel={accessibilityLabel ?? (subtitle ? `${title}. ${subtitle}` : title)}
+          accessibilityState={accessibilityState}
           style={[styles.row, disabled ? { opacity: 0.5 } : null]}
         >
           {content}
@@ -162,6 +167,8 @@ export function SettingsToggle({
       title={title}
       subtitle={subtitle}
       onPress={() => onValueChange(!value)}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value }}
       accessibilityLabel={`${title}: ${value ? 'включено' : 'выключено'}`}
       right={
         <View style={[styles.switch, { backgroundColor: value ? theme.accent : theme.surfacePressed, borderColor: value ? theme.accent : theme.line }]}>

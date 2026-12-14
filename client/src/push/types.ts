@@ -29,4 +29,8 @@ export interface PushDisplayOptions {
   id?: string;
   /** Android channel id. Defaults to the messages channel. */
   channelId?: string;
+  /** Явный звук уведомления; без него — флаг из data или локальная настройка. */
+  sound?: boolean;
+  /** Явная вибрация уведомления; без неё — флаг из data или локальная настройка. */
+  vibration?: boolean;
 }

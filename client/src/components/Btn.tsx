@@ -40,7 +40,7 @@ export function Btn({
       style={({ pressed }) => [
         styles.btn,
         {
-          height,
+          minHeight: height,
           backgroundColor: bg,
           borderColor: border ? theme.line : 'transparent',
           borderWidth: border,

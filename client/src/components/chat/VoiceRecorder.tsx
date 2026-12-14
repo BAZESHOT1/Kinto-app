@@ -562,6 +562,7 @@ export function VoiceRecorder({
                 onPress={() => void finishRef.current('cancel')}
                 style={{ color: theme.danger, fontSize: 13, fontWeight: '700', marginLeft: 10, paddingVertical: 2 }}
                 accessibilityRole="button"
+                accessibilityLabel="Отменить запись голосового"
               >
                 Отмена
               </Text>
@@ -600,6 +601,8 @@ export function VoiceRecorder({
         {...responder.panHandlers}
         accessibilityRole="button"
         accessibilityLabel={phase === 'locked' ? 'Прослушать голосовое сообщение перед отправкой' : `Удерживайте для записи голосового сообщения, ${mesh ? 'по kMesh до 60 секунд' : 'до 60 минут'}`}
+        accessibilityHint={phase === 'locked' ? 'Нажмите, чтобы прослушать запись перед отправкой' : 'Удерживайте, чтобы записать; отпустите — отправить, проведите вверх — зафиксировать, влево — отменить'}
+        accessibilityState={{ disabled: Boolean(disabled) }}
         style={{ opacity: disabled ? 0.45 : 1 }}
       >
         <MotiView animate={{ scale: phase === 'holding' ? 1.25 : 1 }} transition={{ type: 'spring', damping: 14, stiffness: 260 }}>

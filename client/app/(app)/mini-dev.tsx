@@ -4,7 +4,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../src/data/api';
-import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type MiniApp } from '../../src/data/api';
+import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type MiniApp } from '../../src/data/api';
+import { copyText } from '../../src/utils/clipboard';
 import { prepareMiniImage } from '../../src/data/miniImage';
 import { pickFiles } from '../../src/components/stickers/pickFiles';
 import { useTheme } from '../../src/theme/useTheme';
@@ -28,11 +29,12 @@ export default function MiniDevScreen() {
   const qc = useQueryClient();
   const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy() });
   const [form, setForm] = React.useState<FormState>(emptyForm());
-  const [secret, setSecret] = React.useState<{ name: string; value: string } | null>(null);
+  const [secret, setSecret] = React.useState<{ name: string; value: string; bot?: boolean } | null>(null);
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [editing, setEditing] = React.useState<string | null>(null);
   const [removing, setRemoving] = React.useState<MiniApp | null>(null);
+  const [rotatingBot, setRotatingBot] = React.useState<BotInfo | null>(null);
 
   const create = async () => {
     setError('');
@@ -71,9 +73,14 @@ export default function MiniDevScreen() {
           <Text style={{ color: theme.textPrimary, fontWeight: '800' }}>Секрет «{secret.name}» — сохраните сейчас</Text>
           <Text selectable style={{ color: theme.accent, fontFamily: Platform.OS === 'web' ? 'monospace' : undefined }}>{secret.value}</Text>
           <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
-            Он показывается один раз и нужен только вашему серверу для проверки билетов (POST /v1/mini/v1/verify). Не кладите его в код страницы.
+            {secret.bot
+              ? 'Токен бота показывается один раз: старый токен сразу перестаёт работать. Храните его только на своём сервере.'
+              : 'Он показывается один раз и нужен только вашему серверу для проверки билетов (POST /v1/mini/v1/verify). Не кладите его в код страницы.'}
           </Text>
-          <Pressable onPress={() => setSecret(null)}><Text style={{ color: theme.textSecondary, fontWeight: '700' }}>Скрыть</Text></Pressable>
+          <View style={{ flexDirection: 'row', gap: 16 }}>
+            <Pressable onPress={() => void copyText(secret.value)} accessibilityRole="button"><Text style={{ color: theme.accent, fontWeight: '700' }}>Копировать</Text></Pressable>
+            <Pressable onPress={() => setSecret(null)}><Text style={{ color: theme.textSecondary, fontWeight: '700' }}>Скрыть</Text></Pressable>
+          </View>
         </View>
       ) : null}
 
@@ -107,6 +114,28 @@ export default function MiniDevScreen() {
           </View>
         </View>
       ))}
+
+      <BotsSection
+        apps={mine.data?.apps ?? []}
+        onRotateRequest={(b) => setRotatingBot(b)}
+      />
+
+      <ConfirmDialog
+        visible={rotatingBot !== null}
+        title="Выпустить новый токен бота?"
+        message={`Токен бота @${rotatingBot?.username ?? ''} будет заменён: старый сразу перестанет работать, и ваш сервер нужно будет переключить на новый.`}
+        confirmLabel="Новый токен"
+        onCancel={() => setRotatingBot(null)}
+        onConfirm={() => {
+          const b = rotatingBot;
+          setRotatingBot(null);
+          if (!b) return;
+          void api.api
+            .botRotateToken(b.id)
+            .then((token) => setSecret({ name: `токен бота @${b.username}`, value: token, bot: true }))
+            .catch((e) => setError(String((e as Error)?.message ?? 'Не удалось обновить токен бота')));
+        }}
+      />
 
       <ConfirmDialog
         visible={removing !== null}
@@ -234,6 +263,252 @@ function EditApp({ app, onSaved }: { app: MiniApp; onSaved: () => void }) {
       <Pressable onPress={() => void save()} style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить</Text>
       </Pressable>
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- Боты -- */
+
+/** Раздел «Боты» кабинета: создание — в чате @KintoBots_app, здесь только управление. */
+function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateRequest: (b: BotInfo) => void }) {
+  const theme = useTheme();
+  const qc = useQueryClient();
+  const bots = useQuery({ queryKey: ['bots', 'my'], queryFn: () => api.api.botsMy(), retry: false });
+  const [chatError, setChatError] = React.useState('');
+  const refresh = React.useCallback(() => void qc.invalidateQueries({ queryKey: ['bots', 'my'] }), [qc]);
+
+  const openBotsChat = async () => {
+    setChatError('');
+    try {
+      const chat = await api.api.createChat({ type: 'direct', username: 'kintobots_app' });
+      router.push(`/chat/${chat.id}` as never);
+    } catch (e) {
+      setChatError(String((e as Error)?.message ?? 'Не удалось открыть чат создания ботов'));
+    }
+  };
+
+  return (
+    <View style={{ gap: 12 }}>
+      <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 18 }}>Боты</Text>
+
+      <Pressable
+        onPress={() => void openBotsChat()}
+        accessibilityRole="button"
+        style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name="hardware-chip-outline" size={18} color={theme.accent} />
+          <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 15 }}>Создать бота</Text>
+        </View>
+        <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+          Создание ботов — в чате @KintoBots_app: напишите ему /newbot, и он выдаст токен. Ниже — настройки уже созданных ботов.
+        </Text>
+        {chatError ? <Text style={{ color: theme.danger, fontSize: 12 }}>{chatError}</Text> : null}
+      </Pressable>
+
+      {bots.isLoading ? <Text style={{ color: theme.textSecondary }}>Загружаем ваших ботов…</Text> : null}
+      {bots.isError ? (
+        <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}>
+          <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Список ботов недоступен</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+            Сервер ещё не отдаёт список ботов (GET /v1/bots/my) или нет соединения. Попробуйте обновить экран позже.
+          </Text>
+        </View>
+      ) : null}
+      {!bots.isLoading && !bots.isError && (bots.data?.length ?? 0) === 0 ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 13 }}>У вас пока нет ботов. Создайте первого в чате @KintoBots_app.</Text>
+      ) : null}
+
+      {(bots.data ?? []).map((b) => (
+        <BotCard key={b.id} bot={b} apps={apps} onChanged={refresh} onRotateRequest={onRotateRequest} />
+      ))}
+    </View>
+  );
+}
+
+function BotCard({
+  bot,
+  apps,
+  onChanged,
+  onRotateRequest,
+}: {
+  bot: BotInfo;
+  apps: MiniApp[];
+  onChanged: () => void;
+  onRotateRequest: (b: BotInfo) => void;
+}) {
+  const theme = useTheme();
+  const input = { backgroundColor: theme.background, color: theme.textPrimary, borderColor: theme.line, borderWidth: 1, borderRadius: 14, paddingHorizontal: 14, height: 46, fontSize: 15 } as const;
+  const [webhookUrl, setWebhookUrl] = React.useState(bot.webhookUrl ?? '');
+  const [webhookSecret, setWebhookSecret] = React.useState(bot.webhookSecret ?? '');
+  const [commands, setCommands] = React.useState<BotCommand[]>(bot.commands ?? []);
+  const [newCmd, setNewCmd] = React.useState('');
+  const [newCmdDesc, setNewCmdDesc] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [done, setDone] = React.useState('');
+
+  const patch = async (parts: Parameters<typeof api.api.botUpdate>[1], okText: string) => {
+    setBusy(true);
+    setError('');
+    setDone('');
+    try {
+      await api.api.botUpdate(bot.id, parts);
+      setDone(okText);
+      onChanged();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось сохранить'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const linkMini = async (miniAppId: string | null) => {
+    setBusy(true);
+    setError('');
+    setDone('');
+    try {
+      if (miniAppId) {
+        // Hub не перепривязывает молча: сначала снимаем старую связку.
+        if (bot.miniAppId && bot.miniAppId !== miniAppId) await api.api.botUnlinkMini(bot.id);
+        await api.api.botLinkMini(bot.id, miniAppId);
+        setDone('Мини-приложение привязано');
+      } else {
+        await api.api.botUnlinkMini(bot.id);
+        setDone('Привязка снята');
+      }
+      onChanged();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось изменить привязку'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const linkedMini = apps.find((a) => a.id === bot.miniAppId);
+  const miniStatus = linkedMini
+    ? `привязано: ${linkedMini.name} (${STATUS[linkedMini.status ?? 'pending']})`
+    : bot.miniAppId
+      ? 'привязанное приложение не в вашем списке'
+      : 'мини-приложение не привязано';
+
+  const addCommand = () => {
+    const cmd = newCmd.trim().replace(/^\//, '').toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(cmd)) {
+      setError('Команда — только латиница, цифры и подчёркивание, например: start');
+      return;
+    }
+    if (commands.some((c) => c.command === cmd)) {
+      setError('Такая команда уже есть');
+      return;
+    }
+    setCommands([...commands, { command: cmd, ...(newCmdDesc.trim() ? { description: newCmdDesc.trim() } : {}) }]);
+    setNewCmd('');
+    setNewCmdDesc('');
+    setError('');
+  };
+
+  return (
+    <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 8 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Ionicons name="hardware-chip-outline" size={20} color={theme.accent} />
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 16 }}>{bot.displayName || bot.username}</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12 }}>@{bot.username}</Text>
+        </View>
+        <Pressable onPress={() => onRotateRequest(bot)} accessibilityRole="button" style={{ paddingHorizontal: 10, paddingVertical: 6 }}>
+          <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 13 }}>Новый токен</Text>
+        </Pressable>
+      </View>
+      <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Мини: {bot.miniAppName ?? miniStatus}</Text>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Webhook</Text>
+      <TextInput value={webhookUrl} onChangeText={setWebhookUrl} placeholder="https://ваш-сервер/webhook" placeholderTextColor={theme.textSecondary} autoCapitalize="none" autoCorrect={false} style={input} />
+      <TextInput value={webhookSecret} onChangeText={setWebhookSecret} placeholder="Новый секрет webhook (пусто — не менять)" placeholderTextColor={theme.textSecondary} autoCapitalize="none" autoCorrect={false} secureTextEntry style={input} />
+      <Pressable
+        onPress={() =>
+          void patch(
+            { webhookUrl: webhookUrl.trim() || null, ...(webhookSecret.trim() ? { webhookSecret: webhookSecret.trim() } : {}) },
+            'Webhook сохранён',
+          )}
+        disabled={busy}
+        accessibilityRole="button"
+        style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
+      >
+        <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить webhook</Text>
+      </Pressable>
+
+      <Pressable
+        onPress={() => void patch({ canReadAll: !bot.canReadAll }, 'Настройка сохранена')}
+        disabled={busy}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: Boolean(bot.canReadAll) }}
+        style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}
+      >
+        <Ionicons name={bot.canReadAll ? 'checkbox' : 'square-outline'} size={22} color={bot.canReadAll ? theme.accent : theme.textSecondary} />
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: theme.textPrimary }}>Читать все сообщения в чатах</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Бот видит каждое сообщение в группах, где состоит, включая сообщения людей. Без флага ему приходят только команды и обращения к нему.</Text>
+        </View>
+      </Pressable>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Команды бота</Text>
+      {commands.length === 0 ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Команд пока нет.</Text> : null}
+      {commands.map((c) => (
+        <View key={c.command} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text style={{ color: theme.accent, fontWeight: '800' }} numberOfLines={1}>/{c.command}</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13, flex: 1 }} numberOfLines={1}>{c.description ?? ''}</Text>
+          <Pressable onPress={() => setCommands(commands.filter((x) => x.command !== c.command))} accessibilityRole="button" accessibilityLabel={`Убрать команду ${c.command}`} style={{ padding: 4 }}>
+            <Ionicons name="trash-outline" size={17} color={theme.danger} />
+          </Pressable>
+        </View>
+      ))}
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <TextInput value={newCmd} onChangeText={setNewCmd} placeholder="команда" placeholderTextColor={theme.textSecondary} autoCapitalize="none" autoCorrect={false} style={[input, { flex: 1 }]} />
+        <TextInput value={newCmdDesc} onChangeText={setNewCmdDesc} placeholder="описание" placeholderTextColor={theme.textSecondary} style={[input, { flex: 1.4 }]} />
+        <Pressable onPress={addCommand} accessibilityRole="button" style={{ height: 46, paddingHorizontal: 16, borderRadius: 14, backgroundColor: theme.background, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' }}>
+          <Text style={{ color: theme.accent, fontWeight: '800' }}>Добавить</Text>
+        </Pressable>
+      </View>
+      <Pressable
+        onPress={() => void patch({ commands }, 'Команды сохранены')}
+        disabled={busy}
+        accessibilityRole="button"
+        style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
+      >
+        <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить команды</Text>
+      </Pressable>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Мини-приложение бота</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        <Pressable
+          onPress={() => void linkMini(null)}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityState={{ selected: !bot.miniAppId }}
+          style={{ paddingHorizontal: 12, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: !bot.miniAppId ? theme.accent : theme.background, borderWidth: 1, borderColor: !bot.miniAppId ? theme.accent : theme.line }}
+        >
+          <Text style={{ color: !bot.miniAppId ? theme.onAccent : theme.textPrimary, fontWeight: '700' }}>Нет</Text>
+        </Pressable>
+        {apps.map((a) => {
+          const on = bot.miniAppId === a.id;
+          return (
+            <Pressable
+              key={a.id}
+              onPress={() => void linkMini(a.id)}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityState={{ selected: on }}
+              style={{ paddingHorizontal: 12, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: on ? theme.accent : theme.background, borderWidth: 1, borderColor: on ? theme.accent : theme.line }}
+            >
+              <Text style={{ color: on ? theme.onAccent : theme.textPrimary, fontWeight: '700' }}>{a.name}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {error ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{error}</Text> : null}
+      {done ? <Text style={{ color: theme.success, fontSize: 12.5 }}>{done}</Text> : null}
     </View>
   );
 }

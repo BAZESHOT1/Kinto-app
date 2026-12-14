@@ -1,5 +1,6 @@
 /**
- * Общий кэш расшифрованных изображений сообщений (LRU ~128 МБ, как байтовый кэш voicePlayback).
+ * Общий кэш расшифрованных изображений сообщений (LRU, лимит 32/128/512 МБ настраивается
+ * в «Хранилище», по умолчанию 128 МБ — как байтовый кэш voicePlayback).
  *
  * Ключ: id объекта файла (+ id ключа файла, если есть в ссылке на файл) — одна и та же
  * картинка в ленте, альбоме и галерее вложений скачивается/расшифровывается один раз.
@@ -14,9 +15,30 @@
  * Повторные одновременные загрузки одного файла дедуплицируются (inflight), как loadAvatar.
  */
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
+import { syncKv } from '../../storage/kv';
 import { isAnimatedWebp } from '../stickers/stickerImage';
 
-const CACHE_MAX_BYTES = 128 * 1024 * 1024;
+/**
+ * Лимит кэша задаётся в настройках («Хранилище»): 32/128/512 МБ, ключ syncKv
+ * `sg:media-cache-mb`, по умолчанию 128. Применяется к следующим вытеснениям;
+ * при уменьшении лимита кэш сразу подрезается (setMediaCacheMaxMb → trimCache).
+ */
+export const MEDIA_CACHE_MB_OPTIONS = [32, 128, 512] as const;
+export type MediaCacheMb = (typeof MEDIA_CACHE_MB_OPTIONS)[number];
+export const MEDIA_CACHE_MB_KEY = 'sg:media-cache-mb';
+const DEFAULT_MEDIA_CACHE_MB: MediaCacheMb = 128;
+
+function loadMediaCacheMb(): MediaCacheMb {
+  try {
+    const raw = syncKv.getNumber(MEDIA_CACHE_MB_KEY, DEFAULT_MEDIA_CACHE_MB);
+    return (MEDIA_CACHE_MB_OPTIONS as readonly number[]).includes(raw) ? (raw as MediaCacheMb) : DEFAULT_MEDIA_CACHE_MB;
+  } catch {
+    return DEFAULT_MEDIA_CACHE_MB;
+  }
+}
+
+let mediaCacheMb: MediaCacheMb = loadMediaCacheMb();
+let cacheMaxBytes = mediaCacheMb * 1024 * 1024;
 
 export interface MediaCacheEntry {
   uri: string;
@@ -66,18 +88,72 @@ function cacheDelete(key: string): void {
   cacheBytes -= entry.bytesLen;
 }
 
+/** Вытеснить старейшие записи, пока суммарный размер не влезет в текущий лимит. */
+function trimCache(): void {
+  while (cacheBytes > cacheMaxBytes && cache.size > 0) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cacheDelete(oldest);
+  }
+}
+
 function cachePut(key: string, entry: MediaCacheEntry): void {
-  if (entry.bytesLen > CACHE_MAX_BYTES) return; // один файл больше всего кэша — не держим
+  if (entry.bytesLen > cacheMaxBytes) return; // один файл больше всего кэша — не держим
   const prev = cache.get(key);
   if (prev) cacheBytes -= prev.bytesLen;
   cache.delete(key);
   cache.set(key, entry);
   cacheBytes += entry.bytesLen;
-  while (cacheBytes > CACHE_MAX_BYTES && cache.size > 1) {
+  while (cacheBytes > cacheMaxBytes && cache.size > 1) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined || oldest === key) break;
     cacheDelete(oldest);
   }
+}
+
+/* ------------------------------------------ статистика/лимит (экран «Хранилище») */
+
+export interface MediaCacheStats {
+  /** Суммарный размер исходных байтов (как bytesLen записей; data-URI в памяти ~на треть длиннее). */
+  bytes: number;
+  count: number;
+  maxBytes: number;
+  maxMb: MediaCacheMb;
+}
+
+export function getMediaCacheStats(): MediaCacheStats {
+  return { bytes: cacheBytes, count: cache.size, maxBytes: cacheMaxBytes, maxMb: mediaCacheMb };
+}
+
+export function getMediaCacheMaxMb(): MediaCacheMb {
+  return mediaCacheMb;
+}
+
+/**
+ * Установить лимит кэша (32/128/512 МБ): значение не из списка откатывается к 128.
+ * Сохраняется в syncKv и применяется сразу: при уменьшении старейшие записи вытесняются.
+ * Уже открытые копии (data-URI в компонентах/lightbox) не страдают — строки иммутабельны.
+ */
+export function setMediaCacheMaxMb(mb: number): MediaCacheMb {
+  const next = (MEDIA_CACHE_MB_OPTIONS as readonly number[]).includes(mb) ? (mb as MediaCacheMb) : DEFAULT_MEDIA_CACHE_MB;
+  mediaCacheMb = next;
+  cacheMaxBytes = next * 1024 * 1024;
+  try {
+    syncKv.setNumber(MEDIA_CACHE_MB_KEY, next);
+  } catch {
+    /* хранилище недоступно — лимит живёт до перезапуска */
+  }
+  trimCache();
+  return next;
+}
+
+/**
+ * Полностью очистить кэш картинок. Идущие загрузки (inflight) по завершении снова
+ * положат результат в кэш — это нормально; уже показанным картинкам не вредит.
+ */
+export function clearMediaCache(): void {
+  cache.clear();
+  cacheBytes = 0;
 }
 
 /** Синхронный хит кэша (мгновенный URI без спиннера); заодно двигает запись в хвост LRU. */

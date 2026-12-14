@@ -102,7 +102,7 @@ function MiniScreen() {
           <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, height: 46, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line }}>
             <Ionicons name="search" size={18} color={theme.textSecondary} />
             <TextInput value={q} onChangeText={setQ} placeholder="Поиск приложений" placeholderTextColor={theme.textSecondary} style={{ flex: 1, color: theme.textPrimary, fontSize: 16 }} accessibilityLabel="Поиск мини-приложений" />
-            {q ? <Pressable onPress={() => setQ('')} hitSlop={8} accessibilityLabel="Очистить поиск"><Ionicons name="close-circle" size={18} color={theme.textDisabled} /></Pressable> : null}
+            {q ? <Pressable onPress={() => setQ('')} hitSlop={8} accessibilityRole="button" accessibilityLabel="Очистить поиск"><Ionicons name="close-circle" size={18} color={theme.textDisabled} /></Pressable> : null}
           </View>
           <Pressable onPress={() => router.push('/mini-dev' as never)} accessibilityRole="button" accessibilityLabel="Мои приложения" style={{ height: 46, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 }}>
             <Ionicons name="code-slash-outline" size={18} color={theme.textPrimary} />
@@ -264,8 +264,8 @@ function MiniDetailSheet({ app, onClose, onLaunch }: { app: MiniApp | null; onCl
 function Chip({ label, icon, count, active, small, onPress }: { label: string; icon?: string; count?: number; active: boolean; small?: boolean; onPress: () => void }) {
   const theme = useTheme();
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityState={{ selected: active }}
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: small ? 11 : 14, height: small ? 30 : 38, borderRadius: 19, backgroundColor: active ? theme.accent : theme.surface, borderWidth: 1, borderColor: active ? theme.accent : theme.line }}>
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: active }}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: small ? 11 : 14, minHeight: small ? 30 : 38, paddingVertical: 4, borderRadius: 19, backgroundColor: active ? theme.accent : theme.surface, borderWidth: 1, borderColor: active ? theme.accent : theme.line }}>
       {icon ? <Ionicons name={icon as never} size={16} color={active ? theme.onAccent : theme.textSecondary} /> : null}
       <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '700', fontSize: small ? 12.5 : 14 }}>{label}</Text>
       {count ? <Text style={{ color: active ? theme.onAccent : theme.textDisabled, fontSize: 12 }}>{count}</Text> : null}

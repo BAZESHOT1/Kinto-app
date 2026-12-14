@@ -69,6 +69,30 @@ function UserProfileScreen() {
   const blockedByMe = Boolean(profile?.blockedByMe);
   const blockedMe = Boolean(profile?.blockedMe);
   const canChat = Boolean(profile) && !isSelf && !blockedByMe;
+  const isBot = api.isBotFlag(profile);
+  const botMiniAppId = api.botMiniAppIdOf(profile);
+  const botDescription = (profile as unknown as { description?: string } | undefined)?.description;
+  const [botCommands, setBotCommands] = React.useState<api.BotCommand[]>([]);
+  React.useEffect(() => {
+    setBotCommands([]);
+    if (!isBot || !profile?.userId) return undefined;
+    let alive = true;
+    // Hub пускает не-владельца к командам только как участника чата с ботом:
+    // если прямой чат уже есть в кэше — предъявляем его id.
+    const directChatId = qc
+      .getQueriesData<Chat[]>({ queryKey: ['chats'] })
+      .flatMap(([, list]) => (Array.isArray(list) ? list : []))
+      .find((c) => c.type === 'direct' && c.members.some((m) => m.username.toLowerCase() === profile.username.toLowerCase()))?.id;
+    void api.api
+      .botCommands(profile.userId, directChatId)
+      .then((cmds) => {
+        if (alive) setBotCommands(cmds);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [isBot, profile?.userId]);
 
   const share = React.useCallback(async () => {
     const title = profile?.displayName ? `${profile.displayName} · Kinto` : `@${username} · Kinto`;
@@ -211,7 +235,8 @@ function UserProfileScreen() {
         ...(canChat
           ? [
               { key: 'write', icon: 'chatbubble-outline' as const, label: 'Написать', disabled: creating, onPress: () => void openChat('server') },
-              { key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => void startCall() },
+              // Боту звонить нельзя.
+              ...(isBot ? [] : [{ key: 'call', icon: 'call-outline' as const, label: 'Звонок', onPress: () => void startCall() }]),
             ]
           : []),
         {
@@ -230,7 +255,8 @@ function UserProfileScreen() {
   const more: SheetAction[] = [
     ...(canChat
       ? [
-          { key: 'secret', icon: 'lock-closed-outline' as const, label: 'Начать секретный чат', onPress: () => void openChat('e2e') },
+          // Секретный (E2E) чат с ботом не нужен — только обычный серверный.
+          ...(isBot ? [] : [{ key: 'secret', icon: 'lock-closed-outline' as const, label: 'Начать секретный чат', onPress: () => void openChat('e2e') }]),
           { key: 'invite', icon: 'person-add-outline' as const, label: 'Пригласить в группу или канал', onPress: () => setInviteOpen(true) },
         ]
       : []),
@@ -274,12 +300,12 @@ function UserProfileScreen() {
       >
         <InfoHeader
           name={title}
-          subtitle={isSelf || profile.online ? 'в сети' : lastSeenLabel(profile.lastSeenAt)}
-          subtitleAccent={isSelf || profile.online}
+          subtitle={isBot ? 'бот' : isSelf || profile.online ? 'в сети' : lastSeenLabel(profile.lastSeenAt)}
+          subtitleAccent={!isBot && (isSelf || profile.online)}
           avatar={shown.avatar ?? null}
-          nodeOnline={nodeOnline}
-          moduleOnline={moduleOnline}
-          tag={roleLabel}
+          nodeOnline={isBot ? undefined : nodeOnline}
+          moduleOnline={isBot ? undefined : moduleOnline}
+          tag={isBot ? 'бот' : roleLabel}
         />
         <InfoQuickActions actions={quickActions} />
         {blockedByMe ? (
@@ -291,13 +317,17 @@ function UserProfileScreen() {
         <PeerDetails
           profile={shown}
           username={profile.username}
-          badgeFacts={{
-            createdAt: profile.createdAt,
-            sharedChats: profile.sharedChats?.length ?? 0,
-            nodeOnline,
-            hasNodes: mine ? Boolean(mine.nodes?.length) : undefined,
-            moduleOnline,
-          }}
+          badgeFacts={
+            isBot
+              ? undefined
+              : {
+                  createdAt: profile.createdAt,
+                  sharedChats: profile.sharedChats?.length ?? 0,
+                  nodeOnline,
+                  hasNodes: mine ? Boolean(mine.nodes?.length) : undefined,
+                  moduleOnline,
+                }
+          }
           onEdit={
             isSelf
               ? (field, value) => {
@@ -308,6 +338,42 @@ function UserProfileScreen() {
           }
         />
 
+        {isBot ? (
+          <View style={{ gap: 10, marginTop: 10 }}>
+            {botDescription && botDescription !== shown.bio ? (
+              <GlassCard padding={12}>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>Описание</Text>
+                <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 20, marginTop: 4 }}>{botDescription}</Text>
+              </GlassCard>
+            ) : null}
+            {botMiniAppId ? (
+              <Btn
+                title="Открыть приложение"
+                onPress={() => router.push({ pathname: '/mini-app', params: { id: botMiniAppId } } as never)}
+              />
+            ) : null}
+            {botCommands.length ? (
+              <GlassCard padding={12}>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>Команды</Text>
+                {botCommands.map((c) => (
+                  <View key={c.command} style={{ flexDirection: 'row', gap: 8, alignItems: 'baseline', marginTop: 6 }}>
+                    <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '800' }} numberOfLines={1}>
+                      /{c.command}
+                    </Text>
+                    {c.description ? (
+                      <Text style={{ color: theme.textSecondary, fontSize: 13, flex: 1 }} numberOfLines={2}>
+                        {c.description}
+                      </Text>
+                    ) : null}
+                  </View>
+                ))}
+              </GlassCard>
+            ) : null}
+          </View>
+        ) : null}
+
+        {!isBot ? (
+          <>
         <View style={{ marginTop: 10 }}>
           <InfoTabs tabs={tabs} value={activeTab} onChange={setTab} />
         </View>
@@ -325,6 +391,8 @@ function UserProfileScreen() {
             <ModulesList profile={profile} />
           )}
         </MotiView>
+          </>
+        ) : null}
       </InfoPage>
 
       <ActionSheet visible={moreOpen} actions={more} onClose={() => setMoreOpen(false)} />

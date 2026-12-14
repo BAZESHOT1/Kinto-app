@@ -21,6 +21,8 @@ export interface MiniInit {
   declared: string[];
   granted: string[];
   denied: string[];
+  /** Параметр запуска из диплинка бота (?startapp=), если задан. */
+  startParam?: string;
 }
 export type MiniRpcResult = { ok: true; data: unknown } | { ok: false; error: string; scope?: string };
 

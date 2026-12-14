@@ -5,7 +5,7 @@
  */
 import { TabSlide } from '../../src/components/transitions/TabSlide';
 import React from 'react';
-import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Platform, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
@@ -28,6 +28,7 @@ import { logout } from '../../src/data/auth';
 import { useStore } from '../../src/state/useStore';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
 import { replayTour } from '../../src/components/tour/tourStore';
+import { openShortcutsHelp } from '../../src/components/GlobalHotkeys';
 
 /** Описание одной строки-раздела на главной странице настроек. */
 interface SectionRow {
@@ -91,6 +92,14 @@ const SECTION_ROWS: SectionRow[] = [
     keywords: ['api', 'ключ', 'ключи', 'токен', 'разработчик', 'виджет', 'интеграция'],
   },
   {
+    key: 'storage',
+    icon: 'archive-outline',
+    title: 'Хранилище',
+    subtitle: 'Кэш медиа, голосовых, аватарок и стикеров',
+    route: '/settings/storage',
+    keywords: ['хранилище', 'кэш', 'кеш', 'память', 'размер', 'очистить', 'медиа', 'storage', 'cache'],
+  },
+  {
     key: 'about',
     icon: 'information-circle-outline',
     title: 'О приложении',
@@ -134,6 +143,9 @@ function SettingsScreen() {
   const adminVisible = isAdmin && match('админка', 'админ', 'управление', 'аккаунты', 'сеть');
   const logoutVisible = match('выйти', 'выход', 'аккаунт', 'logout');
   const tourVisible = match('обучение', 'тур', 'инструкция', 'подсказки', 'первый запуск');
+  // Горячие клавиши — только web (на native физической клавиатуры нет).
+  const shortcutsVisible =
+    Platform.OS === 'web' && match('горячие клавиши', 'клавиатура', 'клавиши', 'shortcut', 'hotkey', 'ctrl');
 
   const visibleRows = SECTION_ROWS.filter(
     (row) => match(row.title, row.subtitle, ...row.keywords) && (row.key !== 'network' || hasNetworkAccess(me.data)),
@@ -146,6 +158,7 @@ function SettingsScreen() {
     modulesVisible ||
     adminVisible ||
     tourVisible ||
+    shortcutsVisible ||
     logoutVisible ||
     visibleRows.length > 0;
 
@@ -306,6 +319,20 @@ function SettingsScreen() {
                     title="Обучение приложению"
                     subtitle="Короткий тур по основным функциям"
                     onPress={() => replayTour()}
+                  />
+                </GlassCard>
+              </SettingsSection>
+            ) : null}
+
+            {/* --------------------------------------- горячие клавиши --- */}
+            {shortcutsVisible ? (
+              <SettingsSection title="Клавиатура" delay={110}>
+                <GlassCard>
+                  <SettingsRow
+                    icon="keypad-outline"
+                    title="Горячие клавиши"
+                    subtitle="Ctrl/⌘+K, 1–3, N и справка по клавише «?»"
+                    onPress={() => openShortcutsHelp()}
                   />
                 </GlassCard>
               </SettingsSection>

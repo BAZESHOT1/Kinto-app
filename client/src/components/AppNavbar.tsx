@@ -174,6 +174,7 @@ export function AppNavbar() {
             onHoverOut={() => setHoverKey((cur) => (cur === item.key ? null : cur))}
             accessibilityRole="tab"
             accessibilityLabel={item.label}
+            accessibilityHint={item.key === 'chats' ? 'Долгое нажатие — прочитать все сообщения' : undefined}
             accessibilityState={{ selected: active }}
             style={[
               styles.sideItem,
@@ -181,7 +182,7 @@ export function AppNavbar() {
             ]}
           >
             <Ionicons name={item.icon} size={26} color={active ? theme.textPrimary : theme.textSecondary} />
-            <Text style={{ color: active ? theme.textPrimary : theme.textSecondary, fontWeight: active ? '800' : '500', fontSize: 22 }}>
+            <Text maxFontSizeMultiplier={1.3} style={{ color: active ? theme.textPrimary : theme.textSecondary, fontWeight: active ? '800' : '500', fontSize: 22 }}>
               {item.label}
             </Text>
             {item.key === 'chats' && unread > 0 ? (
@@ -437,6 +438,7 @@ function MobileDock({
                 delayLongPress={350}
                 accessibilityRole="tab"
                 accessibilityLabel={`${tile.label}${tile.badge ? `, непрочитанных ${tile.badge}` : ''}`}
+                accessibilityHint={tile.id === 'chats' ? 'Долгое нажатие — прочитать все сообщения' : undefined}
                 accessibilityState={{ selected: active }}
                 containerStyle={{ flex: 1 }}
                 style={styles.mobileTile}
@@ -454,6 +456,7 @@ function MobileDock({
                     numberOfLines={1}
                     adjustsFontSizeToFit
                     minimumFontScale={0.8}
+                    maxFontSizeMultiplier={1.3}
                     style={{ color, fontSize: 11, fontWeight: active ? '700' : '500', maxWidth: '100%' }}
                   >
                     {tile.label}

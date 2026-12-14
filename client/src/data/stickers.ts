@@ -45,6 +45,30 @@ export function peekStickerBytes(objectId: string): Uint8Array | null {
   return filesDone.get(objectId) ?? null;
 }
 
+/** Статистика in-memory кэша расшифрованных стикеров (экран «Хранилище»): сумма байтов готовых файлов. */
+export interface StickerCacheStats {
+  bytes: number;
+  count: number;
+}
+
+export function getStickerCacheStats(): StickerCacheStats {
+  let bytes = 0;
+  filesDone.forEach((b) => {
+    bytes += b.length;
+  });
+  return { bytes, count: filesDone.size };
+}
+
+/**
+ * Сбросить in-memory кэш стикеров. Уже смонтированные StickerView держат своё состояние
+ * (data-URI/JSON) и не ломаются; идущие загрузки по завершении снова положат байты в кэш.
+ * Дисковые dotLottie-файлы native чистит экран «Хранилище» отдельно (префиксы stk-).
+ */
+export function clearStickerCache(): void {
+  filesDone.clear();
+  files.clear();
+}
+
 export function loadStickerBytes(objectId: string, key: string): Promise<Uint8Array> {
   if (!objectId || !key) return Promise.reject(new Error('sticker_unavailable'));
   let p = files.get(objectId);

@@ -7,6 +7,7 @@ import { useTheme } from '../../theme/useTheme';
 import { useIsWide } from '../../theme/useIsWide';
 import { type ViewMessage } from '../../data/messaging';
 import { getCachedMediaUri, loadMediaUri, mediaCacheKey } from './mediaCache';
+import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 
 /** Ключ записи галереи: сообщение + файл (смена файла не показывает прежнюю картинку). */
 const galKey = (m: ViewMessage) => `${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`;
@@ -33,6 +34,10 @@ export function AttachmentsGallery({
   const [failed, setFailed] = React.useState<Record<string, true>>({});
   const [loading, setLoading] = React.useState(false);
   const [viewer, setViewer] = React.useState<{ uri: string; name: string; id: string } | null>(null);
+  // Экономия трафика: недостающие превью грузим только по нажатию на плитку.
+  const saverActive = useDataSaverActive();
+  const [requested, setRequested] = React.useState<Record<string, true>>({});
+  const requestedKey = Object.keys(requested).sort().join('|');
 
   const media = React.useMemo<MediaThumb[]>(
     () =>
@@ -54,7 +59,11 @@ export function AttachmentsGallery({
       if (hit) hits[galKey(m.message)] = hit;
     }
     if (Object.keys(hits).length) setUris((prev) => ({ ...prev, ...hits }));
-    const missing = media.filter((m) => !hits[galKey(m.message)] && !failed[galKey(m.message)]);
+    const autoAllowed = isAutoLoadAllowed();
+    const missing = media.filter((m) => {
+      const k = galKey(m.message);
+      return !hits[k] && !failed[k] && (autoAllowed || requested[k]);
+    });
     if (!missing.length) return undefined;
     setLoading(true);
     void (async () => {
@@ -80,7 +89,7 @@ export function AttachmentsGallery({
     };
     // uris/failed намеренно не в зависимостях — догрузка идёт одним проходом
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, mediaKey]);
+  }, [visible, mediaKey, saverActive, requestedKey]);
 
   React.useEffect(() => {
     if (!visible) {
@@ -115,7 +124,9 @@ export function AttachmentsGallery({
             </View>
           ) : (
             media.map((m, index) => {
-              const uri = uris[galKey(m.message)] ?? getCachedMediaUri(m.message);
+              const key = galKey(m.message);
+              const uri = uris[key] ?? getCachedMediaUri(m.message);
+              const gatedThumb = !uri && saverActive && !requested[key] && !failed[key];
               return (
                 <MotiView
                   key={m.id}
@@ -125,7 +136,10 @@ export function AttachmentsGallery({
                   style={[styles.tileWrap, { width: wide ? '24%' : '31.5%' }]}
                 >
                   <Pressable
-                    onPress={() => uri && setViewer({ uri, name: m.name, id: m.id })}
+                    onPress={() => {
+                      if (gatedThumb) setRequested((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+                      else if (uri) setViewer({ uri, name: m.name, id: m.id });
+                    }}
                     accessibilityRole="button"
                     accessibilityLabel="Открыть фотографию"
                     style={({ pressed }) => [styles.tile, { backgroundColor: theme.surface, borderColor: theme.line, opacity: pressed ? 0.85 : 1 }]}
@@ -142,8 +156,15 @@ export function AttachmentsGallery({
                         placeholder={m.message.file?.blur ? { blurhash: m.message.file.blur, width: 24, height: 24 } : undefined}
                         placeholderContentFit="cover"
                       />
-                    ) : failed[galKey(m.message)] ? (
+                    ) : failed[key] ? (
                       <Ionicons name="alert-circle-outline" size={24} color={theme.warning} />
+                    ) : gatedThumb ? (
+                      <>
+                        {m.message.file?.blur ? (
+                          <ExpoImage source={null} placeholder={{ blurhash: m.message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFill as never} />
+                        ) : null}
+                        <Ionicons name="image-outline" size={24} color={theme.textSecondary} />
+                      </>
                     ) : (
                       <ActivityIndicator color={theme.accent} />
                     )}

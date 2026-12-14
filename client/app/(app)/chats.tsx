@@ -64,6 +64,7 @@ import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
 import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
+import { BotBadge } from '../../src/components/chat/BotBadge';
 import { MobileChatHeader, type ChatFolderKey, type ChatFoldersConfig } from '../../src/components/chat/MobileChatHeader';
 import { syncKv } from '../../src/storage/kv';
 import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
@@ -1829,6 +1830,28 @@ export function ChatsList() {
     collapseSearch();
   }, [collapseSearch]);
 
+  // Esc из GlobalHotkeys: сворачиваем активный поиск (cancelable-событие —
+  // предотвратить его значит «поиск был активен и закрыт», GlobalHotkeys
+  // тогда не делает router.back). Ставим после closeMobileSearch: эффект
+  // sg-focus-search выше объявлен раньше этих колбэков.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const closeSearch = (e: Event) => {
+      if (!mobileSearchOpen && !searchExpanded) return;
+      e.preventDefault();
+      closeMobileSearch();
+      try {
+        const host = document.getElementById('sg-chats-search');
+        const input = host?.querySelector('input') as HTMLInputElement | null;
+        input?.blur();
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener('sg-close-search', closeSearch);
+    return () => window.removeEventListener('sg-close-search', closeSearch);
+  }, [closeMobileSearch, mobileSearchOpen, searchExpanded]);
+
   /* -------------------------------------------------------------- клавиатура */
 
   useEffect(() => {
@@ -2612,7 +2635,7 @@ export function ChatsList() {
       {/* Поиск поверх списка чатов: всё под ним размыто (история и результаты). */}
       {searchExpanded ? (
         <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom }]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityLabel="Закрыть поиск">
+          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel="Закрыть поиск">
             <Glass radius={0} borderWidth={0} intensity={60} fill={theme.dark ? 'rgba(0,0,0,0.55)' : 'rgba(255,255,255,0.55)'} style={StyleSheet.absoluteFill} />
           </Pressable>
           {search.trim() ? (
@@ -3452,7 +3475,8 @@ export function ChatRow({
   const timeStr = last ? timeAgo(last.createdAt) : '';
   const pendingRequests = chat.pendingRequests ?? 0;
   const showRequests = pendingRequests > 0 && hasRight(chat, myUsername, 'manageRequests');
-  const online = Boolean(peer?.nodeOnline || peer?.moduleOnline);
+  const peerIsBot = chat.type === 'direct' && api.isBotFlag(peer);
+  const online = !peerIsBot && Boolean(peer?.nodeOnline || peer?.moduleOnline);
   const showChecks =
     Boolean(last && last.senderUsername === myUsername) &&
     (typeof last?.delivered === 'boolean' || typeof last?.read === 'boolean');
@@ -3529,6 +3553,7 @@ export function ChatRow({
       accessibilityLabel={`${selecting ? (selected ? 'Снять выбор с ' : 'Выбрать ') : 'Открыть '}${title}${
         unread ? `, непрочитанных ${unread}` : ''
       }${muted ? ', без звука' : ''}${pinned ? ', закреплён' : ''}`}
+      accessibilityHint={selecting ? 'Долгое нажатие — выбрать чат' : onMenu ? 'Долгое нажатие — меню чата' : undefined}
       style={({ pressed, hovered }) => [
         styles.row,
         {
@@ -3596,8 +3621,8 @@ export function ChatRow({
               squircle={mobileCompact}
               hasModule={false}
               hasNode={false}
-              nodeOnline={peer?.nodeOnline}
-              moduleOnline={peer?.moduleOnline}
+              nodeOnline={peerIsBot ? undefined : peer?.nodeOnline}
+              moduleOnline={peerIsBot ? undefined : peer?.moduleOnline}
               avatar={peer?.avatar ?? chat.avatar ?? null}
             />
           )}
@@ -3626,6 +3651,7 @@ export function ChatRow({
             >
               {title}
             </Text>
+            {peerIsBot ? <BotBadge /> : null}
             {muted ? <Ionicons name="notifications-off" size={12} color={theme.textDisabled} /> : null}
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, flexShrink: 0 }}>
@@ -3789,13 +3815,14 @@ function UserRow({
   onPress: () => void;
 }) {
   const theme = useTheme();
-  const online = Boolean(user.nodeOnline || user.moduleOnline);
+  const userIsBot = api.isBotFlag(user);
+  const online = !userIsBot && Boolean(user.nodeOnline || user.moduleOnline);
   return (
     <PressableScale
       pressedScale={0.985}
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`Написать ${user.displayName}, @${user.username}`}
+      accessibilityLabel={`Написать ${user.displayName}, @${user.username}${userIsBot ? ', бот' : ''}`}
       style={({ pressed }) => [
         styles.row,
         { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
@@ -3807,16 +3834,19 @@ function UserRow({
           size={48}
           hasModule={false}
           hasNode={false}
-          nodeOnline={user.nodeOnline}
-          moduleOnline={user.moduleOnline}
+          nodeOnline={userIsBot ? undefined : user.nodeOnline}
+          moduleOnline={userIsBot ? undefined : user.moduleOnline}
           avatar={user.avatar}
         />
         {online ? <View style={[styles.onlineDot, { backgroundColor: theme.success, borderColor: theme.background }]} /> : null}
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 15 }} numberOfLines={1}>
-          {user.displayName || user.username}
-        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 15, flexShrink: 1 }} numberOfLines={1}>
+            {user.displayName || user.username}
+          </Text>
+          {userIsBot ? <BotBadge /> : null}
+        </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
           <Text style={{ color: theme.textSecondary, fontSize: 12.5 }} numberOfLines={1}>
             @{user.username}

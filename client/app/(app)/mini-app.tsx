@@ -12,16 +12,17 @@ import { activateMiniApp, deactivateMiniApp } from '../../src/components/mini/Mi
  */
 export default function MiniAppScreen() {
   const theme = useTheme();
-  const params = useLocalSearchParams<{ id: string; name?: string; iconUrl?: string }>();
+  const params = useLocalSearchParams<{ id: string; name?: string; iconUrl?: string; startParam?: string }>();
   const id = String(params.id ?? '');
   const name = params.name;
   const iconUrl = params.iconUrl;
+  const startParam = typeof params.startParam === 'string' && params.startParam ? params.startParam : undefined;
 
   React.useEffect(() => {
     if (!id) return undefined;
-    activateMiniApp({ id, ...(name ? { name } : {}), ...(iconUrl ? { iconUrl } : {}) });
+    activateMiniApp({ id, ...(name ? { name } : {}), ...(iconUrl ? { iconUrl } : {}), startParam });
     return () => deactivateMiniApp(id);
-  }, [id, name, iconUrl]);
+  }, [id, name, iconUrl, startParam]);
 
   return <View style={{ flex: 1, backgroundColor: theme.background }} />;
 }

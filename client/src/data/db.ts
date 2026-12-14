@@ -921,3 +921,70 @@ export async function prunePersistedBytes(): Promise<void> {
     total -= g.size;
   }
 }
+
+/* ------------------------------------------- размеры для экрана «Хранилище» ---- */
+
+/**
+ * Объёмы черновиков с вложениями (persisted bytes: native — файлы sg-outbox-bytes,
+ * web — IndexedDB/localStorage) и очереди отправки (outbox). Только чтение:
+ * размеры — по метаданным индекса (native/web) и JSON-длине записей outbox.
+ */
+export interface DraftsOutboxStats {
+  /** Суммарный размер файлов черновиков (байты). */
+  persistedBytes: number;
+  /** Число групп-черновиков (clientId). */
+  persistedGroups: number;
+  outboxCount: number;
+  /** Оценка размера записей outbox по JSON (символы ≈ байты). */
+  outboxBytes: number;
+}
+
+export async function getDraftsAndOutboxStats(): Promise<DraftsOutboxStats> {
+  const entries = await listPersistedEntries();
+  const groups = new Set<string>();
+  let persistedBytes = 0;
+  for (const e of entries) {
+    groups.add(e.clientId);
+    persistedBytes += e.size || 0;
+  }
+  const outbox = await listOutbox();
+  let outboxBytes = 0;
+  for (const item of outbox) {
+    try {
+      outboxBytes += JSON.stringify(item).length;
+    } catch {
+      /* ignore */
+    }
+  }
+  return { persistedBytes, persistedGroups: groups.size, outboxCount: outbox.length, outboxBytes };
+}
+
+/**
+ * Размер служебной KV-таблицы (`sg:kv:*` на web / таблица kv в SQLite на native):
+ * сумма длин ключей и значений. Это НЕ syncKv (MMKV/localStorage klinto:sync:) —
+ * тот слой экран «Хранилище» суммирует отдельно через syncKv.keys().
+ */
+export async function getDbKvStats(): Promise<{ bytes: number; keys: number }> {
+  if (Platform.OS === 'web') {
+    let bytes = 0;
+    let keys = 0;
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith('sg:kv:')) continue;
+        keys += 1;
+        bytes += key.length + (localStorage.getItem(key) ?? '').length;
+      }
+    } catch {
+      /* приватный режим */
+    }
+    return { bytes, keys };
+  }
+  const db = await native();
+  if (!db) return { bytes: 0, keys: 0 };
+  const rows = await db.getAllAsync<{ n: number; b: number }>(
+    'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) AS b FROM kv',
+  );
+  const row = rows[0];
+  return { bytes: Number(row?.b ?? 0), keys: Number(row?.n ?? 0) };
+}

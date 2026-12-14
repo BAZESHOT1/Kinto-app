@@ -30,6 +30,7 @@ import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoice
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
 import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
+import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
 import {
   getCachedTranscript,
@@ -200,6 +201,9 @@ function MediaImageInner({
   // если есть свободный play-слот (лимит stickerRuntime); вне экрана — статичный первый кадр.
   const visible = useMessageVisible(item.id);
   const playSlot = usePlaySlot(animated && visible);
+  // Экономия трафика: без нажатия картинку не качаем (из кэша и локальное превью — можно сразу).
+  const saverActive = useDataSaverActive();
+  const [userRequested, setUserRequested] = React.useState(false);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -210,6 +214,7 @@ function MediaImageInner({
       if (getCachedMediaEntry(item)?.animated) setAnimated(true);
       return undefined;
     }
+    if (!userRequested && !isAutoLoadAllowed()) return undefined;
     void (async () => {
       try {
         const uri = await loadMediaUri(item);
@@ -227,7 +232,7 @@ function MediaImageInner({
     return () => {
       cancelled = true;
     };
-  }, [item.id, item.file?.id, item.file?.key, previewUri]);
+  }, [item.id, item.file?.id, item.file?.key, previewUri, saverActive, userRequested]);
 
   const uri = previewUri ?? loadedUri;
   const blur = item.file?.blur;
@@ -237,6 +242,23 @@ function MediaImageInner({
 
   if (!uri) {
     const pendingUpload = Boolean(uploading);
+    // Экономия трафика и файл ещё не загружен: вместо автозагрузки — заглушка по нажатию.
+    if (!pendingUpload && saverActive && !userRequested && item.file?.id && !failed) {
+      return (
+        <Pressable
+          onPress={() => setUserRequested(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Загрузить фотографию"
+          style={[styles.mediaFrame, { width, height: blur || known ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}
+        >
+          {blur ? (
+            <Image source={null} placeholder={{ blurhash: blur, width: 32, height: 32 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
+          ) : null}
+          <Ionicons name="image-outline" size={26} color={theme.textSecondary} />
+          <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Нажмите, чтобы загрузить</Text>
+        </Pressable>
+      );
+    }
     return (
       <View style={[styles.mediaFrame, { width, height: blur || known ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}>
         {blur ? (
@@ -275,7 +297,7 @@ function MediaImageInner({
         cachePolicy="memory-disk"
         recyclingKey={cacheKey ?? item.file?.id ?? item.id}
         transition={0}
-        autoplay={animated ? visible && playSlot : undefined}
+        autoplay={animated ? visible && playSlot && !saverActive : undefined}
         onLoad={(e) => {
           // Размеры из payload уже задали высоту — перемерять не нужно; onLoad — только запасной вариант.
           if (known) return;
@@ -707,6 +729,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
           disabled={Boolean(transfer)}
           accessibilityRole="button"
           accessibilityLabel="Перемотка голосового сообщения"
+          accessibilityHint="Проведите по волне, чтобы перемотать голосовое"
         >
         <Animated.View
           style={[
@@ -787,6 +810,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
               hitSlop={6}
               accessibilityRole="button"
               accessibilityLabel={transcriptExpanded ? 'Скрыть расшифровку' : 'Показать расшифровку'}
+              accessibilityState={{ expanded: transcriptExpanded }}
               style={({ pressed }) => [styles.transcriptRow, { opacity: pressed ? 0.7 : 1 }]}
             >
               <Ionicons name={transcriptExpanded ? 'chevron-down' : 'chevron-forward'} size={13} color={played} />

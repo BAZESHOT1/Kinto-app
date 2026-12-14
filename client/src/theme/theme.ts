@@ -48,7 +48,7 @@ export interface Tokens {
 
 // Подложка с NEON-оттенком: тёмная — фиолетово-чёрная, светлая — тёплая с лавандой.
 // Оттенок сдвинут по hue при почти той же яркости, что и прежние нейтральные токены,
-// чтобы контраст пар text*/background|surface не ухудшался (textDisabled и так ниже AA).
+// чтобы контраст пар text*/background|surface не ухудшался (textDisabled поднят до AA ≥4.5:1).
 const dark: Tokens = {
   dark: true,
   background: '#08080E',
@@ -58,7 +58,7 @@ const dark: Tokens = {
   line: 'rgba(255,255,255,0.10)',
   textPrimary: '#FFFFFF',
   textSecondary: '#8E8E93',
-  textDisabled: '#636366',
+  textDisabled: '#85858B',
   accent: '#F5A623',
   accentSoft: 'rgba(245,166,35,0.16)',
   onAccent: '#1A1206',
@@ -90,7 +90,7 @@ const light: Tokens = {
   line: '#F1EAED',
   textPrimary: '#101828',
   textSecondary: '#667085',
-  textDisabled: '#98A2B3',
+  textDisabled: '#62707F',
   accent: '#E8850C',
   accentSoft: 'rgba(232,133,12,0.12)',
   onAccent: '#FFFFFF',

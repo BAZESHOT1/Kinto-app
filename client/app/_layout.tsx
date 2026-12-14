@@ -3,9 +3,12 @@
  * персист темы и сессии.
  */
 import 'react-native-get-random-values';
+import * as SplashScreen from 'expo-splash-screen';
 import { installAppLog } from '../src/debug/appLog';
+import { installCrashLogHandlers } from '../src/diagnostics/crashLog';
 
 installAppLog();
+installCrashLogHandlers();
 import React, { useEffect } from 'react';
 import { Image as BrandImage } from 'react-native';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -16,11 +19,20 @@ import { MotiView } from 'moti';
 import { Ionicons } from '@expo/vector-icons';
 import { ThemeProvider, DefaultTheme, DarkTheme } from '@react-navigation/native';
 import { AppState, Platform, View, ActivityIndicator, StyleSheet, Text } from 'react-native';
+
+// Native splash: удерживаем на module scope (не в компоненте — иначе уже поздно),
+// отпускает hideSplashOnce после темы+сессии+первого кадра. Web — no-op.
+try {
+  if (Platform.OS !== 'web') void SplashScreen.preventAutoHideAsync().catch(() => undefined);
+} catch {
+  /* нативный модуль недоступен (Expo Go/старый бинарник) — запуск без удержания */
+}
 import Head from 'expo-router/head';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { startPresencePolling } from '../src/data/presence';
-import { useTheme } from '../src/theme/useTheme';
+import { useTheme, useThemeHydrated, markThemeHydrated } from '../src/theme/useTheme';
+import { SkeletonBlock, SkeletonChatList } from '../src/components/skeletons/Skeleton';
 import { ACCENTS, type AccentName } from '../src/theme/theme';
 import { useBodyBackground } from '../src/theme/useBodyBackground';
 import { ToastHost } from '../src/components/Toast';
@@ -50,6 +62,7 @@ import { api, apiBase, ensureAccessToken, getSession, setSession, initSession, w
 import { applyServerPreferences, initPreferenceSync } from '../src/data/preferences';
 import { loadCaches, loadProfileCaches, preloadMessageCaches, loadCachedMessages, saveMessages, getCachedMe, getCachedChatPreviews, findCachedChat } from '../src/data/cache';
 import { ensureWebPushPermission, initPush, requestWebPushPermission } from '../src/push';
+import { registerAppServiceWorker } from '../src/web/appSw';
 import { showMeshLocalNotification } from '../src/push/local';
 import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
 import { flushSignedOfflineBatch } from '../src/mesh/OfflineSyncService';
@@ -60,6 +73,19 @@ import { previewTextOf } from '../src/data/voiceLabel';
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
 });
+
+/** Одноразовое скрытие native splash: повторные вызовы (обычный путь + failsafe) безопасны. */
+let splashHideAttempted = false;
+function hideSplashOnce(): void {
+  if (splashHideAttempted) return;
+  splashHideAttempted = true;
+  if (Platform.OS === 'web') return;
+  try {
+    void SplashScreen.hideAsync().catch(() => undefined);
+  } catch {
+    /* модуль недоступен / splash уже скрыт — не падаем */
+  }
+}
 
 /* -------------------------------------------------------------- realtime -- */
 
@@ -591,6 +617,14 @@ function RealtimeBridge() {
               ? patchMessage(event.chatId, messageId, (m: any) => ({ ...m, played: true }))
               : false;
             if (!patched) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'callback_answer' || event.type === 'message_callback_answer') {
+            // Ответ бота на нажатие инлайн-кнопки: всплывающий текст (Telegram showAlert-аналог).
+            const answerText =
+              (typeof event.text === 'string' && event.text) ||
+              (typeof event.answerText === 'string' && event.answerText) ||
+              (typeof event.body === 'string' && event.body) ||
+              '';
+            if (answerText) useStore.getState().pushToast({ kind: 'info', message: answerText });
           } else if (event.type === 'message_unhidden') {
             void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
           } else if (event.type === 'message_deleted') {
@@ -1210,6 +1244,13 @@ export default function RootLayout() {
   useBodyBackground();
   const [ready, setReady] = React.useState(false);
   const [mounted, setMounted] = React.useState(false);
+  // Тема из kv применена (native — async AsyncStorage; web — синхронный localStorage, флаг поднят сразу).
+  const themeReady = useThemeHydrated();
+  const [skeletonDetailed, setSkeletonDetailed] = React.useState(false);
+  const [startupTimedOut, setStartupTimedOut] = React.useState(false);
+  // Стартовый гейт: первый кадр отпускаем только когда тема и сессия готовы;
+  // failsafe 4 с гарантирует, что зависший kv/сессия не запрут пользователя за splash.
+  const startupReady = (ready && themeReady) || startupTimedOut;
 
   // Навигационная тема: фон прозрачный, чтобы единственным слоем был <body>.
   const navTheme = React.useMemo(() => {
@@ -1227,6 +1268,47 @@ export default function RootLayout() {
 
   useEffect(() => {
     setMounted(true);
+  }, []);
+
+  // Стартовые таймеры: >600 мс ожидания сессии — минимальный экран сменяет скелетон
+  // списка чатов (на web это SSR-разметка, быстрый логин скелетона не видит);
+  // 4 с — failsafe: тема помечается готовой и splash/гейт отпускаются принудительно.
+  useEffect(() => {
+    const detailedTimer = setTimeout(() => setSkeletonDetailed(true), 600);
+    const failsafeTimer = setTimeout(() => {
+      setStartupTimedOut(true);
+      markThemeHydrated();
+      hideSplashOnce();
+    }, 4000);
+    return () => {
+      clearTimeout(detailedTimer);
+      clearTimeout(failsafeTimer);
+    };
+  }, []);
+
+  // Native splash: скрываем после двойного rAF поверх кадра с поднятым стартовым гейтом.
+  useEffect(() => {
+    if (!startupReady || !mounted) return undefined;
+    let cancelled = false;
+    let inner = 0;
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => {
+        if (!cancelled) hideSplashOnce();
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(outer);
+      if (inner) cancelAnimationFrame(inner);
+    };
+  }, [startupReady, mounted]);
+
+  // Веб PWA: offline app-shell — регистрируем единый SW (app-sw.js, он же
+  // обслуживает push) после загрузки окна; ошибки глотаем, приложение без SW
+  // работает как раньше. Сама регистрация и тост обновления — в src/web/appSw.ts.
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    void registerAppServiceWorker().catch(() => undefined);
   }, []);
 
   // Веб: название вкладки всегда «Kinto». Часть экранов ставит title:'' —
@@ -1275,16 +1357,23 @@ export default function RootLayout() {
 
   useEffect(() => {
     void (async () => {
-      const savedTheme = await kv.get('sg:theme');
-      if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') useStore.getState().setThemeName(savedTheme);
-      // Акцентная палитра хранится отдельно от темы; неизвестное значение игнорируем.
-      const savedVariant = await kv.get('sg:ui-variant');
-      if (savedVariant === 'liquid' || savedVariant === 'brand') useStore.setState({ uiVariant: savedVariant });
-      const savedAccent = await kv.get('sg:accent');
-      if (savedAccent && savedAccent in ACCENTS) useStore.getState().setAccent(savedAccent as AccentName);
-      // Язык по умолчанию берём локальный; серверные настройки применятся ниже.
-      const savedLocale = await kv.get('sg:locale');
-      if (savedLocale) useStore.getState().setLocale(savedLocale);
+      try {
+        const savedTheme = await kv.get('sg:theme');
+        if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') useStore.getState().setThemeName(savedTheme);
+        // Акцентная палитра хранится отдельно от темы; неизвестное значение игнорируем.
+        const savedVariant = await kv.get('sg:ui-variant');
+        if (savedVariant === 'liquid' || savedVariant === 'brand') useStore.setState({ uiVariant: savedVariant });
+        const savedAccent = await kv.get('sg:accent');
+        if (savedAccent && savedAccent in ACCENTS) useStore.getState().setAccent(savedAccent as AccentName);
+        // Язык по умолчанию берём локальный; серверные настройки применятся ниже.
+        const savedLocale = await kv.get('sg:locale');
+        if (savedLocale) useStore.getState().setLocale(savedLocale);
+      } catch {
+        /* хранилище недоступно — остаёмся на дефолтной теме, запуск не прерываем */
+      } finally {
+        // Стартовый гейт и native splash отпускаются только после этого флага.
+        markThemeHydrated();
+      }
       // Переход http → https: забираем сессию, переданную через window.name.
       const handoff = takeHandoffSession();
       if (handoff && typeof handoff === 'object' && (handoff as { accessToken?: string }).accessToken) {
@@ -1421,7 +1510,7 @@ export default function RootLayout() {
       <QueryClientProvider client={queryClient} suppressHydrationWarning>
         <ThemeProvider value={navTheme}>
         {/* Модуль восстанавливается сам при запуске; на экране логина не сканирует. */}
-        <ErrorBoundary>
+        <ErrorBoundary zone="global">
         <ModuleProvider>
           {mounted ? (
             <>
@@ -1433,14 +1522,16 @@ export default function RootLayout() {
                 <Stack.Screen name="(app)" />
                 <Stack.Screen name="join/[token]" options={{ animation: 'slide_from_bottom', gestureEnabled: true, fullScreenGestureEnabled: false, customAnimationOnGesture: false }} />
               </Stack>
-              {!ready ? <FullSkeleton /> : null}
+              {!startupReady ? <FullSkeleton detailed={skeletonDetailed} /> : null}
               <ModuleAutoBanner />
-              <CallHost />
+              <ErrorBoundary zone="calls" compact>
+                <CallHost />
+              </ErrorBoundary>
               <InAppNotifications />
               <ToastHost />
             </>
           ) : (
-            <FullSkeleton />
+            <FullSkeleton detailed={skeletonDetailed} />
           )}
         </ModuleProvider>
         </ErrorBoundary>
@@ -1452,8 +1543,26 @@ export default function RootLayout() {
   );
 }
 
-function FullSkeleton() {
+function FullSkeleton({ detailed = false }: { detailed?: boolean }) {
   const theme = useTheme();
+  if (detailed) {
+    // Долгое ожидание сессии (>600 мс): скелетон будущего списка чатов вместо центрального логотипа.
+    return (
+      <View style={[styles.skeletonRoot, { backgroundColor: theme.background }]}>
+        <View style={styles.skeletonInner}>
+          <View style={styles.skeletonHead}>
+            <BrandImage source={BRAND_LOGO} style={styles.skeletonLogo} accessibilityLabel="Kinto" />
+            <View style={{ flex: 1, gap: 8 }}>
+              <SkeletonBlock width="42%" height={15} radius={8} />
+              <SkeletonBlock width="26%" height={11} radius={6} />
+            </View>
+          </View>
+          <SkeletonChatList rows={8} />
+          <ActivityIndicator color={theme.accent} style={{ marginTop: 10 }} />
+        </View>
+      </View>
+    );
+  }
   return (
     <View style={[styles.center, { backgroundColor: theme.background }]}>
       <MotiView
@@ -1487,4 +1596,8 @@ function FullSkeleton() {
 
 const styles = StyleSheet.create({
   center: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
+  skeletonRoot: { ...StyleSheet.absoluteFillObject, alignItems: 'center', paddingHorizontal: 16, paddingTop: 24 },
+  skeletonInner: { width: '100%', maxWidth: 560, flex: 1 },
+  skeletonHead: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10 },
+  skeletonLogo: { width: 44, height: 44, borderRadius: 13 },
 });

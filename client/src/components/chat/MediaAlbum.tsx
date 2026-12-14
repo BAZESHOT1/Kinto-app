@@ -9,6 +9,7 @@ import { Avatar } from '../Avatar';
 import { type ViewMessage } from '../../data/messaging';
 import { MediaLightbox } from './MediaMessage';
 import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
+import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
 import { roleColor } from './roles';
@@ -45,6 +46,9 @@ function AlbumTile({
   );
   const visible = useMessageVisible(message.id);
   const playSlot = usePlaySlot(animated && visible);
+  // Экономия трафика: плитку без нажатия не качаем (локальное превью и кэш — сразу).
+  const saverActive = useDataSaverActive();
+  const [userRequested, setUserRequested] = React.useState(false);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -62,6 +66,7 @@ function AlbumTile({
       onLoaded(key, hit);
       return undefined;
     }
+    if (!userRequested && !isAutoLoadAllowed()) return undefined;
     void (async () => {
       try {
         const next = await loadMediaUri(message);
@@ -82,13 +87,18 @@ function AlbumTile({
     };
     // onLoaded намеренно не в зависимостях: загрузка идёт один раз на сообщение.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id, message.localPreview, message.file?.id, message.file?.key]);
+  }, [message.id, message.localPreview, message.file?.id, message.file?.key, saverActive, userRequested]);
 
   const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
+  // Экономия трафика: плитка ещё не загружена и не нажата — показываем заглушку, грузим по тапу.
+  const gated = !uri && saverActive && !userRequested && Boolean(message.file?.id) && !failed && !uploading;
 
   return (
     <Pressable
-      onPress={() => uri && onOpen(message.id, uri)}
+      onPress={() => {
+        if (gated) setUserRequested(true);
+        else if (uri) onOpen(message.id, uri);
+      }}
       onLongPress={onLongPress}
       delayLongPress={400}
       accessibilityRole="imagebutton"
@@ -108,7 +118,7 @@ function AlbumTile({
           cachePolicy="memory-disk"
           recyclingKey={cacheKey ?? message.file?.id ?? message.id}
           transition={0}
-          autoplay={animated ? visible && playSlot : undefined}
+          autoplay={animated ? visible && playSlot && !saverActive : undefined}
           placeholder={message.file?.blur ? { blurhash: message.file.blur, width: 24, height: 24 } : undefined}
           placeholderContentFit="cover"
         />
@@ -116,11 +126,17 @@ function AlbumTile({
         <View style={styles.tileCenter}>
           <Ionicons name="alert-circle-outline" size={20} color={theme.warning} />
         </View>
-      ) : (
+      ) : gated ? null : (
         <View style={styles.tileCenter}>
           <ActivityIndicator size="small" color={theme.accent} />
         </View>
       )}
+      {gated ? (
+        <View style={[StyleSheet.absoluteFillObject, styles.tileGatedOverlay]}>
+          <Ionicons name="image-outline" size={20} color="#fff" />
+          <Text style={{ color: '#fff', fontSize: 10, fontWeight: '600', textAlign: 'center' }}>Нажмите, чтобы загрузить</Text>
+        </View>
+      ) : null}
       {uploading ? (
         <View style={[StyleSheet.absoluteFillObject, styles.tileOverlay]}>
           <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800' }}>
@@ -326,6 +342,7 @@ const styles = StyleSheet.create({
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   tileCenter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   tileOverlay: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(5,9,15,0.42)' },
+  tileGatedOverlay: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(5,9,15,0.42)', gap: 3, paddingHorizontal: 4 },
   playBadge: {
     position: 'absolute',
     right: 6,

@@ -9,7 +9,7 @@ import { openProfileLink } from '../profile/ProfileLinks';
 import { buildProfileBadges, type ProfileBadgeFacts } from '../profile/ProfileBadges';
 import { copyText } from '../profile/ProfileQrModal';
 import { useStore } from '../../state/useStore';
-import type { UserProfile } from '../../data/api';
+import { isBotFlag, type UserProfile } from '../../data/api';
 import { InfoRow, InfoSection } from './InfoKit';
 
 export type EditField = 'displayName' | 'status' | 'bio' | 'location' | 'birthday';
@@ -59,6 +59,7 @@ export function PeerDetails({
   const pushToast = useStore((s) => s.pushToast);
   const [badgesOpen, setBadgesOpen] = React.useState(false);
 
+  const isBot = isBotFlag(profile);
   const bio = profile?.bio ?? '';
   const status = String(profile?.status ?? '').trim();
   const location = profile?.location ?? '';
@@ -104,8 +105,9 @@ export function PeerDetails({
           : null}
         {field('bio', 'О себе', bio, bio, 'Добавьте пару слов о себе')}
         {field('status', 'Статус', status, status, 'Короткий статус')}
-        {field('birthday', 'День рождения', birthday ?? '', birthday ? birthdayLabel(birthday) : '', 'Не указан')}
-        {field('location', 'Страна, регион, город', location, location, 'Не указано')}
+        {/* У бота нет человеческих полей: день рождения и адрес не показываем. */}
+        {isBot ? null : field('birthday', 'День рождения', birthday ?? '', birthday ? birthdayLabel(birthday) : '', 'Не указан')}
+        {isBot ? null : field('location', 'Страна, регион, город', location, location, 'Не указано')}
         {links.map((link) => (
           <InfoRow
             key={link.url}
@@ -130,6 +132,7 @@ export function PeerDetails({
         </InfoSection>
       ) : null}
 
+      {isBot ? null : (
       <InfoSection>
         {profile?.modulesTotal && roles ? (
           <InfoRow
@@ -153,6 +156,7 @@ export function PeerDetails({
             ))
           : null}
       </InfoSection>
+      )}
     </>
   );
 }

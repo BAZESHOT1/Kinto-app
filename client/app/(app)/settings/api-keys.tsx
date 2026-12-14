@@ -136,7 +136,7 @@ export default function ApiKeysScreen() {
                     <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '600' }}>{k.name}</Text>
                     <Text style={small}>{k.prefix}… · {k.useCount} запросов{k.lastUsedAt ? ` · последний ${new Date(k.lastUsedAt).toLocaleString()}` : ''}</Text>
                   </View>
-                  <Switch value={k.enabled} onValueChange={(v) => void patch(k.id, { enabled: v })} accessibilityLabel={`Ключ ${k.name} включён`} />
+                  <Switch value={k.enabled} onValueChange={(v) => void patch(k.id, { enabled: v })} accessibilityLabel={`Ключ ${k.name}: ${k.enabled ? 'включён' : 'выключен'}`} accessibilityState={{ checked: k.enabled }} />
                 </View>
                 <Text style={small}>
                   Права: {k.scopes.map((s) => scopes[s] ?? s).join('; ') || '—'}

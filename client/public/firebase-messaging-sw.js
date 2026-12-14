@@ -22,8 +22,10 @@ const recentNotifications = new Map();
 messaging.onBackgroundMessage((payload) => {
   const notification = payload.notification || {};
   const data = payload.data || {};
-  const title = notification.title || data.title || 'Kinto';
-  const body = notification.body || data.body || '';
+  // Секретный (e2e) чат / серверное скрытие: generic-превью в любом случае.
+  const secret = data.hideContent === '1' || data.encryption === 'e2e';
+  const title = secret ? 'Kinto' : notification.title || data.title || 'Kinto';
+  const body = secret ? 'Новое сообщение' : notification.body || data.body || '';
 
   // Стабильный tag сворачивает дубли в одну системную нотификацию даже если
   // сообщение пришло и через SW, и через открытую вкладку.
@@ -40,6 +42,8 @@ messaging.onBackgroundMessage((payload) => {
     badge: '/icon-192.png',
     tag,
     renotify: false,
+    // Вибрация — только если сервер прислал флаг vibration='1' (поддерживается не везде).
+    ...(data.vibration === '1' ? { vibrate: [200, 100, 200] } : {}),
   });
 });
 

@@ -10,6 +10,7 @@ import { Platform } from 'react-native';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { isVoiceMessage } from '../../data/voiceLabel';
 import { syncKv } from '../../storage/kv';
+import { isDataSaverActive } from '../../data/dataSaver';
 
 export type VoiceState = {
   playing: boolean;
@@ -319,6 +320,31 @@ function cachePut(key: string, entry: CacheEntry): void {
   }
 }
 
+/* ------------------------------------------ статистика/очистка (экран «Хранилище») */
+
+export interface VoiceCacheStats {
+  bytes: number;
+  count: number;
+}
+
+/** Размер байтового кэша голосовых в памяти (native temp-файлы записей удаляются вместе с записями). */
+export function getVoiceCacheStats(): VoiceCacheStats {
+  return { bytes: byteCacheBytes, count: byteCache.size };
+}
+
+/**
+ * Очистить кэш голосовых, НЕ трогая текущее (играющее или загружающееся) голосовое:
+ * его запись и native-файл остаются, воспроизведение не прерывается. Прочие записи
+ * удаляются вместе с их временными файлами на диске (см. cacheDelete).
+ */
+export function clearVoiceCache(): void {
+  const keepKey = currentItem ? fileKey(currentItem) : null;
+  for (const key of [...byteCache.keys()]) {
+    if (keepKey !== null && key === keepKey) continue;
+    cacheDelete(key);
+  }
+}
+
 /** Битые WAV (нулевой/крошечный PCM — например, Opus-нули у mesh) не должны «играть тишину»: помечаем битыми сразу. */
 function isSilentOrShortWav(bytes: Uint8Array, mime: string): boolean {
   if (!mime.toLowerCase().includes('wav')) return false;
@@ -409,6 +435,12 @@ function playNext(after: string): void {
     if (brokenKeys.has(fileKey(next)) || brokenKeys.has(key)) continue;
     const fid = next.file?.id;
     if (!fid || fid === 'pending') continue;
+    // Экономия трафика: следующее голосовое без нажатия не качаем (предзагрузки очереди нет —
+    // start сам грузит через openMessageFile); закэшированное играет как раньше.
+    if (isDataSaverActive() && !cacheGet(fileKey(next))) {
+      stopVoice();
+      return;
+    }
     void start(next, { autoNext: true });
     return;
   }

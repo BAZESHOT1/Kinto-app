@@ -29,6 +29,7 @@ import {
 } from '../../../src/data/queries';
 import { useStore } from '../../../src/state/useStore';
 import { ApiError, downloadMyExport } from '../../../src/data/api';
+import { useDataSaverActive, useDataSaverMode, useDataSaverStore, type DataSaverMode } from '../../../src/data/dataSaver';
 
 /** Кто может добавлять пользователя в группы и каналы напрямую. */
 type InvitePrivacy = 'everyone' | 'shared' | 'chat' | 'nobody';
@@ -89,6 +90,71 @@ function GeoConsentSection() {
           {note ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{note}</Text> : null}
         </View>
       </GlassCard>
+    </SettingsSection>
+  );
+}
+
+const DATA_SAVER_OPTIONS: { value: DataSaverMode; title: string; subtitle: string }[] = [
+  { value: 'auto', title: 'Автоматически', subtitle: 'Только на мобильной сети и при медленном соединении' },
+  { value: 'on', title: 'Всегда', subtitle: 'Фото и анимации грузятся только по нажатию' },
+  { value: 'off', title: 'Никогда', subtitle: 'Медиа загружается всегда, как раньше' },
+];
+
+/** Экономия трафика: режим автозагрузки медиа (src/data/dataSaver.ts). Трёхпозиционный переключатель режима. */
+function DataSaverSection() {
+  const theme = useTheme();
+  const mode = useDataSaverMode();
+  const saverActive = useDataSaverActive();
+  const setSaverMode = useDataSaverStore((s) => s.setMode);
+  return (
+    <SettingsSection
+      title="Экономия трафика"
+      delay={170}
+      right={
+        <Text style={{ color: theme.textDisabled, fontSize: 12, maxWidth: '55%', textAlign: 'right' }} numberOfLines={1}>
+          {saverActive ? 'Сейчас активна' : 'Сейчас не активна'}
+        </Text>
+      }
+    >
+      <GlassCard>
+        {DATA_SAVER_OPTIONS.map((option, index) => {
+          const selected = mode === option.value;
+          return (
+            <Pressable
+              key={option.value}
+              onPress={() => setSaverMode(option.value)}
+              accessibilityRole="radio"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`${option.title}. ${option.subtitle}`}
+              style={({ pressed }) => [
+                styles.inviteRow,
+                {
+                  backgroundColor: selected ? theme.accentSoft : pressed ? theme.surfacePressed : 'transparent',
+                  borderTopColor: theme.line,
+                  borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
+                },
+              ]}
+            >
+              <View style={[styles.radio, { borderColor: selected ? theme.accent : theme.line, backgroundColor: selected ? theme.accent : 'transparent' }]}>
+                {selected ? <Ionicons name="checkmark" size={14} color={theme.onAccent} /> : null}
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '600' }} numberOfLines={1}>
+                  {option.title}
+                </Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1.5 }} numberOfLines={2}>
+                  {option.subtitle}
+                </Text>
+              </View>
+            </Pressable>
+          );
+        })}
+      </GlassCard>
+      <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
+        При активной экономии фото, альбомы и анимации не загружаются сами: вместо них — заглушка, картинка грузится
+        по нажатию. Следующее голосовое в очереди не докачивается без нажатия, а видео, как и раньше, открываются
+        только по нажатию. Уже загруженное медиа остаётся на месте, аватарки не затрагиваются.
+      </Text>
     </SettingsSection>
   );
 }
@@ -396,6 +462,8 @@ export default function PrivacyScreen() {
       </SettingsSection>
 
       <GeoConsentSection />
+
+      <DataSaverSection />
 
       <ExportDataSection />
 

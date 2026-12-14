@@ -7,7 +7,7 @@
 import { stickerFallback } from './stickers';
 import { getSendTopic } from './topicContext';
 import * as api from './api';
-import type { Chat, ChatEncryption, Envelope, MessageReaction, PollHeader } from './api';
+import type { Chat, ChatEncryption, Envelope, InlineButton, MessageReaction, PollHeader } from './api';
 import {
   decryptPayload,
   encryptForChat,
@@ -88,6 +88,8 @@ export interface ViewMessage {
   reactions?: MessageReaction[];
   /** Опрос (kind='poll'): метаданные из header.poll + результаты с Hub. */
   poll?: PollHeader;
+  /** Инлайн-кнопки сообщения бота: строки из header.inlineButtons (нормализует Hub). */
+  inlineButtons?: InlineButton[][];
   scheme?: 'server' | 'e2e';
   commentsCount?: number;
   delivered: boolean;
@@ -975,6 +977,43 @@ export function parsePollHeader(header: unknown, topLevel?: unknown): PollHeader
   };
 }
 
+/** Инлайн-кнопки бота из header.inlineButtons (или топ-левел конверта); битые строки/кнопки отбрасываем. */
+export function parseInlineButtons(header: unknown, topLevel?: unknown): InlineButton[][] | undefined {
+  const raw: unknown = topLevel !== undefined ? topLevel : parseHeader(header).inlineButtons;
+  if (!Array.isArray(raw)) return undefined;
+  const rows: InlineButton[][] = [];
+  for (const rowRaw of raw) {
+    if (!Array.isArray(rowRaw)) continue;
+    const row: InlineButton[] = [];
+    for (const btnRaw of rowRaw) {
+      if (!btnRaw || typeof btnRaw !== 'object') continue;
+      const b = btnRaw as Record<string, unknown>;
+      const text = typeof b.text === 'string' ? b.text.trim() : '';
+      if (!text) continue;
+      const webAppRaw = b.webApp && typeof b.webApp === 'object' ? (b.webApp as Record<string, unknown>) : undefined;
+      const webApp = webAppRaw
+        ? {
+            appId: typeof webAppRaw.appId === 'string' ? webAppRaw.appId : undefined,
+            id: typeof webAppRaw.id === 'string' ? webAppRaw.id : undefined,
+            miniAppId: typeof webAppRaw.miniAppId === 'string' ? webAppRaw.miniAppId : undefined,
+            startParam: typeof webAppRaw.startParam === 'string' ? webAppRaw.startParam : undefined,
+            start_param: typeof webAppRaw.start_param === 'string' ? webAppRaw.start_param : undefined,
+            url: typeof webAppRaw.url === 'string' ? webAppRaw.url : undefined,
+          }
+        : undefined;
+      const btn: InlineButton = {
+        text,
+        ...(typeof b.url === 'string' && b.url ? { url: b.url } : {}),
+        ...(webApp && (webApp.appId || webApp.id || webApp.miniAppId || webApp.url) ? { webApp } : {}),
+        ...(typeof b.callbackData === 'string' && b.callbackData ? { callbackData: b.callbackData } : {}),
+      };
+      if (btn.url || btn.webApp || btn.callbackData) row.push(btn);
+    }
+    if (row.length) rows.push(row);
+  }
+  return rows.length ? rows : undefined;
+}
+
 interface EnvelopeMeta {
   scheme: 'server' | 'e2e';
   keyVersion?: number;
@@ -1201,6 +1240,7 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
     edited: meta.edited,
     reactions: meta.reactions,
     ...(env.kind === 'poll' ? { poll: parsePollHeader(envHeader, (env as Envelope).poll) } : {}),
+    ...((() => { const ib = parseInlineButtons(envHeader, (env as Envelope).inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     scheme: meta.scheme,
     commentsCount: env.commentsCount,
     asChannel: envExt.asChannel === true || envHeader.asChannel === true,
@@ -1535,6 +1575,7 @@ export function envelopeToView(
     kind: env.kind,
     text: payload?.text ?? '',
     ...(env.kind === 'poll' ? { poll: parsePollHeader(env.header, env.poll) } : {}),
+    ...((() => { const ib = parseInlineButtons(env.header, env.inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     file: payload?.file,
     files: payload?.files,
     forward: payload?.forward,

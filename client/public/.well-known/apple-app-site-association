@@ -1,0 +1,20 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appID": "TODO_TEAM_ID.com.pink-project.kintoapp",
+        "components": [
+          {
+            "/": "/bot/*",
+            "comment": "Bot deep links. Replace TODO_TEAM_ID with the Apple Developer Team ID (10 chars) from the account that signs com.pink-project.kintoapp, and serve this file unchanged at https://kintoapp.xyz/.well-known/apple-app-site-association (no redirect, application/json). Until then iOS universal links for /bot/* stay disabled and links open in the browser."
+          },
+          {
+            "/": "/*",
+            "exclude": true
+          }
+        ]
+      }
+    ]
+  }
+}

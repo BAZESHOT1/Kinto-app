@@ -587,6 +587,12 @@ export interface User {
   nodeOnline?: boolean;
   /** Обводка: у пользователя есть ESP32-модуль в статусе online. */
   moduleOnline?: boolean;
+  /** Бот: служебный аккаунт без человеческого присутствия (Hub: isBot/is_bot). */
+  isBot?: boolean;
+  is_bot?: boolean;
+  /** Привязанное мини-приложение бота, если есть. */
+  miniAppId?: string | null;
+  mini_app_id?: string | null;
   usernamePolicy: { value: string; canChangeAt: string; canChange: boolean; cooldownDays: number };
   nodes: { id: string; name: string; status: string; free_bytes: number; capacity_bytes: number; reputation: number }[];
 }
@@ -761,6 +767,12 @@ export interface UserProfile {
   online: boolean;
   nodeOnline?: boolean;
   moduleOnline?: boolean;
+  /** Бот: в профиле нет location/last-seen, есть bio и команды. */
+  isBot?: boolean;
+  is_bot?: boolean;
+  /** Привязанное мини-приложение бота (кнопка «Открыть приложение»). */
+  miniAppId?: string | null;
+  mini_app_id?: string | null;
   /** Роль аккаунта: user / moderator / admin. */
   role?: string;
   modulesTotal?: number;
@@ -919,6 +931,12 @@ export interface ChatMember {
   role: string;
   nodeOnline?: boolean;
   moduleOnline?: boolean;
+  /** Участник — бот (Hub может отдавать isBot или is_bot). */
+  isBot?: boolean;
+  is_bot?: boolean;
+  /** Привязанное мини-приложение бота-участника. */
+  miniAppId?: string | null;
+  mini_app_id?: string | null;
 }
 
 /** Пользователь из поиска. */
@@ -929,6 +947,10 @@ export interface SearchUser {
   avatar?: AvatarInfo | null;
   nodeOnline?: boolean;
   moduleOnline?: boolean;
+  isBot?: boolean;
+  is_bot?: boolean;
+  miniAppId?: string | null;
+  mini_app_id?: string | null;
 }
 
 export interface Chat {
@@ -949,6 +971,10 @@ export interface Chat {
   /** Фон чата: в личном чате меняет любой участник, в группе/канале — по праву setBackground. */
   background?: AvatarInfo | null;
   canSetBackground?: boolean;
+  /** Мини-приложение, привязанное к боту этого чата (прямой чат с ботом). */
+  miniAppId?: string | null;
+  mini_app_id?: string | null;
+  botMiniAppId?: string | null;
   pendingRequests?: number;
   encryption: ChatEncryption;
   createdAt: string;
@@ -987,6 +1013,8 @@ export interface Envelope {
   reactions?: MessageReaction[];
   /** Опрос (kind='poll'): метаданные из header.poll (+ результаты с Hub). */
   poll?: PollHeader;
+  /** Инлайн-кнопки бота (kind любого): нормализованные Hub строки кнопок; основной источник — header.inlineButtons. */
+  inlineButtons?: unknown;
   /** Число комментариев (только для постов каналов). */
   commentsCount?: number;
   /** Число просмотревших сообщение. */
@@ -1365,6 +1393,124 @@ export interface MiniLaunch {
   granted: string[];
   denied: string[];
   expiresIn: number;
+  /** Deep-link параметр запуска (Hub может вернуть эхом из запроса launch). */
+  startParam?: string;
+}
+
+/* ---- боты: типы и защитные нормализаторы (контракт Hub может ещё дополняться) ---- */
+
+/** Кнопка под сообщением бота: один из вариантов url / webApp / callbackData. */
+export interface InlineButton {
+  text: string;
+  url?: string;
+  webApp?: {
+    appId?: string;
+    id?: string;
+    miniAppId?: string;
+    startParam?: string;
+    start_param?: string;
+    url?: string;
+  };
+  callbackData?: string;
+}
+
+export interface BotCommand {
+  command: string;
+  description?: string;
+}
+
+export interface BotInfo {
+  id: string;
+  userId?: string;
+  username: string;
+  displayName?: string;
+  description?: string;
+  bio?: string;
+  webhookUrl?: string | null;
+  webhookSecret?: string | null;
+  canReadAll?: boolean;
+  miniAppId?: string | null;
+  miniAppName?: string;
+  commands?: BotCommand[];
+  status?: string;
+  isBot?: boolean;
+}
+
+/** Признак бота в payload любого вида (camelCase или snake_case от Hub). */
+export function isBotFlag(x: unknown): boolean {
+  if (!x || typeof x !== 'object') return false;
+  const r = x as Record<string, unknown>;
+  return r.isBot === true || r.is_bot === true;
+}
+
+/** Id привязанного мини-приложения из payload любого вида. */
+export function botMiniAppIdOf(x: unknown): string | null {
+  if (!x || typeof x !== 'object') return null;
+  const r = x as Record<string, unknown>;
+  const candidates = [r.miniAppId, r.mini_app_id, r.botMiniAppId, r.linkedMiniAppId, r.linked_mini_app_id];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c) return c;
+  }
+  const nested = r.miniApp ?? r.linkedMiniApp;
+  if (nested && typeof nested === 'object') {
+    const id = (nested as Record<string, unknown>).id;
+    if (typeof id === 'string' && id) return id;
+  }
+  return null;
+}
+
+export function normalizeBotCommand(raw: unknown): BotCommand | null {
+  if (typeof raw === 'string') {
+    const command = raw.trim().replace(/^\//, '');
+    return command ? { command } : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const command = String(r.command ?? r.name ?? r.cmd ?? '').trim().replace(/^\//, '');
+  if (!command) return null;
+  return { command, ...(typeof r.description === 'string' && r.description ? { description: r.description } : {}) };
+}
+
+export function normalizeBotCommands(raw: unknown): BotCommand[] {
+  const src = raw as { commands?: unknown; items?: unknown } | null;
+  const list = Array.isArray(raw) ? raw : Array.isArray(src?.commands) ? src.commands : Array.isArray(src?.items) ? src.items : [];
+  const out: BotCommand[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const cmd = normalizeBotCommand(item);
+    if (cmd && !seen.has(cmd.command)) {
+      seen.add(cmd.command);
+      out.push(cmd);
+    }
+  }
+  return out;
+}
+
+export function normalizeBotInfo(raw: unknown): BotInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = String(r.id ?? r.botId ?? r.bot_id ?? r.userId ?? r.user_id ?? '');
+  const username = String(r.username ?? '');
+  if (!id && !username) return null;
+  const webhookUrl = (r.webhookUrl ?? r.webhook_url) as string | null | undefined;
+  const webhookSecret = (r.webhookSecret ?? r.webhook_secret) as string | null | undefined;
+  const miniApp = (r.miniApp ?? r.linkedMiniApp) as Record<string, unknown> | undefined;
+  return {
+    id: id || username,
+    userId: (r.userId ?? r.user_id ?? id) as string | undefined,
+    username,
+    displayName: (r.displayName ?? r.display_name) as string | undefined,
+    description: r.description as string | undefined,
+    bio: r.bio as string | undefined,
+    webhookUrl: webhookUrl ?? null,
+    webhookSecret: webhookSecret ?? null,
+    canReadAll: r.canReadAllMessages === true || r.canReadAll === true || r.can_read_all === true,
+    miniAppId: botMiniAppIdOf(r),
+    miniAppName: typeof miniApp?.name === 'string' ? miniApp.name : (r.miniAppName as string | undefined),
+    commands: Array.isArray(r.commands) ? normalizeBotCommands(r.commands) : undefined,
+    status: r.status as string | undefined,
+    isBot: true,
+  };
 }
 
 /* ---- «Общие медиа» чата (GET /v1/chats/:id/media) ---- */
@@ -1400,6 +1546,13 @@ export interface ChatMediaResponse {
   nextBeforeSeq: number | null;
   /** 'e2e_unavailable' — Hub не может читать E2E-чат, список пуст по этой причине. */
   note?: string;
+}
+
+/** Настройки push-уведомлений пользователя (скрытие текста, звук, вибрация). */
+export interface PushPreferences {
+  hideContent: boolean;
+  sound: boolean;
+  vibration: boolean;
 }
 
 export const api = {
@@ -1457,10 +1610,12 @@ export const api = {
     req<{ ok: true }>('/v1/push/token', { method: 'POST', body: JSON.stringify(input) }),
   unregisterPushToken: (token: string) =>
     req<{ ok: true }>('/v1/push/token', { method: 'DELETE', body: JSON.stringify({ token }) }),
-  setPushPreferences: (hideContent: boolean) =>
-    req<{ ok: true; hideContent: boolean }>('/v1/push/preferences', {
+  getPushPreferences: () => req<PushPreferences>('/v1/push/preferences'),
+  /** Частичное обновление: отсутствующие поля сервер сохраняет как есть. */
+  setPushPreferences: (patch: Partial<PushPreferences>) =>
+    req<{ ok: true } & PushPreferences>('/v1/push/preferences', {
       method: 'POST',
-      body: JSON.stringify({ hideContent }),
+      body: JSON.stringify(patch),
     }),
   pushHistory: () => req<any[]>('/v1/notifications'),
   pendingNotifications: (platform: string, deviceId?: string) =>
@@ -2257,7 +2412,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ allow, deny }),
     }),
-  miniLaunch: (id: string) => req<MiniLaunch>(`/v1/mini/apps/${id}/launch`, { method: 'POST' }),
+  miniLaunch: (id: string, startParam?: string) =>
+    req<MiniLaunch>(`/v1/mini/apps/${id}/launch`, {
+      method: 'POST',
+      ...(startParam ? { body: JSON.stringify({ startParam }) } : {}),
+    }),
   miniCall: <T = Record<string, unknown>>(id: string, method: string, params: Record<string, unknown> = {}) =>
     req<T>(`/v1/mini/apps/${id}/call`, { method: 'POST', body: JSON.stringify({ method, ...params }) }),
   miniGrantChange: (id: string, allow: string[], deny: string[]) =>
@@ -2277,6 +2436,62 @@ export const api = {
       }[];
     }>('/v1/mini/grants'),
   miniRevoke: (id: string) => req(`/v1/mini/grants/${id}`, { method: 'DELETE' }),
+  /* -------------------------------------------------------------- Боты -- */
+  /** Мои боты (GET /v1/bots/my). Формы ответа Hub нормализуем к BotInfo[]. */
+  botsMy: async (): Promise<BotInfo[]> => {
+    const raw = await req<unknown>('/v1/bots/my');
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { bots?: unknown })?.bots)
+        ? ((raw as { bots: unknown[] }).bots)
+        : Array.isArray((raw as { items?: unknown })?.items)
+          ? ((raw as { items: unknown[] }).items)
+          : [];
+    return list.map(normalizeBotInfo).filter((b): b is BotInfo => Boolean(b));
+  },
+  /**
+   * Команды бота (GET /v1/bots/:botId/commands). Не-владелец допускается только
+   * как участник чата с этим ботом — для него нужен ?chatId= (проверка членства на Hub).
+   */
+  botCommands: async (botId: string, chatId?: string): Promise<BotCommand[]> => {
+    const raw = await req<unknown>(
+      `/v1/bots/${encodeURIComponent(botId)}/commands${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''}`,
+    );
+    return normalizeBotCommands(raw);
+  },
+  botUpdate: (
+    id: string,
+    patch: {
+      webhookUrl?: string | null;
+      webhookSecret?: string | null;
+      canReadAll?: boolean;
+      commands?: BotCommand[];
+      description?: string;
+    },
+  ) =>
+    req<unknown>(`/v1/bots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      // Hub читает canReadAllMessages (canReadAll как алиас не принимает).
+      body: JSON.stringify({ ...patch, ...(patch.canReadAll !== undefined ? { canReadAllMessages: patch.canReadAll } : {}) }),
+    }),
+  /** Привязка мини-приложения к боту (PATCH miniAppId не принимает — отдельный эндпоинт Hub). */
+  botLinkMini: (id: string, miniAppId: string) =>
+    req<unknown>(`/v1/bots/${encodeURIComponent(id)}/link-mini`, { method: 'POST', body: JSON.stringify({ miniAppId }) }),
+  botUnlinkMini: (id: string) =>
+    req<unknown>(`/v1/bots/${encodeURIComponent(id)}/unlink-mini`, { method: 'POST' }),
+  /** Ротация токена бота; новый токен Hub показывает один раз. */
+  botRotateToken: async (id: string): Promise<string> => {
+    const raw = await req<Record<string, unknown>>(`/v1/bots/${encodeURIComponent(id)}/rotate-token`, { method: 'POST' });
+    const token = raw?.token ?? raw?.newToken ?? raw?.secret;
+    if (typeof token !== 'string' || !token) throw new Error('Hub не вернул новый токен');
+    return token;
+  },
+  /** Нажатие callback-кнопки бота (POST /v1/chats/:id/messages/:mid/callback; Hub читает row/column или buttonPath). */
+  messageCallback: (chatId: string, messageId: string, row: number, col: number) =>
+    req<{ callbackId?: string; text?: string; ok?: boolean }>(`/v1/chats/${chatId}/messages/${messageId}/callback`, {
+      method: 'POST',
+      body: JSON.stringify({ row, column: col, buttonPath: [row, col] }),
+    }),
   /* --------------------------------------------------- стикеры и GIF -- */
   stickerMine: () => req<{ packs: StickerPack[] }>('/v1/stickers/mine'),
   stickerPack: (id: string) => req<StickerPack>(`/v1/stickers/packs/${id}`),

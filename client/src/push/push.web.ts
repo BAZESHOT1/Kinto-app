@@ -10,7 +10,11 @@
 import * as api from '../data/api';
 import { useStore } from '../state/useStore';
 
-/** Конфиг web-приложения Firebase (проект vdoh-crm). */
+/**
+ * Конфиг web-приложения Firebase (проект vdoh-crm).
+ * Те же значения продублированы в public/app-sw.js (push-блок внутри app-shell SW) —
+ * при смене конфига менять оба места синхронно.
+ */
 const FIREBASE_CONFIG = {
   apiKey: 'AIzaSyBW8RI2Hp2jezNlprSm-IeawWBRphEFjJY',
   authDomain: 'vdoh-crm.firebaseapp.com',
@@ -21,8 +25,16 @@ const FIREBASE_CONFIG = {
   measurementId: 'G-CDLNJE1B6Z',
 } as const;
 
-/** Service worker лежит в public/ и попадает в dist как /firebase-messaging-sw.js. */
-const KL_PATH = '/firebase-messaging-sw.js';
+/**
+ * Push обслуживает единый app-shell SW (public/app-sw.js, scope '/'):
+ * регистрацию берём из src/web/appSw.ts и передаём её в getToken ниже.
+ * Бывший отдельный /firebase-messaging-sw.js с тем же scope больше не
+ * регистрируется — файл остался в dist только на переходный период, пока
+ * активный старый воркер не сменится новым у существующих пользователей.
+ * Подписка при этом не осиротевает: getToken с новой регистрацией при
+ * следующем старте сессии создаст/переиспользует подписку с тем же scope,
+ * а токен и так переотправляется на сервер при каждой регистрации сессии.
+ */
 
 const ICON = '/icon-192.png';
 
@@ -33,7 +45,8 @@ export interface WebPushSession {
   deviceId?: string;
 }
 
-import { isPushContentHidden } from './pushPrefs';
+import { isPushContentHidden, isPushVibrationEnabled, parsePushFlag } from './pushPrefs';
+import { getAppServiceWorkerRegistration } from '../web/appSw';
 
 const noop: WebPushCleanup = () => undefined;
 
@@ -82,7 +95,7 @@ export async function ensureWebPushPermission(): Promise<NotificationPermission 
   const permission = await requestWebPushPermission();
   if (permission === 'unsupported' || permission === 'denied') return permission;
   try {
-    await navigator.serviceWorker.register(KL_PATH).catch(() => undefined);
+    await getAppServiceWorkerRegistration().catch(() => undefined);
     await navigator.serviceWorker.ready.catch(() => undefined);
   } catch {
     /* service worker может быть недоступен — разрешение уже получено */
@@ -136,7 +149,8 @@ async function doRegisterWebPush(
         : Notification.permission;
     if (permission !== 'granted') return noop;
 
-    const registration = await navigator.serviceWorker.register(KL_PATH);
+    const registration = await getAppServiceWorkerRegistration();
+    if (!registration) return noop;
     await navigator.serviceWorker.ready.catch(() => undefined);
 
     const token = await getToken(messaging, {
@@ -160,9 +174,21 @@ async function doRegisterWebPush(
 
     const unsubscribe = onMessage(messaging, (payload) => {
       void (async () => {
-      const hidden = await isPushContentHidden();
+      const pdata = payload.data ?? {};
+      const hidden =
+        (await isPushContentHidden()) || pdata.encryption === 'e2e' || parsePushFlag(pdata.hideContent) === true;
       const title = hidden ? 'Kinto' : (payload.notification?.title ?? payload.data?.title ?? 'Kinto');
       const body = hidden ? 'Новое сообщение' : (payload.notification?.body ?? payload.data?.body ?? '');
+      // Вибрация foreground-уведомления: серверный флаг, иначе локально включённая настройка
+      // (у браузера нет звука у Notification — только vibrate, где поддерживается).
+      const vibrateOn = parsePushFlag(pdata.vibration) ?? (await isPushVibrationEnabled());
+      if (vibrateOn) {
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') navigator.vibrate([200, 100, 200]);
+        } catch {
+          /* вибрация недоступна */
+        }
+      }
       const data = payload.data;
 
       const key = dedupeKey(data, title, body);

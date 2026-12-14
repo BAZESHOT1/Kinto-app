@@ -11,6 +11,7 @@ import { EmojiPanel } from '../../src/components/stickers/EmojiPanel';
 import { getComposerHandlers } from '../../src/state/composerBus';
 import { useMe } from '../../src/data/queries';
 import { MiniAppHost } from '../../src/components/mini/MiniAppHost';
+import { ErrorBoundary, type ErrorBoundaryZone } from '../../src/components/ErrorBoundary';
 
 /** Нативный жест назад доступен всем экранам, кроме корневых вкладок. */
 const backGesture = {
@@ -53,13 +54,44 @@ export default function AppLayout() {
   }
 
   const split = wide && (pathname === '/chats' || pathname.startsWith('/chat/'));
+  // Зона границы вокруг стека экранов следует маршруту: падение экрана чата
+  // показывает локальный фолбэк, а не глобальную заглушку корня. Граница без
+  // ключа: навигация между зонами в здоровом состоянии стек не перемонтирует,
+  // а при ошибке смену зоны подхватывает сама (componentDidUpdate).
+  const zone: ErrorBoundaryZone =
+    pathname.startsWith('/chat/') && pathname.endsWith('/call')
+      ? 'calls'
+      : pathname.startsWith('/chat/') && pathname.includes('/media')
+        ? 'media'
+        : pathname.startsWith('/chat/')
+          ? 'chat'
+          : pathname.startsWith('/settings')
+            ? 'settings'
+            : pathname.startsWith('/mini')
+              ? 'mini'
+              : pathname === '/chats' || pathname.startsWith('/chats/')
+                ? 'chats'
+                : 'global';
   return (
-    <AppShell pane={split ? <ChatsList /> : undefined} rightPane={wide && /^\/chat\/[^/]+$/.test(pathname) ? <SideEmojiPanel /> : undefined}>
-      <AppStack />
+    <AppShell
+      pane={
+        split ? (
+          <ErrorBoundary zone="chats">
+            <ChatsList />
+          </ErrorBoundary>
+        ) : undefined
+      }
+      rightPane={wide && /^\/chat\/[^/]+$/.test(pathname) ? <SideEmojiPanel /> : undefined}
+    >
+      <ErrorBoundary zone={zone}>
+        <AppStack />
+      </ErrorBoundary>
       {/* Keep-alive пул мини-приложений: кадры живут здесь, а не в маршруте /mini-app,
           поэтому router.back с экрана приложения кадр не уничтожает (см. MiniAppHost). */}
       <MiniAppHost />
-      <IncomingCallOverlay />
+      <ErrorBoundary zone="calls" compact>
+        <IncomingCallOverlay />
+      </ErrorBoundary>
     </AppShell>
   );
 }

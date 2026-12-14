@@ -3,28 +3,35 @@ import React from 'react';
 import { Animated, View } from 'react-native';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
+import { useDataSaverActive } from '../../data/dataSaver';
 
 const MAX_PLAYING = 6;
 const playing = new Set<number>();
 const waiters = new Set<() => void>();
 let seq = 0;
 
-/** Просит «слот» воспроизведения. Пока слотов нет (играет MAX_PLAYING) — false: показываем статичный кадр. */
+/**
+ * Просит «слот» воспроизведения. Пока слотов нет (играет MAX_PLAYING) — false: показываем статичный кадр.
+ * При активной экономии трафика слот не выдаётся никогда: анимация остаётся первым кадром
+ * (StickerView playOnce этим не затрагивается — он играет мимо слота по нажатию/реакции).
+ */
 export function usePlaySlot(wanted: boolean): boolean {
+  const saverActive = useDataSaverActive();
+  const effectiveWanted = wanted && !saverActive;
   const idRef = React.useRef(0);
   if (!idRef.current) idRef.current = ++seq;
   const [granted, setGranted] = React.useState(false);
   React.useEffect(() => {
     const id = idRef.current;
     const tryAcquire = () => {
-      if (!wanted) return;
+      if (!effectiveWanted) return;
       if (playing.has(id)) return setGranted(true);
       if (playing.size < MAX_PLAYING) {
         playing.add(id);
         setGranted(true);
       }
     };
-    if (!wanted) {
+    if (!effectiveWanted) {
       setGranted(false);
       return undefined;
     }
@@ -35,8 +42,8 @@ export function usePlaySlot(wanted: boolean): boolean {
       if (playing.delete(id)) waiters.forEach((w) => w());
       setGranted(false);
     };
-  }, [wanted]);
-  return wanted && granted;
+  }, [effectiveWanted]);
+  return effectiveWanted && granted;
 }
 
 /** Мягкая пульсирующая плашка нужного размера (без анимации при reduced motion). */

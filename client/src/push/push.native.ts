@@ -27,7 +27,13 @@ import notifee, {
 } from '@notifee/react-native';
 import BackgroundFetch from 'react-native-background-fetch';
 import { router } from 'expo-router';
-import { isPushContentHidden } from './pushPrefs';
+import {
+  isPushContentHidden,
+  isPushSoundEnabled,
+  isPushVibrationEnabled,
+  parsePushFlag,
+  pushChannelId,
+} from './pushPrefs';
 
 import * as api from '../data/api';
 import type { PushCleanup, PushData, PushDisplayOptions, PushSession } from './types';
@@ -78,6 +84,34 @@ function currentPlatform(): 'ios' | 'android' {
 async function createChannels(): Promise<void> {
   if (Platform.OS !== 'android') return;
   try {
+    // Звук/вибрация канала неизменяемы после создания, поэтому под каждую
+    // комбинацию настроек — свой канал (ids см. pushChannelId: база+'-v2'+суффикс;
+    // '-v2' — чтобы уже созданные на устройствах legacy-каналы не тащили старые
+    // свойства). Без sound канал молчит (default у notifee), 'default' — системный звук.
+    const variants = (
+      base: string,
+      name: string,
+      importance: (typeof AndroidImportance)[keyof typeof AndroidImportance],
+    ) =>
+      [
+        { sound: true, vibration: true },
+        { sound: false, vibration: true },
+        { sound: true, vibration: false },
+        { sound: false, vibration: false },
+      ].map(({ sound, vibration }) => ({
+        id: pushChannelId(base, sound, vibration),
+        name:
+          sound && vibration
+            ? name
+            : !sound && !vibration
+              ? `${name} (тихий)`
+              : !sound
+                ? `${name} (без звука)`
+                : `${name} (без вибрации)`,
+        importance,
+        vibration,
+        ...(sound ? { sound: 'default' } : {}),
+      }));
     await notifee.createChannels([
       {
         id: MESSAGES_CHANNEL_ID,
@@ -90,6 +124,8 @@ async function createChannels(): Promise<void> {
         name: 'System',
         importance: AndroidImportance.DEFAULT,
       },
+      ...variants(MESSAGES_CHANNEL_ID, 'Messages', AndroidImportance.HIGH),
+      ...variants(SYSTEM_CHANNEL_ID, 'System', AndroidImportance.DEFAULT),
       {
         id: MESH_CHANNEL_ID,
         name: 'Mesh-соединение',
@@ -175,7 +211,10 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
     await ensurePushChannels();
     const data = options.data ?? {};
     const chatId = chatIdFromData(data);
-    const channelId = options.channelId ?? channelForData(data);
+    // Звук/вибрация: явные опции → флаги FCM data (сервер) → локальное зеркало.
+    const sound = options.sound ?? parsePushFlag(data.sound) ?? (await isPushSoundEnabled());
+    const vibration = options.vibration ?? parsePushFlag(data.vibration) ?? (await isPushVibrationEnabled());
+    const channelId = pushChannelId(options.channelId ?? channelForData(data), sound, vibration);
 
     await notifee.displayNotification({
       id: options.id,
@@ -186,6 +225,9 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
         channelId,
         smallIcon: 'ic_launcher',
         importance: AndroidImportance.HIGH,
+        // На Android 8+ per-notification sound не применяется (свойство канала),
+        // поле — только для pre-O; вибрацию задаёт канал-вариант выше.
+        ...(sound ? { sound: 'default' } : {}),
         pressAction: {
           id: 'default',
           ...(chatId ? { launchActivity: 'default' } : {}),
@@ -195,7 +237,7 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
         foregroundPresentationOptions: {
           alert: true,
           badge: true,
-          sound: true,
+          sound,
         },
       },
     });
@@ -206,11 +248,20 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
 
 function notificationFromMessage(message: RemoteMessage, hidden = false): PushDisplayOptions {
   const data = normalizeData(message.data);
-  if (hidden) {
+  // E2E/секретный чат и серверный флаг скрытия форсят generic даже без локальной настройки.
+  const effectiveHidden = hidden || data.encryption === 'e2e' || parsePushFlag(data.hideContent) === true;
+  if (effectiveHidden) {
     return {
       title: 'Kinto',
       body: data.kind === 'media' ? 'Медиа' : 'Новое сообщение',
-      data: { chatId: data.chatId, messageId: data.messageId, kind: data.kind },
+      data: {
+        chatId: data.chatId,
+        messageId: data.messageId,
+        kind: data.kind,
+        // Флаги звука/вибрации пробрасываем из серверного payload.
+        ...(data.sound !== undefined ? { sound: data.sound } : {}),
+        ...(data.vibration !== undefined ? { vibration: data.vibration } : {}),
+      },
       channelId: channelForData(data),
     };
   }
@@ -508,7 +559,8 @@ export async function pollPending(): Promise<number> {
         (typeof raw.message === 'string' && raw.message) ||
         (typeof raw.text === 'string' && raw.text) ||
         '';
-      const hidden = await isPushContentHidden();
+      const hidden =
+        (await isPushContentHidden()) || data.encryption === 'e2e' || parsePushFlag(data.hideContent) === true;
 
       await displayPushNotification({
         id: `pending-${notificationId}`,

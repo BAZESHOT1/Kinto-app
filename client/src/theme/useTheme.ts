@@ -24,6 +24,45 @@ export function resolveThemeName(preference: ThemePreference, osScheme: string |
   return preference === 'system' ? (osScheme === 'light' ? 'light' : 'dark') : preference;
 }
 
+/**
+ * Гидратация темы из kv. На web тема читается синхронно из localStorage при
+ * создании стора (readStoredTheme) — флаг поднят сразу. На native kv — async
+ * AsyncStorage: RootLayout вызывает markThemeHydrated() после чтения
+ * sg:theme/sg:accent/sg:ui-variant/sg:locale, и только потом стартовый гейт и
+ * нативный splash отпускают первый кадр — иначе сохранённая тёмная тема
+ * мелькает светлой (fallback 'system').
+ */
+let themeHydratedFlag = Platform.OS === 'web';
+const themeHydratedListeners = new Set<() => void>();
+
+export function markThemeHydrated(): void {
+  if (themeHydratedFlag) return;
+  themeHydratedFlag = true;
+  themeHydratedListeners.forEach((listener) => listener());
+}
+
+export function isThemeHydrated(): boolean {
+  return themeHydratedFlag;
+}
+
+/** Подписка на гидратацию темы — для стартовых гейтов (splash/skeleton). */
+export function useThemeHydrated(): boolean {
+  const [hydrated, setHydrated] = React.useState(themeHydratedFlag);
+  React.useEffect(() => {
+    if (themeHydratedFlag) {
+      setHydrated(true);
+      return undefined;
+    }
+    const onHydrated = () => setHydrated(true);
+    themeHydratedListeners.add(onHydrated);
+    if (themeHydratedFlag) setHydrated(true);
+    return () => {
+      themeHydratedListeners.delete(onHydrated);
+    };
+  }, []);
+  return hydrated || themeHydratedFlag;
+}
+
 /** Тема с учётом «следовать за системой»: system → colorScheme ОС, fallback dark. */
 export function useTheme(): Theme {
   const preference = useStore((s) => s.themeName);

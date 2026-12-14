@@ -67,6 +67,8 @@ import { EmptyState } from '../../../src/components/EmptyState';
 import { motion } from '../../../src/theme/motion';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
 import { ChatHeader, type ChatChannel } from '../../../src/components/chat/ChatHeader';
+import { BotCommandsSuggester, type BotCommandGroup } from '../../../src/components/chat/BotCommandsSuggester';
+import { clearPendingBotStart, getPendingBotStart, setPendingBotStart, type PendingBotStart } from '../../../src/data/botStart';
 import { ChatMenu } from '../../../src/components/chat/ChatMenu';
 import { ChatSearchBar } from '../../../src/components/chat/ChatSearchBar';
 import { PinnedBanner } from '../../../src/components/chat/PinnedBanner';
@@ -1403,6 +1405,48 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     return chat.myRole ?? rolesByUsername.get(myUsername) ?? null;
   }, [chat, rolesByUsername, myUsername]);
 
+  /* ---------------- боты в чате: команды, мини-приложение, pending /start ---------------- */
+  const botMembers = useMemo(
+    () => (chat?.members ?? []).filter((m) => m.username !== myUsername && api.isBotFlag(m)),
+    [chat, myUsername],
+  );
+  const directBotPeer = chat?.type === 'direct' ? botMembers[0] ?? null : null;
+  const isBotDirect = Boolean(directBotPeer);
+  const directBotUserId = directBotPeer?.userId ?? null;
+  const botMiniAppId = directBotPeer ? (api.botMiniAppIdOf(directBotPeer) ?? api.botMiniAppIdOf(chat)) : null;
+
+  const botCommandGroupsQuery = useQuery({
+    queryKey: ['bot-commands', chatId, botMembers.map((m) => m.userId).join(',')],
+    queryFn: async (): Promise<BotCommandGroup[]> =>
+      Promise.all(
+        botMembers.map(async (m) => {
+          try {
+            return { botLabel: m.displayName || m.username, commands: await api.api.botCommands(m.userId, chatId) };
+          } catch {
+            return { botLabel: m.displayName || m.username, commands: [] };
+          }
+        }),
+      ),
+    enabled: Boolean(chatId) && botMembers.length > 0,
+    staleTime: 60_000,
+  });
+  const botCommandGroups: BotCommandGroup[] = botCommandGroupsQuery.data ?? [];
+  /** Автоподсказка команд: текст ровно вида /префикс (пробел закрывает подсказку). */
+  const slashPrefix = !editing && /^\/[a-z0-9_]*$/i.test(text) ? text.slice(1) : null;
+
+  const [pendingStart, setPendingStart] = useState<PendingBotStart | null>(null);
+  useEffect(() => {
+    setPendingStart(null);
+    if (!directBotUserId) return undefined;
+    let alive = true;
+    void getPendingBotStart(directBotUserId).then((p) => {
+      if (alive) setPendingStart(p);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [directBotUserId]);
+
   /* ------------------------------------------------------------- топики */
   const topicsQuery = useQuery({
     queryKey: ['topics', chatId],
@@ -2527,6 +2571,43 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return;
     }
     proceed();
+  }
+
+  /** Кнопка «Запустить» из диплинка /bot/<username>?start=<payload>: шлём /start <payload> обычным путём. */
+  function sendPendingStart() {
+    if (!pendingStart || !directBotPeer || sending) return;
+    const payload = pendingStart.payload.trim();
+    const body = payload ? `/start ${payload}` : '/start';
+    const botId = directBotPeer.userId;
+    const pending = pendingStart;
+    setPendingStart(null);
+    void clearPendingBotStart(botId);
+    hardClearInput();
+    setReplyTo(null);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setNewCount(0);
+    pendingScrollRef.current = true;
+    try {
+      sounds.send();
+      haptics.send();
+    } catch {
+      /* звук не критичен */
+    }
+    setError('');
+    sendMutation.mutate(
+      { body, clientId: makeClientId(), myUsername, replyId: undefined, asChannel: false, scheme: isE2e ? 'e2e' : 'server' },
+      {
+        onError: () => {
+          setText(body);
+          setTimeout(() => setText(body), 320);
+          setPendingStart(pending);
+          void setPendingBotStart(botId, pending.payload);
+          haptics.error();
+          sounds.error();
+        },
+      },
+    );
   }
 
   /* --- отложенная отправка: только онлайн, без локальной очереди --- */
@@ -3995,8 +4076,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             void captureOrigin(avatarRef as never).then(() => router.push(chatHref(chat ?? { id: chatId }, myUsername, '/info') as never));
           }}
           avatarRef={avatarRef}
-          nodeOnline={peerPresence?.nodeOnline}
-          moduleOnline={peerPresence?.moduleOnline}
+          isBot={isBotDirect}
+          botMiniAppId={botMiniAppId}
+          onBotAppPress={
+            botMiniAppId
+              ? () => router.push({ pathname: '/mini-app', params: { id: botMiniAppId } } as never)
+              : undefined
+          }
+          nodeOnline={isBotDirect ? undefined : peerPresence?.nodeOnline}
+          moduleOnline={isBotDirect ? undefined : peerPresence?.moduleOnline}
           avatar={chat?.type === 'direct' ? peerPresence?.avatar ?? null : chat?.avatar ?? null}
           chatType={chat?.type}
           membersCount={chat?.membersCount}
@@ -4278,6 +4366,39 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : null}
 
+        {slashPrefix !== null && botCommandGroups.length ? (
+          <BotCommandsSuggester
+            groups={botCommandGroups}
+            prefix={slashPrefix}
+            onPick={(cmd) => {
+              setText(`/${cmd} `);
+              inputRef.current?.focus();
+            }}
+          />
+        ) : null}
+
+        {isBotDirect && pendingStart && !allMessages.some((m) => m.mine) ? (
+          <View style={{ alignItems: 'center', paddingHorizontal: 14, paddingBottom: 8 }}>
+            <Pressable
+              onPress={sendPendingStart}
+              disabled={sending}
+              accessibilityRole="button"
+              accessibilityLabel="Запустить бота"
+              style={({ pressed }) => ({
+                height: 44,
+                paddingHorizontal: 30,
+                borderRadius: 22,
+                backgroundColor: pressed ? theme.surfacePressed : theme.accent,
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: sending ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: theme.onAccent, fontSize: 15, fontWeight: '800' }}>Запустить</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         <View
           style={[
             styles.composer,
@@ -4477,6 +4598,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           <Pressable
             style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 24 }}
             onPress={() => setScheduledCancelTarget(null)}
+            accessibilityLabel="Закрыть"
           >
             <Pressable
               onPress={(e) => e.stopPropagation()}
@@ -4662,6 +4784,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         <Pressable
           style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 24 }}
           onPress={() => setDeleteChoice(null)}
+          accessibilityLabel="Закрыть"
         >
           <Pressable
             onPress={(e) => e.stopPropagation()}
@@ -4675,6 +4798,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               <Pressable
                 key={b.text}
                 accessibilityRole="button"
+                accessibilityLabel={b.text}
                 onPress={() => {
                   setDeleteChoice(null);
                   b.onPress();
@@ -4686,6 +4810,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             ))}
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Отмена"
               onPress={() => setDeleteChoice(null)}
               style={({ pressed }) => ({ paddingVertical: 12, alignItems: 'center', opacity: pressed ? 0.7 : 1 })}
             >

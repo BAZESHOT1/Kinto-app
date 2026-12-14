@@ -20,6 +20,7 @@ import { api } from '../../../src/data/api';
 import { kv } from '../../../src/crypto/storage';
 import { useStore, type ModuleNotify } from '../../../src/state/useStore';
 import { ensureWebPushPermission, requestWebPushPermission } from '../../../src/push';
+import { PUSH_SOUND_KEY, PUSH_VIBRATION_KEY } from '../../../src/push/pushPrefs';
 
 /** Читает булеву настройку из localStorage/AsyncStorage. */
 function useStoredToggle(
@@ -117,13 +118,59 @@ export default function NotificationsScreen() {
     }).catch(() => undefined);
   }, []);
 
-  const changeHideContent = React.useCallback(
-    (value: boolean) => {
-      setHideContent(value);
-      // Синхронизируем с сервером: именно он формирует push для iOS/web.
-      void api.setPushPreferences(value).catch(() => undefined);
+  const [pushSound, setPushSound] = useStoredToggle(PUSH_SOUND_KEY, 'sg-notify-push-sound-changed', true);
+  const [pushVibration, setPushVibration] = useStoredToggle(PUSH_VIBRATION_KEY, 'sg-notify-push-vibration-changed', true);
+  // Поля, которые пользователь уже трогал на этом экране: серверная подгрузка их не затирает.
+  const pushPrefsTouched = React.useRef(new Set<string>());
+  React.useEffect(() => {
+    let alive = true;
+    void api
+      .getPushPreferences()
+      .then((prefs) => {
+        if (!alive || !prefs) return;
+        const touched = pushPrefsTouched.current;
+        if (!touched.has('hideContent')) setHideContent(prefs.hideContent === true);
+        if (!touched.has('sound')) setPushSound(prefs.sound !== false);
+        if (!touched.has('vibration')) setPushVibration(prefs.vibration !== false);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+    // Сеттеры useStoredToggle стабильны; эффект — один раз при монтировании.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Оптимистично ставим значение, синхронизируем с сервером (именно он формирует
+  // push) и откатываем локальное зеркало при ошибке запроса.
+  const applyPushPref = React.useCallback(
+    (
+      field: 'hideContent' | 'sound' | 'vibration',
+      value: boolean,
+      previous: boolean,
+      apply: (v: boolean) => void,
+    ) => {
+      pushPrefsTouched.current.add(field);
+      apply(value);
+      void api.setPushPreferences({ [field]: value }).catch(() => {
+        apply(previous);
+        pushPrefsTouched.current.delete(field);
+      });
     },
-    [setHideContent],
+    [],
+  );
+
+  const changeHideContent = React.useCallback(
+    (value: boolean) => applyPushPref('hideContent', value, hideContent, setHideContent),
+    [applyPushPref, hideContent, setHideContent],
+  );
+  const changePushSound = React.useCallback(
+    (value: boolean) => applyPushPref('sound', value, pushSound, setPushSound),
+    [applyPushPref, pushSound, setPushSound],
+  );
+  const changePushVibration = React.useCallback(
+    (value: boolean) => applyPushPref('vibration', value, pushVibration, setPushVibration),
+    [applyPushPref, pushVibration, setPushVibration],
   );
 
   const chatTitles = React.useMemo(() => {
@@ -179,16 +226,31 @@ export default function NotificationsScreen() {
           ) : null}
           <SettingsToggle
             icon="eye-off-outline"
-            title="Скрывать отправителя и текст"
-            subtitle="В уведомлениях будет только «Kinto · Новое сообщение»"
+            title="Скрывать текст в уведомлениях"
+            subtitle="Отправитель и текст → «Kinto · Новое сообщение»"
             value={hideContent}
             onValueChange={changeHideContent}
+          />
+          <SettingsToggle
+            icon="volume-medium-outline"
+            title="Звук уведомлений"
+            subtitle="Системный звук при входящих push-уведомлениях"
+            value={pushSound}
+            onValueChange={changePushSound}
+          />
+          <SettingsToggle
+            icon="phone-portrait-outline"
+            title="Вибрация уведомлений"
+            subtitle="Вибрация при входящих push-уведомлениях на телефоне"
+            value={pushVibration}
+            onValueChange={changePushVibration}
           />
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
           {hideContent
             ? 'Текст и имя отправителя не показываются на экране блокировки и в шторке.'
-            : 'Уведомления показывают отправителя, группу/канал и текст сообщения.'}
+            : 'Уведомления показывают отправителя, группу/канал и текст сообщения.'}{' '}
+          В секретных (E2E) чатах отправитель и текст скрываются всегда, независимо от этой настройки.
         </Text>
       </SettingsSection>
 
