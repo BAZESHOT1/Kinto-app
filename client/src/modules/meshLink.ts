@@ -6,6 +6,7 @@
  * а RealtimeBridge обрабатывает их так же, как WebSocket-события.
  */
 import type { Envelope } from '../data/api';
+import { kmeshV1Enqueue, kmeshV1List, kmeshV1Remove } from '../data/db';
 
 type MeshSender = (chatId: string, envelope: unknown) => Promise<void>;
 type MeshV1Sender = (chatId: string, text: string, clientId?: string) => Promise<boolean>;
@@ -15,7 +16,86 @@ let sender: MeshSender | null = null;
 let v1Sender: MeshV1Sender | null = null;
 const listeners = new Set<MeshListener>();
 /** Текст, отправленный во время переподключения: уйдёт, как только модуль будет готов. */
-const pendingV1: Array<{ chatId: string; text: string; clientId?: string; attempts: number; paused?: boolean; queuedAt?: number }> = [];
+const pendingV1: Array<{ chatId: string; text: string; clientId?: string; attempts: number; paused?: boolean; queuedAt?: number; persistId?: string }> = [];
+
+/* Durable-бэкап очереди текстов в kmesh_v1_outbox (db.ts): RAM-очередь выше остаётся
+ * основной, а запись в БД страхует от убийства приложения, пока модуль не подключён.
+ * Отличительные признаки наших записей: state='LOCAL_MESH_ONLY', пустой ciphertextB64,
+ * sender/peer=0, chatRef=65535, msgUuid — случайный hex (persistId). */
+function makePersistId(): string {
+  try {
+    const cryptoObj = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+    if (cryptoObj?.getRandomValues) {
+      return [...cryptoObj.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    /* fallback ниже */
+  }
+  let s = '';
+  for (let i = 0; i < 32; i += 1) s += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+  return s;
+}
+
+async function persistMeshTextBackup(entry: { chatId: string; text: string; clientId?: string; queuedAt?: number; persistId?: string }): Promise<void> {
+  if (!entry.persistId) return;
+  await kmeshV1Enqueue({
+    msgUuid: entry.persistId,
+    chatId: entry.chatId,
+    chatRef: 65535,
+    peerNodeId: 0,
+    senderNodeId: 0,
+    text: entry.text,
+    createdAt: new Date(entry.queuedAt ?? Date.now()).toISOString(),
+    ciphertextB64: '',
+    nonce: '',
+    state: 'LOCAL_MESH_ONLY',
+    attempts: 0,
+    permanentSignature: '',
+    ...(entry.clientId ? { clientId: entry.clientId } : {}),
+  });
+}
+
+function removePersistedMeshText(persistId?: string): void {
+  if (!persistId) return;
+  void kmeshV1Remove(persistId).catch(() => undefined);
+}
+
+/** Восстановить RAM-очередь из durable-бэкапа (старт приложения / новое подключение модуля). */
+export async function rehydratePendingV1FromPersisted(): Promise<number> {
+  const rows = await kmeshV1List().catch(() => []);
+  const backups = rows
+    .filter(
+      (r) =>
+        r.state === 'LOCAL_MESH_ONLY' &&
+        !r.ciphertextB64 &&
+        r.senderNodeId === 0 &&
+        r.peerNodeId === 0 &&
+        Boolean(r.text) &&
+        !r.text.startsWith('\u0001'),
+    )
+    .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+  let added = 0;
+  for (const row of backups) {
+    if (pendingV1.some((e) => e.persistId === row.msgUuid || (row.clientId !== undefined && e.clientId === row.clientId))) continue;
+    pendingV1.push({
+      chatId: row.chatId,
+      text: row.text,
+      clientId: row.clientId,
+      attempts: 0,
+      queuedAt: Date.parse(row.createdAt) || Date.now(),
+      persistId: row.msgUuid,
+    });
+    added += 1;
+  }
+  if (added) {
+    emitQueue();
+    if (v1Sender) {
+      ensureFlushTimer();
+      void flushV1Queue();
+    }
+  }
+  return added;
+}
 /** После стольких неудач перестаём долбить модуль: сообщение остаётся в outbox. */
 const MAX_V1_ATTEMPTS = 6;
 const giveUpListeners = new Set<(item: { chatId: string; text: string; clientId?: string }) => void>();
@@ -72,16 +152,39 @@ const V1_SEND_TIMEOUT_MS = 30_000;
 let flushingV1 = false;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 
+/** Постоянная ошибка отправителя (например, голосовое не влезает в сегменты): повторять тем же путём бессмысленно. */
+const isPermanentFailure = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && (error as { permanent?: unknown }).permanent === true);
+
 async function flushV1Queue(): Promise<void> {
   if (!v1Sender || flushingV1) return;
   flushingV1 = true;
   try {
+    // Один проход — одна попытка на элемент: провалившийся уходит в конец очереди,
+    // чтобы текст за тяжёлым голосовым не ждал его шесть повторов по полторы минуты.
+    const tried = new Set<(typeof pendingV1)[number]>();
     while (pendingV1.length) {
-      const item = pendingV1.find((entry) => !entry.paused);
+      // Транспорт лёг посреди очереди: пауза без сжигания попыток, продолжим при новом модуле.
+      if (!v1Sender) break;
+      const item = pendingV1.find((entry) => !entry.paused && !tried.has(entry));
       if (!item) break;
       console.log('[kmesh]', 'queue pick', { waitMs: Date.now() - (item.queuedAt ?? Date.now()), left: pendingV1.length, attempt: item.attempts });
       activeClientId = item.clientId;
       emitQueue();
+      const failTransient = (): boolean => {
+        // true — элемент исчерпал попытки (paused ждёт переподключения); false — ещё вернёмся в следующих проходах.
+        item.attempts += 1;
+        if (item.attempts >= MAX_V1_ATTEMPTS) {
+          item.paused = true;
+          giveUp(item);
+          return true;
+        }
+        tried.add(item);
+        pendingV1.splice(pendingV1.indexOf(item), 1);
+        pendingV1.push(item);
+        emitQueue();
+        return false;
+      };
       try {
         const ok = await Promise.race([
           v1Sender(item.chatId, item.text, item.clientId),
@@ -89,29 +192,30 @@ async function flushV1Queue(): Promise<void> {
           new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_SEND_TIMEOUT_MS * 3)),
         ]);
         if (!ok) {
-          item.attempts += 1;
-          if (item.attempts >= MAX_V1_ATTEMPTS) {
-            // Не выбрасываем: ждём нового подключения модуля (setMeshV1Sender).
-            item.paused = true;
-            giveUp(item);
-            continue;
-          }
-          break;
+          if (!v1Sender) break;
+          failTransient();
+          continue;
         }
         pendingV1.splice(pendingV1.indexOf(item), 1);
+        removePersistedMeshText(item.persistId);
         activeClientId = undefined;
         emitQueue();
         // Доставлено по mesh — запомним для досылки в Hub, как только появится интернет.
         // Hub сохранил сообщение сам (kMesh App Protocol), досылка по HTTP не нужна.
         console.log('[kmesh]', 'queued text sent', item.chatId);
-      } catch {
-        item.attempts += 1;
-        if (item.attempts >= MAX_V1_ATTEMPTS) {
-          item.paused = true;
-          giveUp(item);
+      } catch (error) {
+        if (isPermanentFailure(error)) {
+          // Ядовитый элемент (не влезает в сегменты и шлюза нет): снимаем с mesh-очереди сейчас,
+          // пузырь уже получил честный статус событием failed из meshPeer, outbox элемент хранит.
+          // Очередь НЕ ставим на паузу: тексты позади идут дальше.
+          pendingV1.splice(pendingV1.indexOf(item), 1);
+          removePersistedMeshText(item.persistId);
+          activeClientId = undefined;
+          emitQueue();
           continue;
         }
-        break;
+        if (!v1Sender) break;
+        failTransient();
       }
     }
   } finally {
@@ -161,6 +265,10 @@ export function setMeshV1Sender(next: MeshV1Sender | null): void {
     }
     ensureFlushTimer();
     void flushV1Queue();
+    // Плюс тексты, пережившие перезапуск приложения в durable-бэкапе.
+    void rehydratePendingV1FromPersisted()
+      .then(() => flushV1Queue())
+      .catch(() => undefined);
   }
 }
 
@@ -175,7 +283,10 @@ export function canSendViaMesh(): boolean {
  */
 export function takeUnsentMeshTexts(): Array<{ chatId: string; text: string; clientId?: string }> {
   // Голосовые досылаются из общей очереди сообщений: текстом их отправлять нельзя.
-  const unsent = pendingV1.splice(0, pendingV1.length).filter((e) => !e.text.startsWith('\u0001')).map(({ chatId, text, clientId }) => ({ chatId, text, clientId }));
+  const taken = pendingV1.splice(0, pendingV1.length);
+  // Забранные тексты дальше ведёт вызывающий (HTTP при онлайн; при неудаче — queueMeshTextForServer, он же перепишет бэкап).
+  for (const e of taken) removePersistedMeshText(e.persistId);
+  const unsent = taken.filter((e) => !e.text.startsWith('\u0001')).map(({ chatId, text, clientId }) => ({ chatId, text, clientId }));
   const delivered = takeMeshTextsForServer();
   return [...unsent, ...delivered];
 }
@@ -188,7 +299,7 @@ export function takeUnsentMeshTexts(): Array<{ chatId: string; text: string; cli
  * поэтому история не теряется и второе устройство получателя их увидит.
  */
 const SERVER_SYNC_KEY = 'sg:mesh-server-sync';
-type ServerSyncText = { chatId: string; text: string; clientId?: string };
+type ServerSyncText = { chatId: string; text: string; clientId?: string; persistId?: string };
 let serverSync: ServerSyncText[] = readServerSync();
 
 function readServerSync(): ServerSyncText[] {
@@ -217,14 +328,18 @@ export function queueMeshTextForServer(item: ServerSyncText): void {
   if (!item.chatId || !item.text) return;
   const key = item.clientId || `${item.chatId}:${item.text}`;
   const items = serverSync.filter((i) => (i.clientId || `${i.chatId}:${i.text}`) !== key);
-  items.push({ chatId: item.chatId, text: item.text, clientId: item.clientId });
+  const entry: ServerSyncText = { chatId: item.chatId, text: item.text, clientId: item.clientId, persistId: item.persistId ?? makePersistId() };
+  items.push(entry);
   writeServerSync(items);
+  // Durable-бэкап в БД: на native localStorage выше нет, список на нём раньше терялся при убийстве приложения.
+  void persistMeshTextBackup(entry).catch((e) => console.warn('[kmesh]', 'server-sync persist failed', e));
 }
 
 /** Забрать (и очистить) очередь досылки mesh-сообщений в Hub. */
 export function takeMeshTextsForServer(): ServerSyncText[] {
   const items = serverSync;
   writeServerSync([]);
+  for (const item of items) removePersistedMeshText(item.persistId);
   return items;
 }
 
@@ -238,8 +353,12 @@ export async function sendTextViaMesh(
   if (clientId && pendingV1.some((entry) => entry.clientId === clientId)) return true;
   // Все тексты идут через одну очередь строго по порядку: параллельные записи в BLE мешали друг
   // другу, а пользователь не видел, что сообщение ждёт. Модуль не подключён — ждём подключения.
-  pendingV1.push({ chatId, text, clientId, attempts: 0, queuedAt: Date.now() });
+  const entry = { chatId, text, clientId, attempts: 0, queuedAt: Date.now(), persistId: makePersistId() };
+  pendingV1.push(entry);
   emitQueue();
+  // Durable-бэкап ДО возврата «успеха»: убийство приложения с очередью в RAM больше не теряет текст.
+  // RAM-очередь остаётся основной; запись в БД лишь страхует перезапуск (rehydratePendingV1FromPersisted).
+  await persistMeshTextBackup(entry).catch((e) => console.warn('[kmesh]', 'text persist failed', e));
   if (!v1Sender) {
     console.log('[kmesh]', 'text queued until module connects', chatId);
     return true;
@@ -288,6 +407,7 @@ export function cancelMeshText(item: { clientId?: string; chatId?: string; text?
       (!item.clientId && item.chatId && entry.chatId === item.chatId && entry.text === item.text);
     if (!same) continue;
     pendingV1.splice(i, 1);
+    removePersistedMeshText(entry.persistId);
     if (entry.clientId && entry.clientId === activeClientId) activeClientId = undefined;
   }
   emitQueue();
@@ -334,3 +454,6 @@ export function onMeshEnvelope(listener: MeshListener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
+
+/* Старт приложения: тексты, не ушедшие в модуль до убийства процесса, возвращаем в очередь. */
+void rehydratePendingV1FromPersisted().catch(() => undefined);

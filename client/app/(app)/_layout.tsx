@@ -10,6 +10,7 @@ import { ChatsList } from './chats';
 import { EmojiPanel } from '../../src/components/stickers/EmojiPanel';
 import { getComposerHandlers } from '../../src/state/composerBus';
 import { useMe } from '../../src/data/queries';
+import { MiniAppHost } from '../../src/components/mini/MiniAppHost';
 
 /** Нативный жест назад доступен всем экранам, кроме корневых вкладок. */
 const backGesture = {
@@ -55,6 +56,9 @@ export default function AppLayout() {
   return (
     <AppShell pane={split ? <ChatsList /> : undefined} rightPane={wide && /^\/chat\/[^/]+$/.test(pathname) ? <SideEmojiPanel /> : undefined}>
       <AppStack />
+      {/* Keep-alive пул мини-приложений: кадры живут здесь, а не в маршруте /mini-app,
+          поэтому router.back с экрана приложения кадр не уничтожает (см. MiniAppHost). */}
+      <MiniAppHost />
       <IncomingCallOverlay />
     </AppShell>
   );
@@ -98,6 +102,8 @@ function AppStack() {
           options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }}
         />
         <Stack.Screen name="mini" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
+        {/* Кадр рисует MiniAppHost поверх стека: анимация перехода не нужна и только дёргала бы фон. */}
+        <Stack.Screen name="mini-app" options={{ animation: 'none' }} />
         <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Все экраны, кроме корневых «Чаты»/«Настройки», поддерживают
             нативный жест назад от левого края (iOS edge swipe). */}

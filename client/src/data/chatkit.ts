@@ -45,6 +45,8 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    /** Голосовое: пики волны (RMS 0..1, до ~80 значений); Hub-транскод их не трогает. */
+    peaks?: number[];
     /** Фото: BlurHash и размеры — набросок виден, пока само фото не скачано. */
     blur?: string;
     width?: number;
@@ -63,6 +65,7 @@ export interface MessagePayload {
     mime: string;
     size: number;
     duration?: number;
+    peaks?: number[];
     blur?: string;
     width?: number;
     height?: number;

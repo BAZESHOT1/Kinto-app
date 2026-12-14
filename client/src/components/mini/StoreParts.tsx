@@ -116,8 +116,27 @@ export function FavoriteStar({ app }: { app: MiniApp }) {
   );
 }
 
-/** Строка приложения: иконка, название, категория, описание, звезда избранного и кнопка запуска. */
-export function AppRow({ app, onOpen, width }: { app: MiniApp; onOpen: (a: MiniApp) => void; width?: number }) {
+/** Кнопка «О приложении» (ⓘ): открывает детальный лист; запуск карточки не трогает. */
+export function InfoButton({ app, onInfo }: { app: MiniApp; onInfo: (a: MiniApp) => void }) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      onPress={(e) => {
+        e.stopPropagation();
+        onInfo(app);
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={`Подробнее о приложении ${app.name}`}
+      hitSlop={8}
+      style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}
+    >
+      <Ionicons name="information-circle-outline" size={22} color={theme.textSecondary} />
+    </Pressable>
+  );
+}
+
+/** Строка приложения: иконка, название, категория, описание, информация, звезда избранного и кнопка запуска. */
+export function AppRow({ app, onOpen, width, onInfo }: { app: MiniApp; onOpen: (a: MiniApp) => void; width?: number; onInfo?: (a: MiniApp) => void }) {
   const theme = useTheme();
   return (
     <Pressable onPress={() => onOpen(app)} accessibilityRole="button" accessibilityLabel={`Открыть ${app.name}`}
@@ -128,6 +147,7 @@ export function AppRow({ app, onOpen, width }: { app: MiniApp; onOpen: (a: MiniA
         <Text style={{ color: theme.textDisabled, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{catLabel(app.category)}</Text>
         <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }} numberOfLines={1}>{app.description || 'Без описания'}</Text>
       </View>
+      {onInfo ? <InfoButton app={app} onInfo={onInfo} /> : null}
       <FavoriteStar app={app} />
       <View style={{ height: 32, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Открыть</Text>
@@ -137,7 +157,7 @@ export function AppRow({ app, onOpen, width }: { app: MiniApp; onOpen: (a: MiniA
 }
 
 /** Горизонтальная полка («Популярное», подборка редакции…). */
-export function Shelf({ title, subtitle, apps, onOpen }: { title: string; subtitle?: string; apps: MiniApp[]; onOpen: (a: MiniApp) => void }) {
+export function Shelf({ title, subtitle, apps, onOpen, onInfo }: { title: string; subtitle?: string; apps: MiniApp[]; onOpen: (a: MiniApp) => void; onInfo?: (a: MiniApp) => void }) {
   const theme = useTheme();
   if (!apps.length) return null;
   return (
@@ -147,7 +167,7 @@ export function Shelf({ title, subtitle, apps, onOpen }: { title: string; subtit
         {subtitle ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>{subtitle}</Text> : null}
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
-        {apps.map((a) => <AppRow key={a.id} app={a} onOpen={onOpen} width={300} />)}
+        {apps.map((a) => <AppRow key={a.id} app={a} onOpen={onOpen} width={300} onInfo={onInfo} />)}
       </ScrollView>
     </View>
   );

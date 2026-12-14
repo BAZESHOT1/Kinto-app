@@ -7,6 +7,7 @@ import {
   FlatList,
 
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   StyleSheet,
@@ -24,7 +25,7 @@ import { saveToDevice } from '../../data/files';
 import { useGifBlocked } from '../../data/stickers';
 import { retryLong, useLongProgress } from '../../data/longText';
 import { BlockedMark } from '../stickers/BlockedMark';
-import { cycleVoiceSpeed, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
+import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
 import { copyText } from '../../utils/clipboard';
 import {
   getCachedTranscript,
@@ -469,13 +470,90 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
   const { playing, loading, broken, position } = voice;
   // Длительность сохраняется при отправке — показываем сразу, а не 0:00.
   const duration = voice.duration ?? item.file?.duration ?? null;
-  const bars = React.useMemo(() => waveOf(String(item.id), 30), [item.id]);
+  // Реальные пики из payload, если отправитель их прислал; иначе старая детерминированная волна по id.
+  const bars = React.useMemo(() => {
+    const p = item.file?.peaks;
+    if (Array.isArray(p) && p.length) {
+      const n = 30;
+      return Array.from({ length: n }, (_, i) => {
+        const from = Math.floor((i * p.length) / n);
+        const to = Math.max(from + 1, Math.floor(((i + 1) * p.length) / n));
+        let s = 0;
+        let c = 0;
+        for (let j = from; j < to && j < p.length; j += 1) {
+          s += Math.max(0, Math.min(1, p[j]!));
+          c += 1;
+        }
+        return c ? s / c : 0.25;
+      });
+    }
+    return waveOf(String(item.id), 30);
+  }, [item.file?.peaks, item.id]);
 
   const progress = transfer ? Math.max(0, Math.min(1, transfer.progress)) : duration ? Math.min(1, position / duration) : 0;
   const played = theme.dark || mine ? (mine && !theme.dark ? theme.onAccent : '#FFFFFF') : theme.accent;
   const rest = theme.dark ? 'rgba(255,255,255,0.32)' : mine ? 'rgba(26,18,6,0.3)' : 'rgba(0,0,0,0.22)';
   const timeColor = theme.dark ? 'rgba(255,255,255,0.7)' : theme.textSecondary;
   const shown = playing || position > 0 ? position : duration;
+
+  /* Перемотка по волне: тап — прыжок, горизонтальный драг — живой скруб.
+     Вертикальный скролл ленты не перехватываем: респондер заявляется только при
+     горизонтально-доминантном движении (|dx| > |dy|·1.4 после 10 px), поэтому
+     свайп вверх/вниз, начавшийся на волне, уходит списку. Сообщение пузырю целиком
+     больше не тогглит: play/pause — только отдельная кнопка слева. */
+  const seekItemRef = React.useRef(item);
+  seekItemRef.current = item;
+  const seekDurRef = React.useRef<number | null>(duration);
+  seekDurRef.current = duration;
+  const waveWidthRef = React.useRef(0);
+  const lastSeekSecRef = React.useRef(0);
+  const lastWaveXRef = React.useRef(0);
+  const grantLocRef = React.useRef(0);
+  const grantMoveXRef = React.useRef(0);
+  const seekToX = React.useCallback(
+    (x: number, commit: boolean) => {
+      lastWaveXRef.current = x;
+      const w = waveWidthRef.current;
+      const it = seekItemRef.current;
+      if (!w || transfer) return;
+      const dur = seekDurRef.current ?? it.file?.duration ?? null;
+      if (!dur) {
+        if (commit) toggleVoice(it);
+        return;
+      }
+      const sec = Math.max(0, Math.min(1, x / w)) * dur;
+      if (!commit && Math.abs(sec - lastSeekSecRef.current) < 0.25) return;
+      lastSeekSecRef.current = sec;
+      seekVoice(it, sec, { commit });
+    },
+    [transfer],
+  );
+  const seekResponder = React.useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (e, g) => {
+          grantLocRef.current = e.nativeEvent.locationX;
+          grantMoveXRef.current = g.moveX;
+          seekToX(e.nativeEvent.locationX, false);
+        },
+        onPanResponderMove: (_e, g) => {
+          seekToX(grantLocRef.current + (g.moveX - grantMoveXRef.current), false);
+        },
+        onPanResponderRelease: () => seekToX(lastWaveXRef.current, true),
+        onPanResponderTerminate: () => seekToX(lastWaveXRef.current, true),
+      }),
+    [seekToX],
+  );
+  // Позиция на паузе/перемотке сохраняется в плеере; здесь — добить при размонтировании карточки.
+  React.useEffect(
+    () => () => {
+      saveVoicePositionFor(seekItemRef.current);
+    },
+    [],
+  );
 
   /* Расшифровка голосового: кнопка под карточкой, результат — раскрывающийся текст под пузырём.
      Видна только у готовых голосовых (не во время передачи по kMesh/сети). */
@@ -570,20 +648,20 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
 
   return (
     <View style={{ width: Math.min(width, 280) }}>
-    <Pressable
-      onPress={() =>
-        delayedTap(() => {
-          if (transfer?.failed) transfer.onRetry?.();
-          else if (!transfer) toggleVoice(item);
-        })
-      }
-      disabled={busy}
-      accessibilityRole="button"
-      accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
-      style={({ pressed }) => [styles.audioCard, { width: '100%', opacity: pressed ? 0.85 : 1 }]}
-    >
-      <View style={[styles.audioPlay, { backgroundColor: theme.accent }]}>
-        {transfer?.failed ? (
+    <View style={[styles.audioCard, { width: '100%' }]}>
+      <Pressable
+        onPress={() =>
+          delayedTap(() => {
+            if (transfer?.failed) transfer.onRetry?.();
+            else if (!transfer) toggleVoice(item);
+          })
+        }
+        disabled={busy}
+        accessibilityRole="button"
+        accessibilityLabel={transfer?.failed ? 'Повторить передачу голосового сообщения' : busy ? `Голосовое сообщение передаётся, ${Math.round(progress * 100)}%` : loading ? 'Остановить загрузку голосового сообщения' : broken ? 'Повторить воспроизведение голосового сообщения' : playing ? 'Пауза голосового сообщения' : 'Воспроизвести голосовое сообщение'}
+        style={({ pressed }) => [styles.audioPlay, { backgroundColor: theme.accent, opacity: pressed ? 0.85 : 1 }]}
+      >
+        {transfer?.failed || broken ? (
           <Ionicons name="refresh" size={20} color={theme.onAccent} />
         ) : busy ? (
           <Text style={{ color: theme.onAccent, fontSize: 12, fontWeight: '800', fontVariant: ['tabular-nums'] as never }}>{Math.round(progress * 100)}%</Text>
@@ -592,8 +670,18 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
         ) : (
           <Ionicons name={playing ? 'pause' : 'play'} size={20} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
         )}
-      </View>
+      </Pressable>
       <View style={{ flex: 1, gap: 4 }}>
+        <Pressable
+          {...seekResponder.panHandlers}
+          onPress={(e) => seekToX(e.nativeEvent.locationX, true)}
+          onLayout={(e) => {
+            waveWidthRef.current = e.nativeEvent.layout.width;
+          }}
+          disabled={Boolean(transfer)}
+          accessibilityRole="button"
+          accessibilityLabel="Перемотка голосового сообщения"
+        >
         <Animated.View
           style={[
             styles.waveRow,
@@ -613,13 +701,22 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
             />
           ))}
         </Animated.View>
+        </Pressable>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <Text style={{ color: timeColor, fontSize: 11.5, flexShrink: 1, fontVariant: ['tabular-nums'] as never }}>
-            {formatDuration(shown ?? 0) || '0:00'}
-            {transfer ? (transfer.failed ? ' · не передано, нажмите для повтора' : ` · ${transfer.caption}`) : ''}
-            {broken ? ' · не удалось воспроизвести' : ''}
+            {transfer
+              ? `${formatDuration(shown ?? 0) || '0:00'}${transfer.failed ? ' · не передано, нажмите для повтора' : ` · ${transfer.caption}`}`
+              : duration
+                ? position > 0 || playing
+                  ? `${formatDuration(position)} / ${formatDuration(duration)}`
+                  : formatDuration(duration)
+                : formatDuration(shown ?? 0) || '0:00'}
+            {broken && !transfer ? ' · не удалось воспроизвести, значок слева — повтор' : ''}
             {item.file?.truncated ? ' · первые 60 с, остальное при интернете' : ''}
           </Text>
+          {mine && item.played && !transfer ? (
+            <Ionicons name="checkmark-done" size={14} color={theme.accent} accessibilityLabel="Прослушано" />
+          ) : null}
           {!transfer ? (
             <Pressable
               onPress={() => cycleVoiceSpeed()}
@@ -648,7 +745,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, tapDelay }: { item: ViewM
           ) : null}
         </View>
       </View>
-    </Pressable>
+    </View>
     {showTranscribe ? (
       <View style={styles.transcriptWrap}>
         {transcribeBusy ? (

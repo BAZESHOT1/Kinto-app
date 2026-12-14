@@ -856,6 +856,35 @@ export interface MessageReaction {
   mine: boolean;
 }
 
+/** Снимок предыдущей версии сообщения (GET .../messages/:id/edits, только автору). */
+export interface MessageEditVersion {
+  id: string;
+  messageId: string;
+  chatId: string;
+  editorId: string;
+  kind: string;
+  header: unknown;
+  inlineB64: string | null;
+  objectId: string | null;
+  nonce: string;
+  scheme: 'server' | 'e2e';
+  keyVersion: number | null;
+  createdAt: string;
+}
+
+/** Участник, отреагировавший на сообщение (GET .../messages/:id/reactions). */
+export interface MessageReactor {
+  id: string;
+  username: string;
+  displayName: string;
+}
+
+/** Группа отреагировавших под одним эмодзи. */
+export interface MessageReactorGroup {
+  emoji: string;
+  users: MessageReactor[];
+}
+
 /** Результаты опроса: голоса по вариантам, всего проголосовавших и мой выбор (null — не голосовал). */
 export interface PollResults {
   counts: number[];
@@ -973,6 +1002,11 @@ export interface Envelope {
   msgUuid?: string;
   delivered?: boolean;
   read?: boolean;
+  /** Сколько не-отправителей прочитали сообщение (все == read, если totalMembers > 0). */
+  readBy?: number;
+  readCount?: number;
+  /** Число не-отправителей — знаменатель для readBy/readCount. */
+  totalMembers?: number;
   /* локальный маршрут доставки — только на клиенте */
   state?: 'pending' | 'sent' | 'failed';
 }
@@ -1558,6 +1592,12 @@ export const api = {
     }),
   editMessage: (chatId: string, messageId: string, body: { objectId: string; nonce: string; header?: unknown }) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/messages/${messageId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  /** История правок сообщения (снимки предыдущих версий; только автору). */
+  messageEdits: (chatId: string, messageId: string) =>
+    req<MessageEditVersion[]>(`/v1/chats/${chatId}/messages/${messageId}/edits`),
+  /** Кто отреагировал на сообщение, группами по эмодзи (участникам чата). */
+  messageReactions: (chatId: string, messageId: string) =>
+    req<MessageReactorGroup[]>(`/v1/chats/${chatId}/messages/${messageId}/reactions`),
 
   /* ---- ключи уровня аккаунта (мультиустройство) ---- */
   putAccountKey: (accountPub: string) =>
@@ -1830,6 +1870,10 @@ export const api = {
   postReceipt: (chatId: string, messageId: string) =>
     req(`/v1/chats/${chatId}/messages/${messageId}/receipt`, { method: 'POST', body: JSON.stringify({}) }),
 
+  /** Голосовое прослушано (≥90%): отдельная квитанция, не «прочитано». */
+  markPlayed: (chatId: string, messageId: string) =>
+    req(`/v1/chats/${chatId}/messages/${messageId}/played`, { method: 'POST', body: JSON.stringify({}) }),
+
   /** Отметить сообщение просмотренным; возвращает актуальное число просмотров. */
   markMessageView: (chatId: string, messageId: string) =>
     req<{ ok: true; views: number }>(`/v1/chats/${chatId}/messages/${messageId}/view`, {
@@ -1842,6 +1886,13 @@ export const api = {
 
   deleteMessage: (chatId: string, messageId: string, scope: 'me' | 'all' = 'all') =>
     req(`/v1/chats/${chatId}/messages/${messageId}?scope=${scope}`, { method: 'DELETE' }),
+
+  /** Отмена «удалить у меня»: снять свою строку message_hidden (undo тоста). */
+  unhideMessage: (chatId: string, messageId: string) =>
+    req<{ ok: true; restored: boolean }>(`/v1/chats/${chatId}/messages/${messageId}/unhide`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 
   /* ---- каналы ---- */
   listChannels: (search = '') => req<ChannelSummary[]>(`/v1/channels?search=${encodeURIComponent(search)}`),
@@ -2180,9 +2231,9 @@ export const api = {
   fwStoreDownload: (id: string) =>
     req<{ dataB64: string; sha256: string; kind: string; chip: string }>(`/v1/fw-store/items/${id}/download`),
   /* ------------------------------------------------------------- Mini -- */
-  miniApps: (q = '', category = '', offset = 0, sort = 'popular') =>
+  miniApps: (q = '', category = '', offset = 0, sort = 'popular', limit = 60) =>
     req<{ apps: MiniApp[] }>(
-      `/v1/mini/apps?q=${encodeURIComponent(q)}&sort=${sort}${category ? `&category=${category}` : ''}${offset ? `&offset=${offset}` : ''}`,
+      `/v1/mini/apps?q=${encodeURIComponent(q)}&sort=${sort}&limit=${limit}${category ? `&category=${category}` : ''}${offset ? `&offset=${offset}` : ''}`,
     ),
   miniStore: () => req<MiniStore>('/v1/mini/store'),
   adminMiniCollections: () => req<{ collections: MiniCollectionAdmin[] }>('/v1/admin/mini/collections'),

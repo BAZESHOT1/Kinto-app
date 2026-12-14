@@ -84,8 +84,11 @@ interface AppState {
   setMe: (u: User | null) => void;
   activeChat: Chat | null;
   setActiveChat: (c: Chat | null) => void;
-  typingByChat: Record<string, { username: string; at: number }>;
+  /** chatId → username → отметка времени последнего typing-события (несколько печатающих в группе). */
+  typingByChat: Record<string, Map<string, number>>;
   setTyping: (chatId: string, username: string) => void;
+  /** Сброс typing: одного пользователя или всех в чате (отправка/blur у себя, протухание >4 c). */
+  clearTyping: (chatId: string, username?: string) => void;
   /** Чаты без звука и без бейджа непрочитанных. */
   mutedChats: string[];
   toggleMuted: (chatId: string) => void;
@@ -115,6 +118,37 @@ interface AppState {
 }
 
 export type ModuleNotify = 'all' | 'inapp' | 'requests' | 'off';
+
+/** Записи «печатает» старше этого возраста считаются протухшими и режутся при записи. */
+export const TYPING_TTL_MS = 4000;
+
+/**
+ * Приводит легаси-форму typing ({username, at} — один печатающий) и уже новую (Map) к Map.
+ * Легаси-форма могла остаться от хот-релоада/параллельных писателей на длинной сессии.
+ */
+export function coerceTypingMap(value: unknown): Map<string, number> {
+  if (value instanceof Map) return new Map(value as Map<string, number>);
+  if (value && typeof value === 'object') {
+    const legacy = value as { username?: unknown; at?: unknown };
+    if (typeof legacy.username === 'string' && legacy.username) {
+      return new Map([[legacy.username, Number(legacy.at) || 0]]);
+    }
+    const record = value as Record<string, unknown>;
+    const map = new Map<string, number>();
+    for (const [name, at] of Object.entries(record)) {
+      const n = Number(at);
+      if (name && Number.isFinite(n)) map.set(name, n);
+    }
+    return map;
+  }
+  return new Map();
+}
+
+export function pruneTypingMap(map: Map<string, number>, now: number): Map<string, number> {
+  const next = new Map<string, number>();
+  for (const [name, at] of map) if (now - at < TYPING_TTL_MS) next.set(name, at);
+  return next;
+}
 const MODULE_NOTIFY: ModuleNotify[] = ['all', 'inapp', 'requests', 'off'];
 
 /** Тема читается синхронно при старте (web), иначе первый кадр рисуется светлой темой и часть строк остаётся с тёмным текстом. */
@@ -187,8 +221,25 @@ export const useStore = create<AppState>((set, get) => ({
   activeChat: null,
   setActiveChat: (activeChat) => set({ activeChat }),
   typingByChat: {},
-  setTyping: (chatId, username) =>
-    set({ typingByChat: { ...get().typingByChat, [chatId]: { username, at: Date.now() } } }),
+  setTyping: (chatId, username) => {
+    if (!chatId || !username) return;
+    const now = Date.now();
+    const map = pruneTypingMap(coerceTypingMap(get().typingByChat[chatId]), now);
+    map.set(username, now);
+    set({ typingByChat: { ...get().typingByChat, [chatId]: map } });
+  },
+  clearTyping: (chatId, username) => {
+    if (!chatId) return;
+    const current = get().typingByChat[chatId];
+    if (!current) return;
+    const map = coerceTypingMap(current);
+    if (username) map.delete(username);
+    else map.clear();
+    const next = { ...get().typingByChat };
+    if (map.size) next[chatId] = map;
+    else delete next[chatId];
+    set({ typingByChat: next });
+  },
   mutedChats: [],
   toggleMuted: (chatId) => {
     const prev = get().mutedChats;

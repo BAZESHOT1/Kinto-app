@@ -2,24 +2,73 @@
  * Кнопка голосового сообщения (как в Telegram):
  *  - удержание — запись, отпускание — отправка;
  *  - над кнопкой мигает стрелка вверх: повести палец вверх — запись фиксируется и идёт без удержания;
- *  - зафиксированную запись отправляет повторное нажатие на кнопку; увести влево — отмена.
+ *  - зафиксированную запись первое нажатие переводит в «черновик»: его можно прослушать
+ *    и отправить/удалить чипом над композером (listen-before-send);
+ *  - увести влево — отмена.
+ * Прерывание записи (ОС, входящий звонок, уход в фон, смерть трэка/рекордера)
+ * НЕ отправляет сообщение: записанное уходит в черновик (onDraft), а не в сеть.
  * Web — MediaRecorder, iOS/Android — expo-av (m4a).
  */
 import React from 'react';
-import { Animated, PanResponder, Platform, StyleSheet, Text, View } from 'react-native';
+import { Animated, AppState, PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
-import { meshVoiceEngine } from '../../data/voiceMesh';
+import { meshVoiceEngine, meshVoiceToWav, MESH_VOICE_MIME } from '../../data/voiceMesh';
+import { createVoiceLeveler } from '../../call/voiceDsp';
+import { useCallStore } from '../../call/callStore';
 import { useStore } from '../../state/useStore';
 import { stopVoice } from './voicePlayback';
 
 const fmtSec = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 const LOCK_DY = -60;
 const CANCEL_DX = -110;
+/** Короче — не запись, а случайное касание: выбрасываем с подсказкой. */
+const MIN_SECONDS = 0.8;
+/** Предупреждение по kMesh за 10 с до капа. */
+const MESH_WARN_AT = 50;
+/** Web-интернет: 32 кбит/с, как на native (24 кбит/с AAC там) — файл в разы меньше лимита Hub. */
+const WEB_BITRATE_BPS = 32000;
+/** Оценка размера web-записи для предупреждения: elapsed × bitrate (с запасом на контейнер). */
+const WEB_SIZE_WARN_BYTES = 20 * 1024 * 1024;
+const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+
+type FinishMode = 'send' | 'cancel' | 'draft' | 'preview';
+
+/** Пики из декодированного PCM: RMS по ~100 мс, нормализация к максимуму, ужимка до ≤80 значений. */
+function peaksFromPcm(data: Float32Array, sampleRate: number): number[] | undefined {
+  if (!data.length) return undefined;
+  const bucket = Math.max(1, Math.round(sampleRate * 0.1));
+  const raw: number[] = [];
+  let sq = 0;
+  let n = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    const v = data[i]!;
+    sq += v * v;
+    n += 1;
+    if (n >= bucket) {
+      raw.push(Math.sqrt(sq / n));
+      sq = 0;
+      n = 0;
+    }
+  }
+  if (n) raw.push(Math.sqrt(sq / n));
+  const max = Math.max(...raw);
+  const scaled = max >= 0.01 ? raw.map((v) => Math.min(1, v / max) * 0.95) : raw;
+  if (scaled.length <= 80) return scaled.map((v) => Math.round(v * 100) / 100);
+  const out: number[] = [];
+  for (let i = 0; i < 80; i += 1) {
+    const from = Math.floor((i * scaled.length) / 80);
+    const to = Math.max(from + 1, Math.floor(((i + 1) * scaled.length) / 80));
+    let sum = 0;
+    for (let j = from; j < to; j += 1) sum += scaled[j]!;
+    out.push(Math.round((sum / (to - from)) * 100) / 100);
+  }
+  return out;
+}
 
 /* ------------------------------------------------------------ движок записи */
 interface Engine {
@@ -28,15 +77,86 @@ interface Engine {
   stop(cancel: boolean): Promise<PickedFile | null>;
 }
 
-function webEngine(): Engine {
+function webEngine(onInterrupted?: () => void): Engine {
   let recorder: MediaRecorder | null = null;
-  let stream: MediaStream | null = null;
+  let rawStream: MediaStream | null = null;
+  let graphCtx: AudioContext | null = null;
   let chunks: Blob[] = [];
   let mime = '';
   let startedAt = 0;
+  let interrupted = false;
+  const fireInterrupted = () => {
+    if (!interrupted) {
+      interrupted = true;
+      onInterrupted?.();
+    }
+  };
+
+  /** WebAudio-цепочка записи: тот же левеллер, что у kMesh (voiceDsp), на входе MediaRecorder. */
+  async function processedStream(raw: MediaStream): Promise<MediaStream | null> {
+    try {
+      const AC = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
+        ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return null;
+      const ctx = new AC();
+      await ctx.resume().catch(() => undefined);
+      if (ctx.state !== 'running') {
+        void ctx.close().catch(() => undefined);
+        return null;
+      }
+      const level = createVoiceLeveler();
+      const src = ctx.createMediaStreamSource(raw);
+      const proc = ctx.createScriptProcessor(1024, 1, 1);
+      proc.onaudioprocess = (e) => {
+        const inp = e.inputBuffer.getChannelData(0);
+        const out = e.outputBuffer.getChannelData(0);
+        const pcm = new Int16Array(inp.length);
+        for (let i = 0; i < inp.length; i += 1) {
+          const s = Math.max(-1, Math.min(1, inp[i]!));
+          pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        level(pcm);
+        for (let i = 0; i < pcm.length; i += 1) out[i] = pcm[i]! / 32768;
+      };
+      const dest = ctx.createMediaStreamDestination();
+      src.connect(proc);
+      proc.connect(dest);
+      graphCtx = ctx;
+      return dest.stream;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Пики по декодированному блобу; длиннее ~120 с не декодируем (память/время) — старая волна-псевдослучайность. */
+  async function decodePeaks(blob: Blob, durationSec: number): Promise<number[] | undefined> {
+    if (durationSec > 120) return undefined;
+    try {
+      const AC = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
+        ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return undefined;
+      const ctx = new AC();
+      try {
+        const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+        return peaksFromPcm(buf.getChannelData(0), buf.sampleRate);
+      } finally {
+        void ctx.close().catch(() => undefined);
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
   return {
     async start() {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      interrupted = false;
+      const raw = await navigator.mediaDevices.getUserMedia({
+        // Те же ограничения, что у kMesh-захвата: эхо/шум/AGC на стороне браузера.
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      rawStream = raw;
+      raw.getAudioTracks().forEach((t) => t.addEventListener('ended', fireInterrupted));
+      const stream = (await processedStream(raw)) ?? raw;
       // Сначала AAC/M4A — единый кодек со всеми нативными сборками.
       const preferred = ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
       mime = preferred.find((m) => {
@@ -46,32 +166,39 @@ function webEngine(): Engine {
           return false;
         }
       }) ?? '';
-      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      const opts: MediaRecorderOptions = { audioBitsPerSecond: WEB_BITRATE_BPS };
+      recorder = mime ? new MediaRecorder(stream, { ...opts, mimeType: mime }) : new MediaRecorder(stream, opts);
+      recorder.onerror = () => fireInterrupted();
       chunks = [];
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
       recorder.start(250);
-      startedAt = Date.now();
+      startedAt = nowMs();
     },
     stop(cancel) {
       return new Promise((resolve) => {
         const rec = recorder;
         const done = async () => {
-          stream?.getTracks().forEach((t) => t.stop());
-          stream = null;
+          rawStream?.getTracks().forEach((t) => t.stop());
+          rawStream = null;
           recorder = null;
+          void graphCtx?.close().catch(() => undefined);
+          graphCtx = null;
           if (cancel || !rec) return resolve(null);
           const type = rec.mimeType || mime || 'audio/webm';
           const blob = new Blob(chunks, { type });
           if (!blob.size) return resolve(null);
           const bytes = new Uint8Array(await blob.arrayBuffer());
           const ext = type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm';
+          const duration = startedAt ? Math.max(1, Math.round((nowMs() - startedAt) / 1000)) : undefined;
+          const peaks = duration != null ? await decodePeaks(blob, duration) : undefined;
           resolve({
             name: `voice-${Date.now()}.${ext}`,
             mime: type.split(';')[0] || 'audio/webm',
             bytes,
-            duration: startedAt ? Math.max(1, Math.round((Date.now() - startedAt) / 1000)) : undefined,
+            duration,
+            ...(peaks?.length ? { peaks } : {}),
           });
         };
         if (!rec || rec.state === 'inactive') return void done();
@@ -86,12 +213,16 @@ function webEngine(): Engine {
   };
 }
 
-function nativeEngine(): Engine {
+function nativeEngine(onInterrupted?: () => void): Engine {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { Audio } = require('expo-av') as typeof import('expo-av');
   let recording: InstanceType<typeof Audio.Recording> | null = null;
+  // expo-av не даёт ни AEC/NS/AGC (ограничение платформы: работает то, что отдаёт железо/ОС),
+  // ни декодирования m4a в PCM для пиков — у native-интернет-записей пиков нет, волна рисуется заглушкой.
+  let stopped = false;
   return {
     async start() {
+      stopped = false;
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) throw new Error('no_permission');
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
@@ -121,11 +252,25 @@ function nativeEngine(): Engine {
         },
       });
       recording = created.recording;
+      // ОС прервала запись (звонок и т.п.), а мы не останавливали сами: статус упал в isRecording=false.
+      try {
+        recording.setOnRecordingStatusUpdate((st) => {
+          if (!stopped && !st.isRecording) onInterrupted?.();
+        });
+      } catch {
+        /* статус-колбэк необязателен: AppState/звонок в компоненте ловит остальные случаи */
+      }
     },
     async stop(cancel) {
+      stopped = true;
       const rec = recording;
       recording = null;
       if (!rec) return null;
+      try {
+        rec.setOnRecordingStatusUpdate(null);
+      } catch {
+        /* уже очищен */
+      }
       // Длительность надо взять ДО stopAndUnloadAsync().
       let duration: number | undefined;
       try {
@@ -162,12 +307,15 @@ function supported(): boolean {
 /* ------------------------------------------------------------------ кнопка */
 export function VoiceRecorder({
   onSend,
+  onDraft,
   onError,
   disabled,
   maxSeconds = 3600,
   mesh = false,
 }: {
   onSend: (file: PickedFile) => void;
+  /** Прерванная (или зафиксированная) запись: черновик у экрана чата — НЕ отправляется сама. */
+  onDraft?: (file: PickedFile) => void;
   onError?: (message: string) => void;
   disabled?: boolean;
   /** Интернет: 60 минут; E-kMesh: 30 секунд. */
@@ -185,8 +333,15 @@ export function VoiceRecorder({
   const phaseRef = React.useRef(phase);
   phaseRef.current = phase;
   const timerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
-  const endRef = React.useRef<((cancel: boolean) => Promise<void>) | null>(null);
+  const startedAtRef = React.useRef(0);
+  const finishingRef = React.useRef(false);
+  const warnedRef = React.useRef({ mesh50: false, size: false });
+  const finishRef = React.useRef<(mode: FinishMode) => Promise<void>>(async () => undefined);
+  const onDraftRef = React.useRef(onDraft);
+  onDraftRef.current = onDraft;
   const lift = React.useRef(new Animated.Value(0)).current;
+
+  const callActive = useCallStore((s) => Boolean(s.incoming || s.session));
 
   const haptic = React.useCallback((kind: 'light' | 'medium') => {
     if (Platform.OS === 'web') return;
@@ -200,28 +355,121 @@ export function VoiceRecorder({
     timerRef.current = null;
   };
 
+  const elapsedSec = React.useCallback(() => (startedAtRef.current ? (nowMs() - startedAtRef.current) / 1000 : 0), []);
+
+  const finish = React.useCallback(
+    async (mode: FinishMode) => {
+      if (finishingRef.current) return;
+      finishingRef.current = true;
+      const engine = engineRef.current;
+      engineRef.current = null;
+      stopTimer();
+      // Элипсед по performance.now на момент прерывания: таймер мог отстать в фоне.
+      const elapsed = elapsedSec();
+      startedAtRef.current = 0;
+      setPhase('idle');
+      setCancelHint(false);
+      lift.setValue(0);
+      if (!engine) {
+        finishingRef.current = false;
+        return;
+      }
+      try {
+        await startingRef.current?.catch(() => undefined);
+        const file = await engine.stop(mode === 'cancel');
+        if (mode === 'cancel') return;
+        if (!file) {
+          if (mode === 'send' || mode === 'preview') onError?.('Запись пустая — попробуйте ещё раз');
+          return;
+        }
+        if (elapsed < MIN_SECONDS) {
+          useStore.getState().pushToast({ kind: 'info', message: 'Слишком короткая запись' });
+          return;
+        }
+        if (mode === 'send') {
+          onSend(file);
+        } else {
+          const draft = onDraftRef.current;
+          if (draft) draft(file);
+          else onSend(file);
+          useStore.getState().pushToast({
+            kind: 'info',
+            message: mode === 'draft' ? 'Запись прервана — сохранена черновиком над полем ввода' : 'Голосовое готово — прослушайте и отправьте черновик',
+          });
+        }
+      } catch {
+        if (mode !== 'cancel') onError?.('Не удалось подготовить голосовое сообщение');
+      } finally {
+        finishingRef.current = false;
+      }
+    },
+    [elapsedSec, lift, onError, onSend],
+  );
+  finishRef.current = finish;
+
+  /** Любое прерывание (ОС/смерть трэка/звонок/фон): не отправить, а спасти в черновик. */
+  const interrupt = React.useCallback(() => {
+    if (phaseRef.current !== 'idle' && !finishingRef.current) void finishRef.current('draft');
+  }, []);
+  const interruptRef = React.useRef(interrupt);
+  interruptRef.current = interrupt;
+
+  // Уход приложения в фон во время записи — прерывание (на web то же событие шлёт AppState на visibilitychange).
+  React.useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st !== 'active') interruptRef.current();
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Входящий/начавшийся звонок во время записи — прерывание: микрофон нужен звонку.
+  const prevCallRef = React.useRef(callActive);
+  React.useEffect(() => {
+    const was = prevCallRef.current;
+    prevCallRef.current = callActive;
+    if (callActive && !was) interruptRef.current();
+  }, [callActive]);
+
   const begin = React.useCallback(() => {
     if (disabled || phaseRef.current !== 'idle') return;
     stopVoice();
-    const engine = mesh ? meshVoiceEngine() : Platform.OS === 'web' ? webEngine() : nativeEngine();
+    const onInt = () => interruptRef.current();
+    const engine = mesh ? meshVoiceEngine(onInt) : Platform.OS === 'web' ? webEngine(onInt) : nativeEngine(onInt);
     engineRef.current = engine;
+    finishingRef.current = false;
+    warnedRef.current = { mesh50: false, size: false };
     setPhase('holding');
     setSeconds(0);
     setCancelHint(false);
     haptic('medium');
     startingRef.current = engine.start().then(
       () => {
+        // Запись уже прервали/завершили, пока движок стартовал (диалог разрешения и т.п.): не оставлять сироту.
+        if (engineRef.current !== engine) {
+          void engine.stop(true).catch(() => undefined);
+          return;
+        }
+        startedAtRef.current = nowMs();
+        // Таймер по performance.now, а не по числу тиков: в фоне interval душится,
+        // и счётчик расходился бы с реальной длительностью записи.
         timerRef.current = setInterval(() => {
-          setSeconds((s) => {
-            if (s + 1 >= maxSeconds) {
-              // Достигли лимита — реально останавливаем запись, а не только счётчик.
-              setTimeout(() => void endRef.current?.(false), 0);
-              if (mesh) useStore.getState().pushToast({ kind: 'info', message: 'По kMesh голосовое не длиннее 60 секунд: запись остановлена' });
-              return maxSeconds;
-            }
-            return s + 1;
-          });
-        }, 1000);
+          const el = elapsedSec();
+          const whole = Math.floor(el);
+          setSeconds(Math.min(whole, maxSeconds));
+          if (mesh && whole >= MESH_WARN_AT && !warnedRef.current.mesh50) {
+            warnedRef.current.mesh50 = true;
+            useStore.getState().pushToast({ kind: 'info', message: 'По kMesh запись скоро остановится: лимит 60 секунд' });
+          }
+          if (!mesh && !warnedRef.current.size && el * (WEB_BITRATE_BPS / 8) * 1.1 >= WEB_SIZE_WARN_BYTES) {
+            warnedRef.current.size = true;
+            useStore.getState().pushToast({ kind: 'info', message: 'Голосовое уже больше 20 МБ — лучше остановиться и отправить' });
+          }
+          if (el >= maxSeconds) {
+            // Достигли лимита — реально останавливаем запись, а не только счётчик.
+            if (mesh) useStore.getState().pushToast({ kind: 'info', message: 'По kMesh голосовое не длиннее 60 секунд: запись остановлена' });
+            void finishRef.current('send');
+          }
+        }, 250);
       },
       () => {
         engineRef.current = null;
@@ -229,34 +477,22 @@ export function VoiceRecorder({
         onError?.(Platform.OS === 'web' ? 'Нет доступа к микрофону — разрешите запись звука в браузере' : 'Нет доступа к микрофону — разрешите его в настройках');
       },
     );
-  }, [disabled, haptic, maxSeconds, mesh, onError]);
+  }, [disabled, elapsedSec, haptic, maxSeconds, mesh, onError]);
 
-  const end = React.useCallback(
-    async (cancel: boolean) => {
-      const engine = engineRef.current;
-      engineRef.current = null;
-      stopTimer();
-      setPhase('idle');
-      setCancelHint(false);
-      lift.setValue(0);
-      if (!engine) return;
-      await startingRef.current?.catch(() => undefined);
-      try {
-        const file = await engine.stop(cancel);
-        if (file) onSend(file);
-        else if (!cancel) onError?.('Запись пустая — попробуйте ещё раз');
-      } catch {
-        if (!cancel) onError?.('Не удалось подготовить голосовое сообщение');
-      }
-    },
-    [lift, onError, onSend],
-  );
-  endRef.current = end;
-
+  // Размонтирование посреди записи (смена чата и т.п.) — тоже спасти в черновик, а не выбросить.
   React.useEffect(
     () => () => {
       stopTimer();
-      void engineRef.current?.stop(true).catch(() => undefined);
+      const eng = engineRef.current;
+      engineRef.current = null;
+      if (!eng) return;
+      const el = startedAtRef.current ? (nowMs() - startedAtRef.current) / 1000 : 0;
+      void eng
+        .stop(false)
+        .then((f) => {
+          if (f && el >= MIN_SECONDS) onDraftRef.current?.(f);
+        })
+        .catch(() => undefined);
     },
     [],
   );
@@ -268,9 +504,9 @@ export function VoiceRecorder({
         onMoveShouldSetPanResponder: () => !disabled,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
-          // Повторное нажатие на зафиксированную запись — отправка.
+          // Повторное нажатие на зафиксированную запись — прослушать перед отправкой (черновик над композером).
           if (phaseRef.current === 'locked') {
-            void end(false);
+            void finishRef.current('preview');
             return;
           }
           begin();
@@ -287,17 +523,20 @@ export function VoiceRecorder({
         },
         onPanResponderRelease: (_e, g) => {
           if (phaseRef.current !== 'holding') return;
-          void end(g.dx < CANCEL_DX);
+          void finishRef.current(g.dx < CANCEL_DX ? 'cancel' : 'send');
         },
         onPanResponderTerminate: () => {
-          if (phaseRef.current === 'holding') void end(false);
+          // Системный захват жеста: спасти запись черновиком, не отправлять.
+          if (phaseRef.current === 'holding') void finishRef.current('draft');
         },
       }),
-    [begin, disabled, end, haptic, lift],
+    [begin, disabled, haptic, lift],
   );
 
   if (!supported()) return null;
   const recording = phase !== 'idle';
+  const capHint = mesh ? 'kMesh · до 60 с' : 'до 60 мин';
+  const nearMeshCap = mesh && seconds >= MESH_WARN_AT;
 
   return (
     <View style={styles.wrap}>
@@ -317,10 +556,10 @@ export function VoiceRecorder({
               transition={{ type: 'timing', duration: 600, loop: !reduced }}
               style={[styles.dot, { backgroundColor: theme.danger }]}
             />
-            <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700', fontVariant: ['tabular-nums'] }}>{fmtSec(seconds)}</Text>
+            <Text style={{ color: nearMeshCap ? theme.danger : theme.textPrimary, fontSize: 14, fontWeight: '700', fontVariant: ['tabular-nums'] }}>{fmtSec(seconds)}</Text>
             {phase === 'locked' ? (
               <Text
-                onPress={() => void end(true)}
+                onPress={() => void finishRef.current('cancel')}
                 style={{ color: theme.danger, fontSize: 13, fontWeight: '700', marginLeft: 10, paddingVertical: 2 }}
                 accessibilityRole="button"
               >
@@ -333,7 +572,14 @@ export function VoiceRecorder({
             )}
           </Glass>
         </MotiView>
-      ) : null}
+      ) : disabled ? null : (
+        // Кап канала виден ДО записи: у микрофона не должно быть сюрпризов про 60 секунд.
+        <View pointerEvents="none" style={styles.capHint}>
+          <Glass transparent radius={10} fill={GLASS_FILL_BUTTON} style={styles.capInner}>
+            <Text style={{ color: theme.textSecondary, fontSize: 10, fontWeight: '600' }}>{capHint}</Text>
+          </Glass>
+        </View>
+      )}
 
       {phase === 'holding' ? (
         <Animated.View style={[styles.lockHint, { transform: [{ translateY: lift }] }]} pointerEvents="none">
@@ -353,7 +599,7 @@ export function VoiceRecorder({
       <View
         {...responder.panHandlers}
         accessibilityRole="button"
-        accessibilityLabel={phase === 'locked' ? 'Отправить голосовое сообщение' : 'Удерживайте для записи голосового сообщения'}
+        accessibilityLabel={phase === 'locked' ? 'Прослушать голосовое сообщение перед отправкой' : `Удерживайте для записи голосового сообщения, ${mesh ? 'по kMesh до 60 секунд' : 'до 60 минут'}`}
         style={{ opacity: disabled ? 0.45 : 1 }}
       >
         <MotiView animate={{ scale: phase === 'holding' ? 1.25 : 1 }} transition={{ type: 'spring', damping: 14, stiffness: 260 }}>
@@ -376,12 +622,175 @@ export function VoiceRecorder({
   );
 }
 
+/* --------------------------------------------------- черновик голосового над композером */
+/**
+ * Прерванная/зафиксированная запись живёт в состоянии экрана чата (байты в памяти;
+ * при убийстве приложения теряется — v1). Отсюда её можно прослушать, отправить или удалить.
+ */
+export function VoiceDraftChip({ file, onSend, onDelete }: { file: PickedFile; onSend: () => void; onDelete: () => void }) {
+  const theme = useTheme();
+  const [playing, setPlaying] = React.useState(false);
+  const webAudioRef = React.useRef<HTMLAudioElement | null>(null);
+  const webUrlRef = React.useRef<string | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const soundRef = React.useRef<any>(null);
+  const tempPathRef = React.useRef<string | null>(null);
+  const fileRef = React.useRef(file);
+  fileRef.current = file;
+
+  const bars = React.useMemo(() => {
+    const p = file.peaks;
+    if (p && p.length) {
+      return Array.from({ length: 24 }, (_, i) => {
+        const from = Math.floor((i * p.length) / 24);
+        const to = Math.max(from + 1, Math.floor(((i + 1) * p.length) / 24));
+        let s = 0;
+        for (let j = from; j < to && j < p.length; j += 1) s += p[j]!;
+        return s / Math.max(1, Math.min(to, p.length) - from);
+      });
+    }
+    return Array.from({ length: 24 }, (_, i) => 0.35 + 0.4 * Math.abs(Math.sin(i * 1.7)));
+  }, [file.peaks]);
+
+  const toggle = React.useCallback(async () => {
+    const f = fileRef.current;
+    if (Platform.OS === 'web') {
+      try {
+        if (!webAudioRef.current) {
+          let bytes = f.bytes;
+          let mime = f.mime;
+          if (f.mime === MESH_VOICE_MIME) {
+            const { toB64u } = await import('../../crypto/core');
+            bytes = await meshVoiceToWav(toB64u(f.bytes), f.name);
+            mime = 'audio/wav';
+          }
+          const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
+          webUrlRef.current = url;
+          const audio = new globalThis.Audio(url);
+          audio.onended = () => setPlaying(false);
+          audio.onerror = () => setPlaying(false);
+          webAudioRef.current = audio;
+        }
+        const audio = webAudioRef.current;
+        if (playing) {
+          audio.pause();
+          setPlaying(false);
+        } else {
+          await audio.play();
+          setPlaying(true);
+        }
+      } catch {
+        setPlaying(false);
+      }
+      return;
+    }
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { Audio } = require('expo-av') as typeof import('expo-av');
+      if (!soundRef.current) {
+        const FS = await import('expo-file-system');
+        const { toB64 } = await import('../../crypto/core');
+        let bytes = f.bytes;
+        let ext = 'm4a';
+        if (f.mime === MESH_VOICE_MIME) {
+          const { toB64u } = await import('../../crypto/core');
+          bytes = await meshVoiceToWav(toB64u(f.bytes), f.name);
+          ext = 'wav';
+        }
+        const path = `${FS.cacheDirectory}voice-draft-${Date.now()}.${ext}`;
+        tempPathRef.current = path;
+        await FS.writeAsStringAsync(path, toB64(bytes), { encoding: FS.EncodingType.Base64 });
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true, allowsRecordingIOS: false }).catch(() => undefined);
+        const { sound } = await Audio.Sound.createAsync({ uri: path }, { shouldPlay: false }, (st) => {
+          if (st.isLoaded && st.didJustFinish) setPlaying(false);
+        });
+        soundRef.current = sound;
+      }
+      const sound = soundRef.current;
+      if (playing) {
+        await sound.pauseAsync();
+        setPlaying(false);
+      } else {
+        const st = await sound.getStatusAsync();
+        if (st.isLoaded && st.durationMillis && st.positionMillis >= st.durationMillis - 50) await sound.setPositionAsync(0);
+        await sound.playAsync();
+        setPlaying(true);
+      }
+    } catch {
+      setPlaying(false);
+    }
+  }, [playing]);
+
+  React.useEffect(
+    () => () => {
+      try {
+        webAudioRef.current?.pause();
+      } catch {
+        /* уже остановлен */
+      }
+      if (webUrlRef.current) URL.revokeObjectURL(webUrlRef.current);
+      const s = soundRef.current;
+      if (s) {
+        s.setOnPlaybackStatusUpdate?.(null);
+        void s.unloadAsync?.().catch(() => undefined);
+      }
+      const p = tempPathRef.current;
+      if (p && Platform.OS !== 'web') {
+        void import('expo-file-system').then((FS) => FS.deleteAsync(p, { idempotent: true })).catch(() => undefined);
+      }
+    },
+    [],
+  );
+
+  return (
+    <View style={[styles.draftWrap, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+      <Pressable
+        onPress={() => void toggle()}
+        accessibilityRole="button"
+        accessibilityLabel={playing ? 'Остановить прослушивание черновика' : 'Прослушать черновик голосового'}
+        style={[styles.draftPlay, { backgroundColor: theme.accent }]}
+      >
+        <Ionicons name={playing ? 'pause' : 'play'} size={18} color={theme.onAccent} style={playing ? undefined : { marginLeft: 2 }} />
+      </Pressable>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
+          Черновик голосового · {fmtSec(file.duration ?? 0)}
+        </Text>
+        <View style={styles.waveRow}>
+          {bars.map((v, i) => (
+            <View key={i} style={{ flex: 1, maxWidth: 3, borderRadius: 2, height: Math.round(3 + v * 14), backgroundColor: theme.accentSoft }} />
+          ))}
+        </View>
+      </View>
+      <Pressable onPress={onDelete} hitSlop={8} accessibilityRole="button" accessibilityLabel="Удалить черновик голосового" style={styles.draftBtn}>
+        <Ionicons name="trash-outline" size={20} color={theme.danger} />
+      </Pressable>
+      <Pressable
+        onPress={onSend}
+        accessibilityRole="button"
+        accessibilityLabel="Отправить черновик голосового"
+        style={[styles.draftSend, { backgroundColor: theme.accent }]}
+      >
+        <Ionicons name="arrow-up" size={17} color={theme.onAccent} />
+        <Text style={{ color: theme.onAccent, fontSize: 13, fontWeight: '700' }}>Отправить</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   wrap: { position: 'relative', alignItems: 'center', justifyContent: 'flex-end' },
   btn: { width: 52, height: 52, alignItems: 'center', justifyContent: 'center' },
   timerPill: { position: 'absolute', bottom: 8, right: 72, zIndex: 20 },
   timerInner: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8 },
+  capHint: { position: 'absolute', bottom: 58, right: 0, zIndex: 19 },
+  capInner: { paddingHorizontal: 7, paddingVertical: 3 },
   dot: { width: 9, height: 9, borderRadius: 5 },
   lockHint: { position: 'absolute', bottom: 80, alignSelf: 'center', zIndex: 21 },
   lockInner: { alignItems: 'center', paddingHorizontal: 8, paddingVertical: 8, gap: 1 },
+  draftWrap: { flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 14, marginBottom: 6, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 16, borderWidth: 1 },
+  draftPlay: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  draftBtn: { padding: 4, alignItems: 'center', justifyContent: 'center' },
+  draftSend: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 19 },
+  waveRow: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 20, marginTop: 3 },
 });

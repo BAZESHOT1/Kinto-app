@@ -29,7 +29,19 @@ import {
   type DeviceKeys,
   decryptBytes,
 } from '../crypto/core';
-import { dbGet, dbSet, enqueueOutbox, listOutbox, removeOutbox, updateOutboxState, type OutboxItem } from './db';
+import {
+  clearPersistedBytes,
+  dbGet,
+  dbSet,
+  enqueueOutbox,
+  hasPersistedBytes,
+  listOutbox,
+  loadPersistedBytes,
+  persistBytes,
+  removeOutbox,
+  updateOutboxState,
+  type OutboxItem,
+} from './db';
 import { compressImage, uploadBytesWithProgress, type UploadStage } from './uploader';
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
 import { loadCachedMessages } from './cache';
@@ -81,6 +93,8 @@ export interface ViewMessage {
   delivered: boolean;
   /** Получатель открыл чат: две галочки. */
   read?: boolean;
+  /** Голосовое прослушано получателем (свои сообщения): значок в карточке голосового. */
+  played?: boolean;
   /** Состояние отправки через kMesh. */
   /** Длинное сообщение, тело которого ещё идёт по kMesh. */
   longRef?: LongRef;
@@ -295,7 +309,8 @@ export async function sendMessage(
         delivered: false,
         failed: false,
         pending: true,
-        kmeshLabel: 'Передано в mesh',
+        // sendTextViaMesh=true означает лишь «взято в очередь»: модуль/пир/Hub ещё не приняли.
+        kmeshLabel: 'В очереди kMesh',
         asChannel: opts.asChannel,
       };
     }
@@ -345,6 +360,7 @@ export async function sendMessage(
           delivered: false,
           failed: false,
           pending: true,
+          kmeshLabel: 'В очереди kMesh',
           asChannel: opts.asChannel,
         };
       }
@@ -472,6 +488,8 @@ export async function sendMessage(
       throw new Error('message_not_registered');
     }
     await removeOutbox(clientId);
+    // Конверт ушёл в Hub: сохранённые байты медиа больше не нужны для повтора.
+    await clearPersistedBytes(clientId).catch(() => undefined);
     return {
       ...draft,
       id: (saved as { id: string }).id,
@@ -488,8 +506,10 @@ export async function sendMessage(
     if (opts.httpOnly) throw e;
     void e;
     // Нет интернета, но подключён модуль — отдаём шифротекст в USB/BLE mesh.
-    // В E2E-чате голосовое уходит только шифротекстом: открытую запись Hub получать не должен.
-    const voice = encryption === 'server' && payload.file?.mime === MESH_VOICE_MIME ? payload.file : undefined;
+    // Голосовое kMesh: маркер уходит в mesh-очередь в обоих режимах чата; дальше решает
+    // deliverMeshText — серверный чат уходит на Hub через шлюз (Hub превратит маркер в медиа),
+    // E2E-чат — только напрямую пиру под ключом чата: открытую запись Hub получать не должен.
+    const voice = payload.file?.mime === MESH_VOICE_MIME ? payload.file : undefined;
     const viaMesh = voice?.data
       ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1, voice.name), clientId)
       : await sendViaMesh(chatId, item);
@@ -498,12 +518,16 @@ export async function sendMessage(
       // Оставляем сообщение в очереди: получатель уже увидел его через mesh,
       // но Hub ещё не знает о нём. При появлении интернета оно уйдёт на сервер
       // (идемпотентно по clientId), и история не потеряется после перезапуска.
-      await enqueueOutbox(item).catch(() => undefined);
-      return { ...draft, delivered: false, pending: true, clientId, kmeshLabel: 'Передано в mesh' };
+      const queued = await enqueueOutbox(item).then(() => true).catch(() => false);
+      // Шифротекст надёжно в очереди: повтор по envelope, байты файла уже не нужны.
+      if (queued) await clearPersistedBytes(clientId).catch(() => undefined);
+      // Честно «в очереди»: true от sendTextViaMesh — постановка в очередь, не приём модулем/пиром/Hub.
+      return { ...draft, delivered: false, pending: true, clientId, kmeshLabel: 'В очереди kMesh' };
     }
     // связь недоступна (нет интернета и модуля): держим шифротекст в очереди
     item.objectId = '';
     await enqueueOutbox(item);
+    await clearPersistedBytes(clientId).catch(() => undefined);
     return { ...draft, delivered: false, pending: true, failed: false, clientId };
   }
 }
@@ -543,12 +567,28 @@ function abortError(): Error {
 }
 
 /** Ретрай накопленных сообщений — вызывается из транспорта при появлении связи. */
+/** После стольких неудач элемент уходит в карантин (state='failed', только ручной повтор). */
+export const OUTBOX_MAX_ATTEMPTS = 8;
+/** Жёсткий дедлайн одной авто-попытки: зависший элемент не держит всю очередь. */
+const OUTBOX_ITEM_DEADLINE_MS = 15_000;
+/** Экспоненциальный backoff авто-повторов: 5с → 15с → 60с → 5мин (потолок). */
+function outboxBackoffMs(attempts: number): number {
+  const seq = [5_000, 15_000, 60_000, 300_000];
+  return seq[Math.min(Math.max(attempts - 1, 0), seq.length - 1)]!;
+}
+
 /** Отправить один элемент очереди по HTTP. true — элемент ушёл и удалён из очереди. */
 async function sendOutboxItem(item: OutboxItem, myUsername: string): Promise<boolean> {
-  try {
-    const ciphertext = item.objectId.startsWith('encrypted:') ? item.objectId.slice('encrypted:'.length) : item.envelopeB64;
-    const bytes = fromB64u(ciphertext);
-    const uploaded = await uploadEnvelope(bytes);
+  const ciphertext = item.objectId.startsWith('encrypted:') ? item.objectId.slice('encrypted:'.length) : item.envelopeB64;
+  // Конверт уже разложен по узлам (objectId известен): байты повторно не грузим, только регистрируем.
+  const knownObjectId = item.objectId && !item.objectId.startsWith('encrypted:') ? item.objectId : '';
+  const controller = new AbortController();
+  const run = async (): Promise<void> => {
+    let objectId = knownObjectId;
+    if (!objectId) {
+      const uploaded = await uploadEnvelopeBounded(fromB64u(ciphertext), { signal: controller.signal }, OUTBOX_ITEM_DEADLINE_MS);
+      objectId = uploaded.objectId;
+    }
     // header из очереди уже содержит scheme/keyVersion/nonce/clientId
     const parsed = parseHeader(item.header);
     const queuedReplyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
@@ -565,7 +605,7 @@ async function sendOutboxItem(item: OutboxItem, myUsername: string): Promise<boo
         : {}),
     };
     await api.api.sendMessage(item.chatId, {
-      objectId: uploaded.objectId,
+      objectId,
       nonce: item.nonce,
       header,
       kind: item.kind,
@@ -577,56 +617,120 @@ async function sendOutboxItem(item: OutboxItem, myUsername: string): Promise<boo
         : {}),
       ...(ciphertext && ciphertext.length <= 8192 ? { inlineB64: ciphertext } : {}),
     } as never);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Гонка с дедлайном: upload прерывается по AbortController, регистрация — нет,
+    // поэтому Hub-дедуп по clientId страхует от двойной доставки при позднем успехе.
+    await Promise.race([
+      run(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(timeoutError('outbox_item_timeout'));
+        }, OUTBOX_ITEM_DEADLINE_MS);
+      }),
+    ]);
     await removeOutbox(item.id);
+    await clearPersistedBytes(item.clientId).catch(() => undefined);
     void myUsername;
     return true;
+  } catch (e) {
+    const attempts = item.attempts + 1;
+    const message = e instanceof Error ? e.message : String(e);
+    try {
+      if (attempts >= OUTBOX_MAX_ATTEMPTS) {
+        // Карантин: больше авто-попыток каждые 45с не будет — только кнопка «Повторить» (retryOutboxItem сбрасывает счётчик).
+        await updateOutboxState(item.id, 'failed', attempts, { nextAttemptAt: 0, lastError: message });
+      } else {
+        await updateOutboxState(item.id, 'pending', attempts, {
+          nextAttemptAt: Date.now() + outboxBackoffMs(attempts),
+          lastError: message,
+        });
+      }
+    } catch {
+      /* состояние сохранить не удалось — элемент останется с прежним счётчиком */
+    }
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Повторить отправку одного сообщения (кнопка в меню/пузыре):
+ * 1) элемент outbox — сброс backoff/карантина и досылка конверта (без повторной загрузки, если objectId известен);
+ * 2) нет элемента — медиа, убитое во время загрузки файла: повтор с сохранёнными байтами (persistBytes).
+ */
+export async function retryOutboxItem(clientId: string): Promise<boolean> {
+  const items = await listOutbox().catch(() => [] as OutboxItem[]);
+  const item = items.find((i) => i.clientId === clientId || i.id === clientId);
+  if (item) {
+    await updateOutboxState(item.id, 'pending', 0, { nextAttemptAt: 0, lastError: '' }).catch(() => undefined);
+    const me = useStore.getState().me?.username ?? '';
+    return sendOutboxItem({ ...item, attempts: 0, state: 'pending', nextAttemptAt: 0 }, me);
+  }
+  const persisted = await loadPersistedBytes(clientId).catch(() => null);
+  if (!persisted?.files.length) return false;
+  const me = useStore.getState().me?.username ?? '';
+  if (!me) return false;
+  try {
+    const vm = await attachManyAndSendWithProgress(persisted.chatId, persisted.files, persisted.text ?? '', me, {
+      clientId,
+      replyTo: persisted.replyTo,
+      asChannel: persisted.asChannel,
+    });
+    return vm.delivered || Boolean(vm.scheduledId) || !vm.failed;
   } catch {
-    await updateOutboxState(item.id, 'failed', item.attempts + 1);
     return false;
   }
 }
 
-/** Повторить отправку одного сообщения из очереди (кнопка в меню сообщения). */
-export async function retryOutboxItem(clientId: string): Promise<boolean> {
-  const items = await listOutbox();
-  const item = items.find((i) => i.clientId === clientId || i.id === clientId);
-  if (!item) return false;
-  const me = useStore.getState().me?.username ?? '';
-  return sendOutboxItem(item, me);
-}
+let flushOutboxInFlight: Promise<ViewMessage[]> | null = null;
 
-export async function flushOutbox(myUsername: string): Promise<ViewMessage[]> {
-  const keys = await requireKeys();
-  if (!keys) return [];
-  const items = await listOutbox();
-  const out: ViewMessage[] = [];
+/** Single-flight: параллельные триггеры (сеть/таймер/WS) делят один проход, а не гоняют очередь одновременно. */
+export function flushOutbox(myUsername: string): Promise<ViewMessage[]> {
+  if (flushOutboxInFlight) return flushOutboxInFlight;
+  flushOutboxInFlight = (async () => {
+    const keys = await requireKeys();
+    if (!keys) return [];
+    const items = await listOutbox();
+    const out: ViewMessage[] = [];
+    const now = Date.now();
 
-  for (const item of items) {
-    const ok = await sendOutboxItem(item, myUsername);
-    if (!ok) continue;
-    const extra = item as OutboxItem & {
-      text?: string;
-      file?: ViewMessage['file'];
-      files?: ViewMessage['files'];
-    };
-    out.push({
-      id: item.clientId,
-      seq: Number.MAX_SAFE_INTEGER,
-      senderUsername: myUsername,
-      mine: true,
-      createdAt: item.createdAt,
-      kind: item.kind,
-      text: extra.text,
-      ...(item.kind === 'poll' ? { poll: parsePollHeader(item.header) } : {}),
-      file: extra.file,
-      files: extra.files,
-      delivered: true,
-      failed: false,
-      pending: false,
-      clientId: item.clientId,
-    });
-  }
-  return out;
+    for (const item of items) {
+      // Карантин и ещё не наступивший backoff авто-попыток пропускаем; ручной retry их сбрасывает.
+      if (item.state === 'failed' || item.attempts >= OUTBOX_MAX_ATTEMPTS) continue;
+      if (item.nextAttemptAt && item.nextAttemptAt > now) continue;
+      const ok = await sendOutboxItem(item, myUsername);
+      if (!ok) continue;
+      const extra = item as OutboxItem & {
+        text?: string;
+        file?: ViewMessage['file'];
+        files?: ViewMessage['files'];
+      };
+      out.push({
+        id: item.clientId,
+        seq: Number.MAX_SAFE_INTEGER,
+        senderUsername: myUsername,
+        mine: true,
+        createdAt: item.createdAt,
+        kind: item.kind,
+        text: extra.text,
+        ...(item.kind === 'poll' ? { poll: parsePollHeader(item.header) } : {}),
+        file: extra.file,
+        files: extra.files,
+        delivered: true,
+        failed: false,
+        pending: false,
+        clientId: item.clientId,
+      });
+    }
+    return out;
+  })().finally(() => {
+    flushOutboxInFlight = null;
+  });
+  return flushOutboxInFlight;
 }
 
 export async function outboxCount(): Promise<number> {
@@ -1042,9 +1146,36 @@ export async function decryptMany(envs: Envelope[], chat: Chat, myUsername: stri
 }
 
 /** Квитанции о доставке: один раз на сообщение и в фоне — лента не ждёт сеть. */
+/*
+ * Receipt-honesty gate (только этот хелпер, send pipeline не тронут): квитанцию шлём,
+ * лишь когда экран подтвердил, что сообщение реально стало видимым (seq <= viewableSeq чата).
+ * Сам fetch истории (loadChatMessages) квитанций больше не шлёт — иначе отправитель видел
+ * «доставлено» у сообщений, которые получатель даже не открыл/не долистал.
+ */
 const receiptSent = new Set<string>();
+const receiptViewableSeqByChat = new Map<string, number>();
+
+/** Экран диалога сообщает максимальный seq, который пользователь фактически видел. */
+export function noteReceiptViewableSeq(chatId: string, seq: number): void {
+  if (!chatId || !(seq > 0)) return;
+  receiptViewableSeqByChat.set(chatId, Math.max(receiptViewableSeqByChat.get(chatId) ?? 0, seq));
+}
+
+/** Сброс гейта при (пере)открытии чата: до нового viewability ничего не постим по старому seq. */
+export function resetReceiptViewableSeq(chatId: string): void {
+  if (chatId) receiptViewableSeqByChat.delete(chatId);
+}
+
 export function postReceiptsInBackground(chatId: string, envs: Envelope[], meId: string | null): void {
-  const todo = envs.filter((env) => env.senderUserId && env.senderUserId !== meId && !receiptSent.has(env.id));
+  const viewableSeq = receiptViewableSeqByChat.get(chatId) ?? 0;
+  const todo = envs.filter(
+    (env) =>
+      env.senderUserId &&
+      env.senderUserId !== meId &&
+      !receiptSent.has(env.id) &&
+      Number(env.seq) > 0 &&
+      Number(env.seq) <= viewableSeq,
+  );
   for (const env of todo) receiptSent.add(env.id);
   if (receiptSent.size > 20000) receiptSent.clear();
   void (async () => {
@@ -1121,6 +1252,12 @@ export async function loadChatMessages(chat: Chat, myUsername: string, limit = 6
       if (m.clientId && confirmedClients.has(m.clientId)) continue;
       if (m.id && serverIds.has(m.id)) continue;
       if (pending.some((p) => p.clientId && p.clientId === m.clientId)) continue;
+      // Медиа, убитое во время загрузки файла: конверта в outbox нет, но байты сохранены
+      // (persistBytes) — показываем честный failed с кнопкой «Повторить» вместо вечного pending.
+      if (!freshMesh && m.mine && m.clientId && m.kind === 'media' && (await hasPersistedBytes(m.clientId).catch(() => false))) {
+        pending.push({ ...m, pending: false, failed: true, delivered: false, uploadStage: null, uploadProgress: 0 });
+        continue;
+      }
       pending.push(freshMesh ? m : { ...m, pending: true, delivered: false });
     }
   }
@@ -1284,13 +1421,35 @@ export async function attachAndSendWithProgress(
  */
 export async function attachManyAndSendWithProgress(
   chatId: string,
-  files: Array<{ bytes: Uint8Array; name: string; mime: string; duration?: number; gif?: boolean }>,
+  files: Array<{ bytes: Uint8Array; name: string; mime: string; duration?: number; peaks?: number[]; gif?: boolean }>,
   text: string,
   myUsername: string,
   opts: AttachSendOptions = {},
   callbacks: AttachProgressCallbacks = {},
 ): Promise<ViewMessage> {
   try {
+    if (!files.length) throw new Error('no_files');
+    if (files.length > 10) throw new Error('too_many_files');
+    const clientId = opts.clientId ?? `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
+    // Байты — на диск ДО сжатия/шифрования/загрузки: убийство приложения во время
+    // загрузки файла не теряет вложение, повтор пойдёт с сохранёнными байтами.
+    for (let i = 0; i < files.length; i += 1) {
+      const f = files[i]!;
+      await persistBytes(clientId, f.bytes, {
+        index: i,
+        name: f.name,
+        mime: f.mime,
+        duration: f.duration,
+        gif: f.gif,
+        peaks: f.peaks,
+        chatId,
+        text,
+        replyTo: opts.replyTo,
+        asChannel: opts.asChannel,
+      }).catch((e) => console.warn('[msg] persistBytes failed', e));
+    }
+    // Транспорт проверяем после персиста: даже немедленный отказ (офлайн без mesh)
+    // оставляет байты на диске — после перезапуска сообщение можно повторить.
     if (opts.scheduledAt) {
       // Планирование — только онлайн: mesh-only отложенной отправки в v1 нет.
       if (!useStore.getState().transportOnline) {
@@ -1299,8 +1458,6 @@ export async function attachManyAndSendWithProgress(
     } else {
       assertMediaTransport();
     }
-    if (!files.length) throw new Error('no_files');
-    if (files.length > 10) throw new Error('too_many_files');
     const prepared: NonNullable<MessagePayload['files']> = [];
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i]!;
@@ -1326,7 +1483,7 @@ export async function attachManyAndSendWithProgress(
       }
       if (file.mime === MESH_VOICE_MIME) {
         // Голосовое kMesh не загружается на узлы: оно целиком внутри сообщения.
-        prepared.push({ id: 'inline', key: '', name: file.name, mime: file.mime, size: file.bytes.length, duration: file.duration, data: toB64u(file.bytes) });
+        prepared.push({ id: 'inline', key: '', name: file.name, mime: file.mime, size: file.bytes.length, duration: file.duration, ...(file.peaks?.length ? { peaks: file.peaks } : {}), data: toB64u(file.bytes) });
         continue;
       }
       const sketch = await blurOfImage(compressed.bytes, compressed.mime);
@@ -1344,6 +1501,7 @@ export async function attachManyAndSendWithProgress(
         mime: compressed.mime,
         size: compressed.bytes.length,
         duration: file.duration,
+        ...(file.peaks?.length ? { peaks: file.peaks } : {}),
         ...(file.gif ? { gif: true } : {}),
         ...sketch,
       });
@@ -1353,15 +1511,22 @@ export async function attachManyAndSendWithProgress(
       ? await scheduleMessage(chatId, payload, 'media', myUsername, {
           sendAt: opts.scheduledAt,
           replyTo: opts.replyTo,
-          clientId: opts.clientId,
+          clientId,
           asChannel: opts.asChannel,
         })
       : await sendMessage(chatId, payload, 'media', myUsername, {
           replyTo: opts.replyTo,
-          clientId: opts.clientId,
+          clientId,
           signal: opts.signal,
           asChannel: opts.asChannel,
         });
+    // Конверт доставлен / запланирован / надёжно в outbox — байты больше не нужны.
+    // localFallback (нет ключей) ничего durable не создаёт: байты тогда оставляем для повтора.
+    const durable =
+      message.delivered ||
+      Boolean(message.scheduledId) ||
+      (await listOutbox().catch(() => [] as OutboxItem[])).some((i) => i.clientId === clientId || i.id === clientId);
+    if (durable) await clearPersistedBytes(clientId).catch(() => undefined);
     callbacks.onDone?.(message);
     return message;
   } catch (e) {
@@ -1382,6 +1547,16 @@ export async function attachAndSendWithProgressLegacy(
   try {
     assertMediaTransport();
     if (opts.signal?.aborted) throw abortError();
+    const clientId = opts.clientId ?? `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
+    await persistBytes(clientId, file.bytes, {
+      index: 0,
+      name: file.name,
+      mime: file.mime,
+      duration: file.duration,
+      chatId,
+      replyTo: opts.replyTo,
+      asChannel: opts.asChannel,
+    }).catch((e) => console.warn('[msg] persistBytes failed', e));
     callbacks.onStage?.('compress');
     callbacks.onProgress?.(0);
     const originalPreview = bytesToDataUri(file.bytes, file.mime);
@@ -1431,10 +1606,14 @@ export async function attachAndSendWithProgressLegacy(
     };
     const message = await sendMessage(chatId, payload, 'media', myUsername, {
       replyTo: opts.replyTo,
-      clientId: opts.clientId,
+      clientId,
       signal: opts.signal,
       asChannel: opts.asChannel,
     });
+    const durable =
+      message.delivered ||
+      (await listOutbox().catch(() => [] as OutboxItem[])).some((i) => i.clientId === clientId || i.id === clientId);
+    if (durable) await clearPersistedBytes(clientId).catch(() => undefined);
     callbacks.onDone?.(message);
     return message;
   } catch (e) {
@@ -1452,9 +1631,13 @@ export async function attachAndSend(
   myUsername: string,
 ): Promise<ViewMessage> {
   assertMediaTransport();
+  const clientId = `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
+  await persistBytes(clientId, fileBytes, { index: 0, name: fileName, mime, chatId }).catch((e) =>
+    console.warn('[msg] persistBytes failed', e),
+  );
   const encrypted = encryptFileBytes(fileBytes);
   const uploaded = await uploadEnvelope(encrypted.bytes);
-  return sendMessage(
+  const message = await sendMessage(
     chatId,
     {
       text: '',
@@ -1462,7 +1645,13 @@ export async function attachAndSend(
     },
     'media',
     myUsername,
+    { clientId },
   );
+  const durable =
+    message.delivered ||
+    (await listOutbox().catch(() => [] as OutboxItem[])).some((i) => i.clientId === clientId || i.id === clientId);
+  if (durable) await clearPersistedBytes(clientId).catch(() => undefined);
+  return message;
 }
 
 export async function openMessageFile(vm: ViewMessage): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {

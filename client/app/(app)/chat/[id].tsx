@@ -70,7 +70,7 @@ import { ReplyBar } from '../../../src/components/chat/ReplyBar';
 import { ScrollToBottom } from '../../../src/components/chat/ScrollToBottom';
 import { ensureLong } from '../../../src/data/longText';
 import { findCachedChat, getCachedMessages, loadCachedMessages, saveMessages } from '../../../src/data/cache';
-import { kmeshV1List, kmeshV1Remove } from '../../../src/data/db';
+import { clearPersistedBytes, kmeshV1List, kmeshV1Remove, removeOutbox } from '../../../src/data/db';
 import { cancelMeshText } from '../../../src/modules/meshLink';
 import { crc16 } from '../../../src/kmesh/v1/protocol';
 import { sendKmeshReadReceipt } from '../../../src/kmesh/v1/runtime';
@@ -78,10 +78,12 @@ import { MessageActionSheet } from '../../../src/components/chat/MessageActionSh
 import { ReactionPicker } from '../../../src/components/chat/ReactionPicker';
 import { AttachmentsGallery } from '../../../src/components/chat/AttachmentsGallery';
 import { CommentsSheet, type CommentsPost } from '../../../src/components/chat/CommentsSheet';
+import { HistorySheet } from '../../../src/components/chat/HistorySheet';
+import { ReactorsSheet } from '../../../src/components/chat/ReactorsSheet';
 import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
 import type { PollDraft } from '../../../src/components/chat/PollMessage';
-import { VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
+import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
 import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage } from '../../../src/data/queries';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -90,6 +92,8 @@ import {
   decryptEnvelopeAuto,
   decryptMany,
   loadScheduledMessages,
+  noteReceiptViewableSeq,
+  resetReceiptViewableSeq,
   retryOutboxItem,
   scheduleMessage,
   sendMessage,
@@ -107,13 +111,18 @@ import { useSounds } from '../../../src/components/useSounds';
 import { useHaptics } from '../../../src/components/useHaptics';
 import { useConnectionPhase } from '../../../src/components/ConnectionStatus';
 import {
+  applyFetchedDraft,
+  fetchSyncedDraft,
+  flushSyncedDraft,
   getDraft,
   getLastReadMessageId,
+  getSavedScroll,
+  queueSyncedDraft,
   setDraft,
   setLastReadMessageId,
-  setSavedScrollOffset,
+  setSavedScroll,
 } from '../../../src/storage/chatState';
-import { setVoiceQueue, stopVoice } from '../../../src/components/chat/voicePlayback';
+import { onVoicePlayed, setVoiceQueue, stopVoice } from '../../../src/components/chat/voicePlayback';
 import { previewTextOf } from '../../../src/data/voiceLabel';
 
 /** Chat + новые поля контракта (data-слой реализует параллельно). */
@@ -150,6 +159,33 @@ function makeClientId(): string {
 function chatRowKey(r: Row): string {
   return r.album ? `album:${r.album.map((m) => m.clientId ?? m.id).join(',')}` : r.m.clientId ?? r.m.id;
 }
+
+/**
+ * Порядок ленты: подтверждённые сообщения — по серверному seq (без перестановок от
+ * расхождения часов), неподтверждённые (pending/optimistic/scheduled с seq=MAX) — после
+ * последнего подтверждённого, по клиентскому createdAt. При подтверждении пузырь один раз
+ * перепрыгивает на seq-позицию — это дешевле постоянных свапов подтверждённых между собой.
+ */
+function compareChatMessages(a: ViewMessage, b: ViewMessage): number {
+  const confirmed = (m: ViewMessage) =>
+    Number(m.seq) > 0 && Number(m.seq) !== Number.MAX_SAFE_INTEGER && !String(m.id).startsWith(LOC_CLIENT_PREFIX);
+  const ac = confirmed(a);
+  const bc = confirmed(b);
+  if (ac && bc) {
+    const bySeq = Number(a.seq) - Number(b.seq);
+    if (bySeq) return bySeq;
+  } else if (ac !== bc) {
+    return ac ? -1 : 1;
+  }
+  const byTime = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+  if (byTime) return byTime;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Пагинация целевого перехода (?msg/пин/цитата): страница и общий потолок прогрузки. */
+const SEEK_PAGE_LIMIT = 40;
+const SEEK_MAX_PAGES = 20;
 
 /** Максимальная высота многострочного ввода. */
 const INPUT_MAX = 120;
@@ -193,7 +229,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (bottomH <= 0) return undefined;
     // Высота поля ввода изменилась: пока пользователь не листал и мы у конца — встаём на последнее сообщение заново.
     const t = setTimeout(() => {
-      if (!userScrolledRef.current && atBottomRef.current !== false) scrollToEndRef.current?.();
+      if (!userScrolledRef.current && atBottomRef.current !== false && !restoreTargetRef.current && !seekingRef.current) scrollToEndRef.current?.();
       requestAnimationFrame(() => setListShown(true));
     }, 60);
     return () => clearTimeout(t);
@@ -204,6 +240,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const params = useLocalSearchParams<{ id: string; search?: string; msg?: string }>();
   const { id } = params;
   const chatId = forcedId ?? String(id);
+
+  // Прослушанное голосовое: квитанция отправителю (≥90% — плеер зовёт один раз за сессию).
+  useEffect(() => {
+    return onVoicePlayed((_key, item) => {
+      const mid = item?.id;
+      if (mid && /^[0-9a-f-]{36}$/i.test(mid)) {
+        void api.api.markPlayed(chatId, mid).catch(() => undefined);
+      }
+    });
+  }, [chatId]);
 
   const session = useStore((s) => s.session);
   const myUsername = session?.username ?? '';
@@ -216,9 +262,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const sounds = useSounds();
   const haptics = useHaptics();
   const connectionPhase = useConnectionPhase();
-  const typingEntry = useStore(
-    (s) => (s as unknown as { typingByChat?: Record<string, { username: string; at: number }> }).typingByChat?.[chatId],
-  );
+  const typingEntry = useStore((s) => s.typingByChat[chatId]);
 
   // Чат сразу берём из локального кэша (личный/группа/канал), чтобы экран
   // открывался из памяти, а серверное обновление шло в фоне.
@@ -283,23 +327,75 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [searchDone, setSearchDone] = useState(false);
 
   // Черновик хранится синхронно: возврат в чат не теряет ввод даже офлайн.
+  // Поверх — кросс-девайсная синхронизация (draft layer в chatState): текст
+  // шифруется ключом чата, Hub хранит только шифротекст; вложения и editing
+  // не синхронизируются, только текст + replyTo.
+  const textRef = useRef(text);
+  const remoteDraftMarkerRef = useRef('');
+  const draftEncryption = chat?.encryption === 'e2e' ? 'e2e' : 'server';
+  const draftChatReady = chat !== null;
   useEffect(() => {
-    if (chatId) setDraft(chatId, text);
-  }, [chatId, text]);
+    textRef.current = text;
+    if (chatId) setDraft(chatId, text, replyTo?.id ?? null);
+  }, [chatId, text, replyTo?.id]);
+  // Залить черновик на Hub (debounce ~800 мс в chatState); офлайн — pending до reconnect.
+  // Очистка композера после отправки сюда же: пустой текст → DELETE (через ~800 мс,
+  // к тому моменту optimistic-сообщение уже в очереди отправки).
+  useEffect(() => {
+    if (chatId && draftChatReady) queueSyncedDraft(chatId, draftEncryption);
+  }, [chatId, draftChatReady, draftEncryption, text, replyTo?.id, transportOnline]);
+  // Reconnect: сразу залить накопленный pending-черновик этого чата и разрешить
+  // повторную загрузку remote-черновика (предыдущая попытка могла не дойти).
+  useEffect(() => {
+    if (chatId && draftChatReady && transportOnline) {
+      remoteDraftMarkerRef.current = '';
+      void flushSyncedDraft(chatId, draftEncryption).catch(() => undefined);
+    }
+  }, [chatId, draftChatReady, draftEncryption, transportOnline]);
+  // Открытие чата: забрать черновик с другого устройства. Применяем ТОЛЬКО в пустой
+  // композер — печатающийся текст не затираем (last-write-wins: локальный ввод
+  // следующим debounce перезапишет remote).
+  useEffect(() => {
+    if (!chatId || !draftChatReady || !transportOnline) return;
+    const marker = `${chatId}:online`;
+    if (remoteDraftMarkerRef.current === marker) return;
+    remoteDraftMarkerRef.current = marker;
+    void (async () => {
+      const remote = await fetchSyncedDraft(chatId, draftEncryption).catch(() => null);
+      if (!remote) return;
+      if (!applyFetchedDraft(chatId, remote, textRef.current.trim().length === 0)) return;
+      setText(remote.text);
+      if (remote.replyToId) {
+        const list = qc.getQueryData<ViewMessage[]>(['messages', chatId]) ?? cachedMessages;
+        const target = [...list].reverse().find((m) => m.id === remote.replyToId);
+        if (target) setReplyTo(target);
+      }
+    })();
+  }, [chatId, draftChatReady, draftEncryption, transportOnline, qc, cachedMessages]);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [commentsPost, setCommentsPost] = useState<CommentsPost | null>(null);
+  // Листы прозрачности: история правок (своё сообщение) и кто отреагировал.
+  const [historyMessage, setHistoryMessage] = useState<{ id: string; text?: string; kind?: string } | null>(null);
+  const [reactorsTarget, setReactorsTarget] = useState<{ messageId: string; emoji?: string } | null>(null);
   const [creatingSecret, setCreatingSecret] = useState(false);
   const [newCount, setNewCount] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
   const [unreadReady, setUnreadReady] = useState(false);
   const [flashIds, setFlashIds] = useState<Record<string, true>>({});
-  const [typingVisible, setTypingVisible] = useState(false);
+  const [typingTick, setTypingTick] = useState(0);
+  /** Идёт переход к сообщению вне загруженного окна (пагинация к цели). */
+  const [seeking, setSeeking] = useState(false);
+  /** Разрешённые превью цитат/пина, которых нет в загруженной ленте (GET по id). */
+  const [quotePreviews, setQuotePreviews] = useState<Record<string, { username: string; text: string }>>({});
   const [dragActive, setDragActive] = useState(false);
   const [dropBusy, setDropBusy] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   /** Вложения прикрепляются к черновику и уходят одним сообщением при Send. */
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
+  /** Прерванная запись голосового: живёт только в этой сессии экрана, чипом над композером. */
+  const [voiceDraft, setVoiceDraft] = useState<PickedFile | null>(null);
+  useEffect(() => setVoiceDraft(null), [chatId]);
   const [panelOpen, setPanelOpen] = useState(false);
   const titleRef = useRef<View | null>(null);
   /** Локально учтённые просмотры (после markMessageView). */
@@ -378,13 +474,36 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const atBottomRef = useRef(true);
   const prevIdsRef = useRef<Set<string> | null>(null);
   const initialScrollRef = useRef(false);
-  const serverAdjustedRef = useRef(false);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingSentAtRef = useRef(0);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Сообщения, по которым просмотр уже отправлен — защита от спама. */
   const viewMarkedRef = useRef<Set<string>>(new Set());
+  /* ---- переход к сообщению / восстановление скролла / квитанции по видимости ---- */
+  const allMessagesRef = useRef<ViewMessage[]>([]);
+  const dataRef = useRef<ViewMessage[]>([]);
+  const chatRef = useRef<ChatExt | null>(null);
+  const queryFetchedRef = useRef(false);
+  const msgTargetRef = useRef('');
+  const seekTokenRef = useRef(0);
+  const seekingRef = useRef(false);
+  /** Сохранённый якорь открытия: ставим ленту на него, а не в конец (нет unread и нет ?msg=). */
+  const restoreTargetRef = useRef<{ anchorId: string; offset: number } | null>(null);
+  const restoreDoneRef = useRef(false);
+  /** Верхнее фактически видимое подтверждённое сообщение — якорь для сохранения позиции. */
+  const topVisibleIdRef = useRef<string | null>(null);
+  /** Максимальный seq чужих сообщений, реально побывавших на экране в этой сессии чата. */
+  const maxViewedSeqRef = useRef(0);
+  const receiptPostedRef = useRef<Set<string>>(new Set());
+  const receiptQueueRef = useRef<string[]>([]);
+  const receiptFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quoteFetchingRef = useRef<Set<string>>(new Set());
+  const quoteAttemptedRef = useRef<Set<string>>(new Set());
+  const settleRef = useRef<() => Promise<void>>(async () => undefined);
+  const seekToMessageRef = useRef<(messageId: string) => Promise<void>>(async () => undefined);
+  chatRef.current = chat;
+  msgTargetRef.current = String(params.msg ?? '');
 
   /* ------------------------------------- открытие поиска из /chat/<id>?search=1 */
   useEffect(() => {
@@ -435,9 +554,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         }
         const older = cachedMessages.filter((m) => !seen.has(m.id) && !(m.clientId && seen.has(m.clientId)));
         if (older.length) {
-          return [...older, ...queryMessages].sort(
-            (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
-          );
+          return [...older, ...queryMessages].sort(compareChatMessages);
         }
       }
       return queryMessages;
@@ -445,6 +562,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (chatQuery.isFetchedAfterMount && queryMessages) return [];
     return cachedMessages;
   }, [queryMessages, cachedMessages, chatQuery.isFetchedAfterMount]);
+  dataRef.current = data;
+  queryFetchedRef.current = chatQuery.isFetchedAfterMount;
 
   // Недогруженные по kMesh длинные сообщения (например, после перезапуска) забираем снова.
   useEffect(() => {
@@ -521,13 +640,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         const key = m.clientId ? `c:${m.clientId}` : `i:${m.id}`;
         return !seen.has(key) && !seen.has(`i:${m.id}`) && !(m.clientId && seen.has(`c:${m.clientId}`));
       })
-      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-    // Сортируем по времени отправки: сообщение из kMesh могло прийти позже,
-    // но должно стоять в ленте на своём месте.
-    return [...out, ...pending].sort(
-      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
-    );
+      .sort(compareChatMessages);
+    // Подтверждённые — по seq, pending — после них по createdAt (см. compareChatMessages):
+    // kMesh-сообщение встаёт на серверное место, а не по локальным часам.
+    return [...out, ...pending].sort(compareChatMessages);
   }, [older, data, optimistic]);
+  allMessagesRef.current = allMessages;
 
   /**
    * Сразу кладём подтверждённое Hub сообщение в кэш ленты и на диск.
@@ -540,9 +658,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       const merged = allMessages.filter(
         (m) => m.id !== message.id && (!message.clientId || m.clientId !== message.clientId) && m.id !== key,
       );
-      const next = [...merged, message].sort(
-        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
-      );
+      const next = [...merged, message].sort(compareChatMessages);
       qc.setQueryData<ViewMessage[]>(['messages', chatId], next);
       saveMessages(chatId, next);
       setOptimistic((prev) => {
@@ -625,7 +741,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     loadingOlderRef.current = false;
     initialPagedRef.current = false;
     initialScrollRef.current = false;
-    serverAdjustedRef.current = false;
     userScrolledRef.current = false;
     initialWindowRef.current = Date.now() + 2500;
     pendingScrollRef.current = false;
@@ -658,6 +773,25 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     viewMarkedRef.current.clear();
     setViewCounts({});
     setPendingFiles([]);
+    // Переход/восстановление/квитанции: новый чат — с чистого листа и своим якорем.
+    seekTokenRef.current += 1;
+    seekingRef.current = false;
+    setSeeking(false);
+    restoreDoneRef.current = false;
+    const savedScroll = getSavedScroll(chatId);
+    restoreTargetRef.current = savedScroll?.anchorId ? { anchorId: savedScroll.anchorId, offset: savedScroll.offset } : null;
+    topVisibleIdRef.current = null;
+    maxViewedSeqRef.current = 0;
+    receiptPostedRef.current.clear();
+    receiptQueueRef.current.length = 0;
+    if (receiptFlushTimerRef.current) {
+      clearTimeout(receiptFlushTimerRef.current);
+      receiptFlushTimerRef.current = null;
+    }
+    resetReceiptViewableSeq(chatId);
+    quoteFetchingRef.current.clear();
+    quoteAttemptedRef.current.clear();
+    setQuotePreviews({});
     // Лента из кэша для нового чата: память + постоянное хранилище.
     setCachedMessages((getCachedMessages(chatId) as ViewMessage[] | null) ?? []);
     let alive = true;
@@ -833,6 +967,40 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
 
+  /* --------------------------------------- квитанции только по факту просмотра */
+  // Ставим в очередь квитанции чужих подтверждённых сообщений с seq <= maxViewableSeq:
+  // fetch/post сами по себе «доставлено» отправителю больше не рисуют.
+  function queueReceiptsUpTo(maxSeq: number) {
+    if (!(maxSeq > 0)) return;
+    if (maxSeq > maxViewedSeqRef.current) maxViewedSeqRef.current = maxSeq;
+    noteReceiptViewableSeq(chatIdRef.current, maxViewedSeqRef.current);
+    let queued = false;
+    for (const m of allMessagesRef.current) {
+      const seq = Number(m.seq);
+      if (!m.id || m.mine || m.pending || !(seq > 0) || seq > maxViewedSeqRef.current) continue;
+      if (m.id.startsWith(LOC_CLIENT_PREFIX) || receiptPostedRef.current.has(m.id)) continue;
+      receiptPostedRef.current.add(m.id);
+      receiptQueueRef.current.push(m.id);
+      queued = true;
+    }
+    if (!queued) return;
+    if (receiptFlushTimerRef.current) clearTimeout(receiptFlushTimerRef.current);
+    receiptFlushTimerRef.current = setTimeout(() => {
+      receiptFlushTimerRef.current = null;
+      const ids = receiptQueueRef.current.splice(0, receiptQueueRef.current.length);
+      const cid = chatIdRef.current;
+      void (async () => {
+        for (const id of ids) {
+          try {
+            await api.api.postReceipt(cid, id);
+          } catch {
+            receiptPostedRef.current.delete(id);
+          }
+        }
+      })();
+    }, 350);
+  }
+
   /* --------------------------------------- просмотры постов канала */
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
   const onViewableItemsChanged = useRef((info: { viewableItems: Array<{ item: Row; index?: number | null }> }) => {
@@ -873,6 +1041,29 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         setUnreadCount((current) => Math.max(0, current - readNow));
       }
     }
+    // Верхнее видимое подтверждённое сообщение — якорь сохранения позиции (открытие в следующий раз).
+    let topVisibleIndex = Infinity;
+    for (const v of info.viewableItems) {
+      if (typeof v.index !== 'number' || v.index >= topVisibleIndex || !v.item) continue;
+      const row = v.item;
+      const top = (row.album ?? [row.m]).find((m) => m?.id && !m.pending && Number(m.seq) > 0 && !m.id.startsWith(LOC_CLIENT_PREFIX));
+      if (top?.id) {
+        topVisibleIndex = v.index;
+        topVisibleIdRef.current = top.id;
+      }
+    }
+    // Квитанции доставки: только фактически увиденные чужие сообщения (seq <= max viewable).
+    // Открытие на границе unread помечает их по мере появления на экране — инкрементально.
+    let maxViewedSeq = 0;
+    for (const viewable of info.viewableItems) {
+      const row = viewable.item;
+      if (!row) continue;
+      for (const m of row.album ?? [row.m]) {
+        if (!m?.id || m.mine || m.pending || !(Number(m.seq) > 0)) continue;
+        if (Number(m.seq) > maxViewedSeq) maxViewedSeq = Number(m.seq);
+      }
+    }
+    if (maxViewedSeq > 0) queueReceiptsUpTo(maxViewedSeq);
     // Синхронно запоминаем последнее видимое сообщение для мгновенного
     // открытия чата в следующий раз (MMKV/localStorage).
     for (let i = info.viewableItems.length - 1; i >= 0; i -= 1) {
@@ -966,9 +1157,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       // Схему расшифровки выбирает data-слой (server/e2e) — здесь просто обновляем.
       await chatQuery.refetch();
       if (env.senderUserId && env.senderUserId !== session?.userId) {
-        // Звук и вибрацию входящих играет RealtimeBridge (глобально, с учётом mute),
-        // здесь только квитанция — иначе получался двойной «дин».
-        await api.api.postReceipt(chatId, env.id).catch(() => undefined);
+        // Звук и вибрацию входящих играет RealtimeBridge (глобально, с учётом mute).
+        // Квитанцию не постим сразу: только когда сообщение реально попадёт на экран
+        // (viewability → queueReceiptsUpTo), иначе «доставлено» врёт прочитанному вверх.
+        if (Number(env.seq) > 0 && Number(env.seq) <= maxViewedSeqRef.current) queueReceiptsUpTo(Number(env.seq));
       }
     })().catch(() => undefined);
   }, [(pushEvent?.payload as unknown as { id?: string })?.id]);
@@ -1167,19 +1359,40 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }, [searchActive, normalizedQuery]);
 
   /* --------------------------------------------------- таймер «печатает» */
+  // Несколько печатающих в группе: запись чата — Map username→at (легаси {username, at} тоже читаем).
+  // Тик раз в секунду пере-вычисляет свежесть (<4 с) без записи в стор на каждый чих.
   useEffect(() => {
-    if (!typingEntry) {
-      setTypingVisible(false);
-      return undefined;
-    }
-    // Переключаем видимость только когда запись действительно «свежая» (< 4 сек),
-    // чтобы не перерисовывать весь экран каждую секунду.
-    const check = () => setTypingVisible(Date.now() - typingEntry.at < 4000);
-    check();
-    const t = setInterval(check, 1000);
+    setTypingTick(0);
+    if (!typingEntry) return undefined;
+    const t = setInterval(() => setTypingTick((v) => v + 1), 1000);
     return () => clearInterval(t);
   }, [typingEntry]);
-  const typingUsername = typingEntry && typingVisible ? typingEntry.username : null;
+  const typingNames = useMemo<string[]>(() => {
+    void typingTick;
+    const pairs: Array<[string, number]> = [];
+    const raw = typingEntry as unknown;
+    if (raw instanceof Map) {
+      for (const [name, at] of raw as Map<string, number>) pairs.push([name, Number(at) || 0]);
+    } else if (raw && typeof raw === 'object') {
+      const legacy = raw as { username?: unknown; at?: unknown };
+      if (typeof legacy.username === 'string' && legacy.username) pairs.push([legacy.username, Number(legacy.at) || 0]);
+    }
+    if (!pairs.length) return [];
+    const displayByUsername = new Map<string, string>();
+    for (const member of chat?.members ?? []) displayByUsername.set(member.username, member.displayName || member.username);
+    const now = Date.now();
+    const seen = new Set<string>();
+    return pairs
+      .filter(([name, at]) => Boolean(name) && name !== myUsername && now - at < 4000)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name]) => displayByUsername.get(name) ?? name)
+      .filter((name) => {
+        if (seen.has(name)) return false;
+        seen.add(name);
+        return true;
+      });
+  }, [typingEntry, typingTick, chat?.members, myUsername]);
+  const typingUsername = typingNames[0] ?? null;
 
   /* ------------------------------------------------------- вспышка новых */
   useEffect(() => {
@@ -1223,6 +1436,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   const initialScrollToRead = useCallback(() => {
     if (userScrolledRef.current || initialScrollDoneRef.current || Date.now() > initialWindowRef.current) return;
+    // Позиционирование при открытии ведёт единый settle-проход ниже; этот быстрый путь
+    // нужен только до его старта и никогда — поверх якоря восстановления.
+    if (restoreTargetRef.current || initialScrollRef.current) return;
     initialScrollDoneRef.current = true;
     const unread = Math.max(0, Math.min(Number(chat?.unread ?? 0), allMessages.length));
     if (unread > 0) {
@@ -1233,46 +1449,115 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }, [chat?.unread, allMessages.length]);
 
-  useEffect(() => {
-    if (!chat || initialScrollRef.current || allMessages.length === 0) return;
-    initialScrollRef.current = true;
-    const totalUnread = Math.max(0, Math.min(Number(chat.unread ?? 0), allMessages.length));
-    const firstUnread = Math.max(0, allMessages.length - totalUnread);
+  /**
+   * Единый проход начального позиционирования (заменяет прежние конкурирующие таймеры).
+   * Приоритет: ?msg= (ведёт seek) → unread>0 (как раньше: после последнего прочитанного /
+   * перед первым непрочитанным) → сохранённый якорь скролла (догружая окно при необходимости)
+   * → конец ленты. Лента скрыта до revealList(), поэтому прыжки не видны.
+   */
+  async function settleInitialPosition() {
+    if (restoreDoneRef.current) return;
+    const chatSnap = chatRef.current;
+    if (!chatSnap) return;
+    // Кэш мог дать лишь часть окна: ждём серверный фетч максимум ~900 мс (дальше — что есть).
+    for (let i = 0; i < 9 && !queryFetchedRef.current; i += 1) {
+      if (userScrolledRef.current) break;
+      await sleepMs(100);
+    }
+    if (chatIdRef.current !== chatId) return;
+    restoreDoneRef.current = true;
+    initialScrollDoneRef.current = true;
+    const explicitScroll = pendingScrollRef.current;
+    pendingScrollRef.current = false;
+    const msgs = allMessagesRef.current;
+    if (!msgs.length) {
+      revealList();
+      return;
+    }
+    const totalUnread = Math.max(0, Math.min(Number(chatSnap.unread ?? 0), msgs.length));
+    const firstUnread = Math.max(0, msgs.length - totalUnread);
     firstUnreadIndexRef.current = firstUnread;
-    firstUnreadIdRef.current = totalUnread > 0 ? allMessages[firstUnread]?.id ?? null : null;
+    firstUnreadIdRef.current = totalUnread > 0 ? msgs[firstUnread]?.id ?? null : null;
     unreadSeenRef.current = new Set();
     setUnreadCount(totalUnread);
     setUnreadReady(true);
-
-    if (totalUnread > 0) {
-      pendingScrollRef.current = false;
-      const cachedReadId = getLastReadMessageId(chatId);
-      const cachedReadIndex = cachedReadId
-        ? allMessages.findIndex((m) => m.id === cachedReadId)
-        : -1;
-      const target = cachedReadIndex >= 0
-        ? Math.min(allMessages.length - 1, cachedReadIndex + 1)
-        : Math.max(0, firstUnread - 1);
-      // Один проход: повторные таймеры вместе с onContentSizeChange давали
-      // несколько скачков ленты во время анимации перехода.
-      const timer = setTimeout(() => {
-        // В visibleRows после границы вставлен разделитель — индексы с неё сдвинуты на 1.
-        const dividerOffset = target >= firstUnread ? 1 : 0;
-        if (!userScrolledRef.current) listRef.current?.scrollToIndex({ index: target + dividerOffset, animated: false, viewPosition: 0.85 });
-        revealList();
-      }, 250);
-      return () => clearTimeout(timer);
-    }
-
-    pendingScrollRef.current = true;
-    const timer = setTimeout(() => {
-      if (userScrolledRef.current) return;
-      pendingScrollRef.current = false;
-      scrollToEnd(false);
+    if (userScrolledRef.current || msgTargetRef.current) {
       revealList();
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [chat, allMessages.length, scrollToEnd]);
+      return;
+    }
+    if (totalUnread > 0) {
+      const cachedReadId = getLastReadMessageId(chatId);
+      const cachedReadIndex = cachedReadId ? msgs.findIndex((m) => m.id === cachedReadId) : -1;
+      const targetId =
+        cachedReadIndex >= 0
+          ? msgs[Math.min(msgs.length - 1, cachedReadIndex + 1)]?.id
+          : msgs[Math.max(0, firstUnread - 1)]?.id;
+      const visibleIndex = targetId
+        ? visibleRowsRef.current.findIndex((r) => r.m.id === targetId || Boolean(r.album?.some((a) => a.id === targetId)))
+        : -1;
+      if (visibleIndex >= 0) {
+        // Разделитель «Новые сообщения» ещё не вставлен (unreadReady только что подняли):
+        // строки с границы недочитаны сдвинутся на 1 после перерендера — учитываем, как раньше.
+        const hasDivider = visibleRowsRef.current.some((r) => r.divider);
+        const boundary = !hasDivider && firstUnreadIdRef.current
+          ? visibleRowsRef.current.findIndex((r) => r.m.id === firstUnreadIdRef.current)
+          : -1;
+        const adjusted = boundary >= 0 && visibleIndex >= boundary ? visibleIndex + 1 : visibleIndex;
+        listRef.current?.scrollToIndex({ index: adjusted, animated: false, viewPosition: 0.85 });
+      }
+      else {
+        // visibleRows ещё без разделителя/строки цели — прежняя оценка по allMessages.
+        const fallbackIndex = Math.max(0, msgs.length - totalUnread - 1);
+        listRef.current?.scrollToIndex({ index: fallbackIndex, animated: false, viewPosition: 0.85 });
+      }
+      revealList();
+      return;
+    }
+    const anchor = restoreTargetRef.current;
+    if (anchor?.anchorId && !explicitScroll) {
+      const loaded = await ensureMessageLoaded(anchor.anchorId).catch(() => false);
+      if (userScrolledRef.current) {
+        revealList();
+        return;
+      }
+      let aligned = false;
+      for (let i = 0; i < 25; i += 1) {
+        const idx = visibleRowsRef.current.findIndex(
+          (r) => r.m.id === anchor.anchorId || Boolean(r.album?.some((a) => a.id === anchor.anchorId)),
+        );
+        if (idx >= 0) {
+          listRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0 });
+          aligned = true;
+          break;
+        }
+        if (userScrolledRef.current) break;
+        await sleepMs(80);
+      }
+      if (!aligned && !loaded && !userScrolledRef.current) {
+        // Якорь не догрузился — эвристика по последнему прочитанному, если он в окне.
+        const lastReadId = getLastReadMessageId(chatId);
+        const lastReadIndex = lastReadId
+          ? visibleRowsRef.current.findIndex((r) => r.m.id === lastReadId)
+          : -1;
+        if (lastReadIndex >= 0 && lastReadIndex < visibleRowsRef.current.length - 1) {
+          listRef.current?.scrollToIndex({ index: lastReadIndex, animated: false, viewPosition: 0.85 });
+        } else {
+          listRef.current?.scrollToEnd({ animated: false });
+        }
+      }
+      revealList();
+      return;
+    }
+    listRef.current?.scrollToEnd({ animated: false });
+    revealList();
+  }
+  settleRef.current = settleInitialPosition;
+
+  useEffect(() => {
+    if (!chat || initialScrollRef.current || allMessages.length === 0) return;
+    initialScrollRef.current = true;
+    void settleRef.current();
+  }, [chat, allMessages.length]);
 
   // Пустой чат или долгая раскладка: показываем ленту в любом случае, чтобы она не оставалась скрытой.
   // Пустой кэш: ждём ответ сервера, иначе лента успевает отрисоваться с начала и «перепрыгнуть» к концу.
@@ -1282,25 +1567,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     return () => clearTimeout(t);
   }, [chatId, allMessages.length === 0, chatQuery.isFetchedAfterMount]);
 
-  // Когда с сервера пришла полная лента, ещё раз встаём на последнее
-  // прочитанное: кэш мог содержать только 8+8 сообщений.
-  useEffect(() => {
-    if (!chat || !chatQuery.isFetchedAfterMount || serverAdjustedRef.current || userScrolledRef.current) return undefined;
-    serverAdjustedRef.current = true;
-    const unread = Math.max(0, Math.min(Number(chat.unread ?? 0), allMessages.length));
-    if (unread <= 0) {
-      const t = setTimeout(() => {
-        if (!userScrolledRef.current) scrollToEnd(false);
-      }, 350);
-      return () => clearTimeout(t);
-    }
-    const index = Math.max(0, allMessages.length - unread - 1);
-    const t = setTimeout(() => {
-      if (userScrolledRef.current) return;
-      listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.85 });
-    }, 300);
-    return () => clearTimeout(t);
-  }, [chat, chatQuery.isFetchedAfterMount, allMessages.length]);
+  // Второй корректирующий проход после серверного фетча удалён: settleInitialPosition
+  // ждёт fetched-окно сам и позиционирует ленту ровно один раз.
 
   function setHeaderCollapsed(next: boolean) {
     if (headerCollapsedRef.current === next) return;
@@ -1322,12 +1590,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
     const y = contentOffset.y;
     scrollY.setValue(y);
-    if (Date.now() - lastScrollSaveRef.current > 700 && chatId) {
-      lastScrollSaveRef.current = Date.now();
-      setSavedScrollOffset(chatId, y);
-    }
-
     const bottom = contentSize.height - (y + layoutMeasurement.height) < 90;
+    // Сохраняем позицию с якорем (верхнее видимое сообщение); у самого низа якорь не нужен —
+    // открытие в таком случае честно встаёт в конец, а не на сообщение у верхнего края.
+    // До завершения settle не сохраняем: программные скроллы открытия — не выбор пользователя.
+    if (Date.now() - lastScrollSaveRef.current > 700 && chatId && restoreDoneRef.current) {
+      lastScrollSaveRef.current = Date.now();
+      const anchorRaw = bottom ? null : topVisibleIdRef.current ?? getLastReadMessageId(chatId);
+      setSavedScroll(chatId, {
+        offset: y,
+        anchorId: anchorRaw && !anchorRaw.startsWith(LOC_CLIENT_PREFIX) ? anchorRaw : null,
+        ts: Date.now(),
+      });
+    }
 
     // Направление скролла: вниз — компактная шапка, вверх — полная (Telegram-style).
     // У самого низа шапку не схлопываем: её анимация меняет высоту списка и
@@ -1374,6 +1649,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     highlightTimerRef.current = setTimeout(() => setHighlightedId(null), 1500);
   }, []);
 
+  /** Подсветка цели перехода: рамка поиска + вспышка пузыря (существующие механизмы). */
+  const flashMessage = useCallback(
+    (messageId: string) => {
+      flashHighlight(messageId);
+      setFlashIds((prev) => (prev[messageId] ? prev : { ...prev, [messageId]: true }));
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = setTimeout(() => setFlashIds({}), 1600);
+    },
+    [flashHighlight],
+  );
+
   /**
    * Закрытие поиска. С восстановлением — возвращаемся к позиции ленты до поиска
    * (offset или у конца) после перерендера полной ленты; без — вызывающий сам
@@ -1394,21 +1680,230 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }, 180);
   }
 
+  /**
+   * Догрузка окна вокруг сообщения вне загруженной ленты (пин/цитата/?msg=/якорь восстановления).
+   * Сначала одно сообщение по id (hub GET /messages/:id): узнаём seq цели. Дальше — пагинация
+   * от загруженного окна к цели (before= вниз страницами по 40, кап SEEK_MAX_PAGES; newer —
+   * after=, но hub отдаёт новейшую страницу DESC, поэтому при большом гэпе добираем окно
+   * before=targetSeq+1). Если GET недоступен — слепая пагинация вверх по id. Курсор локальный:
+   * замыкания loadOlder здесь не годятся (стейт ещё не перерендерился между страницами).
+   */
+  async function ensureMessageLoaded(messageId: string): Promise<boolean> {
+    const chatSnap = chatRef.current;
+    if (!messageId || !chatSnap) return false;
+    const hasTarget = (id: string) => allMessagesRef.current.some((m) => m.id === id || m.clientId === id);
+    if (hasTarget(messageId)) return true;
+    const token = ++seekTokenRef.current;
+    seekingRef.current = true;
+    setSeeking(true);
+    const targetChatId = chatId;
+    const alive = () => token === seekTokenRef.current && chatIdRef.current === targetChatId;
+    const confirmedSeqs = (list: ViewMessage[]) =>
+      list.map((m) => Number(m.seq)).filter((s) => s > 0 && s !== Number.MAX_SAFE_INTEGER);
+    const bounds = () => {
+      const seqs = confirmedSeqs(allMessagesRef.current);
+      return seqs.length ? { min: Math.min(...seqs), max: Math.max(...seqs) } : { min: 0, max: 0 };
+    };
+    const commitOlderPage = (page: ViewMessage[]) => {
+      if (!page.length) return;
+      setOlder((prev) => {
+        const seen = new Set<string>();
+        const uniq: ViewMessage[] = [];
+        for (const m of [...page, ...prev]) {
+          const key = m.clientId ? `c:${m.clientId}` : `i:${m.id}`;
+          if (seen.has(key) || seen.has(`i:${m.id}`)) continue;
+          seen.add(key);
+          seen.add(`i:${m.id}`);
+          if (m.clientId) seen.add(`c:${m.clientId}`);
+          uniq.push(m);
+        }
+        uniq.sort(compareChatMessages);
+        olderCache.set(targetChatId, uniq);
+        return uniq;
+      });
+    };
+    const commitLoaded = (incoming: ViewMessage[]) => {
+      if (!incoming.length) return;
+      const dataSeqs = confirmedSeqs(dataRef.current);
+      const dataMin = dataSeqs.length ? Math.min(...dataSeqs) : 0;
+      const toOlder = incoming.filter((m) => dataMin > 0 && Number(m.seq) > 0 && Number(m.seq) < dataMin);
+      const toQuery = incoming.filter((m) => !toOlder.includes(m));
+      if (toOlder.length) commitOlderPage(toOlder);
+      if (toQuery.length) {
+        qc.setQueryData<ViewMessage[]>(['messages', targetChatId], (prev) => {
+          const base = Array.isArray(prev) ? prev : [];
+          const seen = new Set<string>();
+          const uniq: ViewMessage[] = [];
+          for (const m of [...base, ...toQuery]) {
+            if (!m || seen.has(`i:${m.id}`) || (m.clientId && seen.has(`c:${m.clientId}`))) continue;
+            seen.add(`i:${m.id}`);
+            if (m.clientId) seen.add(`c:${m.clientId}`);
+            uniq.push(m);
+          }
+          uniq.sort(compareChatMessages);
+          return uniq;
+        });
+      }
+    };
+    const fetchDecrypt = async (params: { before?: number; after?: number }): Promise<ViewMessage[]> => {
+      const envs = await api.api.listMessages(targetChatId, { ...params, limit: SEEK_PAGE_LIMIT }).catch(() => null);
+      if (!envs?.length) return [];
+      const decrypted = await decryptMany(envs, chatSnap, myUsername).catch(() => [] as ViewMessage[]);
+      decrypted.sort(compareChatMessages);
+      return decrypted;
+    };
+    const pageContains = (page: ViewMessage[], seq: number, id: string) =>
+      page.some((m) => Number(m.seq) === seq || m.id === id || m.clientId === id);
+    try {
+      // 1) Цель по id: seq одним запросом, дальше идём пагинацией от окна к цели.
+      let targetSeq = 0;
+      let targetMsg: ViewMessage | null = null;
+      try {
+        const env = await api.api.getMessage(targetChatId, messageId);
+        targetMsg = await decryptEnvelopeAuto(env, chatSnap, myUsername).catch(() => null);
+        if (targetMsg) targetSeq = Number(targetMsg.seq) || Number(env.seq) || 0;
+      } catch {
+        /* одно сообщение недоступно (офлайн/mesh) — ниже слепая пагинация по id */
+      }
+      if (!alive()) return false;
+      if (targetMsg && targetSeq > 0) {
+        const targetId = targetMsg.id;
+        const { min, max } = bounds();
+        if (!min) {
+          commitLoaded([targetMsg]);
+          return true;
+        }
+        if (targetSeq >= min && targetSeq <= max) {
+          // seq внутри окна, но строки нет (гэп/удалённое) — вставляем саму цель.
+          commitLoaded([targetMsg]);
+          return true;
+        }
+        if (targetSeq < min) {
+          let cursor = min;
+          let found = false;
+          for (let p = 0; p < SEEK_MAX_PAGES; p += 1) {
+            if (!alive()) return false;
+            const page = await fetchDecrypt({ before: cursor });
+            if (!alive()) return false;
+            if (!page.length) break;
+            commitOlderPage(page);
+            if (pageContains(page, targetSeq, targetId)) {
+              found = true;
+              break;
+            }
+            const pageSeqs = confirmedSeqs(page);
+            if (!pageSeqs.length) break;
+            cursor = Math.min(...pageSeqs);
+            if (!(cursor > targetSeq) || page.length < SEEK_PAGE_LIMIT) break;
+          }
+          if (!found) {
+            // Цель дальше капа/за гэпом: окно, заканчивающееся целью, + сама цель.
+            const tail = await fetchDecrypt({ before: targetSeq + 1 });
+            if (!alive()) return false;
+            if (tail.length) commitOlderPage(tail);
+            if (!pageContains(tail, targetSeq, targetId)) commitLoaded([targetMsg]);
+          }
+          return true;
+        }
+        // targetSeq > max: after= отдаёт новейшую страницу — при гэпе >40 она цель перепрыгнет.
+        const forward = await fetchDecrypt({ after: max });
+        if (!alive()) return false;
+        if (!forward.length) {
+          const tail = await fetchDecrypt({ before: targetSeq + 1 });
+          if (tail.length) commitLoaded(tail);
+          else commitLoaded([targetMsg]);
+          return true;
+        }
+        commitLoaded(forward);
+        if (!pageContains(forward, targetSeq, targetId)) {
+          const forwardSeqs = confirmedSeqs(forward);
+          const forwardMin = forwardSeqs.length ? Math.min(...forwardSeqs) : 0;
+          if (forwardMin > targetSeq) {
+            const tail = await fetchDecrypt({ before: targetSeq + 1 });
+            if (tail.length) commitLoaded(tail);
+            else commitLoaded([targetMsg]);
+          } else {
+            let cursor = forwardSeqs.length ? Math.max(...forwardSeqs) : max;
+            for (let p = 0; p < SEEK_MAX_PAGES && cursor < targetSeq; p += 1) {
+              if (!alive()) return false;
+              const page = await fetchDecrypt({ after: cursor });
+              if (!alive()) return false;
+              if (!page.length) break;
+              commitLoaded(page);
+              if (pageContains(page, targetSeq, targetId)) break;
+              const pageSeqs = confirmedSeqs(page);
+              if (!pageSeqs.length) break;
+              const nextCursor = Math.max(...pageSeqs);
+              if (!(nextCursor > cursor)) break;
+              cursor = nextCursor;
+            }
+            if (!hasTarget(messageId) && !hasTarget(targetId)) commitLoaded([targetMsg]);
+          }
+        }
+        return true;
+      }
+      // 2) GET не ответил: слепая пагинация вверх по загруженным границам в поисках id.
+      const initial = bounds();
+      if (!initial.min) return false;
+      let cursor = initial.min;
+      for (let p = 0; p < SEEK_MAX_PAGES; p += 1) {
+        if (!alive()) return false;
+        const page = await fetchDecrypt({ before: cursor });
+        if (!alive()) return false;
+        if (!page.length) break;
+        commitOlderPage(page);
+        if (page.some((m) => m.id === messageId || m.clientId === messageId)) return true;
+        const pageSeqs = confirmedSeqs(page);
+        if (!pageSeqs.length || page.length < SEEK_PAGE_LIMIT) break;
+        cursor = Math.min(...pageSeqs);
+      }
+      return hasTarget(messageId);
+    } finally {
+      if (token === seekTokenRef.current) {
+        seekingRef.current = false;
+        setSeeking(false);
+      }
+    }
+  }
+
+  /** Догрузить цель (ensureMessageLoaded) и проскроллить с подсветкой; ручной скролл во время seek отменяет финальный прыжок. */
+  async function seekToMessage(messageId: string, opts: { highlight?: boolean } = {}) {
+    const highlight = opts.highlight !== false;
+    const seekChatId = chatId;
+    const ok = await ensureMessageLoaded(messageId).catch(() => false);
+    const target = allMessagesRef.current.find((m) => m.id === messageId || m.clientId === messageId);
+    const resolvedId = target?.id ?? messageId;
+    if (target?.topicId && activeTopicId && target.topicId !== activeTopicId) setActiveTopicId(null);
+    if (searchActiveRef.current) closeSearch(false);
+    const wasScrolled = userScrolledRef.current;
+    for (let i = 0; i < 40; i += 1) {
+      if (chatIdRef.current !== seekChatId) return;
+      const idx = visibleRowsRef.current.findIndex(
+        (r) =>
+          r.m.id === resolvedId ||
+          r.m.id === messageId ||
+          Boolean(r.album?.some((a) => a.id === resolvedId || a.id === messageId)),
+      );
+      if (idx >= 0) {
+        listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.45 });
+        if (highlight) flashMessage(resolvedId);
+        return;
+      }
+      if (userScrolledRef.current && !wasScrolled) return;
+      await sleepMs(80);
+    }
+    if (highlight && !ok) pushToast({ kind: 'info', message: 'Сообщение не загружено — проверьте соединение' });
+  }
+  seekToMessageRef.current = seekToMessage;
+
   function scrollToMessage(messageId: string) {
     const index = visibleRows.findIndex((r) => r.m.id === messageId || Boolean(r.album?.some((a) => a.id === messageId)));
     if (index >= 0) {
       scrollToIndexSafe(index);
+      flashMessage(messageId);
       return;
     }
-    if (searchActive) {
-      closeSearch(false);
-      setTimeout(() => {
-        const indexInAll = rows.findIndex((r) => r.m.id === messageId || Boolean(r.album?.some((a) => a.id === messageId)));
-        if (indexInAll >= 0 && indexInAll < rows.length) {
-          listRef.current?.scrollToIndex({ index: indexInAll, animated: true, viewPosition: 0.45 });
-        }
-      }, 160);
-    }
+    void seekToMessage(messageId);
   }
 
   function goMatch(delta: number) {
@@ -1439,18 +1934,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const targetMsgId = String(params.msg ?? '');
   const msgJumpRef = useRef('');
   useEffect(() => {
-    if (!targetMsgId || msgJumpRef.current === targetMsgId || !allMessages.length) return undefined;
-    const index = visibleRows.findIndex(
-      (row) => row.m.id === targetMsgId || Boolean(row.album?.some((m) => m.id === targetMsgId)),
-    );
-    if (index < 0) return undefined;
+    if (!targetMsgId || msgJumpRef.current === targetMsgId || !chat) return;
     msgJumpRef.current = targetMsgId;
-    const t = setTimeout(() => {
-      scrollToIndexSafe(index);
-      setFlashIds((prev) => ({ ...prev, [targetMsgId]: true }));
-    }, 280);
-    return () => clearTimeout(t);
-  }, [targetMsgId, allMessages.length, visibleRows, scrollToIndexSafe]);
+    // Цель может быть вне загруженного окна — seek догружает страницы к ней сам.
+    void seekToMessageRef.current(targetMsgId);
+  }, [targetMsgId, chat?.id]);
 
   /* ------------------------------------------------------------- отправка */
 
@@ -1499,6 +1987,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return;
     }
     if (editing && sending) return;
+    stopTypingSignal();
 
     if (editing) {
       setSending(true);
@@ -1516,8 +2005,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         await chatQuery.refetch();
         pushToast({ kind: 'success', message: 'Сообщение изменено' });
       } catch (e: unknown) {
-        setError(humanError(e));
-        pushToast({ kind: 'error', message: humanError(e) });
+        const editHint = e instanceof Error && e.message.includes('edit_window_expired')
+          ? 'Редактирование доступно 48 часов с момента отправки.'
+          : humanError(e);
+        setError(editHint);
+        pushToast({ kind: 'error', message: editHint });
       } finally {
         setSending(false);
       }
@@ -1544,6 +2036,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     /* --- текст: optimistic update через useMutation --- */
     const clientId = makeClientId();
     const replyId = replyTo?.id;
+    const prevReply = replyTo;
     const postAsChannel = isChannel;
     hardClearInput();
     setReplyTo(null);
@@ -1569,6 +2062,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           { body, clientId, myUsername, replyId, asChannel: postAsChannel, scheme: isE2e ? 'e2e' : 'server' },
           {
             onError: () => {
+              // Мутация откатила оптимистичный пузырь — возвращаем текст (и черновик) в композер, а не теряем ввод.
+              setText(body);
+              setTimeout(() => setText(body), 320);
+              if (prevReply) setReplyTo(prevReply);
               haptics.error();
               sounds.error();
             },
@@ -1799,6 +2296,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /** Сообщение без вложений напрямую, минуя поле ввода (стикер-маркер или одиночный эмодзи). */
   function sendPlain(body: string) {
     if (!canCompose) return;
+    stopTypingSignal();
     const clientId = makeClientId();
     const postAsChannel = isChannel;
     const replyId = replyTo?.id;
@@ -1973,6 +2471,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       clearTimeout(timer);
       uploadCleanupRef.current.delete(clientId);
     }
+    // Отмена по-настоящему: ни конверта в outbox, ни сохранённых байтов не оставляем — иначе «отменённое» воскресает после перезапуска.
+    void removeOutbox(clientId).catch(() => undefined);
+    void clearPersistedBytes(clientId).catch(() => undefined);
     removeOptimistic(clientId);
   }
 
@@ -2125,8 +2626,18 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }, [dropBusy, sending]);
 
   /* --------------------------------------------------------------- typing */
+  /** Свой typing снят: отправка/пустой текст/blur. Серверного stop-сигнала нет — получатели
+   *  протухнут сами за 4 с, здесь гасим только свою отправку и локальную запись. */
+  function stopTypingSignal() {
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    typingSentAtRef.current = 0;
+    useStore.getState().clearTyping(chatId, myUsername);
+  }
   useEffect(() => {
-    if (!text.trim() || editing || !canCompose) return undefined;
+    if (!text.trim() || editing || !canCompose) {
+      stopTypingSignal();
+      return undefined;
+    }
     const nowMs = Date.now();
     const wait = Math.max(1500, 3000 - (nowMs - typingSentAtRef.current));
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
@@ -2328,14 +2839,26 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   async function retryMessage(m: ViewMessage) {
     setSheetMessage(null);
     const clientId = m.clientId ?? m.id;
-    if (!m.text) {
-      pushToast({ kind: 'info', message: 'Вложение нужно отправить заново из композера' });
+    // Живая загрузка в этой сессии: байты в RAM — повторяем из неё же.
+    const ram = uploadsRef.current.get(clientId) ?? uploadsRef.current.get(m.id);
+    if (ram) {
+      patchOptimistic(clientId, { pending: true, failed: false, uploadStage: 'compress', uploadProgress: 0 });
+      if (m.id !== clientId) patchOptimistic(m.id, { pending: true, failed: false, uploadStage: 'compress', uploadProgress: 0 });
+      ram.retry();
       return;
     }
-    // Интернет есть — досылаем в Hub по HTTP (очередь дедуплицируется по clientId).
-    if (useStore.getState().transportOnline) {
-      const fromOutbox = await retryOutboxItem(clientId).catch(() => false);
-      if (!fromOutbox) {
+    patchOptimistic(clientId, { pending: true, failed: false });
+    // Сначала конверт из outbox (без повторной загрузки, если objectId известен)
+    // или медиа с сохранёнными байтами после перезапуска — вместо тупика «прикрепите заново».
+    const fromOutbox = await retryOutboxItem(clientId).catch(() => false);
+    if (fromOutbox) {
+      pushToast({ kind: 'success', message: 'Отправлено' });
+      void chatQuery.refetch();
+      return;
+    }
+    if (m.kind === 'text' && m.text) {
+      // Интернет есть — досылаем в Hub по HTTP (очередь дедуплицируется по clientId).
+      if (useStore.getState().transportOnline) {
         // Сообщение шло через mesh и не попало в outbox — отправляем текст напрямую.
         try {
           await sendMessage(
@@ -2346,20 +2869,30 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             { clientId, httpOnly: true },
           );
         } catch {
+          patchOptimistic(clientId, { pending: false, failed: true });
           pushToast({ kind: 'error', message: 'Не удалось отправить — проверим связь и повторим' });
           return;
         }
+        pushToast({ kind: 'success', message: 'Отправлено' });
+        void chatQuery.refetch();
+        return;
       }
-      pushToast({ kind: 'success', message: 'Отправлено' });
-      void chatQuery.refetch();
+      // Офлайн — повторно через модуль kMesh.
+      const { sendTextViaMesh } = await import('../../../src/modules/meshLink');
+      const sent = await sendTextViaMesh(chatId, m.text, clientId).catch(() => false);
+      if (!sent) patchOptimistic(clientId, { pending: false, failed: true });
+      pushToast({
+        kind: sent ? 'info' : 'error',
+        message: sent ? 'Отправлено через модуль' : 'Нет связи — сообщение останется в очереди',
+      });
       return;
     }
-    // Офлайн — повторно через модуль kMesh.
-    const { sendTextViaMesh } = await import('../../../src/modules/meshLink');
-    const sent = await sendTextViaMesh(chatId, m.text, clientId).catch(() => false);
+    patchOptimistic(clientId, { pending: false, failed: true });
     pushToast({
-      kind: sent ? 'info' : 'error',
-      message: sent ? 'Отправлено через модуль' : 'Нет связи — сообщение останется в очереди',
+      kind: 'error',
+      message: m.kind === 'media'
+        ? 'Не удалось отправить файл — сохранённых байтов нет, прикрепите заново'
+        : 'Не удалось отправить — сообщение останется в очереди',
     });
   }
 
@@ -2384,6 +2917,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     );
     cancelMeshText({ clientId: m.clientId, chatId, text: m.text });
     if (item) await kmeshV1Remove(item.msgUuid).catch(() => undefined);
+    // Восстановленное после перезапуска: чистим конверт очереди и сохранённые байты медиа.
+    const oid = m.clientId ?? m.id;
+    await removeOutbox(oid).catch(() => undefined);
+    await clearPersistedBytes(oid).catch(() => undefined);
     const upload = m.clientId ? uploadsRef.current.get(m.clientId) : undefined;
     upload?.controller.abort();
     if (m.clientId) uploadsRef.current.delete(m.clientId);
@@ -2399,10 +2936,35 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }
 
   /** «Удалить у меня»: сообщение пропадает только у этого аккаунта — на всех его устройствах. */
-  function deleteForMe(m: ViewMessage) {
+  async function deleteForMe(m: ViewMessage) {
     removeLocalMessage(m);
-    void deleteMsg.mutateAsync({ messageId: m.id, scope: 'me' }).catch(() => undefined);
-    pushToast({ kind: 'info', message: 'Удалено у вас' });
+    try {
+      await deleteMsg.mutateAsync({ messageId: m.id, scope: 'me' });
+    } catch (e: unknown) {
+      // Мутация сама восстановила локальный снимок (onError в useDeleteMessage).
+      pushToast({ kind: 'error', message: humanError(e) });
+      return;
+    }
+    // Undo: тост с действием (5 с) снимает message_hidden через /unhide и перечитывает ленту.
+    let undone = false;
+    pushToast({
+      kind: 'info',
+      message: 'Удалено у вас',
+      actionLabel: 'Отменить',
+      durationMs: 5000,
+      action: () => {
+        if (undone) return;
+        undone = true;
+        void (async () => {
+          try {
+            await api.api.unhideMessage(chatId, m.id);
+            await chatQuery.refetch();
+          } catch (e: unknown) {
+            pushToast({ kind: 'error', message: humanError(e) });
+          }
+        })();
+      },
+    });
   }
 
   function deleteForAll(m: ViewMessage) {
@@ -2437,12 +2999,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     buttons.push({
       text: 'Удалить у себя',
       style: 'destructive',
-      onPress: () => {
-        removeLocalMessage(m);
-        void deleteMsg
-          .mutateAsync({ messageId: m.id, scope: 'me' })
-          .catch(() => undefined);
-      },
+      onPress: () => void deleteForMe(m),
     });
     // Своё окно вместо Alert: на web Alert не показывает больше одной кнопки.
     setDeleteChoice({ message: m, buttons: buttons.map((b) => ({ text: b.text, onPress: b.onPress ?? (() => undefined) })) });
@@ -2499,26 +3056,74 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       const replyId = (m as ViewMessageExt).replyTo;
       if (!replyId) return null;
       const target = allMessages.find((x) => x.id === replyId || x.clientId === replyId);
-      if (!target) return { id: replyId, username: 'Сообщение', text: 'Не загружено' };
+      if (!target) {
+        const preview = quotePreviews[replyId];
+        if (preview) return { id: replyId, username: preview.username, text: preview.text };
+        return { id: replyId, username: 'Сообщение', text: 'Не загружено' };
+      }
       return {
         id: target.id,
         username: target.senderUsername,
         text: target.text || target.file?.name || 'Вложение',
       };
     },
-    [allMessages],
+    [allMessages, quotePreviews],
   );
+
+  /** Одно сообщение по id — превью цитаты/пина вне загруженного окна (hub GET есть). Один раз на id. */
+  function resolveQuotePreview(id: string) {
+    if (!id || quoteAttemptedRef.current.has(id) || quoteFetchingRef.current.has(id)) return;
+    if (id.startsWith(LOC_CLIENT_PREFIX)) return;
+    if (!/^[0-9a-fA-F-]{36}$/.test(id)) {
+      quoteAttemptedRef.current.add(id);
+      return;
+    }
+    const chatSnap = chatRef.current;
+    if (!chatSnap) return;
+    quoteFetchingRef.current.add(id);
+    quoteAttemptedRef.current.add(id);
+    void api.api
+      .getMessage(chatId, id)
+      .then((env) => decryptEnvelopeAuto(env, chatSnap, myUsername))
+      .then((m) => {
+        setQuotePreviews((prev) =>
+          prev[id] ? prev : { ...prev, [id]: { username: m.senderUsername || 'Сообщение', text: m.text || m.file?.name || 'Вложение' } },
+        );
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        quoteFetchingRef.current.delete(id);
+      });
+  }
+
+  useEffect(() => {
+    if (!chat) return;
+    for (const m of allMessages) {
+      const replyId = (m as ViewMessageExt).replyTo;
+      if (!replyId || quotePreviews[replyId]) continue;
+      if (allMessages.some((x) => x.id === replyId || x.clientId === replyId)) continue;
+      resolveQuotePreview(replyId);
+    }
+    if (pinned && !quotePreviews[pinned.id] && !allMessages.some((m) => m.id === pinned.id)) {
+      resolveQuotePreview(pinned.id);
+    }
+    // resolveQuotePreview читает refs — намеренно не в deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allMessages, pinned?.id, chat, quotePreviews]);
 
   /** Поиск ещё догружает старые страницы — «ничего не найдено» показывать рано. */
   const searchingOlder = searchActive && !searchDone && (loadingOlder || hasMore);
 
   const pinnedMessage = pinned ? allMessages.find((m) => m.id === pinned.id) ?? null : null;
+  const pinnedPreview = pinned ? quotePreviews[pinned.id] : undefined;
   const pinnedText = pinnedMessage
     ? pinnedMessage.text || pinnedMessage.file?.name || 'Вложение'
-    : pinned
-      ? 'Закреплённое сообщение'
-      : '';
-  const pinnedUsername = pinnedMessage?.senderUsername ?? pinned?.senderUsername;
+    : pinnedPreview
+      ? pinnedPreview.text
+      : pinned
+        ? 'Закреплённое сообщение'
+        : '';
+  const pinnedUsername = pinnedMessage?.senderUsername ?? pinnedPreview?.username ?? pinned?.senderUsername;
 
   const canCreateSecret = Boolean(chat && chat.type === 'direct' && (chat as ChatExt).encryption === 'server');
 
@@ -2620,7 +3225,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       viewsCount={
                         isChannel ? viewCounts[row.m.id] ?? (row.m as ViewMessageExt).viewsCount ?? 0 : undefined
                       }
-                      onReactionPress={(emoji) => void reactTo(row.m, emoji)}
+                      onReactionPress={(emoji) => setReactorsTarget({ messageId: row.m.id, emoji })}
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
                       nodeOnline={memberPresence.get(row.m.senderUsername)?.nodeOnline}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
@@ -2676,7 +3281,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       highlight={searchActive ? searchQuery : ''}
                       highlightActive={searchActive && highlightedId !== null && row.m.id === highlightedId}
                       flash={Boolean(flashIds[row.m.id])}
-                      onReactionPress={(emoji) => void reactTo(row.m, emoji)}
+                      onReactionPress={(emoji) => setReactorsTarget({ messageId: row.m.id, emoji })}
+                      onEditedPress={() => setHistoryMessage({ id: row.m.id, text: row.m.text, kind: row.m.kind })}
                       onDoubleTap={() => void reactTo(row.m, '❤️')}
                       nodeOnline={memberPresence.get(row.m.senderUsername)?.nodeOnline}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
@@ -2715,8 +3321,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       uploadStage={row.m.uploadStage ?? null}
                       localPreview={row.m.localPreview}
                       failed={row.m.failed}
-                      onRetryUpload={uploadsRef.current.has(row.m.id) ? () => retryUpload(row.m.id) : undefined}
-                      onCancelUpload={uploadsRef.current.has(row.m.id) ? () => cancelUpload(row.m.id) : undefined}
+                      onRetryUpload={uploadsRef.current.has(row.m.id) ? () => retryUpload(row.m.id) : row.m.failed && row.m.mine ? () => void retryMessage(row.m) : undefined}
+                      onCancelUpload={uploadsRef.current.has(row.m.id) ? () => cancelUpload(row.m.id) : row.m.failed && row.m.mine ? () => void cancelPendingSend(row.m) : undefined}
                     />
                     {renderScheduledBadge(row.m)}
                     </>
@@ -2774,6 +3380,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           channel={channel}
           statusPhase={connectionPhase}
           typingUsername={typingUsername}
+          typingNames={typingNames}
           scrollY={scrollY}
           collapse={headerCollapse}
           onBack={() => safeBack(router, '/chats')}
@@ -2838,8 +3445,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             text={pinnedText}
             username={pinnedUsername}
             onPress={() => {
-              if (pinnedMessage) scrollToMessage(pinnedMessage.id);
-              else pushToast({ kind: 'info', message: 'Закреплённое сообщение не загружено' });
+              // Пин вне загруженного окна: seek догрузит страницы к нему сам.
+              if (pinned) scrollToMessage(pinned.id);
             }}
             onUnpin={() => void pinMessage(null)}
           />
@@ -2856,6 +3463,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             onNext={() => goMatch(1)}
             onClose={() => closeSearch(true)}
           />
+        ) : null}
+
+        {seeking ? (
+          <View style={[styles.seekPill, { backgroundColor: theme.surfaceElevated, borderColor: theme.accent }]} accessibilityLabel="Переход к сообщению">
+            <ActivityIndicator size="small" color={theme.accent} />
+            <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '600' }}>Переход к сообщению…</Text>
+          </View>
         ) : null}
 
         {error ? (
@@ -2938,7 +3552,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               }}
               onContentSizeChange={(_w, h) => {
                 contentHeightRef.current = h;
-                if (!userScrolledRef.current && !searchActive && Date.now() < stickEndUntilRef.current && Number(chat?.unread ?? 0) === 0 && !prependAnchorRef.current) {
+                if (!userScrolledRef.current && !searchActive && Date.now() < stickEndUntilRef.current && Number(chat?.unread ?? 0) === 0 && !prependAnchorRef.current && !restoreTargetRef.current && !seekingRef.current) {
                   setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 0);
                 }
                 // После подгрузки старой истории компенсируем рост контента,
@@ -3065,6 +3679,18 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </View>
         ) : null}
 
+        {voiceDraft ? (
+          <VoiceDraftChip
+            file={voiceDraft}
+            onSend={() => {
+              const f = voiceDraft;
+              setVoiceDraft(null);
+              sendVoice(f);
+            }}
+            onDelete={() => setVoiceDraft(null)}
+          />
+        ) : null}
+
         <View
           style={[
             styles.composer,
@@ -3101,6 +3727,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             ref={inputRef}
             value={text}
             onChangeText={setText}
+            onBlur={() => stopTypingSignal()}
             multiline
             numberOfLines={1}
             {...(Platform.OS === 'web' ? ({ rows: 1 } as object) : null)}
@@ -3159,6 +3786,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           {!text.trim() && !editing && pendingFiles.length === 0 && !fwdDraft ? (
             <VoiceRecorder
               onSend={(file) => sendVoice(file)}
+              onDraft={(file) => setVoiceDraft(file)}
               onError={(message) => pushToast({ kind: 'error', message })}
               disabled={!canCompose}
               mesh={channel !== 'internet'}
@@ -3392,6 +4020,24 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onChanged={() => void chatQuery.refetch()}
         />
 
+        <HistorySheet
+          visible={Boolean(historyMessage)}
+          chatId={chatId}
+          messageId={historyMessage?.id ?? ''}
+          currentText={historyMessage?.text}
+          currentKind={historyMessage?.kind}
+          encryption={(chat as ChatExt | null)?.encryption === 'e2e' ? 'e2e' : 'server'}
+          onClose={() => setHistoryMessage(null)}
+        />
+
+        <ReactorsSheet
+          visible={Boolean(reactorsTarget)}
+          chatId={chatId}
+          messageId={reactorsTarget?.messageId ?? ''}
+          emoji={reactorsTarget?.emoji}
+          onClose={() => setReactorsTarget(null)}
+        />
+
         {dragActive ? (
           <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, styles.dropOverlay]}>
             <MotiView
@@ -3420,7 +4066,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           >
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>Удалить сообщение?</Text>
             <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-              {deleteChoice?.buttons.length && deleteChoice.buttons.length > 1 ? 'Выберите, у кого удалить.' : 'Сообщение пропадёт только у вас.'}
+              {deleteChoice?.buttons.length && deleteChoice.buttons.length > 1 ? '«Удалить у всех» уберёт сообщение у всех участников — восстановить его нельзя. «Удалить у себя» скроет его только у вас — отменить можно сразу после удаления.' : 'Сообщение пропадёт только у вас.'}
             </Text>
             {deleteChoice?.buttons.map((b) => (
               <Pressable
@@ -3507,6 +4153,18 @@ function HoldBackdrop({ anchor, dark, onClose }: { anchor: { x: number; y: numbe
 
 const styles = StyleSheet.create({
   olderSpinner: { paddingVertical: 12, alignItems: 'center', justifyContent: 'center' },
+  seekPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    alignSelf: 'center',
+    marginHorizontal: 12,
+    marginTop: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   noChannelPill: { marginHorizontal: 12, marginBottom: 6, padding: 9, borderRadius: 10, flexDirection: 'row', gap: 8, alignItems: 'center' },
   channelRow: { paddingHorizontal: 12, paddingBottom: 6, maxWidth: contentWidth.chat, width: '100%', alignSelf: 'center' },
   channelChip: {

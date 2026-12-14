@@ -96,6 +96,13 @@ import { dbGet, dbSet } from '../../src/data/db';
 import { useSearchGroupsSafe, type GroupSearchItem } from '../../src/components/chatinfo/ManageData';
 import { hasRight, visibilityLabel, normalizeVisibility } from '../../src/components/chatinfo/ManageTypes';
 import { previewTextOf, VOICE_LABEL } from '../../src/data/voiceLabel';
+import {
+  flushAllPendingDrafts,
+  getDraftPreview,
+  getDraftPreviewVersion,
+  refreshMyDrafts,
+  subscribeDraftPreviews,
+} from '../../src/storage/chatState';
 
 /* ------------------------------------------------------------------ утилиты */
 
@@ -1210,6 +1217,16 @@ export function ChatsList() {
       clearTimeout(timer);
     };
   }, [allChats, myUsername, chatPage]);
+
+  /* Черновики: залить накопленные pending с этого устройства и подтянуть
+   * зашифрованные черновики с других устройств (превью «Черновик: …» в строках;
+   * расшифровка — в draft layer chatState, Hub видит только шифротекст). */
+  useEffect(() => {
+    if (!allChats.length) return;
+    const list = allChats.map((c) => ({ id: c.id, encryption: c.encryption }));
+    void flushAllPendingDrafts(list).catch(() => undefined);
+    void refreshMyDrafts(list).catch(() => undefined);
+  }, [allChats, transportOnline]);
 
   const activeIds = useMemo(() => new Set(allChats.map((c) => c.id)), [allChats]);
 
@@ -3266,6 +3283,15 @@ export function ChatRow({
   const openingRef = React.useRef(false);
   const openTransitionHidden = useChatOpenTransition((s) => s.pending?.chatId === chat.id);
   const localPreview = useStore((s) => s.chatPreviews[chat.id]);
+  // Черновик (> превью последнего сообщения, как в Telegram): локальный pending
+  // или синхронизированный с другого устройства; нет ключа — «голое» «Черновик».
+  const draftVersion = React.useSyncExternalStore(
+    subscribeDraftPreviews,
+    getDraftPreviewVersion,
+    getDraftPreviewVersion,
+  );
+  void draftVersion;
+  const draftPreview = getDraftPreview(chat.id);
   const last = chat.lastMessage as
     | (NonNullable<Chat['lastMessage']> & { text?: string; delivered?: boolean; read?: boolean })
     | null;
@@ -3322,6 +3348,11 @@ export function ChatRow({
       ? chat.members?.find((m) => m.username === last.senderUsername)?.displayName || last.senderUsername
       : '';
   const preview = `${mineLast ? 'Вы: ' : groupSender ? `${groupSender}: ` : ''}${body}`;
+  // Черновик приоритетнее последнего сообщения и не зависит от его давности:
+  // отправка с любого устройства удаляет черновик на Hub, поэтому живой
+  // черновик по определению ещё не отправлен.
+  if (draftPreview) previewIcon = null;
+  const draftBody = draftPreview?.text ? draftPreview.text.replace(/\s+/g, ' ').trim() : '';
   const timeStr = last ? timeAgo(last.createdAt) : '';
   const pendingRequests = chat.pendingRequests ?? 0;
   const showRequests = pendingRequests > 0 && hasRight(chat, myUsername, 'manageRequests');
@@ -3538,7 +3569,16 @@ export function ChatRow({
             numberOfLines={1}
             ellipsizeMode="tail"
           >
-            {preview}
+            {draftPreview ? (
+              <>
+                <Text style={{ color: theme.accent, fontWeight: '600' }}>
+                  {draftBody ? 'Черновик:' : 'Черновик'}
+                </Text>
+                {draftBody ? ` ${draftBody}` : ''}
+              </>
+            ) : (
+              preview
+            )}
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             {showRequests ? (

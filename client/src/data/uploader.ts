@@ -373,7 +373,9 @@ export async function uploadBytesWithProgress(
   // без init — он оставлял «висящие» заготовки и стоил лишний запрос на каждую отправку.
   if (Platform.OS !== 'web' && !nativeDirectNodes) {
     try {
-      report(0.6);
+      // Relay-API не отдаёт потоковых счётчиков байт: прогресс между стартом этапа
+      // (report(0.25) выше) и завершением неопределённый. Не имитируем 60% — UI
+      // показывает этап загрузки без честного процента до факта готовности.
       const relayed = await api.api.uploadObjectRelay(bytes);
       assertNotAborted(signal);
       onStage?.('register');
@@ -420,7 +422,7 @@ export async function uploadBytesWithProgress(
     // Native (iOS ATS / Android cleartext) не может PUT-ить на http://IP:9090.
     // Hub умеет принять объект и разложить его на узлы сам.
     assertNotAborted(signal);
-    report(0.7);
+    // Как и выше: у relay нет потокового прогресса — не показываем выдуманные 70%.
     const relayed = await api.api.uploadObjectRelay(bytes);
     assertNotAborted(signal);
     onStage?.('register');

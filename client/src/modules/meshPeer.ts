@@ -15,7 +15,13 @@ import { kv } from '../crypto/storage';
 import { getSession, type Chat, type SearchUser } from '../data/api';
 import { getCachedChats, getCachedMe } from '../data/cache';
 import { loadChatKey, peekServerChatKey, type MessagePayload } from '../data/chatkit';
-import { MESH_VOICE_MARK, MESH_VOICE_MIME, parseMeshVoiceText } from '../data/voiceMesh';
+import {
+  MESH_VOICE_MIME,
+  MESH_VOICE_PEER_MAX_SEGMENTS,
+  meshVoicePeerFits,
+  meshVoiceText,
+  parseMeshVoiceText,
+} from '../data/voiceMesh';
 import { queueRelay, signRelay } from '../kmesh/v1/relay';
 import { encodeEnvelope, type DataEnvelope } from '../kmesh/v2/envelope';
 import { sendKmeshPeerPayload } from '../kmesh/v1/runtime';
@@ -57,7 +63,31 @@ export interface PeerMessage {
 export type PeerEvent =
   | { type: 'message'; message: PeerMessage }
   | { type: 'delivered'; chatId: string; clientId: string }
-  | { type: 'saved'; chatId: string; clientId: string };
+  | { type: 'saved'; chatId: string; clientId: string }
+  | { type: 'failed'; chatId: string; clientId: string; label: string };
+
+export const VOICE_TOO_LONG_LABEL =
+  'Голосовое слишком длинное для прямой передачи без шлюза — отправьте когда появится сеть';
+export const TEXT_TOO_LONG_LABEL =
+  'Сообщение слишком длинное для прямой передачи без шлюза — отправьте когда появится сеть';
+
+/**
+ * Постоянная (ядовитая для mesh-очереди) ошибка: кадр физически не влезает в сегменты KS.
+ * meshLink по permanent=true снимает элемент с очереди и идёт дальше; outbox сообщение хранит,
+ * пузырь получает честный статус через событие failed. Повторять тем же путём бессмысленно.
+ */
+export class MeshTooLongError extends Error {
+  readonly permanent = true;
+  constructor(label: string) {
+    super(label);
+    this.name = 'MeshTooLongError';
+  }
+}
+
+function failTooLong(chatId: string, clientId: string | undefined, label: string): never {
+  if (clientId) emit({ type: 'failed', chatId, clientId, label });
+  throw new MeshTooLongError(label);
+}
 
 const listeners = new Set<(e: PeerEvent) => void>();
 export function onPeerEvent(fn: (e: PeerEvent) => void): () => void {
@@ -149,6 +179,12 @@ export async function sendPeerMessage(chatId: string, text: string, clientId: st
   let parts = packedMessages.get(clientId);
   if (!parts) {
     const ts = Date.now();
+    const voice = parseMeshVoiceText(text);
+    // Оценка ДО сборки кадра: минутное Opus12-голосовое — ~471 сегмент при потолке total=255.
+    // Кадр не собираем и в радио не отдаём: вызывающий решает (шлюз), а без него — честный отказ.
+    if (voice && !meshVoicePeerFits(voice.data.length)) {
+      failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
+    }
     const frame: Frame = {
       t: 'msg',
       c: chatId,
@@ -159,13 +195,24 @@ export async function sendPeerMessage(chatId: string, text: string, clientId: st
       p: textToPayload(text),
     };
     // Подпись автора: по ней Hub примет копию от любого участника, даже если автор в сеть так и не вышел.
+    // Голосовое подписываем той же строкой: canonical хэширует текст целиком, для маркера это
+    // строка «\u0001c2v…:секунды:base64url» — подменить аудио под подписью нельзя.
     const keys = await storage.loadKeys();
-    if (keys && sealed.scheme === 'server' && !text.startsWith(MESH_VOICE_MARK)) {
+    if (keys && sealed.scheme === 'server') {
       frame.x = Array.from(randomBytes(8), (b) => b.toString(16).padStart(2, '0')).join('');
       frame.s = signRelay(keys.identityPriv, frame.x, chatId, ts, text);
     }
-    parts = pack(frame, SCHEME_PEER, keyIdOf(chatId), sealed.key);
-    packedMessages.set(clientId, parts);
+    try {
+      parts = pack(frame, SCHEME_PEER, keyIdOf(chatId), sealed.key);
+    } catch {
+      // splitSegments отказался резать (>255): байт total обернулся бы — это та же стена.
+      failTooLong(chatId, clientId, voice ? VOICE_TOO_LONG_LABEL : TEXT_TOO_LONG_LABEL);
+    }
+    // Точная проверка по факту (оценка — только отсечка дешёвой): peer-пути держим ≤240 сегментов.
+    if (parts!.length > MESH_VOICE_PEER_MAX_SEGMENTS) {
+      failTooLong(chatId, clientId, voice ? VOICE_TOO_LONG_LABEL : TEXT_TOO_LONG_LABEL);
+    }
+    packedMessages.set(clientId, parts!);
   }
   const answer = new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => resolve(false), ACK_WAIT_MS + parts!.length * SEGMENT_PAUSE_MS);
@@ -179,10 +226,9 @@ export async function sendPeerMessage(chatId: string, text: string, clientId: st
   acked.delete(clientId);
   if (!ok) return false;
   packedMessages.delete(clientId);
-  if (!text.startsWith(MESH_VOICE_MARK)) {
-    const list = await readPending();
-    await writePending([...list.filter((p) => p.clientId !== clientId), { chatId, clientId, text }]);
-  }
+  // И голосовое тоже — в список досылки на Hub: по нему flushPeerPending отправит медиа на сервер.
+  const list = await readPending();
+  await writePending([...list.filter((p) => p.clientId !== clientId), { chatId, clientId, text }]);
   emit({ type: 'delivered', chatId, clientId });
   return true;
 }
@@ -260,15 +306,25 @@ export async function handlePeerEnvelope(env: DataEnvelope): Promise<void> {
       void transmit(pack({ t: 'ack', c: chat.id, m: frame.m, u: session.userId }, SCHEME_PEER, env.keyId, sealed.key));
       if (seen.has(frame.m)) return;
       seen.add(frame.m);
-      if (frame.x && frame.s && frame.p.text) {
-        void queueRelay({
-          msgUuid: frame.x,
-          chatId: chat.id,
-          text: frame.p.text,
-          ts: frame.ts,
-          sig: frame.s,
-          clientId: frame.m,
-        }).catch(() => undefined);
+      if (frame.x && frame.s) {
+        // Подписанная копия для Hub: текст как есть, голосовое — той же строкой-маркером,
+        // что подписал автор (relay-sync на Hub превратит маркер в медиа как mesh-text путь).
+        const file = frame.p.file;
+        const relayText = frame.p.text
+          ? frame.p.text
+          : file?.mime === MESH_VOICE_MIME && file.data
+            ? meshVoiceText(file.data, file.duration ?? 1, file.name)
+            : '';
+        if (relayText) {
+          void queueRelay({
+            msgUuid: frame.x,
+            chatId: chat.id,
+            text: relayText,
+            ts: frame.ts,
+            sig: frame.s,
+            clientId: frame.m,
+          }).catch(() => undefined);
+        }
       }
       emit({
         type: 'message',
@@ -291,17 +347,52 @@ export async function handlePeerEnvelope(env: DataEnvelope): Promise<void> {
 }
 
 /**
- * Отправка из очереди kMesh: сначала на Hub через шлюз; если Hub недоступен — напрямую телефонам кластера.
+ * Отправка из очереди kMesh. Дерево решений (голос/текст × сервер/E2E × шлюз/пир):
+ *
+ * Текст, серверный чат: шлюз (mesh-text, Hub шифрует сам) → пир. Как раньше.
+ * Текст, E2E-чат: шлюз пробуется mesh-text'ом (Hub отвечает 409 e2e_chat — шифровать нечем),
+ *   дальше пир кадром под ключом чата. Поведение не меняем.
+ * Голосовое, серверный чат: шлюз (маркер → mesh-part частями, Hub превращает в медиа) → пир,
+ *   ЕСЛИ голосовое влезает в peer-бюджет сегментов. Не влезает и шлюз недоступен/отказал —
+ *   MeshTooLongError (постоянная): очередь снимает элемент, пузырь показывает причину, outbox хранит.
+ * Голосовое, E2E-чат: ТОЛЬКО пир. Маркер с открытым аудио в Hub не идёт никогда: mesh-text
+ *   зашифровал бы его серверным ключом (у E2E его нет), а конверт mesh-envelope голосовое
+ *   не несёт. Кадр пира сеется ключом чата (scheme 4 умеет E2E-ключ) — получатель расшифровывает сам.
+ *   Нет подтверждения пира → false (очередь повторит), переполнение сегментов → постоянная ошибка.
  */
 export async function deliverMeshText(chatId: string, text: string, clientId?: string): Promise<boolean> {
+  const chat = myChats().find((c) => c.id === chatId);
+  const e2e = chat?.encryption === 'e2e';
+  const voice = parseMeshVoiceText(text);
   const gateway = meshHttpAvailable();
   const hubFirst = gateway && Date.now() >= hubDownUntil;
+
+  if (voice && e2e) {
+    if (!clientId) return false;
+    return sendPeerMessage(chatId, text, clientId);
+  }
   if (hubFirst) {
     if (await sendTextViaData(chatId, text, clientId)) return saved(chatId, clientId);
-    if (myChats().find((c) => c.id === chatId)?.encryption !== 'e2e') hubDownUntil = Date.now() + 120_000;
+    if (!e2e) hubDownUntil = Date.now() + 120_000;
   }
-  if (clientId && (await sendPeerMessage(chatId, text, clientId))) return true;
-  if (hubFirst) return false;
+  const peerFits = !voice || meshVoicePeerFits(voice.data.length);
+  if (clientId && peerFits && (await sendPeerMessage(chatId, text, clientId))) return true;
+  if (hubFirst) {
+    // Шлюз уже пробовали в этой попытке. Голосовому, не влезшему в peer-сегменты, идти некуда —
+    // постоянная ошибка сейчас честнее, чем шесть повторов по полторы минуты в очереди.
+    // Влезающее голосовое без подтверждения пира — обычный временный отказ (false, повторит очередь).
+    if (voice && !peerFits) failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
+    return false;
+  }
+  if (voice && !meshVoicePeerFits(voice.data.length)) {
+    // Шлюз в этой попытке ещё не пробовали (пауза hubDownUntil): попробуем его один раз,
+    // а если пути на Hub нет вообще — постоянная ошибка с честным текстом.
+    if (gateway && (await sendTextViaData(chatId, text, clientId))) {
+      hubDownUntil = 0;
+      return saved(chatId, clientId);
+    }
+    failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
+  }
   // Напрямую никто не принял, а Hub в этой попытке ещё не пробовали: пауза после его отказа не должна копить очередь.
   const sent = await sendTextViaData(chatId, text, clientId);
   if (!sent) return false;

@@ -835,10 +835,9 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
             const { text, file } = item as { text?: unknown; file?: { mime?: string; data?: string; duration?: number; name?: string } };
             if (!item.clientId) continue;
             if (file?.mime === MESH_VOICE_MIME && file.data) {
-              // Голосовое E2E-чата открытым не отправляем: оно уйдёт шифротекстом, когда появится интернет.
-              if (item.header.includes('"scheme":"server"')) {
-                await sendTextViaMesh(item.chatId, meshVoiceText(file.data, file.duration ?? 1, file.name), item.clientId);
-              }
+              // Маркер в mesh-очередь — в обоих режимах: deliverMeshText ведёт серверное на Hub
+              // через шлюз, а E2E — только пиру под ключом чата (открытое аудио Hub не видит никогда).
+              await sendTextViaMesh(item.chatId, meshVoiceText(file.data, file.duration ?? 1, file.name), item.clientId);
             } else if (typeof text === 'string' && text) await sendTextViaMesh(item.chatId, text, item.clientId);
           }
         }).catch(() => undefined);
@@ -1368,7 +1367,15 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
               const m = row as { clientId?: string; pending?: boolean; kmeshLabel?: string };
               if (!m.clientId || !m.pending || !positions.has(m.clientId)) return row;
               const pos = positions.get(m.clientId)!;
-              if (pos === 0) return row; // отправляется сейчас — прогресс покажет onSendProgress
+              if (pos === 0) {
+                // Отправляется сейчас. Прогресс по сегментам покажет onSendProgress (путь v1);
+                // на peer-пути его нет — честно поднимаем «очередь» в «отправляется»,
+                // но живую подпись прогресса v1 не затираем.
+                if (!m.kmeshLabel || !/^(Очередь: |В очереди kMesh)/.test(m.kmeshLabel)) return row;
+                if (m.kmeshLabel === 'Отправляется в kMesh…') return row;
+                changed = true;
+                return { ...(row as object), kmeshLabel: 'Отправляется в kMesh…', kmeshSent: 0, kmeshTotal: 0 };
+              }
               const label = `Очередь: ${pos}`;
               if (m.kmeshLabel === label) return row;
               changed = true;

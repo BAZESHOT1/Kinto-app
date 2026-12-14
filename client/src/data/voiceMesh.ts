@@ -11,6 +11,40 @@ import { fromB64u } from '../crypto/core';
 
 export const MESH_VOICE_SECONDS = 60;
 export const MESH_VOICE_MIME = 'audio/codec2';
+
+/**
+ * Бюджет сегментов KS для прямой (peer) доставки: поле total — u8 (потолок 255, см. meshHttp),
+ * для peer-пути держим запас — не больше 240 сегментов (240 × 192 = 46 080 байт deflate-конверта).
+ *
+ * Математика по константам кодеков (кадр 40 мс, CBR):
+ *   Opus 12000: 60 Б/кадр → 1500 Б/с; 60 с = 90 000 Б → base64url 120 000 симв. →
+ *     deflate строки ≈ raw-байты (алфавит 64 символа ≈ 6 бит/символ) ≈ 90 КБ → ~471 сегмент > 255: ПЕРЕПОЛНЕНИЕ.
+ *   Opus 6000: 30 Б/кадр → 750 Б/с; 60 с = 45 000 Б → base64url 60 000 симв. →
+ *     deflate ≈ 45 КБ → ~236 сегментов ≤ 240: влезает с запасом ~4 сегмента.
+ *   Opus 12000 peer-безопасен только до ~30 с (те же ~45 КБ).
+ * Шлюз (mesh-part) оба режима тянет: 160 частей × 900 Б = 144 КБ deflate (Opus12/60с ≈ 100 частей).
+ *
+ * Рекордер выбирает кодек в начале записи (meshCodec.voiceBitrate): шлюз виден только по ESP-NOW
+ * (gwIface 0 без LoRa или 254 — модуль сам шлюз) → Opus12; шлюза нет/неизвестно (255/null) или есть
+ * LoRa → Opus6 — он и укладывается в peer-бюджет на полной минуте. Итоговый страж на прямой
+ * доставке — meshPeer (оценка до отправки + проверка по факту упаковки): >240 сегментов без
+ * доступного шлюза означает честную ошибку пузыря, а не молчаливую порчу кадра.
+ */
+export const MESH_VOICE_PEER_MAX_SEGMENTS = 240;
+export const MESH_VOICE_SEGMENT_BYTES = 192;
+/** Кадровый размер кодека, Б/с: Opus12 — 60 Б/40мс, Opus6 — 30 Б/40мс. */
+export const MESH_VOICE_BYTES_PER_SECOND: Record<number, number> = { 12000: 1500, 6000: 750 };
+
+/**
+ * Оценка числа сегментов peer-кадра голосового по длине base64url-данных:
+ * raw ≈ 3/4 длины строки, deflate ≈ raw, плюс запас 512 Б на JSON-метку/заголовки/GCM-тэг.
+ * Точная проверка — по факту упаковки в meshPeer; оценка нужна, чтобы не собирать кадр зря.
+ */
+export function meshVoicePeerSegments(dataChars: number): number {
+  return Math.ceil((Math.ceil((dataChars * 3) / 4) + 512) / MESH_VOICE_SEGMENT_BYTES);
+}
+export const meshVoicePeerFits = (dataChars: number): boolean =>
+  meshVoicePeerSegments(dataChars) <= MESH_VOICE_PEER_MAX_SEGMENTS;
 /** Метка в очереди kMesh («\u0001c2v1:» — 700C, «\u0001c2v2:» — 1300, «\u0001c2v3:» — 3200, «\u0001c2v4:» — Opus 12): Hub делает из строки голосовое. */
 export const MESH_VOICE_MARK = '\u0001c2v';
 
@@ -29,10 +63,33 @@ export function parseMeshVoiceText(text: string): { name: string; seconds: numbe
   return m ? { name: NAME_OF[m[1]!]!, seconds: Number(m[2]) || 1, data: m[3]! } : null;
 }
 
+/** RMS-пики каждые ~100 мс (1600 отсчётов @16 кГц), после левеллера; в конце записи ужимаются до ≤80 значений. */
+const PEAK_BUCKET = 1600;
+const PEAKS_MAX = 80;
+
+function finalizePeaks(raw: number[]): number[] | undefined {
+  if (!raw.length) return undefined;
+  const max = Math.max(...raw);
+  const scaled = max >= 0.01 ? raw.map((v) => Math.min(1, v / max) * 0.95) : raw;
+  if (scaled.length <= PEAKS_MAX) return scaled.map((v) => Math.round(v * 100) / 100);
+  const out: number[] = [];
+  for (let i = 0; i < PEAKS_MAX; i += 1) {
+    const from = Math.floor((i * scaled.length) / PEAKS_MAX);
+    const to = Math.max(from + 1, Math.floor(((i + 1) * scaled.length) / PEAKS_MAX));
+    let sum = 0;
+    for (let j = from; j < to; j += 1) sum += scaled[j]!;
+    out.push(Math.round((sum / (to - from)) * 100) / 100);
+  }
+  return out;
+}
+
 /** Движок записи с тем же интерфейсом, что у обычного: звук с микрофона сразу кодируется. */
-export function meshVoiceEngine(): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
+export function meshVoiceEngine(onInterrupted?: () => void): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
   const io = createMeshAudioIO();
   const frames: Uint8Array[] = [];
+  const peaksRaw: number[] = [];
+  let bucketSq = 0;
+  let bucketN = 0;
   let codec: MeshCodec | null = null;
   let tail = new Int16Array(0);
   let samples = 0;
@@ -51,12 +108,19 @@ export function meshVoiceEngine(): { start(): Promise<void>; stop(cancel: boolea
         while (merged.length - off >= c.samplesPerFrame && samples < MESH_VOICE_SECONDS * MESH_RATE) {
           const frame = merged.slice(off, off + c.samplesPerFrame);
           level(frame);
+          for (let i = 0; i < frame.length; i += 1) bucketSq += frame[i]! * frame[i]!;
+          bucketN += frame.length;
+          if (bucketN >= PEAK_BUCKET) {
+            peaksRaw.push(Math.sqrt(bucketSq / bucketN) / 32768);
+            bucketSq = 0;
+            bucketN = 0;
+          }
           frames.push(c.encode(frame));
           off += c.samplesPerFrame;
           samples += c.samplesPerFrame;
         }
         tail = merged.slice(off);
-      });
+      }, onInterrupted);
     },
     async stop(cancel) {
       io.stop();
@@ -68,11 +132,14 @@ export function meshVoiceEngine(): { start(): Promise<void>; stop(cancel: boolea
         bytes.set(f, off);
         return off + f.length;
       }, 0);
+      if (bucketN > 0) peaksRaw.push(Math.sqrt(bucketSq / bucketN) / 32768);
+      const peaks = finalizePeaks(peaksRaw);
       return {
         name: `voice-${Date.now()}-${rate}.c2`,
         mime: MESH_VOICE_MIME,
         bytes,
         duration: Math.max(1, Math.round(samples / MESH_RATE)),
+        ...(peaks?.length ? { peaks } : {}),
       };
     },
   };

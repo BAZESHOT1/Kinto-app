@@ -17,6 +17,10 @@ export function kmeshStage(label: string | undefined, sent = 0, total = 0): Kmes
   if (queue) return { progress: 0.08, caption: `в очереди · ${queue[1]}` };
   if (/Нет ключа/.test(text)) return { progress: 0.05, caption: 'ждёт ключ чата' };
   if (/сохранено, отправится позже/.test(text)) return { progress: 0.05, caption: 'отправится позже' };
+  // Взят в очередь телефона (sendTextViaMesh), модуль ещё не принял: не притворяемся «передано».
+  if (/В очереди kMesh/.test(text)) return { progress: 0.1, caption: 'в очереди' };
+  // Очередь модуля поднял элемент и отправляет прямо сейчас (meshLink position 0).
+  if (/Отправляется в kMesh/.test(text)) return { progress: 0.5, caption: 'отправляется' };
   if (/Шлюз принял/.test(text)) return { progress: 0.88, caption: 'на шлюзе' };
   if (/Передано в mesh/.test(text)) return { progress: 0.7, caption: 'идёт по сети' };
   if (/Передано в модуль/.test(text)) return { progress: 0.55, caption: 'в модуле' };

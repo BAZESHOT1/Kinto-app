@@ -31,6 +31,16 @@ export function formatSentAt(iso: string): string {
 const ROW_H = 52;
 const HEADER_H = 54;
 
+/** Окно редактирования: 48 часов с момента отправки (зеркалит Hub PATCH). */
+export const EDIT_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+/** Истекло ли окно правки для сообщения (невалидная дата — не истекло). */
+export function editWindowExpired(createdAt: string | undefined | null): boolean {
+  if (!createdAt) return false;
+  const t = new Date(createdAt).getTime();
+  return Number.isFinite(t) && Date.now() - t > EDIT_WINDOW_MS;
+}
+
 /**
  * Меню действий по долгому нажатию — в стиле Telegram: стеклянная карточка под сообщением
  * с временем отправки сверху и крупными пунктами (иконка слева). Реакции живут в ReactionPicker.
@@ -96,10 +106,13 @@ export function MessageActionSheet({
 
   const failed = Boolean(message?.failed);
   const canRetry = Boolean(onRetry) && failed && Boolean(message?.mine);
-  const canEdit = Boolean(message?.mine) && message?.kind === 'text' && !failed && Boolean(message?.id);
+  // База правки/закрепа — без окна: закреплять можно и старое сообщение.
+  const editableBase = Boolean(message?.mine) && message?.kind === 'text' && !failed && Boolean(message?.id);
+  const editExpired = editableBase && editWindowExpired(message?.createdAt);
+  const canEdit = editableBase && !editExpired;
   const canCopy = allowCopy && Boolean(message?.text);
 
-  type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean };
+  type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string };
   const items: Item[] = [];
   if (canRetry) items.push({ key: 'retry', icon: 'refresh-circle-outline', label: 'Повторить отправку', onPress: onRetry!, accent: true });
   items.push({ key: 'reply', icon: 'arrow-undo-outline', label: 'Ответить', onPress: onReply });
@@ -107,7 +120,8 @@ export function MessageActionSheet({
   if (onSaveGif) items.push({ key: 'gif', icon: 'add-circle-outline', label: 'В мои GIF', onPress: onSaveGif });
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });
-  if (canEdit) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
+  else if (editExpired) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit, disabled: true, hint: 'Редактирование доступно 48 часов с момента отправки' });
+  if (editableBase) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
   const pendingLike = Boolean(message?.pending || failed);
   if (deleteStage) {
     // Подменю «Удалить»: у меня / у всех.
@@ -171,13 +185,18 @@ export function MessageActionSheet({
         {items.map((it) => (
           <Pressable
             key={it.key}
-            onPress={it.onPress}
+            onPress={it.disabled ? undefined : it.onPress}
+            disabled={it.disabled}
             accessibilityRole="button"
-            accessibilityLabel={it.label}
-            style={({ pressed }) => [styles.row, { backgroundColor: pressed ? (theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)') : 'transparent' }]}
+            accessibilityLabel={it.hint ? `${it.label}. ${it.hint}` : it.label}
+            accessibilityState={{ disabled: Boolean(it.disabled) }}
+            style={({ pressed }) => [styles.row, { backgroundColor: pressed && !it.disabled ? (theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)') : 'transparent', opacity: it.disabled ? 0.45 : 1 }]}
           >
             <Ionicons name={it.icon} size={24} color={it.danger ? '#FF5A4F' : it.accent ? theme.accent : text} />
-            <Text style={{ color: it.danger ? '#FF5A4F' : it.accent ? theme.accent : text, fontSize: 17, flex: 1 }}>{it.label}</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: it.danger ? '#FF5A4F' : it.accent ? theme.accent : text, fontSize: 17 }}>{it.label}</Text>
+              {it.hint ? <Text style={{ color: sub, fontSize: 11.5, marginTop: 1 }}>{it.hint}</Text> : null}
+            </View>
           </Pressable>
         ))}
       </MotiView>

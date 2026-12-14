@@ -23,9 +23,12 @@ export function createMeshAudioIO(): MeshAudioIO {
   let acc = new Int16Array(0);
 
   return {
-    async start(onPcm) {
+    async start(onPcm, _onInterrupted) {
       const api = require('react-native-audio-api') as any;
       const { AudioContext, AudioRecorder } = api;
+      // Прерывания на native здесь не приходят через трэки: их ловит верхний уровень (AppState/звонок у рекордера).
+      void _onInterrupted;
+      let permDenied = false;
       // Системный аудиосеанс: запись + воспроизведение, громкая связь по умолчанию для голоса.
       try {
         if (api.AudioManager?.setSystemOptions) {
@@ -33,11 +36,14 @@ export function createMeshAudioIO(): MeshAudioIO {
         } else {
           api.AudioManager?.setAudioSessionOptions?.({ iosCategory: 'playAndRecord', iosMode: 'voiceChat', iosOptions: ['defaultToSpeaker', 'allowBluetooth'] });
         }
-        await api.AudioManager?.requestRecordingPermissions?.();
+        const permRes = await api.AudioManager?.requestRecordingPermissions?.();
+        // Отказ в доступе к микрофону раньше игнорировался: запись «шла», но звука не было.
+        if (permRes === false || permRes?.granted === false || permRes?.status === 'denied' || permRes?.result === 'denied') permDenied = true;
         await api.AudioManager?.setAudioSessionActivity?.(true);
       } catch {
         /* продолжаем: часть версий настраивает сеанс сама */
       }
+      if (permDenied) throw new Error('mesh_audio_permission_denied');
       // Воспроизведение на родной частоте устройства: поток 16 кГц и «очередь буферов» на части Android молчат.
       ctx = new AudioContext();
 

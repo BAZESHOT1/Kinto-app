@@ -84,6 +84,7 @@ export function ChatHeader({
   chatId,
   channel,
   typingUsername,
+  typingNames,
   scrollY,
   collapse,
   onBack,
@@ -108,6 +109,8 @@ export function ChatHeader({
   chatId?: string;
   channel: ChatChannel;
   typingUsername?: string | null;
+  /** Все печатающие (группа): первый + «и ещё N». Если задан — приоритет над typingUsername. */
+  typingNames?: string[] | null;
   scrollY: Animated.Value;
   /** 0 — развёрнута, 1 — свёрнута; управляется экраном по направлению скролла. */
   collapse: Animated.Value;
@@ -297,8 +300,18 @@ export function ChatHeader({
   const contentOpacity = collapse.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
   const nameScale = collapse.interpolate({ inputRange: [0, 1], outputRange: [1, 0.96] });
 
+  const typingLabel = typingNames?.length
+    ? typingNames.length === 1
+      ? `${typingNames[0]} печатает…`
+      : typingNames.length === 2
+        ? `${typingNames[0]} и ${typingNames[1]} печатают…`
+        : `${typingNames[0]} и ещё ${typingNames.length - 1} печатают…`
+    : typingUsername
+      ? `${typingUsername} печатает…`
+      : null;
+
   const dotColor =
-    typingUsername
+    typingLabel
       ? theme.accent
       : channel === 'internet'
         ? theme.success
@@ -306,8 +319,8 @@ export function ChatHeader({
           ? theme.accent
           : theme.warning;
 
-  const subtitle = typingUsername
-    ? `${typingUsername} печатает…`
+  const subtitle = typingLabel
+    ? typingLabel
     : statusText
       ? statusText
       : chatType === 'channel' && membersCount
@@ -317,7 +330,7 @@ export function ChatHeader({
             : STATUS_LABEL[channel];
   // Канал kMesh виден и там, где подпись занята участниками или статусом собеседника.
   const viaMesh = channel === 'kmesh' || channel === 'kmeshOffline' ? STATUS_LABEL[channel] : '';
-  const showMesh = !typingUsername && Boolean(viaMesh) && subtitle !== viaMesh;
+  const showMesh = !typingLabel && Boolean(viaMesh) && subtitle !== viaMesh;
   const meshColor = channel === 'kmeshOffline' ? theme.danger : theme.textSecondary;
 
   // Шапка по макету: стеклянная «назад», капсула с названием и статусом, квадратный аватар справа.
@@ -380,16 +393,16 @@ export function ChatHeader({
               )}
             </View>
             <MotiView
-              key={`${typingUsername ? 'typing' : channel}-${subtitle}`}
+              key={`${typingLabel ? 'typing' : channel}-${subtitle}`}
               from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 3 }}
               animate={{ opacity: 1, translateY: 0 }}
               transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' }}
             >
-              {!typingUsername && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
+              {!typingLabel && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
               <Text
                 numberOfLines={1}
-                style={{ color: typingUsername ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
+                style={{ color: typingLabel ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
               >
                 {subtitle}
                 {showMesh ? <Text style={{ color: meshColor }}>{`${subtitle ? ' · ' : ''}${viaMesh}`}</Text> : null}

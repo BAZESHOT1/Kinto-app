@@ -31,11 +31,13 @@ import { GlobalHotkeys } from '../src/components/GlobalHotkeys';
 import { useSounds } from '../src/components/useSounds';
 import { useHaptics } from '../src/components/useHaptics';
 import { onMeshEnvelope } from '../src/modules/meshLink';
-import { decryptEnvelopeAuto, flushOutbox, postReceiptsInBackground, sendMessage } from '../src/data/messaging';
+import { decryptEnvelopeAuto, postReceiptsInBackground, sendMessage } from '../src/data/messaging';
+import { flushOutboxBatched } from '../src/mesh/OutboxSyncService';
 import { takeUnsentMeshTexts, queueMeshTextForServer } from '../src/modules/meshLink';
 import { onLongMessage } from '../src/data/longText';
 import { invalidateStickerInfo } from '../src/data/stickers';
 import { flushPeerPending, onPeerEvent } from '../src/modules/meshPeer';
+import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 void loadSeenNonces();
@@ -103,9 +105,9 @@ function RealtimeBridge() {
       // обычным путём. Обе операции идемпотентны по clientId.
       void flushSignedOfflineBatch()
         .catch(() => undefined)
-        .then(() => flushOutbox(useStore.getState().me?.username ?? getSession()?.username ?? ''))
-        .then((sent) => {
-          if (sent.length) {
+        .then(() => flushOutboxBatched(useStore.getState().me?.username ?? getSession()?.username ?? ''))
+        .then((result) => {
+          if (result.sent) {
             void queryClient.invalidateQueries({ queryKey: ['chats'] });
             void queryClient.invalidateQueries({ queryKey: ['messages'], type: 'active' });
           }
@@ -132,7 +134,7 @@ function RealtimeBridge() {
       if (online === prev) return;
       prev = online;
       if (online) {
-        void flushOutbox(state.me?.username ?? getSession()?.username ?? '')
+        void flushOutboxBatched(state.me?.username ?? getSession()?.username ?? '')
           .then(() => {
             void queryClient.invalidateQueries({ queryKey: ['chats'] });
             void queryClient.invalidateQueries({ queryKey: ['messages'], type: 'active' });
@@ -345,7 +347,21 @@ function RealtimeBridge() {
       // Доставленное напрямую без Hub: досылаем на сервер и снимаем пометку «не на сервере».
       const author = useStore.getState().me?.username ?? getSession()?.username ?? '';
       await flushPeerPending(async (item) => {
-        const saved = await sendMessage(item.chatId, { text: item.text }, 'text', author, { clientId: item.clientId, httpOnly: true });
+        // Голосовое из peer-списка досылки — медиа с инлайн-аудио, а не текст-маркер:
+        // маркер как текст Hub сохранил бы буквальной строкой, а не голосовым сообщением.
+        const voice = parseMeshVoiceText(item.text);
+        const saved = voice
+          ? await sendMessage(
+              item.chatId,
+              {
+                text: '',
+                file: { id: 'inline', key: '', name: voice.name, mime: MESH_VOICE_MIME, size: Math.floor((voice.data.length * 3) / 4), duration: voice.seconds, data: voice.data },
+              } as never,
+              'media',
+              author,
+              { clientId: item.clientId, httpOnly: true },
+            )
+          : await sendMessage(item.chatId, { text: item.text }, 'text', author, { clientId: item.clientId, httpOnly: true });
         qc.setQueryData<any[]>(['messages', item.chatId], (prev) =>
           Array.isArray(prev) ? prev.map((m) => (m?.clientId === item.clientId ? { ...m, ...saved, unsynced: false, viaMesh: false, kmeshLabel: undefined } : m)) : prev,
         );
@@ -405,7 +421,7 @@ function RealtimeBridge() {
       if (!wasOffline) return;
       // Как только интернет появился — сразу досылаем всё, что не ушло через kMesh.
       void deliverStrandedMeshTexts();
-      void flushOutbox(useStore.getState().me?.username ?? getSession()?.username ?? '').catch(() => undefined);
+      void flushOutboxBatched(useStore.getState().me?.username ?? getSession()?.username ?? '').catch(() => undefined);
       catchUp();
     };
 
@@ -480,9 +496,9 @@ function RealtimeBridge() {
         // Догон после переподключения: пока связи не было, события могли потеряться.
         if (!firstConnect) catchUp();
         firstConnect = false;
-        void flushOutbox(useStore.getState().me?.username ?? getSession()?.username ?? '')
-          .then((sent) => {
-            if (!sent.length) return;
+        void flushOutboxBatched(useStore.getState().me?.username ?? getSession()?.username ?? '')
+          .then((result) => {
+            if (!result.sent) return;
             void qc.invalidateQueries({ queryKey: ['chats'] });
           })
           .catch(() => undefined);
@@ -569,6 +585,14 @@ function RealtimeBridge() {
               : false;
             // Формат события без messageId/текста — перечитываем историю.
             if (!patched) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'message_played') {
+            const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+            const patched = messageId
+              ? patchMessage(event.chatId, messageId, (m: any) => ({ ...m, played: true }))
+              : false;
+            if (!patched) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'message_unhidden') {
+            void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
           } else if (event.type === 'message_deleted') {
             const messageId = typeof event.messageId === 'string' ? event.messageId : '';
             const list = qc.getQueryData<any[]>(['messages', event.chatId]);
@@ -839,8 +863,19 @@ function RealtimeBridge() {
         return;
       }
       if (event.type === 'delivered') {
+        // Peer-acked: устройство получателя приняло (пузырь: пунктир + «только kMesh»), Hub ещё не видел.
         void patchFeed(event.chatId, (list) =>
           list.map((m) => (m?.clientId === event.clientId ? { ...m, unsynced: true, viaMesh: true, pending: false, delivered: true, kmeshLabel: undefined } : m)),
+        );
+        return;
+      }
+      if (event.type === 'failed') {
+        // Постоянный отказ mesh-пути (например, голосовое не влезает в сегменты без шлюза):
+        // честный текст на пузыре вместо вечных часов; сообщение хранит outbox для HTTP.
+        void patchFeed(event.chatId, (list) =>
+          list.map((m) =>
+            m?.clientId === event.clientId ? { ...m, pending: false, failed: true, kmeshSent: 0, kmeshTotal: 0, kmeshLabel: event.label } : m,
+          ),
         );
         return;
       }

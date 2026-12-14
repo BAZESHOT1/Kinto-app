@@ -4,7 +4,7 @@
  */
 export interface MeshAudioIO {
   /** Начать захват микрофона: onPcm получает куски по 320 отсчётов (20 мс, 16 кГц, Int16). */
-  start(onPcm: (pcm: Int16Array) => void): Promise<void>;
+  start(onPcm: (pcm: Int16Array) => void, onInterrupted?: () => void): Promise<void>;
   /** Часы вывода, секунды. */
   now(): number;
   /** Воспроизвести кусок PCM начиная с момента at по часам вывода. */
@@ -24,7 +24,7 @@ export function createMeshAudioIO(): MeshAudioIO {
   let acc = new Int16Array(0);
 
   return {
-    async start(onPcm) {
+    async start(onPcm, onInterrupted) {
       const AC = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) throw new Error('mesh_audio_unsupported');
@@ -33,6 +33,17 @@ export function createMeshAudioIO(): MeshAudioIO {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      // Захват умер сам (трэк завершён ОС/браузером, отключён микрофон): вызывающий решает, что это прерывание.
+      if (onInterrupted) {
+        let fired = false;
+        const fire = () => {
+          if (!fired) {
+            fired = true;
+            onInterrupted();
+          }
+        };
+        stream.getAudioTracks().forEach((t) => t.addEventListener('ended', fire));
+      }
       source = ctx.createMediaStreamSource(stream);
       processor = ctx.createScriptProcessor(1024, 1, 1);
       processor.onaudioprocess = (e) => {

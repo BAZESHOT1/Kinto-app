@@ -190,6 +190,7 @@ function MessageBubbleBase({
   highlightActive,
   flash,
   onReactionPress,
+  onEditedPress,
   onAvatarPress,
   onOpenComments,
   commentsCount,
@@ -230,6 +231,8 @@ function MessageBubbleBase({
   /** Короткая вспышка фона для нового входящего сообщения. */
   flash?: boolean;
   onReactionPress?: (emoji: string) => void;
+  /** Тап по маркеру «изменено» (только свои сообщения) — история правок. */
+  onEditedPress?: () => void;
   /** Тап по аватару отправителя (только для входящих) открывает профиль. */
   onAvatarPress?: () => void;
   /** Посты канала: открыть обсуждение под сообщением. */
@@ -773,8 +776,22 @@ function MessageBubbleBase({
             ) : null}
             <Text style={[styles.meta, { color: item.mine ? mineSub : theme.textSecondary }]}>
               {fmtTime(item.createdAt)}
-              {ext.edited ? ' · изменено' : ''}
             </Text>
+            {ext.edited ? (
+              item.mine && onEditedPress && !overlay ? (
+                <Pressable
+                  onPress={onEditedPress}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="История изменений сообщения"
+                  style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+                >
+                  <Text style={[styles.meta, { color: item.mine ? mineSub : theme.textSecondary, textDecorationLine: 'underline' }]}>· изменено</Text>
+                </Pressable>
+              ) : (
+                <Text style={[styles.meta, { color: item.mine ? mineSub : theme.textSecondary }]}>· изменено</Text>
+              )
+            ) : null}
             {item.pending && !mesh ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
             {!item.pending && isFailed ? <Ionicons name="close-circle" size={11} color={theme.danger} /> : null}
             {!item.pending && !isFailed && item.mine ? (

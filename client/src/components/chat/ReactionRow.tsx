@@ -3,6 +3,11 @@
  * Новая/добавленная реакция появляется пружиной и коротко мерцает оранжевым фоном; стикер-реакция с анимацией
  * проигрывается один раз. Если у реакции несколько отметок, фон моей чуть светлее, чем у чужих.
  * Единственная реакция при снятии просто исчезает.
+ *
+ * Тап по плашке открывает лист «кто отреагировал» (ReactorsSheet), а НЕ
+ * переключает реакцию: свою реакцию ставят/снимают пиккером по долгому
+ * нажатию и двойным тапом (❤️) — так тап больше не снимает случайно свою
+ * отметку при попытке посмотреть, кто ещё отреагировал.
  */
 import React from 'react';
 import { Animated, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
@@ -17,7 +22,7 @@ export interface ReactionItem { emoji: string; count: number; mine: boolean }
 
 const FLASH = '#FF8A00';
 
-function ReactionGlyph({ emoji, playOnce }: { emoji: string; playOnce: boolean }) {
+export function ReactionGlyph({ emoji, playOnce }: { emoji: string; playOnce: boolean }) {
   const theme = useTheme();
   const [st, setSt] = React.useState<StickerInfo | null>(null);
   const [failed, setFailed] = React.useState(false);
@@ -67,6 +72,7 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
         disabled={!onPress}
         accessibilityRole="button"
         accessibilityLabel={`Реакция ${r.emoji.startsWith(REACTION_STICKER_PREFIX) ? 'стикер' : r.emoji}, ${r.count}`}
+        accessibilityHint="Показать, кто отреагировал"
       >
         <Animated.View style={[styles.reaction, style, { backgroundColor: bg, borderColor: r.mine ? theme.accent : theme.line }]}>
           {lighter ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: 9, backgroundColor: theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(255,255,255,0.55)' }]} /> : null}

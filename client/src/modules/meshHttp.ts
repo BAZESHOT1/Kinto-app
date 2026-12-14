@@ -29,11 +29,22 @@ export interface MeshHttpResponse {
 type Pending = { resolve: (v: MeshHttpResponse | null) => void; timer: ReturnType<typeof setTimeout> };
 const pending = new Map<number, Pending>();
 const assemblies = new Map<number, { total: number; parts: Map<number, Uint8Array>; at: number }>();
+/** Неполная сборка живёт 60 с с ПОСЛЕДНЕГО сегмента (не с первого): длинное голосовое идёт минутами. */
+const ASSEMBLY_TTL_MS = 60_000;
+/** Потолок одновременных сборок: память телефона не резиновая, лишние сегменты вытесняют старые. */
+const MAX_ASSEMBLIES = 16;
 let wired = false;
 let reqSeq = Math.floor(Math.random() * 60000);
 let segSeq = Math.floor(Math.random() * 60000);
 
-const SEGMENT_MAX = 192;
+export const SEGMENT_MAX = 192;
+/** Поле total в сегменте KS — один байт: сегментов может быть не больше 255. Никогда не оборачивать. */
+export const MAX_SEGMENTS = 255;
+
+/** Сколько сегментов понадобится конверту такой длины (1 — если влезает в один пакет DATA). */
+export function segmentCount(envelopeBytes: number): number {
+  return envelopeBytes + 2 <= 200 ? 1 : Math.ceil(envelopeBytes / SEGMENT_MAX);
+}
 const REQUEST_TIMEOUT_MS = 45_000;
 /** Команды звонка: через столько без ответа уходит ещё один запрос, а прежние продолжают ждать. */
 const JOIN_HEDGE_MS = 7_000;
@@ -118,10 +129,16 @@ function keyIdFor(deviceId: string): number {
   return (h[0] | (h[1] << 8) | (h[2] << 16) | (h[3] << 24)) >>> 0;
 }
 
-/** Целый конверт → тела DATA: один пакет или сегменты «KS». */
+/**
+ * Целый конверт → тела DATA: один пакет или сегменты «KS».
+ * Конверт, которому нужно больше 255 сегментов, НЕ режется: байт total оборачивался бы
+ * (471 сегмент у минутного Opus12-голосового превращался в total=215) и получатель
+ * собирал бы мусор. Бросаем RangeError — вызывающий обязан отказать честно (fail-fast).
+ */
 export function splitSegments(envelope: Uint8Array, msgId: number): Uint8Array[] {
   if (envelope.length + 2 <= 200) return [envelope];
   const total = Math.ceil(envelope.length / SEGMENT_MAX);
+  if (total > MAX_SEGMENTS) throw new RangeError(`segments_overflow:${total}`);
   const out: Uint8Array[] = [];
   for (let i = 0; i < total; i += 1) {
     const chunk = envelope.subarray(i * SEGMENT_MAX, (i + 1) * SEGMENT_MAX);
@@ -211,9 +228,21 @@ function wire(): void {
     if (total < 2 || idx >= total) return;
     let a = assemblies.get(msgId);
     if (!a || a.total !== total) {
+      // Новая сборка сверх потолка: вытесняем самую старую по последнему сегменту.
+      while (assemblies.size >= MAX_ASSEMBLIES) {
+        let oldestId: number | undefined;
+        let oldestAt = Infinity;
+        for (const [id, entry] of assemblies) {
+          if (entry.at < oldestAt) { oldestAt = entry.at; oldestId = id; }
+        }
+        if (oldestId === undefined) break;
+        assemblies.delete(oldestId);
+      }
       a = { total, parts: new Map(), at: Date.now() };
       assemblies.set(msgId, a);
     }
+    // Каждый новый сегмент продлевает жизнь сборки: время считается от последнего, не от первого.
+    a.at = Date.now();
     a.parts.set(idx, body.slice(6));
     if (a.parts.size < total) return;
     assemblies.delete(msgId);
@@ -228,10 +257,10 @@ function wire(): void {
     for (const c of chunks) { whole.set(c, off); off += c.length; }
     handleEnvelope(whole);
   });
-  // Неполные сегменты старше минуты удаляем.
+  // Неполные сегменты без нового поступления дольше минуты с последнего сегмента удаляем.
   setInterval(() => {
     const now = Date.now();
-    for (const [id, a] of assemblies) if (now - a.at > 60_000) assemblies.delete(id);
+    for (const [id, a] of assemblies) if (now - a.at > ASSEMBLY_TTL_MS) assemblies.delete(id);
   }, 30_000);
 }
 
