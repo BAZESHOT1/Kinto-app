@@ -180,8 +180,16 @@ export function clearMiniPool() {
 }
 
 /**
- * Хост пула в _layout: поверх стека, в той же области, что и полноэкранный /mini-app
- * (отступы оболочки берутся из ShellMetrics в immersive-режиме).
+ * Хост пула в _layout: поверх стека. Полный экран edge-to-edge: хост растянут на всё
+ * окно (отрицательные смещения отменяют отступы padded-контента AppShell — абсолютная
+ * позиция в RN/web считается от padding-box родителя, поэтому прежние положительные
+ * shell.padding* вдвойне урезали кадр). Никакого дополнительного padding кадра нет:
+ * страница внутри iframe/WebView сама обрабатывает safe-area (viewport-fit=cover +
+ * env(safe-area-inset-*)); без viewport-fit платформенный viewport и так урезан
+ * системой. Контейнер кадра прозрачен — до загрузки страницы виден фон приложения,
+ * после — только фон самой страницы во всю ширину/высоту, включая зоны под
+ * island/home-indicator. Хост существует только при непустом пуле (absolutely
+ * positioned) — на раскладку AppShell и позицию скролла чатов не влияет.
  */
 export function MiniAppHost() {
   const s = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -192,7 +200,7 @@ export function MiniAppHost() {
     <View
       pointerEvents="box-none"
       style={{
-        position: 'absolute', top: shell.paddingTop, left: shell.paddingLeft, right: shell.paddingRight, bottom: 0, zIndex: 30,
+        position: 'absolute', top: -shell.paddingTop, left: -shell.paddingLeft, right: -shell.paddingRight, bottom: 0, zIndex: 30,
       }}
     >
       {s.entries.map((e) => {
@@ -230,6 +238,9 @@ const METHODS = new Set([
  */
 function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const theme = useTheme();
+  // Только настоящие safe-area инсеты (без shell-довесков +16/+12): кнопка закрытия
+  // сидит на insets.top/left + 12, сам кадр при этом edge-to-edge (см. MiniAppHost).
+  const shell = useShellMetrics();
   const id = desc.id;
   // Офлайн-запись пула: кадр и grants-снапшот поднимаются сразу из кэша запуска (без сети).
   // Ключ записи фиксирован на жизнь инстанса (ключ в пуле), поэтому offline берём один раз при монтировании.
@@ -780,7 +791,9 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
 
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flex: 1, borderRadius: 16, overflow: 'hidden', backgroundColor: theme.background }}>
+      {/* Полный экран без рамки: радиуса/полей нет, фон прозрачен (страница красит
+          всё окно сама; splash/error-оверлеи ниже при этом имеют свой фон). */}
+      <View style={{ flex: 1, overflow: 'hidden', backgroundColor: 'transparent' }}>
         {!failed && info ? (
           <MiniFrame
             key={mountKey}
@@ -818,12 +831,16 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           </View>
         ) : null}
       </View>
+      {/* Кнопка закрытия: отступ только safe-area (insets + 12), иначе ушла бы
+          под Dynamic Island/статус-бар. Прозрачность 60% в покое (не мешает тапам
+          по контенту приложения сильнее нынешнего), полное стекло при нажатии. */}
       <Pressable
         onPress={close}
         accessibilityRole="button"
         accessibilityLabel="Закрыть"
         style={({ pressed }) => ({
-          position: 'absolute', top: 10, left: 10, width: 46, height: 46, borderRadius: 23, zIndex: 5,
+          position: 'absolute', top: shell.insets.top + 12, left: shell.insets.left + 12, width: 46, height: 46, borderRadius: 23, zIndex: 5,
+          opacity: pressed ? 1 : 0.6,
           alignItems: 'center', justifyContent: 'center', backgroundColor: pressed ? theme.surfacePressed : theme.surface,
           borderWidth: 1, borderColor: theme.line,
         })}

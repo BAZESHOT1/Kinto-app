@@ -1001,6 +1001,8 @@ export interface Chat {
   miniAppId?: string | null;
   mini_app_id?: string | null;
   botMiniAppId?: string | null;
+  /** Приветствие бота для незапущенного прямого чата (chatInfo.botWelcomeText); ''/нет — карточки нет. */
+  botWelcomeText?: string;
   pendingRequests?: number;
   encryption: ChatEncryption;
   createdAt: string;
@@ -1461,14 +1463,41 @@ export interface BotInfo {
   displayName?: string;
   description?: string;
   bio?: string;
+  /** Приветствие незапущенного прямого чата с ботом (≤500 символов; пусто — нет карточки). */
+  welcomeText?: string;
+  /** Аватар профиля бота (users.avatar_*; зашифрованный объект на узлах). */
+  avatar?: AvatarInfo | null;
   webhookUrl?: string | null;
   webhookSecret?: string | null;
   canReadAll?: boolean;
   miniAppId?: string | null;
+  /** Закреплённое мини-приложение бота (тот же id, что miniAppId). */
+  pinnedMiniAppId?: string | null;
   miniAppName?: string;
   commands?: BotCommand[];
   status?: string;
   isBot?: boolean;
+}
+
+/** Приветствие бота из payload любого вида (chatInfo.botWelcomeText / BotInfo.welcomeText). */
+export function botWelcomeTextOf(x: unknown): string | null {
+  if (!x || typeof x !== 'object') return null;
+  const r = x as Record<string, unknown>;
+  for (const c of [r.botWelcomeText, r.welcomeText, r.welcome_text]) {
+    if (typeof c === 'string') return c;
+  }
+  return null;
+}
+
+/** Аватар из payload любого вида ({objectId,key,mime} Hub; snake_case — запасной вариант). */
+export function avatarInfoOf(x: unknown): AvatarInfo | null {
+  if (!x || typeof x !== 'object') return null;
+  const r = x as Record<string, unknown>;
+  const objectId = r.objectId ?? r.object_id;
+  const key = r.key;
+  const mime = r.mime;
+  if (typeof objectId !== 'string' || !objectId || typeof key !== 'string' || !key || typeof mime !== 'string' || !mime) return null;
+  return { objectId, key, mime, ...(typeof r.blur === 'string' && r.blur ? { blur: r.blur } : {}) };
 }
 
 /** Признак бота в payload любого вида (camelCase или snake_case от Hub). */
@@ -1566,10 +1595,13 @@ export function normalizeBotInfo(raw: unknown): BotInfo | null {
     displayName: (r.displayName ?? r.display_name) as string | undefined,
     description: r.description as string | undefined,
     bio: r.bio as string | undefined,
+    welcomeText: (r.welcomeText ?? r.welcome_text) as string | undefined,
+    avatar: avatarInfoOf(r.avatar),
     webhookUrl: webhookUrl ?? null,
     webhookSecret: webhookSecret ?? null,
     canReadAll: r.canReadAllMessages === true || r.canReadAll === true || r.can_read_all === true,
     miniAppId: botMiniAppIdOf(r),
+    pinnedMiniAppId: botMiniAppIdOf(r),
     miniAppName: typeof miniApp?.name === 'string' ? miniApp.name : (r.miniAppName as string | undefined),
     commands: Array.isArray(r.commands) ? normalizeBotCommands(r.commands) : undefined,
     status: r.status as string | undefined,
@@ -2550,6 +2582,7 @@ export const api = {
       canReadAll?: boolean;
       commands?: BotCommand[];
       description?: string;
+      welcomeText?: string | null;
     },
   ) =>
     req<unknown>(`/v1/bots/${encodeURIComponent(id)}`, {
@@ -2557,6 +2590,16 @@ export const api = {
       // Hub читает canReadAllMessages (canReadAll как алиас не принимает).
       body: JSON.stringify({ ...patch, ...(patch.canReadAll !== undefined ? { canReadAllMessages: patch.canReadAll } : {}) }),
     }),
+  /**
+   * Аватар бота владельцем (POST /v1/bots/:botId/avatar): клиент уже загрузил
+   * зашифрованное изображение объектом сессией владельца; Hub ставит его в
+   * users.avatar_* бота и выдаёт боту grant на объект.
+   */
+  botSetAvatar: (id: string, input: { objectId: string; key: string; mime: string }) =>
+    req<unknown>(`/v1/bots/${encodeURIComponent(id)}/avatar`, { method: 'POST', body: JSON.stringify(input) }),
+  /** Снять аватар бота владельцем (DELETE /v1/bots/:botId/avatar). */
+  botDeleteAvatar: (id: string) =>
+    req<unknown>(`/v1/bots/${encodeURIComponent(id)}/avatar`, { method: 'DELETE' }),
   /** Привязка мини-приложения к боту (PATCH miniAppId не принимает — отдельный эндпоинт Hub). */
   botLinkMini: (id: string, miniAppId: string) =>
     req<unknown>(`/v1/bots/${encodeURIComponent(id)}/link-mini`, { method: 'POST', body: JSON.stringify({ miniAppId }) }),

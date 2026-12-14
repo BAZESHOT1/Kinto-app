@@ -20,6 +20,16 @@
  *    подтверждения и наш onShouldStartLoadWithRequest их не видел. Теперь каждая навигация
  *    доходит до нашего гейта: грузится только адрес приложения, чужой top-frame http(s)
  *    блокируется и уходит хосту на подтверждение «Открыть в браузере?» (onExternalLink).
+ *  - onOpenWindow ставить НЕЛЬЗЯ (регрессия 1.32.12, ломала ВСЕ приложения на iOS):
+ *    в apple/RNCWebViewImpl.m decidePolicyForNavigationAction при заданном onOpenWindow
+ *    ОТМЕНЯЕТ каждую навигацию с targetFrame==nil — а это начальная загрузка source и
+ *    любая программная навигация (window.location) — и зовёт onOpenWindow. Наш обработчик
+ *    для app-адреса писал location.href, который снова попадал под отмену: петля, пустая
+ *    страница, watchdog-ошибка. Без пропa window.open/_blank на iOS библиотека сама грузит
+ *    цель в этот же WebView (createWebViewWithConfiguration -> loadRequest) — гейт ниже
+ *    решает по тому же правилу (app-origin проходит, внешний http(s) блокируется);
+ *    санкционный путь наружу — SDK openLink с подтверждением хоста. На Android при
+ *    setSupportMultipleWindows={false} _blank и так уходит в главный кадр (гейт видит).
  */
 import React from 'react';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
@@ -55,8 +65,8 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const ref = React.useRef<WebView | null>(null);
   const live = React.useRef({ onReady, onLoadError, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload });
   live.current = { onReady, onLoadError, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload };
-  // Один и тот же переход может прийти и через onShouldStartLoadWithRequest, и через
-  // onOpenWindow (iOS _blank): второй дубль в пределах секунды хосту не отправляем.
+  // Один и тот же переход может прийти дублем (гейт + повторная навигация):
+  // второй дубль в пределах секунды хосту не отправляем.
   const lastExternal = React.useRef<{ url: string; at: number }>({ url: '', at: 0 });
   const notifyExternal = React.useCallback((u: string) => {
     const now = Date.now();
@@ -172,22 +182,19 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       }}
       onShouldStartLoadWithRequest={(req) => {
         if (req.url === 'about:blank' || isAppUrl(req.url, origin)) return true;
-        // Чужой top-frame http(s): не грузим, хост спросит «Открыть в браузере?».
-        // Чужие подкадры и не-http схемы блокируем молча.
-        if (req.isTopFrame && isExternalHttp(req.url)) notifyExternal(req.url);
+        // Чужой http(s) от пользователя: не грузим, хост спросит «Открыть в браузере?».
+        // Чужие подкадры (автонавигации) и не-http схемы блокируем молча.
+        // isTopFrame на iOS библиотека считает как [URL isEqual mainDocumentURL]
+        // (RNCWebViewImpl.m) — для обычной ссылки на другую страницу это false,
+        // поэтому клик главного кадра дополнительно ловим по navigationType;
+        // Android всегда шлёт isTopFrame=true (события только главного кадра).
+        if ((req.isTopFrame || req.navigationType === 'click') && isExternalHttp(req.url)) notifyExternal(req.url);
         return false;
       }}
-      // window.open / target=_blank: на iOS событие приходит сюда, на Android при
-      // setSupportMultipleWindows={false} _blank уходит в главный кадр (гейт выше).
-      onOpenWindow={(e) => {
-        const target = e.nativeEvent.targetUrl;
-        if (!target) return;
-        if (isAppUrl(target, origin)) {
-          ref.current?.injectJavaScript(`window.location.href=${JSON.stringify(target)};true;`);
-        } else if (isExternalHttp(target)) {
-          notifyExternal(target);
-        }
-      }}
+      // БЕЗ onOpenWindow — см. заголовок файла: на iOS этот проп отменяет начальную
+      // и программные навигации (targetFrame==nil) и ломает загрузку приложения.
+      // window.open/_blank без него: iOS грузит цель в этот же WebView (её решает
+      // гейт выше), Android при setSupportMultipleWindows={false} — в главный кадр.
       // iOS: навигация с Content-Disposition: attachment или non-renderable MIME.
       // Android скачивания ведёт внутренний DownloadManager (JS-события нет) — хост не зовём.
       onFileDownload={(e) => {

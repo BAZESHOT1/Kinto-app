@@ -8,8 +8,9 @@ import { MINI_CATEGORY_LIST, MINI_SCOPES, type MiniApp } from '../../src/data/ap
 import { useTheme } from '../../src/theme/useTheme';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
 import { AppIcon } from '../../src/components/mini/AppIcon';
-import { AddButton, AppRow, BannerCarousel, FavoriteStar, Shelf } from '../../src/components/mini/StoreParts';
-import { useMiniAdded } from '../../src/state/miniAdded';
+import { AddButton, AppRow, BannerCarousel, FavoriteStar, InfoButton, Shelf } from '../../src/components/mini/StoreParts';
+import { mergeOwnedMiniApps, useMiniAdded } from '../../src/state/miniAdded';
+import { useStore } from '../../src/state/useStore';
 import { useMiniFavorites, useMiniRecents } from '../../src/state/miniHome';
 import { getCachedMiniSearchApps, getCachedMiniStore, miniSearchCacheKey, saveMiniSearchApps, saveMiniStore } from '../../src/data/queries';
 
@@ -18,6 +19,13 @@ const SORTS = [['popular', 'Популярные'], ['new', 'Новые'], ['nam
 const PAGE = 30;
 
 const catLabel = (id: string) => MINI_CATEGORY_LIST.find((c) => c.id === id)?.label ?? 'Другое';
+
+/** Чип статуса своего приложения на полке; опубликованным и чужим (без статуса) чип не нужен. */
+const ownedStatusLabel = (status?: string): string | null =>
+  status === 'pending' ? 'На модерации'
+  : status === 'rejected' ? 'Отклонено'
+  : status === 'suspended' ? 'Приостановлено'
+  : null;
 
 /** Магазин мини-приложений Kinto: витрина с каруселью, категориями и подборками; поиск и фильтры. */
 function MiniScreen() {
@@ -84,9 +92,37 @@ function MiniScreen() {
   const added = useMiniAdded();
   const recentIds = useMiniRecents();
   const favoriteIds = useMiniFavorites();
+  // Свои приложения (/v1/mini/my, со status/reviewNote) нужны полке «Мои приложения»
+  // всегда: созданное через Father приложение могло не попасть ни в каталог
+  // (там только approved), ни в локально добавленные. Запрос безусловный, но дешёвый
+  // (staleTime 30 с); при ошибке полка просто остаётся на добавленных снимках.
+  const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy(), staleTime: 30_000 });
+  const ownedApps = React.useMemo(() => mine.data?.apps ?? [], [mine.data]);
+  const ownedById = React.useMemo(() => new Map(ownedApps.map((a) => [a.id, a])), [ownedApps]);
+  /** Статус именно из серверного /mini/my (не из локальных снимков): только он отличает своё pending/rejected. */
+  const ownedPendingStatus = (a: MiniApp): string | null => {
+    const s = ownedById.get(a.id)?.status;
+    return s && s !== 'approved' ? s : null;
+  };
   // Согласие на права показывается при запуске (и только если оно ещё не получено).
   // name/iconUrl летят параметрами ради splash в MiniAppHost до ответа Hub.
-  const open = (a: MiniApp) => router.push({ pathname: '/mini-app', params: { id: a.id, name: a.name, ...(a.iconUrl ? { iconUrl: a.iconUrl } : {}) } } as never);
+  // Собственное неодобренное приложение НЕ запускаем из стора: ведём в кабинет
+  // разработчика (там тестовый запуск «Тест» — Hub и так пускает только владельца),
+  // чтобы pending/rejected не выглядели опубликованными для пользователя.
+  const open = (a: MiniApp) => {
+    const st = ownedPendingStatus(a);
+    if (st) {
+      useStore.getState().pushToast({
+        kind: 'info',
+        message: st === 'pending'
+          ? `«${a.name}» на модерации: приложение, статус и тестовый запуск — в кабинете разработчика`
+          : `«${a.name}»: ${ownedStatusLabel(st)?.toLowerCase() ?? st} — посмотреть и исправить можно в кабинете разработчика`,
+      });
+      router.push({ pathname: '/mini-dev', params: { appId: a.id } } as never);
+      return;
+    }
+    router.push({ pathname: '/mini-app', params: { id: a.id, name: a.name, ...(a.iconUrl ? { iconUrl: a.iconUrl } : {}) } } as never);
+  };
   const data = store.data;
   // «Недавние»/«Избранное» хранят id: разрешаем их по уже загруженным данным экрана
   // (витрина + «Мои приложения» + поиск); неизвестные id молча отбрасываются.
@@ -105,19 +141,17 @@ function MiniScreen() {
     resultApps.forEach(put);
     return m;
   }, [data, added, resultApps]);
-  const hasUnresolved = [...recentIds, ...favoriteIds].some((id) => !byId.has(id));
-  // Свои приложения могут отсутствовать в витрине — добираем из /v1/mini/my только когда нужно.
-  const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy(), enabled: hasUnresolved });
+  // Свои приложения перекрывают каталог/снимки в разрешении id: свежий status/reviewNote.
   const lookup = React.useMemo(() => {
-    if (!mine.data?.apps.length) return byId;
+    if (!ownedApps.length) return byId;
     const m = new Map(byId);
-    mine.data.apps.forEach((a) => {
-      if (!m.has(a.id)) m.set(a.id, a);
-    });
+    ownedApps.forEach((a) => m.set(a.id, a));
     return m;
-  }, [byId, mine.data]);
+  }, [byId, ownedApps]);
   const recentApps = recentIds.map((id) => lookup.get(id)).filter((a): a is MiniApp => Boolean(a));
   const favoriteApps = favoriteIds.map((id) => lookup.get(id)).filter((a): a is MiniApp => Boolean(a));
+  // Полка «Мои приложения»: union своих с Hub и локально добавленных (свои — с приоритетом статуса).
+  const myApps = React.useMemo(() => mergeOwnedMiniApps(added, ownedApps), [added, ownedApps]);
 
   const onScroll = (e: { nativeEvent: { contentOffset: { y: number }; layoutMeasurement: { height: number }; contentSize: { height: number } } }) => {
     if (!searching || !results.hasNextPage || results.isFetchingNextPage) return;
@@ -144,18 +178,22 @@ function MiniScreen() {
           <View style={{ gap: 8 }}>
             <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }}>Недавние</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }} style={{ flexGrow: 0 }}>
-              {recentApps.map((a) => (
+              {recentApps.map((a) => {
+                const stLabel = ownedStatusLabel(ownedPendingStatus(a) ?? undefined);
+                return (
                 <Pressable
                   key={a.id}
                   onPress={() => open(a)}
                   accessibilityRole="button"
-                  accessibilityLabel={`Открыть ${a.name}`}
+                  accessibilityLabel={stLabel ? `${a.name}: ${stLabel.toLowerCase()}` : `Открыть ${a.name}`}
                   style={({ pressed }) => ({ width: 92, gap: 6, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}
                 >
                   <AppIcon app={a} size={52} />
                   <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700', textAlign: 'center' }} numberOfLines={2}>{a.name}</Text>
+                  {stLabel ? <Text style={{ color: theme.textSecondary, fontSize: 10.5, fontWeight: '700', textAlign: 'center' }}>{stLabel}</Text> : null}
                 </Pressable>
-              ))}
+                );
+              })}
             </ScrollView>
           </View>
         ) : null}
@@ -196,7 +234,7 @@ function MiniScreen() {
           </View>
         ) : (
           <>
-            {added.length ? <Shelf title="Мои приложения" apps={added} onOpen={open} onInfo={setDetail} /> : null}
+            {myApps.length ? <MyAppsShelf apps={myApps} ownedById={ownedById} onOpen={open} onInfo={setDetail} /> : null}
             {favoriteApps.length ? <Shelf title="Избранное" apps={favoriteApps} onOpen={open} onInfo={setDetail} /> : null}
             {(data?.collections ?? []).map((c) => <Shelf key={c.id} title={c.title} subtitle={c.subtitle} apps={c.apps} onOpen={open} onInfo={setDetail} />)}
             <Shelf title="Популярное" apps={data?.top ?? []} onOpen={open} onInfo={setDetail} />
@@ -229,6 +267,51 @@ function RetryButton({ onPress }: { onPress: () => void }) {
 }
 
 /**
+ * Полка «Мои приложения»: свои приложения с Hub (pending/rejected — с чипом статуса)
+ * и локально добавленные. Карточка повторяет AppRow из StoreParts (тот не умеет чип),
+ * поэтому полка своя; тап по неодобренному своему ведёт в кабинет (см. open выше).
+ */
+function MyAppsShelf({ apps, ownedById, onOpen, onInfo }: { apps: MiniApp[]; ownedById: ReadonlyMap<string, MiniApp>; onOpen: (a: MiniApp) => void; onInfo: (a: MiniApp) => void }) {
+  const theme = useTheme();
+  if (!apps.length) return null;
+  return (
+    <View style={{ gap: 8 }}>
+      <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }}>Мои приложения</Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
+        {apps.map((a) => {
+          const st = ownedById.get(a.id)?.status ?? a.status;
+          const label = ownedStatusLabel(st);
+          const bad = st === 'rejected' || st === 'suspended';
+          return (
+            <Pressable key={a.id} onPress={() => onOpen(a)} accessibilityRole="button" accessibilityLabel={label ? `${a.name}: ${label.toLowerCase()}` : `Открыть ${a.name}`}
+              style={({ pressed }) => ({ width: 300, flexDirection: 'row', gap: 12, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}>
+              <AppIcon app={a} size={56} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>{a.name}</Text>
+                  {label ? (
+                    <View style={{ paddingHorizontal: 8, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: bad ? theme.surface : theme.accentSoft, borderWidth: bad ? 1 : 0, borderColor: theme.danger }}>
+                      <Text style={{ color: bad ? theme.danger : theme.accent, fontSize: 11, fontWeight: '800' }}>{label}</Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text style={{ color: theme.textDisabled, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{catLabel(a.category)}</Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }} numberOfLines={1}>{a.description || 'Без описания'}</Text>
+              </View>
+              <InfoButton app={a} onInfo={onInfo} />
+              <FavoriteStar app={a} />
+              <View style={{ height: 32, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center' }}>
+                <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>{label ? 'В кабинет' : 'Открыть'}</Text>
+              </View>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
+}
+
+/**
  * Детальный лист приложения (кнопка ⓘ на карточке): иконка, название, описание,
  * заявленные права (поле scopes есть в payload магазина Hub) и запуск.
  * Издателя Hub в payload не публикует — показываем только если поле когда-нибудь появится.
@@ -257,6 +340,26 @@ function MiniDetailSheet({ app, onClose, onLaunch }: { app: MiniApp | null; onCl
             {typeof publisher === 'string' && publisher ? (
               <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 10 }}>Разработчик: {publisher}</Text>
             ) : null}
+            {app.status ? (
+              <View style={{ marginTop: 14, padding: 12, borderRadius: 14, borderWidth: 1, borderColor: app.status === 'pending' ? theme.line : theme.danger, backgroundColor: theme.surfacePressed, gap: 4 }}>
+                <Text style={{ color: app.status === 'approved' ? theme.success : app.status === 'pending' ? theme.textPrimary : theme.danger, fontWeight: '800' }}>
+                  {app.status === 'pending' ? 'На модерации' : app.status === 'rejected' ? 'Отклонено модератором' : app.status === 'suspended' ? 'Приостановлено' : 'Опубликовано в магазине'}
+                </Text>
+                {app.status === 'pending' ? (
+                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>
+                    Приложение видно только вам — в разделе «Мои приложения» и в кабинете разработчика. Другим пользователям оно появится в магазине после проверки администратора. Протестировать его можно из кабинета разработчика («Тест»).
+                  </Text>
+                ) : null}
+                {app.status === 'rejected' ? (
+                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>
+                    {app.reviewNote ? `Комментарий модератора: ${app.reviewNote}` : 'Исправьте замечания модератора и обновите приложение в кабинете разработчика — оно снова уйдёт на проверку.'}
+                  </Text>
+                ) : null}
+                {app.reviewNote && app.status !== 'rejected' ? (
+                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>Комментарий модератора: {app.reviewNote}</Text>
+                ) : null}
+              </View>
+            ) : null}
             <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 18 }}>Приложение запрашивает доступ:</Text>
             {app.scopes.length ? (
               <View style={{ gap: 10, marginTop: 10 }}>
@@ -279,10 +382,10 @@ function MiniDetailSheet({ app, onClose, onLaunch }: { app: MiniApp | null; onCl
           </ScrollView>
           <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
             <AddButton app={app} />
-            <Pressable onPress={() => onLaunch(app)} accessibilityRole="button" accessibilityLabel={`Запустить ${app.name}`}
+            <Pressable onPress={() => onLaunch(app)} accessibilityRole="button" accessibilityLabel={app.status && app.status !== 'approved' ? `Открыть кабинет разработчика: ${app.name}` : `Запустить ${app.name}`}
               style={({ pressed }) => ({ flex: 1, height: 48, borderRadius: 24, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
-              <Ionicons name="play" size={16} color={theme.onAccent} />
-              <Text style={{ color: theme.onAccent, fontWeight: '800', fontSize: 15 }}>Запустить</Text>
+              <Ionicons name={app.status && app.status !== 'approved' ? 'code-slash-outline' : 'play'} size={16} color={theme.onAccent} />
+              <Text style={{ color: theme.onAccent, fontWeight: '800', fontSize: 15 }}>{app.status && app.status !== 'approved' ? 'В кабинет разработчика' : 'Запустить'}</Text>
             </Pressable>
           </View>
         </Pressable>

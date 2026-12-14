@@ -19,7 +19,11 @@
  */
 /* v2: навигация при не-200 от сети падает в кэшированную оболочку вместо
  * страницы ошибки (переоткрытие PWA в деплой-окне одного из серверов). */
-const CACHE_VERSION = 2;
+/* v3: /father-app/ и /kinto-mini.js исключены из перехвата (см. fetch ниже):
+ * документ father-app при навигации попадал в кэш под ключом '/index.html'
+ * (navigationNetworkFirst канонизирует любой 200-навигацию в оболочку) и
+ * отравлял офлайн-старт клиента; SDK при этом замораживался cache-first. */
+const CACHE_VERSION = 3;
 const CACHE_NAME = 'klinto-shell-v' + CACHE_VERSION;
 
 /** Минимальная оболочка для офлайн-старта (без API и пользовательских данных). */
@@ -164,6 +168,16 @@ self.addEventListener('fetch', (event) => {
     pathname === '/ws' ||
     pathname.startsWith('/ws/')
   ) {
+    return;
+  }
+
+  // Father mini-app — чужой документ со своим жизненным циклом (iframe в MiniFrame,
+  // origin hub.*): SW его не ведёт. Иначе navigationNetworkFirst запишет его HTML
+  // в кэш оболочки '/index.html' и офлайн/не-200 старт отдаст пользователю father-app
+  // вместо клиента; а fallback к оболочке для самого /father-app/ тоже не нужен.
+  // SDK (/kinto-mini.js) мини-приложения грузят сами — cache-first навсегда морозил бы
+  // его версию, поэтому тоже мимо SW (HTTP-кэш/серверные заголовки — как раньше).
+  if (pathname === '/father-app' || pathname.startsWith('/father-app/') || pathname === '/kinto-mini.js') {
     return;
   }
 

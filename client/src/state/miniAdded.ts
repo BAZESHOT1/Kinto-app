@@ -17,6 +17,20 @@ function read(): MiniApp[] {
   return cache;
 }
 
+/**
+ * Полка «Мои приложения» = свои приложения с Hub (/mini/my) + локально добавленные
+ * через «+». Свои идут первыми и при дубле id побеждают: только их снимок несёт
+ * status/reviewNote (модерация), добавленные из каталога — публичный view без статуса.
+ */
+export function mergeOwnedMiniApps(added: MiniApp[], owned: MiniApp[]): MiniApp[] {
+  const seen = new Set<string>();
+  const out: MiniApp[] = [];
+  for (const a of [...owned, ...added]) {
+    if (!seen.has(a.id)) { seen.add(a.id); out.push(a); }
+  }
+  return out;
+}
+
 export function toggleMiniAdded(app: MiniApp): void {
   const cur = read();
   cache = cur.some((a) => a.id === app.id) ? cur.filter((a) => a.id !== app.id) : [app, ...cur].slice(0, 60);

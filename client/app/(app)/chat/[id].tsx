@@ -102,6 +102,7 @@ import { PinnedBanner } from '../../../src/components/chat/PinnedBanner';
 import { AUDIO_CAPSULE_COLLAPSED_H, AudioCapsule } from '../../../src/components/chat/AudioCapsule';
 import { ReplyBar } from '../../../src/components/chat/ReplyBar';
 import { ReplyKeyboard } from '../../../src/components/chat/ReplyKeyboard';
+import { Avatar } from '../../../src/components/Avatar';
 import { ScrollToBottom } from '../../../src/components/chat/ScrollToBottom';
 import { ensureLong } from '../../../src/data/longText';
 import { findCachedChat, getCachedMessages, loadCachedMessages, saveMessages } from '../../../src/data/cache';
@@ -1794,6 +1795,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       !hasMineInLoaded &&
       (pendingStart || !chatHasAnyMessage || !hasMore || Number(chat?.lastReadSeq ?? 0) === 0),
   );
+  // Приветствие бота (chatInfo.botWelcomeText, mig 108): карточка только пока
+  // диалог не начат (то же условие, что у Start CTA выше) и текст не пуст;
+  // после первого сообщения пользователя CTA гаснет — карточка вместе с ним.
+  const botWelcomeTextRaw = api.botWelcomeTextOf(chat) ?? api.botWelcomeTextOf(directBotPeer);
+  const botWelcomeText = botWelcomeTextRaw?.trim() ? botWelcomeTextRaw : '';
+  const showBotWelcomeCard = Boolean(showBotStartCta && botWelcomeText.length > 0);
 
   // Для stable onViewableItemsChanged (ref, чтобы не пересоздавать колбэк).
   const isChannelRef = useRef(isChannel);
@@ -5465,6 +5472,29 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
         {showBotStartCta ? (
           <View style={{ alignItems: 'center', paddingHorizontal: 14, paddingBottom: 8, gap: 8 }}>
+            {showBotWelcomeCard && directBotPeer ? (
+              <View
+                style={{
+                  width: '100%',
+                  maxWidth: contentWidth.chat,
+                  alignItems: 'center',
+                  gap: 8,
+                  backgroundColor: theme.surface,
+                  borderWidth: 1,
+                  borderColor: theme.line,
+                  borderRadius: 18,
+                  padding: 14,
+                }}
+              >
+                <Avatar name={directBotPeer.displayName || directBotPeer.username} size={54} squircle avatar={directBotPeer.avatar ?? null} />
+                <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '800', textAlign: 'center' }}>
+                  {directBotPeer.displayName || directBotPeer.username}
+                </Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 13.5, lineHeight: 19, textAlign: 'center' }}>
+                  {botWelcomeText}
+                </Text>
+              </View>
+            ) : null}
             <Pressable
               onPress={sendBotStart}
               disabled={sending}

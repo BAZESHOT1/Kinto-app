@@ -7,6 +7,8 @@ import * as api from '../../src/data/api';
 import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type MiniApp } from '../../src/data/api';
 import { copyText } from '../../src/utils/clipboard';
 import { prepareMiniImage } from '../../src/data/miniImage';
+import { pickImage, uploadImage } from '../../src/data/imageUpload';
+import { Avatar } from '../../src/components/Avatar';
 import { pickFiles } from '../../src/components/stickers/pickFiles';
 import { useTheme } from '../../src/theme/useTheme';
 import { DocButton } from '../../src/components/DocView';
@@ -339,6 +341,10 @@ function BotCard({
 }) {
   const theme = useTheme();
   const input = { backgroundColor: theme.background, color: theme.textPrimary, borderColor: theme.line, borderWidth: 1, borderRadius: 14, paddingHorizontal: 14, height: 46, fontSize: 15 } as const;
+  const [description, setDescription] = React.useState(bot.description ?? bot.bio ?? '');
+  const [welcomeText, setWelcomeText] = React.useState(bot.welcomeText ?? '');
+  const [avatarPreview, setAvatarPreview] = React.useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = React.useState(false);
   const [webhookUrl, setWebhookUrl] = React.useState(bot.webhookUrl ?? '');
   const [webhookSecret, setWebhookSecret] = React.useState(bot.webhookSecret ?? '');
   const [commands, setCommands] = React.useState<BotCommand[]>(bot.commands ?? []);
@@ -358,6 +364,54 @@ function BotCard({
       onChanged();
     } catch (e) {
       setError(String((e as Error)?.message ?? 'Не удалось сохранить'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /**
+   * Аватар бота: тот же путь, что у аватара профиля, — изображение сжимается
+   * и шифруется на устройстве, загружается объектом сессией владельца
+   * (uploadImage), затем Hub ставит его в users.avatar_* бота
+   * (POST /bots/:id/avatar). Загрузка в father-app недоступна (нет binary
+   * пути) — аватар меняется только здесь, в кабинете.
+   */
+  const uploadBotAvatar = async () => {
+    if (avatarBusy) return;
+    setError('');
+    setDone('');
+    try {
+      const picked = await pickImage();
+      if (!picked) return;
+      if (!picked.mime.startsWith('image/')) {
+        setError('Нужен файл изображения (JPEG, PNG, WebP).');
+        return;
+      }
+      setAvatarBusy(true);
+      const uploaded = await uploadImage(picked, { maxDim: 512 });
+      setAvatarPreview(uploaded.preview);
+      await api.api.botSetAvatar(bot.id, { objectId: uploaded.objectId, key: uploaded.key, mime: uploaded.mime });
+      setDone('Аватар бота обновлён');
+      onChanged();
+    } catch (e) {
+      setAvatarPreview(null);
+      setError(String((e as Error)?.message ?? 'Не удалось загрузить аватар бота'));
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const removeBotAvatar = async () => {
+    setBusy(true);
+    setError('');
+    setDone('');
+    try {
+      await api.api.botDeleteAvatar(bot.id);
+      setAvatarPreview(null);
+      setDone('Аватар бота убран');
+      onChanged();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось убрать аватар бота'));
     } finally {
       setBusy(false);
     }
@@ -387,10 +441,10 @@ function BotCard({
 
   const linkedMini = apps.find((a) => a.id === bot.miniAppId);
   const miniStatus = linkedMini
-    ? `привязано: ${linkedMini.name} (${STATUS[linkedMini.status ?? 'pending']})`
+    ? `закреплено: ${linkedMini.name} (${STATUS[linkedMini.status ?? 'pending']})`
     : bot.miniAppId
-      ? 'привязанное приложение не в вашем списке'
-      : 'мини-приложение не привязано';
+      ? 'закреплённое приложение не в вашем списке'
+      : 'мини-приложение не закреплено';
 
   const addCommand = () => {
     const cmd = newCmd.trim().replace(/^\//, '').toLowerCase();
@@ -411,7 +465,11 @@ function BotCard({
   return (
     <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 8 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Ionicons name="hardware-chip-outline" size={20} color={theme.accent} />
+        {avatarPreview ? (
+          <RNImage source={{ uri: avatarPreview }} style={{ width: 44, height: 44, borderRadius: 14 }} resizeMode="cover" />
+        ) : (
+          <Avatar name={bot.displayName || bot.username} size={44} squircle avatar={bot.avatar ?? null} />
+        )}
         <View style={{ flex: 1 }}>
           <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 16 }}>{bot.displayName || bot.username}</Text>
           <Text style={{ color: theme.textSecondary, fontSize: 12 }}>@{bot.username}</Text>
@@ -420,7 +478,57 @@ function BotCard({
           <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 13 }}>Новый токен</Text>
         </Pressable>
       </View>
-      <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Мини: {bot.miniAppName ?? miniStatus}</Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Закреплённое мини-приложение: {bot.miniAppName ?? miniStatus}</Text>
+
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+        <View style={{ flex: 1, gap: 6 }}>
+          <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Аватар бота</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Загружается в кабинет — в father-приложении смены аватара нет.</Text>
+          <View style={{ flexDirection: 'row', gap: 14 }}>
+            <Pressable onPress={() => void uploadBotAvatar()} disabled={avatarBusy || busy} accessibilityRole="button">
+              <Text style={{ color: theme.accent, fontWeight: '700' }}>{avatarBusy ? 'Загружаем…' : bot.avatar || avatarPreview ? 'Заменить аватар' : 'Загрузить аватар'}</Text>
+            </Pressable>
+            {bot.avatar || avatarPreview ? (
+              <Pressable onPress={() => void removeBotAvatar()} disabled={busy || avatarBusy} accessibilityRole="button">
+                <Text style={{ color: theme.danger, fontWeight: '700' }}>Убрать</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </View>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Описание бота</Text>
+      <TextInput value={description} onChangeText={setDescription} placeholder="Что умеет бот" placeholderTextColor={theme.textSecondary} style={input} maxLength={280} />
+      <Pressable
+        onPress={() => void patch({ description: description.trim() }, 'Описание сохранено')}
+        disabled={busy}
+        accessibilityRole="button"
+        style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
+      >
+        <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить описание</Text>
+      </Pressable>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Приветствие</Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+        Показывается карточкой в незапущенном прямом чате с ботом — над кнопкой «Старт», до первого сообщения пользователя. До 500 символов, пустое поле — без карточки.
+      </Text>
+      <TextInput
+        value={welcomeText}
+        onChangeText={setWelcomeText}
+        placeholder="Здравствуйте! Я помогу с…"
+        placeholderTextColor={theme.textSecondary}
+        multiline
+        maxLength={500}
+        style={[input, { height: 84, paddingVertical: 10, textAlignVertical: 'top' }]}
+      />
+      <Pressable
+        onPress={() => void patch({ welcomeText: welcomeText.trim() || null }, 'Приветствие сохранено')}
+        disabled={busy}
+        accessibilityRole="button"
+        style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
+      >
+        <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить приветствие</Text>
+      </Pressable>
 
       <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Webhook</Text>
       <TextInput value={webhookUrl} onChangeText={setWebhookUrl} placeholder="https://ваш-сервер/webhook" placeholderTextColor={theme.textSecondary} autoCapitalize="none" autoCorrect={false} style={input} />
@@ -479,7 +587,7 @@ function BotCard({
         <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить команды</Text>
       </Pressable>
 
-      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Мини-приложение бота</Text>
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Закреплённое мини-приложение (pinned)</Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
         <Pressable
           onPress={() => void linkMini(null)}
@@ -499,8 +607,9 @@ function BotCard({
               disabled={busy}
               accessibilityRole="button"
               accessibilityState={{ selected: on }}
-              style={{ paddingHorizontal: 12, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: on ? theme.accent : theme.background, borderWidth: 1, borderColor: on ? theme.accent : theme.line }}
+              style={{ flexDirection: 'row', gap: 5, paddingHorizontal: 12, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: on ? theme.accent : theme.background, borderWidth: 1, borderColor: on ? theme.accent : theme.line }}
             >
+              {on ? <Ionicons name="pin-outline" size={13} color={theme.onAccent} /> : null}
               <Text style={{ color: on ? theme.onAccent : theme.textPrimary, fontWeight: '700' }}>{a.name}</Text>
             </Pressable>
           );
