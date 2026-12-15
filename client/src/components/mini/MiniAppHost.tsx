@@ -26,9 +26,24 @@
  * а страница внутри может подняться из HTTP-кэша WebView/iframe. Вызовы моста при признанном
  * офлайне (нет ни WS-транспорта, ни mesh-шлюза; детали — bridgeLooksOffline) сразу получают
  * {error:'offline'} вместо failover-таймаутов api.req.
+ *
+ * Гейт первого запуска (miniConsentGate): КАЖДОЕ приложение при первом запуске на этом
+ * устройстве показывает окно «Разрешить/Отклонить» с полным заявленным доступом —
+ * независимо от hub-pending (приложения без scopes hub не спрашивает никогда, а однажды
+ * отвеченные права hub не переспрашивает). Согласие запоминается локально по
+ * fingerprint (appId+origin+declared); «Разрешить» заодно пишет гранты на Hub
+ * (POST /mini/apps/:id/consent), поэтому hub-окно askNow в той же активации не показывается
+ * повторно. askNow остаётся для НОВЫХ прав посреди сессии (переактивация пула при
+ * pending, bridge permissions.request) и после «Разрешить» дописывает локальную запись.
+ * Отказ гейта: приложение не открывается, запись пула вычищается, тост. Следующий явный
+ * тап заходит с нуля и спрашивает снова (отказ локально не запоминается) — петель из
+ * переактивации пула нет, потому что гейт в переактивации срабатывает только при смене
+ * fingerprint и пустом hub-pending. Офлайн-запись гейт не проходит: она поднимается из
+ * кэша запуска прошлого онлайн-запуска; первый онлайн-запуск после переустановки/обновления
+ * спросит заново, как и любой первый запуск на устройстве.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, BackHandler, Linking, Platform, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, Linking, Modal, Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import * as api from '../../data/api';
@@ -42,6 +57,7 @@ import { AppIcon } from './AppIcon';
 import { loadAvatar } from '../Avatar';
 import { recordMiniLaunch } from '../../state/miniHome';
 import { getMiniLaunchCacheEntry, recordMiniLaunchCache } from '../../state/miniLaunchCache';
+import { getMiniConsentRecord, miniConsentGateSatisfied, recordMiniConsentAllow } from '../../state/miniConsentGate';
 import { ErrorBoundary } from '../ErrorBoundary';
 
 export interface MiniAppDesc {
@@ -131,6 +147,19 @@ function reactivateOnlineMiniApp(id: string) {
   const online = rest.find((e) => poolKeyOf(e) === id);
   const entries = online ? [online, ...rest.filter((e) => e !== online)] : [{ id }, ...rest];
   setPool({ entries: entries.slice(0, MAX_POOLED), activeId: id });
+}
+
+/**
+ * Убрать онлайн-запись приложения из пула (отказ гейта первого запуска):
+ * полусозданный кадр не должен остаться скрытым «как будто запущено» —
+ * следующий явный вход создаст запись заново и снова покажет гейт.
+ */
+function removeMiniAppFromPool(id: string) {
+  if (!poolState.entries.some((e) => poolKeyOf(e) === id)) return;
+  setPool({
+    entries: poolState.entries.filter((e) => poolKeyOf(e) !== id),
+    activeId: poolState.activeId === id ? null : poolState.activeId,
+  });
 }
 
 /** Web: браузер сам говорит, что сети нет (тот же сигнал, что использует api.req). На native navigator.onLine недоступен. */
@@ -231,6 +260,107 @@ export function MiniAppHost() {
 }
 
 type ConsentResult = { allow: string[]; deny: string[] } | null;
+
+/** Исход гейта первого запуска: разрешено / отказано пользователем / окно не показывалось (запись скрыта). */
+type GateOutcome = 'allowed' | 'denied' | 'skipped';
+
+interface MiniGateRequest {
+  appName: string;
+  origin: string;
+  iconUrl?: string | null;
+  /** Полный заявленный доступ приложения (не только недостающие права). */
+  scopes: string[];
+  /** Уже запрещённые пользователем ранее — «Разрешить» их не воскрешает. */
+  deniedScopes?: string[];
+}
+
+/**
+ * Подписи прав гейта: сосредоточены на формулировках Hub (routes/mini.ts MINI_SCOPES) —
+ * все 12 прав Hub здесь покрыты; неизвестное будущее право покажется своим id
+ * через fallback MINI_SCOPE_LABELS, а не сырым ключом в локали.
+ */
+const GATE_SCOPE_LABELS: Record<string, string> = {
+  username: 'Ваш username',
+  email: 'Ваша почта',
+  name: 'Ваше имя',
+  avatar: 'Ваша аватарка',
+  birthday: 'Дата рождения',
+  city: 'Город',
+  'kmesh.modules': 'Информация о ваших модулях kMesh',
+  'messages.send': 'Отправлять вам сообщения',
+  'messages.read': 'Доступ к сообщениям',
+  storage: 'Хранилище приложения',
+  camera: 'Камера',
+  geolocation: 'Геопозиция',
+};
+const gateScopeLabel = (s: string): string => GATE_SCOPE_LABELS[s] ?? MINI_SCOPE_LABELS[s] ?? s;
+const gateScopeMeta = (s: string) => api.MINI_SCOPES.find((m) => m.id === s);
+
+/**
+ * Окно первого запуска на устройстве: иконка + имя, origin, полный доступ списком
+ * (или честное «без дополнительных доступов» для scopeless-приложений), бинарные
+ * «Разрешить»/«Отклонить». Гранулярный выбор по правам остаётся у hub-окна askNow
+ * для новых прав посреди сессии и в настройках — гейт решает только «открываем/нет».
+ */
+function MiniGateSheet({ request, onDone }: {
+  request: MiniGateRequest | null;
+  /** true — «Разрешить»; false — «Отклонить»; null — отмена (тап снаружи/back): тоже не открываем. */
+  onDone: (allow: boolean | null) => void;
+}) {
+  const theme = useTheme();
+  if (!request) return null;
+  const denied = new Set(request.deniedScopes ?? []);
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={() => onDone(null)}>
+      <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: 20 }} onPress={() => onDone(null)}>
+        <Pressable onPress={() => undefined} style={{ width: '100%', maxWidth: 420, borderRadius: 22, padding: 20, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <AppIcon app={{ name: request.appName, iconUrl: request.iconUrl ?? null }} size={56} />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }} numberOfLines={2}>{request.appName}</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 4 }} numberOfLines={1}>{request.origin}</Text>
+            </View>
+          </View>
+          {request.scopes.length ? (
+            <>
+              <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 16 }}>Приложение запрашивает доступ:</Text>
+              <View style={{ marginTop: 10, gap: 10 }}>
+                {request.scopes.map((s) => {
+                  const m = gateScopeMeta(s);
+                  const wasDenied = denied.has(s);
+                  return (
+                    <View key={s} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
+                      <Ionicons name="shield-checkmark-outline" size={19} color={wasDenied ? theme.textDisabled : theme.accent} style={{ marginTop: 1 }} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: theme.textPrimary }}>
+                          {gateScopeLabel(s)}{m?.locked ? ' · обязательно' : ''}{wasDenied ? ' · ранее запрещено' : ''}
+                        </Text>
+                        {m?.hint ? <Text style={{ color: theme.textSecondary, fontSize: 12 }}>{m.hint}</Text> : null}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            </>
+          ) : (
+            <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 16 }}>Без дополнительных доступов: только открытие</Text>
+          )}
+          <Text style={{ color: theme.textDisabled, fontSize: 12, marginTop: 14 }}>
+            Приложение не получает доступ к вашему аккаунту и переписке сверх перечисленного. Kinto отклоняет запросы без разрешения; изменить решение можно в любой момент.
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 10, marginTop: 16 }}>
+            <Pressable onPress={() => onDone(false)} accessibilityRole="button" accessibilityLabel="Отклонить" style={{ flex: 1, height: 48, borderRadius: 14, backgroundColor: theme.surfacePressed, alignItems: 'center', justifyContent: 'center' }}>
+              <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Отклонить</Text>
+            </Pressable>
+            <Pressable onPress={() => onDone(true)} accessibilityRole="button" accessibilityLabel="Разрешить" style={{ flex: 1.4, height: 48, borderRadius: 14, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center' }}>
+              <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Разрешить</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
 const METHODS = new Set([
   'user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history',
   'storage.get', 'storage.set', 'storage.delete', 'storage.keys',
@@ -277,8 +407,10 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const [mountKey, setMountKey] = React.useState(0);
   const [attempt, setAttempt] = React.useState(0);
   const [consent, setConsent] = React.useState<ConsentRequest | null>(null);
+  const [gate, setGate] = React.useState<MiniGateRequest | null>(null);
 
   const resolver = React.useRef<((r: ConsentResult) => void) | null>(null);
+  const gateResolver = React.useRef<((r: boolean | null) => void) | null>(null);
   const first = React.useRef<api.MiniLaunch | null>(null);
   const state = React.useRef((() => {
     if (desc.offline) {
@@ -296,6 +428,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   activeRef.current = active;
   const consentRef = React.useRef<ConsentRequest | null>(null);
   consentRef.current = consent;
+  const gateRef = React.useRef<MiniGateRequest | null>(null);
+  gateRef.current = gate;
   const startParam = desc.startParam ?? '';
   const startParamRef = React.useRef(startParam);
   startParamRef.current = startParam;
@@ -317,6 +451,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       // Висячий запрос согласия не должен держать цепочку и вызывающего навсегда.
       resolver.current?.(null);
       resolver.current = null;
+      gateResolver.current?.(null);
+      gateResolver.current = null;
     };
   }, []);
 
@@ -328,6 +464,16 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setConsent(null);
     const res = resolver.current;
     resolver.current = null;
+    res?.(r);
+  }, []);
+  const askGate = React.useCallback((req: MiniGateRequest) => new Promise<boolean | null>((resolve) => {
+    gateResolver.current = resolve;
+    setGate(req);
+  }), []);
+  const answerGate = React.useCallback((r: boolean | null) => {
+    setGate(null);
+    const res = gateResolver.current;
+    gateResolver.current = null;
     res?.(r);
   }, []);
 
@@ -347,11 +493,57 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     if (mountedRef.current && activeRef.current) router.back();
   }, []);
 
+  /** Id текущего пользователя для ключа локального согласия (сессия обязательна до ответа Hub). */
+  const currentUserId = React.useCallback((): string =>
+    useStore.getState().session?.userId ?? useStore.getState().me?.id ?? '', []);
+
+  /**
+   * Гейт первого запуска на устройстве: окно с ПОЛНЫМ заявленным доступом.
+   * «Разрешить» подтверждает текущие hub-гранты и выдаёт ещё не спрошенные права
+   * (ранее запрещённые не воскрешает) одним POST /mini/apps/:id/consent — после
+   * этого hub-pending пуст, и askNow в той же активации не дублирует окно.
+   * Локальная запись пишется только после успешной записи на Hub (для scopeless
+   * hub не дёргаем: пустая строка грантов не нужна, bridge father/wallet права не проверяет).
+   * 'skipped' — окно не показывалось (запись ушла с экрана): вызывающий просто выходит,
+   * переактивация пула повторит гейт при возвращении; 'denied' — отказ/отмена после показа.
+   */
+  const promptFirstLaunchGate = React.useCallback(async (args: {
+    appName: string; origin: string; declared: string[]; denied: string[];
+  }): Promise<GateOutcome> => enqueueConsent(async (): Promise<GateOutcome> => {
+    if (!activeRef.current) return 'skipped';
+    const allow = await askGate({
+      appName: args.appName,
+      origin: args.origin,
+      iconUrl: iconUrlRef.current ?? null,
+      scopes: [...args.declared],
+      deniedScopes: args.declared.filter((s) => args.denied.includes(s)),
+    });
+    if (!allow) return 'denied';
+    const deniedList = args.declared.filter((s) => args.denied.includes(s));
+    const allowList = args.declared.filter((s) => !args.denied.includes(s));
+    let grantedScopes = allowList;
+    if (args.declared.length) {
+      const saved = await api.api.miniConsentSave(id, allowList, deniedList);
+      state.current = { ...state.current, granted: saved.granted, denied: saved.denied };
+      grantedScopes = saved.granted;
+    }
+    recordMiniConsentAllow(currentUserId(), id, { declared: args.declared, origin: args.origin, grantedScopes });
+    return 'allowed';
+  }), [askGate, currentUserId, enqueueConsent, id]);
+
+  /** Отказ гейта: приложение не запущено — тост, запись пула долой, маршрут назад. */
+  const denyGateLaunch = React.useCallback(() => {
+    useStore.getState().pushToast({ kind: 'info', message: 'Приложение не запушено' });
+    removeMiniAppFromPool(id);
+    close();
+  }, [close, id]);
+
   // Уход с экрана при открытом окне согласия: Modal рендерится порталом поверх всего
   // и не спрячется вместе с записью пула — отменяем запрос (вызывающий получит null).
   React.useEffect(() => {
     if (!active && consentRef.current) answer(null);
-  }, [active, answer]);
+    if (!active && gateRef.current) answerGate(null);
+  }, [active, answer, answerGate]);
 
   /** Перезапуск кадра со свежим launch-тикетом (getInit возьмёт новый, т.к. first сброшен). */
   const relaunchFrame = React.useCallback(() => {
@@ -436,7 +628,23 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         if (!alive) return;
         state.current = { declared: c.declared, granted: c.granted, denied: c.denied, name: c.app.name, origin: c.app.origin };
         setAppName(c.app.name);
-        if (c.pending.length) {
+        // Гейт первого запуска на этом устройстве — ДО hub-окна и до launch: один раз
+        // на fingerprint (appId+origin+declared). «Разрешить» пишет согласие на Hub
+        // (pending после этого пуст) и локально, поэтому askNow ниже не дублирует окно;
+        // без локального совпадения hub-pending мог быть пуст уже давно (scopeless,
+        // отвеченные ранее права, второй девайс) — раньше такое приложение открывалось молча.
+        let gateHandled = false;
+        const gateSatisfied = miniConsentGateSatisfied(
+          getMiniConsentRecord(currentUserId(), id), id, c.declared, c.app.origin, c.pending,
+        );
+        if (!gateSatisfied) {
+          const gate = await promptFirstLaunchGate({ appName: c.app.name, origin: c.app.origin, declared: c.declared, denied: c.denied });
+          if (!alive) return;
+          if (gate === 'skipped') return;
+          if (gate === 'denied') { denyGateLaunch(); return; }
+          gateHandled = true;
+        }
+        if (!gateHandled && c.pending.length) {
           const outcome = await enqueueConsent(async (): Promise<{ r: ConsentResult; asked: boolean }> => {
             const missing = c.pending.filter((s) => !state.current.granted.includes(s));
             if (!missing.length) return { r: { allow: [], deny: [] }, asked: false };
@@ -451,6 +659,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             const saved = await api.api.miniConsentSave(id, outcome.r.allow, outcome.r.deny);
             if (!alive) return;
             state.current = { ...state.current, granted: saved.granted, denied: saved.denied };
+            recordMiniConsentAllow(currentUserId(), id, { declared: c.declared, origin: c.app.origin, grantedScopes: saved.granted });
           }
         }
         const l = await api.api.miniLaunch(id, startParam || undefined);
@@ -479,7 +688,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       }
     })();
     return () => { alive = false; };
-  }, [id, attempt, startParam, askNow, enqueueConsent, close, rememberLaunch, activateOfflineFallback]);
+  }, [id, attempt, startParam, askNow, enqueueConsent, close, rememberLaunch, activateOfflineFallback, currentUserId, promptFirstLaunchGate, denyGateLaunch]);
 
   /**
    * Переактивация пула (повторный вход без вытеснения): если права изменились, пока приложение
@@ -517,6 +726,24 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           c.denied.join(',') !== s.denied.join(',');
         state.current = { ...s, declared: c.declared, granted: c.granted, denied: c.denied, name: c.app.name, origin: c.app.origin };
         setAppName(c.app.name);
+        // Гейт устройства при смене fingerprint (origin/scopes), пока приложение было скрыто,
+        // но hub спрашивать нечего (pending пуст — спрошено с другого устройства/в настройках):
+        // hub-окно ниже такое не покажет, а кадр с новым origin запускать без спроса нельзя.
+        // При pending>0 работает существующее hub-окно (обновление прав посреди сессии),
+        // а его «Разрешить» дописывает локальную запись с новым fingerprint.
+        const gateSatisfied = miniConsentGateSatisfied(
+          getMiniConsentRecord(currentUserId(), id), id, c.declared, c.app.origin, c.pending,
+        );
+        if (!gateSatisfied && !c.pending.length) {
+          const gate = await promptFirstLaunchGate({ appName: c.app.name, origin: c.app.origin, declared: c.declared, denied: c.denied });
+          if (!alive) return;
+          if (gate === 'denied') { denyGateLaunch(); return; }
+          if (gate === 'allowed') {
+            if (alive && mountedRef.current) relaunchFrame();
+            return;
+          }
+          // 'skipped' (запись снова скрыта): без окна — обычная логика ниже.
+        }
         if (!c.pending.length && !grantsChanged) return;
         if (c.pending.length) {
           const outcome = await enqueueConsent(async (): Promise<{ r: ConsentResult; asked: boolean }> => {
@@ -532,6 +759,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             const saved = await api.api.miniConsentSave(id, outcome.r.allow, outcome.r.deny);
             if (!alive) return;
             state.current = { ...state.current, granted: saved.granted, denied: saved.denied };
+            recordMiniConsentAllow(currentUserId(), id, { declared: c.declared, origin: c.app.origin, grantedScopes: saved.granted });
           } else if (!grantsChanged) {
             return;
           }
@@ -542,7 +770,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
       }
     })();
     return () => { alive = false; };
-  }, [active, id, askNow, enqueueConsent, relaunchFrame]);
+  }, [active, id, askNow, enqueueConsent, relaunchFrame, currentUserId, promptFirstLaunchGate, denyGateLaunch]);
 
   const getInit = React.useCallback(async (): Promise<MiniInit> => {
     // Офлайн-запись пула: тикет не выпускался и не хранился — init из кэша запуска, страница уже на экране.
@@ -786,7 +1014,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
    */
   const onBackAttempt = React.useCallback((fromHost: boolean) => {
     if (!mountedRef.current || !activeRef.current) return;
-    if (consentRef.current) return;
+    if (consentRef.current || gateRef.current) return;
     if (fromHost) { router.back(); return; }
     if (!controls.current?.goBack()) router.back();
   }, []);
@@ -795,7 +1023,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   React.useEffect(() => {
     if (!active || Platform.OS === 'web') return undefined;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (consentRef.current) return false;
+      if (consentRef.current || gateRef.current) return false;
       return controls.current?.goBack() ?? false;
     });
     return () => sub.remove();
@@ -901,6 +1129,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         <Ionicons name="close" size={24} color={theme.textPrimary} />
       </Pressable>
       <ConsentSheet request={consent} onDone={answer} />
+      <MiniGateSheet request={gate} onDone={answerGate} />
     </View>
   );
 }

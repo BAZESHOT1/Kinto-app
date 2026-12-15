@@ -27,7 +27,6 @@ import { hasNetworkAccess } from '../../src/data/access';
 import { logout } from '../../src/data/auth';
 import { useStore } from '../../src/state/useStore';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
-import * as api from '../../src/data/api';
 import { replayTour } from '../../src/components/tour/tourStore';
 import { openShortcutsHelp } from '../../src/components/GlobalHotkeys';
 
@@ -165,20 +164,6 @@ function SettingsScreen() {
     logoutVisible ||
     visibleRows.length > 0;
 
-  /** Koin-кошелёк: прямой чат с ботом @koin_bot (кнопка меню бота открывает mini-кошелёк). */
-  async function openKoinWallet() {
-    try {
-      const chats = await api.api.listChats().catch(() => [] as Awaited<ReturnType<typeof api.api.listChats>>);
-      const existing = chats.find(
-        (c) => c.type === 'direct' && c.members.some((m) => m.username.toLowerCase() === 'koin_bot'),
-      );
-      const chatId = existing?.id ?? (await api.api.createChat({ type: 'direct', username: 'koin_bot' })).id;
-      router.push(`/chat/${chatId}` as never);
-    } catch {
-      useStore.getState().pushToast({ kind: 'error', message: 'Koin-кошелёк пока недоступен' });
-    }
-  }
-
   async function doLogout() {
     await logout();
     router.replace('/login' as never);
@@ -301,7 +286,7 @@ function SettingsScreen() {
                     icon="wallet-outline"
                     title="Koin-кошелёк"
                     subtitle="Баланс, переводы и покупка модулей"
-                    onPress={() => void openKoinWallet()}
+                    onPress={() => go('/wallet')}
                   />
                 </GlassCard>
               </SettingsSection>

@@ -322,6 +322,10 @@ export type GeoMapResponse = { ok: true; consent: boolean; nodes: GeoNode[]; win
 export interface KoinMe {
   ok?: true;
   balanceMilli: number;
+  /** Баланс в KOIN (десятичное число) — Hub getKoinMe отдаёт рядом с balanceMilli. */
+  balance?: number;
+  /** Лимит трафик-кредита в милии KOIN (Hub getKoinMe, creditLimitMilli): баланс может уходить ниже нуля только на трафик, до −creditLimitMilli. */
+  creditLimitMilli?: number;
   /** Деньги, замороженные в активных эскроу покупателя (Hub getKoinMe). */
   pendingEscrowMilli?: number;
   pendingMilli?: number;
@@ -332,7 +336,8 @@ export interface KoinMe {
   walletBotUsername?: string | null;
 }
 export interface KoinLedgerEntry {
-  id: string;
+  /** Id записи ledger: Hub отдаёт числом (id bigint → number), для beforeId-пагинации приводится к строке. */
+  id: string | number;
   kind: string;
   /** Знаковая сумма в милии KOIN (+ приход, − расход); Hub отдаёт как deltaMilli. */
   deltaMilli?: number;
@@ -355,8 +360,12 @@ export interface KoinEscrow {
   priceMilli?: number;
   moduleMac?: string | null;
   mac?: string | null;
+  /** Последние 6 hex MAC модуля (Hub escrowView.mod6). */
+  mod6?: string | null;
   moduleName?: string | null;
   name?: string | null;
+  buyerId?: string | null;
+  sellerId?: string | null;
   buyerUsername?: string | null;
   sellerUsername?: string | null;
   counterpartyUsername?: string | null;
@@ -365,6 +374,10 @@ export interface KoinEscrow {
   dealChatId?: string | null;
   appealReason?: string | null;
   createdAt?: string;
+  /** Когда продавец подтвердил передачу (Hub escrowView.handoverAt). */
+  handoverAt?: string | null;
+  /** Когда средства уйдут продавцу (Hub escrowView.releaseAt; handed_over + 48 ч). */
+  releaseAt?: string | null;
 }
 export interface KoinMarketModule {
   /** Hub (listModulesForSale): moduleMac + mod6 + customName + salePriceMilli + seller{...}. */
@@ -377,6 +390,21 @@ export interface KoinMarketModule {
   sellerUsername?: string | null;
   priceMilli?: number;
   salePriceMilli: number;
+  /** Расстояние до модуля в км (Hub считает, только если клиент передал nearLat/nearLng). */
+  distanceKm?: number | null;
+  mapLat?: number | null;
+  mapLon?: number | null;
+}
+/** Свой модуль с состоянием продажи (нормализованная форма listModules для экрана кошелька). */
+export interface KoinMyModuleSale {
+  moduleMac: string;
+  /** MAC в формате aa:bb:cc:dd:ee:ff, если из hardwareId получилось выделить 12 hex; иначе сырой id. */
+  mod6?: string;
+  customName?: string | null;
+  name?: string | null;
+  /** Цена продажи в милии KOIN; null — не выставлен. */
+  salePriceMilli?: number | null;
+  saleEnabled?: boolean;
 }
 /** Сырой ответ покупки модуля: сделка (эскроу) + чат с продавцом, имена полей — как отдаст Hub. */
 export interface KoinBuyResult {
@@ -401,6 +429,16 @@ export interface KoinTrafficReport {
 /** Идемпотентный clientId для денежных операций Hub (transfer/buyModule). */
 function koinClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** MAC модуля из строки вида «esp32-aabbccddeeff»/«aa:bb:…» → {mac колонками, mod6}; null — 12 hex не выделилось. */
+export function koinMacParts(raw: string | null | undefined): { mac: string; mod6: string } | null {
+  const hex = String(raw ?? '').replace(/^esp32-/i, '').replace(/[^0-9a-f]/gi, '').toLowerCase();
+  if (!/^[0-9a-f]{12}$/.test(hex)) return null;
+  return {
+    mac: hex.replace(/(..)(..)(..)(..)(..)(..)/, '$1:$2:$3:$4:$5:$6'),
+    mod6: hex.slice(-6).toUpperCase(),
+  };
 }
 
 /** Формат милии KOIN для UI: «1 234,5 KOIN». */
@@ -3165,15 +3203,36 @@ export const api = {
 
   /* ---- Koin-кошелёк (session REST; mini-app ходит bridge-вызовами wallet.*) ---- */
   koinMe: () => req<KoinMe>('/v1/koin/me'),
-  koinHistory: (limit = 50) =>
-    req<{ ok: true; entries: KoinLedgerEntry[] }>(`/v1/koin/history?limit=${limit}`),
+  /** История ledger; beforeId — id последней показанной записи (страница старше неё, Hub ORDER BY id DESC). */
+  koinHistory: (limit = 50, beforeId?: string | number | null) =>
+    req<{ ok: true; entries: KoinLedgerEntry[] }>(
+      `/v1/koin/history?limit=${limit}${beforeId != null && String(beforeId) !== '' ? `&beforeId=${encodeURIComponent(String(beforeId))}` : ''}`,
+    ),
   koinTransfer: (username: string, amountMilli: number, clientId: string = koinClientId('tx')) =>
     req<{ ok: true; balanceMilli?: number }>('/v1/koin/transfer', {
       method: 'POST',
       body: JSON.stringify({ username, toUsername: username, amountMilli, amount_milli: amountMilli, clientId }),
     }),
-  koinMarket: () =>
-    req<{ ok: true; modules: KoinMarketModule[] }>('/v1/koin/modules-for-sale'),
+  /** Рынок: near (необязательно) — координаты вызывающего, Hub вернёт distanceKm и отсортирует по расстоянию. */
+  koinMarket: (near?: { lat: number; lng: number } | null) =>
+    req<{ ok: true; modules: KoinMarketModule[] }>(
+      near ? `/v1/koin/modules-for-sale?nearLat=${near.lat}&nearLng=${near.lng}` : '/v1/koin/modules-for-sale',
+    ),
+  /** Свои модули с ценами продажи. REST-эндпоинта myModulesSale нет — собираем из GET /v1/modules (salePriceMilli уже в ModuleRow). */
+  koinMyModulesSale: async (): Promise<KoinMyModuleSale[]> => {
+    const rows = await req<ModuleRow[]>('/v1/modules');
+    return rows.map((m) => {
+      const parts = koinMacParts(m.hardwareId ?? m.boardUuid ?? m.board_uuid ?? m.id);
+      return {
+        moduleMac: parts?.mac ?? m.hardwareId ?? m.boardUuid ?? m.board_uuid ?? m.id,
+        mod6: parts?.mod6,
+        customName: m.name ?? null,
+        name: m.name ?? null,
+        salePriceMilli: m.salePriceMilli ?? null,
+        saleEnabled: (m.salePriceMilli ?? 0) > 0,
+      };
+    });
+  },
   koinMyEscrows: () =>
     req<{ ok: true; asBuyer?: KoinEscrow[]; asSeller?: KoinEscrow[]; escrows?: KoinEscrow[] }>('/v1/koin/escrows'),
   /** Дельты BLE-трафика по модулям за дни (Hub копит upsert'ом; свои модули не тарифицируются). */
