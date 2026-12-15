@@ -13,7 +13,25 @@
 import React from 'react';
 import { Platform } from 'react-native';
 import * as Crypto from 'expo-crypto';
-import * as LocalAuthentication from 'expo-local-authentication';
+import type * as LocalAuthentication from 'expo-local-authentication';
+
+/*
+ * Биометрия грузится лениво под try/catch: JS-обёртка expo-local-authentication
+ * делает requireNativeModule на верхнем уровне, а файл импортируется из
+ * AppShell (AppLockOverlay) — недоступный модуль не должен ронять старт.
+ */
+type LocalAuthModule = typeof import('expo-local-authentication');
+let localAuthMod: LocalAuthModule | null | undefined;
+function localAuth(): LocalAuthModule | null {
+  if (localAuthMod !== undefined) return localAuthMod;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    localAuthMod = require('expo-local-authentication') as LocalAuthModule;
+  } catch {
+    localAuthMod = null;
+  }
+  return localAuthMod;
+}
 import { syncKv } from '../storage/kv';
 import { randomBytes } from '../crypto/random';
 
@@ -220,12 +238,14 @@ export function setAppLockAutoLockSec(sec: number): void {
 /** Доступна ли биометрия на этом устройстве: есть железо и что-то зарегистрировано. На web — никогда. */
 export async function getBiometricAvailability(): Promise<{ available: boolean; types: LocalAuthentication.AuthenticationType[] }> {
   if (Platform.OS === 'web') return { available: false, types: [] };
+  const auth = localAuth();
+  if (!auth) return { available: false, types: [] };
   try {
-    const [hardware, enrolled] = await Promise.all([LocalAuthentication.hasHardwareAsync(), LocalAuthentication.isEnrolledAsync()]);
+    const [hardware, enrolled] = await Promise.all([auth.hasHardwareAsync(), auth.isEnrolledAsync()]);
     if (!hardware || !enrolled) return { available: false, types: [] };
     let types: LocalAuthentication.AuthenticationType[] = [];
     try {
-      types = await LocalAuthentication.supportedAuthenticationTypesAsync();
+      types = await auth.supportedAuthenticationTypesAsync();
     } catch {
       types = [];
     }
@@ -241,8 +261,10 @@ export async function getBiometricAvailability(): Promise<{ available: boolean; 
  */
 export async function authenticateWithBiometric(): Promise<boolean> {
   if (Platform.OS === 'web') return false;
+  const auth = localAuth();
+  if (!auth) return false;
   try {
-    const res = await LocalAuthentication.authenticateAsync({
+    const res = await auth.authenticateAsync({
       promptMessage: 'Разблокируйте Kinto',
       cancelLabel: 'Отмена',
       fallbackLabel: 'Ввести PIN',

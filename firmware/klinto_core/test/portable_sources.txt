@@ -49,3 +49,4 @@ src/klinto_ota.cpp
 src/klinto_ota_patcher.cpp
 src/klinto_owner.cpp
 src/klinto_enroll.cpp
+src/klinto_transfer.cpp

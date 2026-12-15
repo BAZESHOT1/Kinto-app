@@ -228,6 +228,11 @@ bool EspNowInterface::setChannel(uint8_t wifi_channel) {
   if (wifi_channel < 1 || wifi_channel > 13) return false;
   /* Подключённый к роутеру STA сидит на канале AP — переключать его нельзя. */
   if (WiFi.status() == WL_CONNECTED) return (uint8_t)WiFi.channel() == wifi_channel;
+  {
+    uint8_t actual0 = 0;
+    wifi_second_chan_t second0 = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&actual0, &second0) == ESP_OK && actual0 == wifi_channel) return true;
+  }
   const esp_err_t err = esp_wifi_set_channel(wifi_channel, WIFI_SECOND_CHAN_NONE);
   /* Проверяем, что канал реально применился: фоновое сканирование STA или
    * авто-коннект могут его перебить, и тогда приём ESP-NOW пропадает. */

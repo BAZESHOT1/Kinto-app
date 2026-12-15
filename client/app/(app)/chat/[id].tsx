@@ -105,6 +105,7 @@ import { ReplyBar } from '../../../src/components/chat/ReplyBar';
 import { ReplyKeyboard } from '../../../src/components/chat/ReplyKeyboard';
 import { Avatar } from '../../../src/components/Avatar';
 import { ScrollToBottom } from '../../../src/components/chat/ScrollToBottom';
+import { ScrollDatePill } from '../../../src/components/chat/ScrollDatePill';
 import { ensureLong } from '../../../src/data/longText';
 import { findCachedChat, getCachedMessages, loadCachedMessages, saveMessages } from '../../../src/data/cache';
 import { clearPersistedBytes, kmeshV1List, kmeshV1Remove, removeOutbox } from '../../../src/data/db';
@@ -404,21 +405,61 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
  * троттлинг ≥2px в commitTopH). Баннеры остаются в потоке абсолютного
  * верхнего контейнера (визуально без изменений, список листается под ними),
  * а paddingTop списка = inset + topH + слоты баннеров по факту их наличия
- * в данных (pinned из chat, activeCall, searchOpen, seeking, error/status):
+ * в данных (pinned из chat, activeCall, seeking, error/status):
  * слот резервируется в том же рендере, где баннер монтируется, поэтому
- * появление пина/поиска не двигает ленту. Высоты слотов — щедрые оценки
- * компонентов (PinnedBanner ~52, ActiveCallBanner ~64, ChatSearchBar ~54
- * + строка-подсказка ~22 при запросе, seekPill ~44, notice-строка ~32):
+ * появление пина не двигает ленту. Высоты слотов — щедрые оценки
+ * компонентов (PinnedBanner ~52, ActiveCallBanner ~64,
+ * seekPill ~44, notice-строка ~32):
  * перерезерв виден лишь как лишние px пустого фона у верха, недорезерв —
  * как пара px сообщения под полупрозрачным баннером в самой верхней
  * позиции скролла; оба приемлемы, покадровых setState нет.
+ * Поисковая пилюля (ChatSearchBar) слот НЕ резервирует: она — плавающий
+ * оверлей прямо под шапкой поверх пина и верха ленты (открытие/закрытие
+ * поиска ленту не двигает; пилюля даты на время поиска скрыта).
  */
 const TOP_PINNED_SLOT_H = 54;
 const TOP_CALL_SLOT_H = 66;
-const TOP_SEARCH_SLOT_H = 56;
-const TOP_SEARCH_HINT_H = 22;
 const TOP_SEEK_SLOT_H = 44;
 const TOP_NOTICE_SLOT_H = 32;
+
+/** Ключ локального календарного дня (местный часовой пояс) для пилюли даты скролла. */
+function scrollDayKey(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+/**
+ * Подпись большинства видимых сообщений: «Сегодня» / «Вчера» / «дд.мм.гг».
+ * При равенстве голосов выигрывает день среднего (по снимку) сообщения —
+ * середина вьюпорта, ближайшее к центру экрана.
+ */
+function majorityScrollDateLabel(stamps: number[]): string | null {
+  if (!stamps.length) return null;
+  const counts = new Map<string, { n: number; day: number; month: number; year: number }>();
+  for (const ts of stamps) {
+    const key = scrollDayKey(ts);
+    const hit = counts.get(key);
+    if (hit) hit.n += 1;
+    else {
+      const d = new Date(ts);
+      counts.set(key, { n: 1, day: d.getDate(), month: d.getMonth() + 1, year: d.getFullYear() });
+    }
+  }
+  let max = 0;
+  for (const e of counts.values()) if (e.n > max) max = e.n;
+  const now = Date.now();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const midKey = scrollDayKey(stamps[Math.floor(stamps.length / 2)]);
+  const mid = counts.get(midKey);
+  const pickedKey = mid && mid.n === max ? midKey : [...counts.entries()].find(([, e]) => e.n === max)?.[0];
+  if (!pickedKey) return null;
+  if (pickedKey === scrollDayKey(now)) return 'Сегодня';
+  if (pickedKey === scrollDayKey(yesterday.getTime())) return 'Вчера';
+  const e = counts.get(pickedKey)!;
+  const pad = (v: number) => String(v).padStart(2, '0');
+  return `${pad(e.day)}.${pad(e.month)}.${pad(e.year % 100)}`;
+}
 
 /**
  * Порядок ленты: подтверждённые сообщения — по серверному seq (без перестановок от
@@ -799,6 +840,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [belowCount, setBelowCount] = useState(0);
   /** Догрузка старых страниц для текущего запроса завершена (исчерпано или потолок). */
   const [searchDone, setSearchDone] = useState(false);
+  /** Пилюля даты скролла: подпись большинства видимых сообщений и флаг показа
+   * (пока виден только во время пользовательского скролла, гаснет через ~1 с
+   * после остановки; на кадры скролла setState не дёргается — зеркала в ref). */
+  const [scrollDateLabel, setScrollDateLabel] = useState<string | null>(null);
+  const [scrollDateVisible, setScrollDateVisible] = useState(false);
+  const scrollDateLabelRef = useRef<string | null>(null);
+  const scrollDateVisibleRef = useRef(false);
+  const scrollDateHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Черновик хранится синхронно: возврат в чат не теряет ввод даже офлайн.
   // Поверх — кросс-девайсная синхронизация (draft layer в chatState): текст
@@ -1062,6 +1111,30 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
     prevSearchOpenRef.current = searchOpen;
   }, [searchOpen]);
+
+  // Пилюля даты: поиск открыт — пилюля скрыта (верх принадлежит поиску);
+  // смена чата/размонтирование — таймер и подпись сброшены.
+  useEffect(() => {
+    if (!searchOpen) return undefined;
+    if (scrollDateHideTimerRef.current) {
+      clearTimeout(scrollDateHideTimerRef.current);
+      scrollDateHideTimerRef.current = null;
+    }
+    if (scrollDateVisibleRef.current) {
+      scrollDateVisibleRef.current = false;
+      setScrollDateVisible(false);
+    }
+    return undefined;
+  }, [searchOpen]);
+  useEffect(() => {
+    scrollDateLabelRef.current = null;
+    setScrollDateLabel(null);
+    scrollDateVisibleRef.current = false;
+    setScrollDateVisible(false);
+    return () => {
+      if (scrollDateHideTimerRef.current) clearTimeout(scrollDateHideTimerRef.current);
+    };
+  }, [chatId]);
 
   /* --------------------------------------------------------- данные чата */
   const placeholderChat = useMemo(
@@ -1714,6 +1787,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const isBotDirect = Boolean(directBotPeer);
   const directBotUserId = directBotPeer?.userId ?? null;
   const botMiniAppId = directBotPeer ? (api.botMiniAppIdOf(directBotPeer) ?? api.botMiniAppIdOf(chat)) : null;
+  /** Единый запуск мини-приложения бота: композер прямого чата (основная точка)
+   * и шапка не-прямых чатов зовут одну функцию — путь не раздваивается. */
+  const openBotMiniApp = botMiniAppId
+    ? () => router.push({ pathname: '/mini-app', params: { id: botMiniAppId } } as never)
+    : undefined;
 
   const botCommandGroupsQuery = useQuery({
     queryKey: ['bot-commands', chatId, botMembers.map((m) => m.userId).join(',')],
@@ -1891,6 +1969,50 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }, []);
 
+  /* ----------------------------- пилюля даты скролла -----------------------------
+   * Подпись считается ТОЛЬКО здесь, по viewable-снимку (без покадровой работы):
+   * большинство календарных дней видимых сообщений. Видимость ведёт таймер:
+   * noteScrollActivity (onScroll/beginDrag пользователя) показывает пилюлю и
+   * перезапускает 1 с таймер; остановку подтверждает onScrollEndDrag
+   * (armScrollDateHideTimer), инерцию после драга доводят onScroll-события —
+   * на web, где drag-событий нет, хватает последнего onScroll: колёсный
+   * скролл шлёт события, пока едет.
+   * Программные прокрутки (settle/seek) пилюлю не показывают: вызовы идут
+   * только из пользовательских веток onScroll. */
+  function armScrollDateHideTimer() {
+    if (scrollDateHideTimerRef.current) clearTimeout(scrollDateHideTimerRef.current);
+    scrollDateHideTimerRef.current = setTimeout(() => {
+      scrollDateHideTimerRef.current = null;
+      if (scrollDateVisibleRef.current) {
+        scrollDateVisibleRef.current = false;
+        setScrollDateVisible(false);
+      }
+    }, 1000);
+  }
+  function noteScrollActivity() {
+    if (searchActiveRef.current) return;
+    armScrollDateHideTimer();
+    if (scrollDateLabelRef.current && !scrollDateVisibleRef.current) {
+      scrollDateVisibleRef.current = true;
+      setScrollDateVisible(true);
+    }
+  }
+  function applyScrollDateLabel(label: string | null) {
+    if (label === scrollDateLabelRef.current) return;
+    scrollDateLabelRef.current = label;
+    setScrollDateLabel(label);
+    if (!label) {
+      if (scrollDateHideTimerRef.current) {
+        clearTimeout(scrollDateHideTimerRef.current);
+        scrollDateHideTimerRef.current = null;
+      }
+      if (scrollDateVisibleRef.current) {
+        scrollDateVisibleRef.current = false;
+        setScrollDateVisible(false);
+      }
+    }
+  }
+
   /* --------------------------------------- просмотры постов канала */
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
   const onViewableItemsChanged = useRef((info: { viewableItems: Array<{ item: Row; index?: number | null }> }) => {
@@ -1909,6 +2031,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
     viewableIndicesRef.current = vMax >= 0 ? { min: vMin, max: vMax } : null;
     viewableUpdatedAtRef.current = Date.now();
+    // Пилюля даты скролла: большинство локальных дней по снимку. Альбомы
+    // считаются по каждому сообщению; порядок не важен (ни native-inverted,
+    // ни web-chrono снимок на счётчик не влияет, тай-брейк — средний элемент).
+    // Пустой снимок — пилюля скрыта. Считается только на viewable-событиях.
+    {
+      const stamps: number[] = [];
+      for (const v of info.viewableItems) {
+        if (!v.item) continue;
+        for (const m of v.item.album ?? [v.item.m]) {
+          const ts = m?.createdAt ? Date.parse(m.createdAt) : NaN;
+          if (Number.isFinite(ts)) stamps.push(ts);
+        }
+      }
+      applyScrollDateLabel(majorityScrollDateLabel(stamps));
+    }
     // Бейдж кнопки «вниз» пересчитывается ниже, после квитанций: сначала queueReceiptsUpTo
     // поднимает maxViewedSeqRef по только что увиденному, затем recomputeBadgeBelow считает
     // непрочитанные ниже вьюпорта от актуальных порогов (сырой счётчик строк ниже вьюпорта
@@ -3011,6 +3148,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       userIntent = true;
     }
     if (userIntent && restoreDoneRef.current) {
+      // Пользовательский скролл (на web колесом — тот же userIntent): пилюля
+      // даты видна, пока едем, +1 с после последнего события (таймер в хелпере).
+      noteScrollActivity();
       userScrollSeqRef.current += 1;
       // Позиция — единственный источник правды: у низа флаг сброшен, выше — поднят.
       userScrolledRef.current = !bottom;
@@ -5016,11 +5156,25 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     topH +
     (pinned ? TOP_PINNED_SLOT_H : 0) +
     (activeCall && !topicsEnabled ? TOP_CALL_SLOT_H : 0) +
-    (searchOpen ? TOP_SEARCH_SLOT_H + (normalizedQuery ? TOP_SEARCH_HINT_H : 0) : 0) +
     (seeking ? TOP_SEEK_SLOT_H : 0) +
     (error ? TOP_NOTICE_SLOT_H : 0) +
     (status ? TOP_NOTICE_SLOT_H : 0) +
     (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0);
+  // Абсолютные верхи плавающих оверлеев внутри внешнего (без паддингов)
+  // верхнего контейнера: поисковая пилюля — сразу под шапочным чанком
+  // (поверх пина, слот в резерве не занимает); пилюля даты — под баннерами
+  // в той же последовательности, что поток слоёв ниже шапки (call, pinned,
+  // audio, seeking), оценки высот — те же TOP_*_SLOT_H, что в резерве.
+  const topInsetOffset = shell.wide ? 0 : shell.insets.top;
+  const searchCapsuleTop = topInsetOffset + topH + 6;
+  const datePillTop =
+    topInsetOffset +
+    topH +
+    (activeCall && !topicsEnabled ? TOP_CALL_SLOT_H : 0) +
+    (pinned ? TOP_PINNED_SLOT_H : 0) +
+    (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0) +
+    (seeking ? TOP_SEEK_SLOT_H : 0) +
+    6;
   // overrideItemLayout (FlashList 1.7): размеры из известных данных строки.
   // paneW — ширина колонки диалога для процентных ширин пузырей; media/album
   // внутри оценки считают от windowW, как их собственные компоненты.
@@ -5109,11 +5263,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           avatarRef={avatarRef}
           isBot={isBotDirect}
           botMiniAppId={botMiniAppId}
-          onBotAppPress={
-            botMiniAppId
-              ? () => router.push({ pathname: '/mini-app', params: { id: botMiniAppId } } as never)
-              : undefined
-          }
+          onBotAppPress={openBotMiniApp}
           nodeOnline={isBotDirect ? undefined : peerPresence?.nodeOnline}
           moduleOnline={isBotDirect ? undefined : peerPresence?.moduleOnline}
           avatar={chat?.type === 'direct' ? peerPresence?.avatar ?? null : chat?.avatar ?? null}
@@ -5165,19 +5315,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : null}
 
-        {searchOpen ? (
-          <ChatSearchBar
-            value={searchQuery}
-            onChange={setSearchQuery}
-            count={matchedRows.length}
-            currentIndex={currentMatchIndex}
-            searchingOlder={searchingOlder}
-            onPrev={() => goMatch(-1)}
-            onNext={() => goMatch(1)}
-            onClose={() => closeSearch(true)}
-          />
-        ) : null}
-
         <AudioCapsule onHeightChange={setAudioSlotH} />
 
         {seeking ? (
@@ -5198,6 +5335,31 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           </Text>
         ) : null}
 
+        </View>
+        {/* Плавающие оверлеи верха (не в потоке, резерв ленты не занимают):
+            поисковая пилюля — под шапкой поверх пина; пилюля даты — под
+            баннерами. Обе остаются смонтированными ради выходных анимаций. */}
+        <View
+          pointerEvents={searchOpen ? 'box-none' : 'none'}
+          style={{ position: 'absolute', top: searchCapsuleTop, left: 0, right: 0, zIndex: 30 }}
+        >
+          <ChatSearchBar
+            open={searchOpen}
+            value={searchQuery}
+            onChange={setSearchQuery}
+            count={matchedRows.length}
+            currentIndex={currentMatchIndex}
+            searchingOlder={searchingOlder}
+            onPrev={() => goMatch(-1)}
+            onNext={() => goMatch(1)}
+            onClose={() => closeSearch(true)}
+          />
+        </View>
+        <View
+          pointerEvents="none"
+          style={{ position: 'absolute', top: datePillTop, left: 0, right: 0, alignItems: 'center', zIndex: 29 }}
+        >
+          <ScrollDatePill label={scrollDateLabel} visible={scrollDateVisible && !searchOpen} />
         </View>
         </View>
 
@@ -5277,6 +5439,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               onScrollBeginDrag={() => {
                 // Пользователь взял ленту: отменяем отложенный автоскролл, компенсацию
                 // сдвига хвоста и программные окна — дальше ведёт только его жест.
+                noteScrollActivity();
                 userScrolledRef.current = true;
                 userScrollSeqRef.current += 1;
                 clearPendingScroll();
@@ -5285,6 +5448,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 programmaticScrollUntilRef.current = 0;
                 programmaticScrollStartRef.current = 0;
               }}
+              // Пилюля даты: конец драга перезапускает 1 с таймер гашения;
+              // инерция после драга продолжает слать onScroll (таймер сбрасывается
+              // там), поэтому отдельного momentum-end не нужно (у FlashList 1.7
+              // такого пропа нет). На web drag-событий нет — работает onScroll.
+              onScrollEndDrag={() => armScrollDateHideTimer()}
               onContentSizeChange={(_w, _h) => {
                 lastContentHRef.current = _h;
                 // Геометрия границы для префетча: коммит старой страницы растит
@@ -5586,6 +5754,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               </MotiView>
             </Glass>
           </Pressable>
+          {botMiniAppId && openBotMiniApp ? (
+            <Pressable
+              onPress={openBotMiniApp}
+              accessibilityRole="button"
+              accessibilityLabel="Открыть мини-приложение"
+              hitSlop={6}
+              style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
+            >
+              <Glass radius={26} fill={GLASS_FILL_BUTTON} intensity={72} style={styles.attach}>
+                <Ionicons name="apps-outline" size={24} color={theme.textPrimary} />
+              </Glass>
+            </Pressable>
+          ) : null}
           <Glass radius={26} fill={GLASS_FILL_BUTTON} intensity={72} style={{ flex: 1, maxWidth: contentWidth.chat }}>
           <TextInput
             ref={inputRef}

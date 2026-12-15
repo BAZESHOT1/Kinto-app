@@ -15,7 +15,25 @@
  * Mesh-голосовые приходят WAV 16кГц моно (meshVoiceToWav) и подходят идеально.
  */
 import { Platform } from 'react-native';
-import { AudioEncodingAndroid, ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
+
+/*
+ * Нативный модуль распознавания грузится ЛЕНИВО и под try/catch: его JS-обёртка
+ * (expo-speech-recognition) делает requireNativeModule на верхнем уровне, и если
+ * модуль в сборке недоступен (нестандартный бинарь), top-level импорт ронял бы
+ * открытие чата целиком. Здесь недоступность = честный статус «недоступно».
+ */
+type SpeechModule = typeof import('expo-speech-recognition');
+let speechMod: SpeechModule | null | undefined;
+function speech(): SpeechModule | null {
+  if (speechMod !== undefined) return speechMod;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    speechMod = require('expo-speech-recognition') as SpeechModule;
+  } catch {
+    speechMod = null;
+  }
+  return speechMod;
+}
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { useStore } from '../../state/useStore';
 import {
@@ -90,16 +108,18 @@ let supportPromise: Promise<TranscriptionSupport> | null = null;
 export function getTranscriptionSupport(): Promise<TranscriptionSupport> {
   supportPromise ??= (async (): Promise<TranscriptionSupport> => {
     try {
+      const mod = speech()?.ExpoSpeechRecognitionModule;
+      if (!mod) return unavailable();
       if (Platform.OS === 'android') {
         const api = typeof Platform.Version === 'number' ? Platform.Version : Number.parseInt(String(Platform.Version), 10);
         if (!Number.isFinite(api) || api < 33) return unavailable();
-        if (!ExpoSpeechRecognitionModule.supportsRecording()) return unavailable();
+        if (!mod.supportsRecording()) return unavailable();
       }
-      if (!ExpoSpeechRecognitionModule.isRecognitionAvailable()) return unavailable();
-      if (!ExpoSpeechRecognitionModule.supportsOnDeviceRecognition()) return unavailable();
+      if (!mod.isRecognitionAvailable()) return unavailable();
+      if (!mod.supportsOnDeviceRecognition()) return unavailable();
       if (Platform.OS === 'android') {
         try {
-          const { installedLocales } = await ExpoSpeechRecognitionModule.getSupportedLocales({});
+          const { installedLocales } = await mod.getSupportedLocales({});
           // Пустой список = сервис не отдаёт установленные локали; не делаю из этого ложного отказа —
           // финальную проверку сделает сам распознаватель. Непустой без целевой локали = модель не скачана.
           const target = recogLang().short ?? 'ru';
@@ -195,7 +215,7 @@ export async function transcribeVoice(item: ViewMessage, onProgress?: Transcribe
   }
 
   try {
-    const perm = await ExpoSpeechRecognitionModule.requestPermissionsAsync().catch(() => null);
+    const perm = await (speech()?.ExpoSpeechRecognitionModule.requestPermissionsAsync().catch(() => null) ?? null);
     if (!perm?.granted) {
       throw new TranscribeError(
         'failed',
@@ -216,6 +236,11 @@ export async function transcribeVoice(item: ViewMessage, onProgress?: Transcribe
 
 function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
+    const mod = speech()?.ExpoSpeechRecognitionModule;
+    if (!mod) {
+      reject(new TranscribeError('unavailable', TRANSCRIBE_UNAVAILABLE_MSG));
+      return;
+    }
     let settled = false;
     const subs: { remove: () => void }[] = [];
     const timer = setTimeout(() => {
@@ -223,7 +248,7 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
       settled = true;
       cleanup();
       try {
-        ExpoSpeechRecognitionModule.abort();
+        mod.abort();
       } catch {
         /* уже остановлен */
       }
@@ -249,7 +274,7 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
     };
 
     subs.push(
-      ExpoSpeechRecognitionModule.addListener('result', (event) => {
+      mod.addListener('result', (event) => {
         if (settled || !event.isFinal) return;
         const text = (event.results?.[0]?.transcript ?? '').trim();
         if (!text) {
@@ -262,7 +287,7 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
       }),
     );
     subs.push(
-      ExpoSpeechRecognitionModule.addListener('error', (event) => {
+      mod.addListener('error', (event) => {
         const code = event.error;
         if (code === 'audio-capture' || code === 'service-not-allowed' || code === 'language-not-supported') {
           fail(new TranscribeError('unavailable', TRANSCRIBE_UNAVAILABLE_MSG));
@@ -281,13 +306,13 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
       }),
     );
     subs.push(
-      ExpoSpeechRecognitionModule.addListener('end', () => {
+      mod.addListener('end', () => {
         fail(new TranscribeError('failed', 'В голосовом не удалось распознать речь.'));
       }),
     );
 
     try {
-      ExpoSpeechRecognitionModule.start({
+      mod.start({
         lang,
         interimResults: false,
         requiresOnDeviceRecognition: true,
@@ -295,7 +320,7 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
         audioSource: {
           uri: path,
           audioChannels: format.audioChannels,
-          audioEncoding: AudioEncodingAndroid.ENCODING_PCM_16BIT,
+          audioEncoding: speech()?.AudioEncodingAndroid?.ENCODING_PCM_16BIT ?? 2,
           sampleRate: format.sampleRate,
         },
       });

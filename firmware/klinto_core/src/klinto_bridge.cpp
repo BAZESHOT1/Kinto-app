@@ -290,6 +290,40 @@ void KlintoClientBridge::handle_rpc_up(uint8_t client, const uint8_t *payload, s
   client_status(client, uuid, KL_STATUS_FAILED);
 }
 
+/* Файловый native-путь: [kind u8][dst_id u32][кодек]. Манифест/чанк без dst
+ * идут на любой шлюз (TO_INTERNET); ACK получателя — конкретному узлу.
+ * Пакет уходит в общую очередь клиентов (sched): файл потоком не буферизуется,
+ * каждый кадр — отдельный пакет роутера, ретрансмиты — по ACK-окну на Hub/телефоне. */
+void KlintoClientBridge::handle_file_up(uint8_t client, const uint8_t *payload, size_t len) {
+  if (!payload || len < 6 || !router_) return;
+  const uint8_t kind = payload[0];
+  uint8_t type = 0;
+  if (kind == 1) type = KL_TYPE_FILE_MANIFEST;
+  else if (kind == 2) type = KL_TYPE_FILE_CHUNK;
+  else if (kind == 3) type = KL_TYPE_FILE_ACK;
+  else return;
+  const uint32_t dst = kl_read_le32(payload + 1);
+  const uint8_t *codec = payload + 5;
+  const size_t codec_len = len - 5;
+  if (!codec_len || codec_len > KL_MAX_PAYLOAD) return;
+  kl_packet_t pkt;
+  const uint32_t target = dst ? dst : KL_ANY_GATEWAY_ID;
+  kl_packet_init(&pkt, type, cfg_.node_id, target, KL_BROADCAST_ID,
+                 target == KL_ANY_GATEWAY_ID ? KL_FLAG_TO_INTERNET : 0);
+  pkt.msg_uuid = kl_snowflake_next(cfg_.node_id, kl_uptime_ms());
+  if (!kl_packet_set_payload(&pkt, codec, codec_len)) return;
+  Sent &mark = sent_[sent_next_];
+  sent_next_ = (uint8_t)((sent_next_ + 1) % 24);
+  mark.uuid = pkt.msg_uuid;
+  mark.client = client;
+  mark.gen = clients_[client].gen;
+  if (!sched_.push(client, client_level(client) == KL_ACCESS_OWNER, &pkt, kl_uptime_ms())) {
+    client_status(client, pkt.msg_uuid, KL_STATUS_FAILED);
+    return;
+  }
+  pump_clients(kl_uptime_ms());
+}
+
 void KlintoClientBridge::deliver_mesh(const kl_packet_t *pkt) {
   if (!pkt) return;
   if (pkt->frag_total > 1 && pkt->frag_index < pkt->frag_total) {
@@ -373,6 +407,18 @@ KlintoClientBridge::Reasm *KlintoClientBridge::reasm_add(const kl_packet_t *pkt)
 void KlintoClientBridge::deliver_mesh_reassembled(const kl_packet_t *pkt) {
   if (!pkt) return;
   if (sink_.api_packet && sink_.api_packet(sink_.ctx, pkt)) return;
+  /* Файловый native-путь: манифест/чанк/ACK уходит владельцу кадром FILE_DOWN
+   * как есть (чанки уже шифртекст приложения; ACK секретов не несёт). Если
+   * владельца нет — дропаем: хранилища файла на модуле нет, отправитель
+   * повторит по ACK-окну, когда телефон подключится. */
+  if (pkt->type == KL_TYPE_FILE_MANIFEST || pkt->type == KL_TYPE_FILE_CHUNK ||
+      pkt->type == KL_TYPE_FILE_ACK) {
+    uint8_t frame[1 + KL_MAX_PAYLOAD];
+    frame[0] = pkt->type == KL_TYPE_FILE_MANIFEST ? 1 : (pkt->type == KL_TYPE_FILE_CHUNK ? 2 : 3);
+    if (pkt->payload_len) memcpy(frame + 1, pkt->payload, pkt->payload_len);
+    send_mask(mask_level(KL_ACCESS_OWNER), KL_CF_FILE_DOWN, frame, (size_t)pkt->payload_len + 1);
+    return;
+  }
   kl_packet_t out = *pkt;
 
   /* Decrypt and decompress into a transparent RPC for the app. */
@@ -553,7 +599,7 @@ bool KlintoClientBridge::send_info(uint8_t client) {
   size_t used = (size_t)n - 1; /* затираем закрывающую '}' */
   /* Доступ: ap — публичный, acc — права этого клиента, cn/cx — занято/всего мест, ge/rq — гости и запросы, rl — ретрансляция. */
   int w = snprintf(info + used, sizeof(info) - used,
-                   ",\"ca\":%u,\"cu\":%u,\"ap\":%u,\"acc\":%u,\"cn\":%u,\"cx\":%u,\"ge\":%u,\"rq\":%u,\"rl\":%u,\"cq\":%u",
+                   ",\"ca\":%u,\"cu\":%u,\"ap\":%u,\"acc\":%u,\"cn\":%u,\"cx\":%u,\"ge\":%u,\"rq\":%u,\"rl\":%u,\"cq\":%u,\"ft\":1",
                    (unsigned)KL_CHIP_ARCH, (unsigned)KL_CUSTOM_BUILD, access_.is_public ? 1u : 0u, (unsigned)level, (unsigned)clients_count(), (unsigned)access_.max_clients,
                    access_.guests_enabled ? 1u : 0u, access_.requests_enabled ? 1u : 0u, access_.relay_enabled ? 1u : 0u,
                    (unsigned)sched_.depth());

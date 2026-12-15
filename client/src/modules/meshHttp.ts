@@ -55,6 +55,9 @@ const GET_ATTEMPT_MS = 25_000;
 const MAX_IN_FLIGHT = 2;
 /** Сколько ответ чтения считается свежим: фоновые опросы приложения не должны забивать эфир. */
 const FRESH_MS: Array<[RegExp, number]> = [
+  // Файловый transfer: статус/куски всегда свежие (resume-сверка биткарты не терпит кэша).
+  [/mesh-file(\/|$)/, 0],
+  [/^\/v1\/objects\/[^/]+\/mesh-part\?/, 0],
   [/^\/v1\/calls\/(active|can-start)/, 60_000],
   [/^\/v1\/presence\//, 170_000],
   [/^\/v1\/chats(\?|$)/, 60_000],
@@ -71,6 +74,8 @@ const freshFor = (path: string): number => FRESH_MS.find(([re]) => re.test(path)
  */
 const READ_EVERY_MS: Array<[RegExp, number]> = [
   [/^\/v1\/kmesh\/v1\/access\/here/, 0],
+  // Файловый transfer каждые 300 c по умолчанию — недопустимо: статус опрашивается часто.
+  [/mesh-file(\/|$)/, 0],
   [/^\/v1\/calls\/(?!active)/, 0],
   [/^\/v1\/calls\/active/, 120_000],
   [/\/mesh-part\?/, 0],
@@ -295,7 +300,7 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
       return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
     } finally {
       // Служебные отметки (прочитано/просмотрено/печатает) данные не меняют и кэш не сбрасывают.
-      if (!/\/(read|mesh-text|mesh-envelope|mesh-part)$/.test(path)) invalidateMeshCache();
+      if (!/\/(read|mesh-text|mesh-envelope|mesh-part|mesh-file(-part)?)$/.test(path)) invalidateMeshCache();
       release();
     }
   }
@@ -365,8 +370,11 @@ async function sendOnce(
 ): Promise<MeshHttpResponse | null> {
   const session = getSession();
   if (!session?.meshRelayKey) return null;
+  // Исключение: GET куска объекта (mesh-file докачка офлайн-получателем) — сам объект
+  // через туннель не ходит, только маленький JSON с куском шифртекста.
+  const isMeshObjectPart = String(init.method || 'GET').toUpperCase() === 'GET' && /^\/v1\/objects\/[^/]+\/mesh-part(\?|$)/.test(path);
   // Эти разделы через mesh не проксируются (Hub ответил бы 403): не тратим время.
-  if (/^\/v1\/(admin|auth|objects|uploads|firmware|api-keys)\b/.test(path)) return null;
+  if (!isMeshObjectPart && /^\/v1\/(admin|auth|objects|uploads|firmware|api-keys)\b/.test(path)) return null;
   // Из раздела kMesh через туннель ходят только «Модули» и «Карта».
   if (/^\/v1\/kmesh\//.test(path) && !/^\/v1\/kmesh\/v1\/(access(\/|\?|$)|modules(\?|$|\/[^/?]+(\/key-status|\/access)?(\?|$))|geo\/(map|consent)(\?|$))/.test(path)) return null;
   wire();

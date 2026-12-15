@@ -1,13 +1,20 @@
 import React from 'react';
-import { Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import { BackHandler, Platform, StyleSheet, Text, TextInput } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
+import Reanimated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { PressableScale } from './PressableScale';
-import { motion } from '../../theme/motion';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
+import { motion, useMotionScale } from '../../theme/motion';
 
-/** Строка поиска под шапкой: счётчик совпадений и переход ↑/↓. */
+/**
+ * Плавающая пилюля поиска по чату под шапкой: счётчик совпадений и переход ↑/↓.
+ * Оверлей (хост ставит её абсолютно под шапкой) — список не двигается.
+ * Компонент остаётся смонтированным и при закрытом поиске (`open=false`):
+ * так закрытие успевает проиграть выходную анимацию, а фокус/клавиатура
+ * снимаются эффектом по `open`, а не размонтированием поля.
+ */
 export function ChatSearchBar({
   value,
   onChange,
@@ -17,6 +24,7 @@ export function ChatSearchBar({
   onPrev,
   onNext,
   onClose,
+  open = true,
 }: {
   value: string;
   onChange: (t: string) => void;
@@ -28,15 +36,57 @@ export function ChatSearchBar({
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
+  /** Поиск открыт. Закрытый слой невидим, не принимает касания и недоступен AT. */
+  open?: boolean;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const motionScale = useMotionScale();
   const inputRef = React.useRef<TextInput>(null);
 
+  // Slide-down + fade на пружине; reduced-motion/облегчённый режим — мгновенно.
+  const progress = useSharedValue(open ? 1 : 0);
   React.useEffect(() => {
-    const t = setTimeout(() => inputRef.current?.focus(), 180);
+    if (reduced || motionScale === 0) {
+      progress.value = open ? 1 : 0;
+      return;
+    }
+    progress.value = withSpring(open ? 1 : 0, {
+      damping: motion.softSpring.damping,
+      stiffness: motion.softSpring.stiffness,
+      mass: motion.softSpring.mass,
+      overshootClamping: true,
+    });
+  }, [open, reduced, motionScale, progress]);
+  const enterStyle = useAnimatedStyle(() => ({
+    opacity: progress.value,
+    transform: [
+      { translateY: (1 - progress.value) * -14 },
+      { scale: 0.97 + progress.value * 0.03 },
+    ],
+  }));
+
+  // Открытие — фокус в поле (как раньше, с короткой задержкой под анимацию);
+  // закрытие — blur, иначе клавиатура остаётся висеть над закрытой пилюлей.
+  React.useEffect(() => {
+    if (!open) {
+      inputRef.current?.blur();
+      return undefined;
+    }
+    const t = setTimeout(() => inputRef.current?.focus(), reduced ? 0 : 180);
     return () => clearTimeout(t);
-  }, []);
+  }, [open, reduced]);
+
+  // Аппаратный «назад» при открытом поиске закрывает поиск (с восстановлением
+  // позиции ленты — это решает onClose вызывающего), а не выходит из чата.
+  React.useEffect(() => {
+    if (!open || Platform.OS === 'web') return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [open, onClose]);
 
   // Web-клавиатура: Enter — следующее совпадение, Shift+Enter/↑ — предыдущее,
   // ↓ — следующее, Esc — закрыть. На нативе Enter обрабатывает onSubmitEditing.
@@ -58,15 +108,22 @@ export function ChatSearchBar({
     }
   };
 
+  // Одна кнопка × в два шага (как очистка в iOS-поле поиска): с текстом —
+  // очистить запрос, с пустым — закрыть поиск прежним путём (onClose).
+  const trailingPress = () => {
+    if (value) onChange('');
+    else onClose();
+  };
+
   return (
-    <MotiView
-      from={{ opacity: 0, translateY: -10 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-      style={styles.wrap}
+    <Reanimated.View
+      style={[styles.wrap, enterStyle]}
+      pointerEvents={open ? 'auto' : 'none'}
+      accessibilityElementsHidden={!open}
+      importantForAccessibility={open ? 'auto' : 'no-hide-descendants'}
     >
-      <View style={[styles.bar, { backgroundColor: 'transparent', borderColor: theme.line }]}>
-        <Ionicons name="search" size={16} color={theme.textDisabled} />
+      <Glass radius={24} fill={GLASS_FILL_BUTTON} intensity={72} style={styles.bar}>
+        <Ionicons name="search" size={17} color={theme.textSecondary} />
         <TextInput
           ref={inputRef}
           value={value}
@@ -91,22 +148,29 @@ export function ChatSearchBar({
         <PressableScale pressedScale={0.88} onPress={onNext} disabled={count === 0} accessibilityRole="button" accessibilityLabel="Следующее совпадение" hitSlop={6} style={styles.navBtn}>
           <Ionicons name="chevron-down" size={18} color={count ? theme.textSecondary : theme.textDisabled} />
         </PressableScale>
-        <PressableScale pressedScale={0.88} onPress={onClose} accessibilityRole="button" accessibilityLabel="Закрыть поиск" hitSlop={6} style={styles.navBtn}>
+        <PressableScale
+          pressedScale={0.88}
+          onPress={trailingPress}
+          accessibilityRole="button"
+          accessibilityLabel={value ? 'Очистить поиск' : 'Закрыть поиск'}
+          hitSlop={6}
+          style={styles.navBtn}
+        >
           <Ionicons name="close" size={18} color={theme.textSecondary} />
         </PressableScale>
-      </View>
+      </Glass>
       {value.trim() ? (
         <Text style={{ color: count || searchingOlder ? theme.textSecondary : theme.warning, fontSize: 11.5, paddingHorizontal: 4, marginTop: 4 }}>
           {count ? `${count} найдено` : searchingOlder ? 'Ищем в более старых сообщениях…' : 'Ничего не найдено'}
         </Text>
       ) : null}
-    </MotiView>
+    </Reanimated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 4 },
-  bar: { flexDirection: 'row', alignItems: 'center', gap: 8, borderWidth: 1, borderRadius: 12, paddingHorizontal: 10, minHeight: 42 },
+  wrap: { paddingHorizontal: 10 },
+  bar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, minHeight: 48 },
   input: { flex: 1, fontSize: 14.5, paddingVertical: 8 },
   navBtn: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
 });

@@ -24,7 +24,11 @@ enum kl_packet_type_t : uint8_t {
   /** kMesh v2: единый тип для ЛЮБОЙ полезной нагрузки (шифруется на уровне приложения). */
   KL_TYPE_DATA_PAYLOAD = 12,
   /** Технический кадр: удалённая конфигурация узла (подписана, шифруется общим ключом соты). */
-  KL_TYPE_NODE_CONFIG = 13
+  KL_TYPE_NODE_CONFIG = 13,
+  /** Файловый transfer native-путь (payload кодека klinto_transfer; старые прошивки форвардят как транзит). */
+  KL_TYPE_FILE_MANIFEST = 14,
+  KL_TYPE_FILE_CHUNK = 15,
+  KL_TYPE_FILE_ACK = 16
 };
 
 /** QoS в заголовке DATA_PAYLOAD: голос вытесняет остальные очереди. */

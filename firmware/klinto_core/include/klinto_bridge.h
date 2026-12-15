@@ -50,7 +50,11 @@ enum kl_client_frame_t : uint8_t {
   /** Обновление прошивки владельцем: [1 анонс | 2 кусок | 3 запрос состояния][данные как в радио-OTA]. */
   KL_CF_OTA = 21,
   /** [состояние][причина отказа][первый недостающий кусок u16][всего u16]. */
-  KL_CF_OTA_STATE = 22
+  KL_CF_OTA_STATE = 22,
+  /** Файловый transfer native-путь вверх: [kind u8][dst_id u32][кодек klinto_transfer]. Только владелец. */
+  KL_CF_FILE_UP = 23,
+  /** Файловый transfer вниз: [kind u8][кодек klinto_transfer] (манифест/анк/чанки получателю). */
+  KL_CF_FILE_DOWN = 24
 };
 
 enum kl_client_flags_t : uint8_t {
@@ -197,6 +201,7 @@ class KlintoClientBridge {
   uint8_t mask_for(uint64_t msg_uuid) const;
   void handle_frame(uint8_t client, uint8_t type, uint8_t flags, const uint8_t *payload, size_t len);
   void handle_rpc_up(uint8_t client, const uint8_t *payload, size_t len);
+  void handle_file_up(uint8_t client, const uint8_t *payload, size_t len);
   void handle_config(uint8_t client, const uint8_t *payload, size_t len);
   void handle_proxy_down(const uint8_t *payload, size_t len);
   void handle_inet_status(uint8_t client, const uint8_t *payload, size_t len);

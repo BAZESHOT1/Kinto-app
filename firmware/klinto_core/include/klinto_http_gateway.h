@@ -36,6 +36,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   int read(char *topic, size_t topic_cap, uint8_t *data, size_t data_cap) override;
   bool fetch_bans(uint32_t since, kl_ban_event_t *out, uint8_t max, uint8_t *n, bool *more) override;
   void loop() override;
+  /** STA-подключение идёт прямо сейчас: радио трогать нельзя (уведёт с канала AP посреди auth). */
+  bool wifiAttempting() const { return wifi_attempting_; }
   /** Закрыть постоянное соединение с Hub (освободить память TLS перед OTA-запросами). */
   void release();
   /** Выдача ключа: отдать Hub подписанный запрос узла и получить зашифрованный ответ. Только из задачи шлюза. */

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Animated, Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Animated, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
@@ -174,7 +174,6 @@ export function ChatHeader({
   onMenu,
   onOpenInfo,
   onSearch,
-  searchOpen = false,
   onAvatarPress,
   avatarRef,
   titleRef,
@@ -202,9 +201,9 @@ export function ChatHeader({
   onMenu: () => void;
   /** Тап по аватару/названию открывает информацию о чате. */
   onOpenInfo?: () => void;
-  /** Удержание на названии: поиск по чату (как в Telegram). */
+  /** Удержание на шапке/названии: открыть поиск по чату (как в Telegram); повторное удержание при открытом поиске — закрыть. Кнопки-лупы в шапке нет. */
   onSearch?: () => void;
-  /** Поиск открыт: кнопка в шапке показывает «закрыть» вместо лупы. */
+  /** Совместимость вызывающих: раньше переключал иконку кнопки поиска; кнопка удалена, значение больше не читается. */
   searchOpen?: boolean;
   /** Тап по фото: профиль собеседника (личный чат) или информация о чате. */
   onAvatarPress?: () => void;
@@ -226,7 +225,7 @@ export function ChatHeader({
   statusPhase?: ConnectionPhase;
   /** Прямой чат с ботом: чип «бот» у имени, без presence-точки. */
   isBot?: boolean;
-  /** Привязанное мини-приложение бота: кнопка-сетка запуска в шапке. */
+  /** Привязанное мини-приложение бота. В прямом чате кнопка живёт в композере (между «+» и полем ввода) и здесь не показывается; в шапке остаётся только для не-прямых чатов. */
   botMiniAppId?: string | null;
   onBotAppPress?: () => void;
 }) {
@@ -420,6 +419,17 @@ export function ChatHeader({
       ]}
     >
       <View style={[styles.row, wide && { gap: 8 }]}>
+        {/* Фоновый слой удержания на всю строку шапки (минус её кнопки — они
+            следующими братьями лежат поверх и получают свои касания): раньше
+            долгое нажатие жило только на капсуле названия. Короткий тап по
+            фону ничего не делает — onPress не задан. */}
+        <Pressable
+          onLongPress={onSearch}
+          delayLongPress={380}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={styles.longPressLayer}
+        />
         {wide ? null : (
         <PressableScale pressedScale={0.9} onPress={onBack} accessibilityRole="button" accessibilityLabel="Назад" hitSlop={6}>
           <Glass radius={23} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.round, wide && { width: 46, height: 46 }]}>
@@ -482,7 +492,7 @@ export function ChatHeader({
         </PressableScale>
         </Reanimated.View>
 
-        {botMiniAppId && onBotAppPress ? (
+        {chatType !== 'direct' && botMiniAppId && onBotAppPress ? (
           <PressableScale
             pressedScale={0.92}
             onPress={onBotAppPress}
@@ -492,20 +502,6 @@ export function ChatHeader({
           >
             <Glass radius={23} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.round, wide ? { width: 46, height: 46 } : { width: 52, height: 52 }]}>
               <Ionicons name="apps-outline" size={22} color={theme.textPrimary} />
-            </Glass>
-          </PressableScale>
-        ) : null}
-
-        {onSearch ? (
-          <PressableScale
-            pressedScale={0.92}
-            onPress={onSearch}
-            accessibilityRole="button"
-            accessibilityLabel={searchOpen ? 'Закрыть поиск' : 'Поиск по чату'}
-            hitSlop={6}
-          >
-            <Glass radius={23} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.round, wide ? { width: 46, height: 46 } : { width: 52, height: 52 }]}>
-              <Ionicons name={searchOpen ? 'close' : 'search'} size={22} color={theme.textPrimary} />
             </Glass>
           </PressableScale>
         ) : null}
@@ -545,6 +541,9 @@ export function ChatHeader({
 const styles = StyleSheet.create({
   header: { paddingHorizontal: 12, paddingBottom: 8, zIndex: 5 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  // На всю ширину шапки и до её верхнего края (paddingTop оболочки строки —
+  // 12/14px); низ — по низу строки, чтобы не перехватывать старт скролла ленты.
+  longPressLayer: { position: 'absolute', top: -14, left: -12, right: -12, bottom: 0 },
   round: { width: 56, height: 56, alignItems: 'center', justifyContent: 'center' },
   pill: { height: 58, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18, alignSelf: 'stretch' },
   dotWrap: { width: 9, height: 9, alignItems: 'center', justifyContent: 'center' },

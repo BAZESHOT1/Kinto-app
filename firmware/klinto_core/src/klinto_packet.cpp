@@ -166,6 +166,10 @@ const char *kl_packet_type_name(uint8_t type) {
     case KL_TYPE_OTA_CHUNK: return "OTA_CHUNK";
     case KL_TYPE_OTA_NACK: return "OTA_NACK";
     case KL_TYPE_GW_PROBE: return "GW_PROBE";
+    case KL_TYPE_DATA_PAYLOAD: return "DATA_PAYLOAD";
+    case KL_TYPE_FILE_MANIFEST: return "FILE_MANIFEST";
+    case KL_TYPE_FILE_CHUNK: return "FILE_CHUNK";
+    case KL_TYPE_FILE_ACK: return "FILE_ACK";
     default: return "?";
   }
 }

@@ -27,6 +27,7 @@
 #include "klinto_owner.h"
 #include "klinto_load.h"
 #include "klinto_ban.h"
+#include "klinto_transfer.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -1698,6 +1699,210 @@ static void test_load_and_voice_iface(void) {
   CHECK(kl_air_allow(&air_b, 200u, 6000u, true, 60000u));
 }
 
+/* ------------------------------------------------- файловый transfer ----- */
+
+static void test_file_transfer(void) {
+  /* Кодеки манифеста/чанка/ACK: round-trip и отсев битых. */
+  kl_file_manifest_t m;
+  memset(&m, 0, sizeof(m));
+  m.transfer_id = 0x1122334455667788ULL;
+  m.total_size = 1000;
+  m.chunk_data = KL_FILE_CHUNK_DATA;
+  m.total_chunks = kl_file_total_chunks(m.total_size, m.chunk_data);
+  m.transport = KL_FILE_TRANSPORT_ESPNOW;
+  for (int i = 0; i < 32; ++i) m.sha256[i] = (uint8_t)i;
+  for (int i = 0; i < 16; ++i) m.chat_id[i] = (uint8_t)(0xA0 + i);
+  memcpy(m.name, "photo.bin", 9);
+  m.name_len = 9;
+  uint8_t buf[KL_MAX_PAYLOAD];
+  const size_t mlen = kl_file_encode_manifest(&m, buf, sizeof(buf));
+  CHECK(mlen == 68u + 9u);
+  kl_file_manifest_t d;
+  CHECK(kl_file_decode_manifest(buf, mlen, &d));
+  CHECK(d.transfer_id == m.transfer_id && d.total_size == 1000 && d.total_chunks == 6);
+  CHECK(d.chunk_data == KL_FILE_CHUNK_DATA && d.transport == KL_FILE_TRANSPORT_ESPNOW);
+  CHECK(memcmp(d.sha256, m.sha256, 32) == 0 && memcmp(d.chat_id, m.chat_id, 16) == 0);
+  CHECK(d.name_len == 9 && memcmp(d.name, "photo.bin", 9) == 0);
+  CHECK(!kl_file_decode_manifest(buf, mlen - 1, &d));
+  /* LoRa-профиль: >256 КиБ запрещён кодеком. */
+  kl_file_manifest_t big = m;
+  big.transport = KL_FILE_TRANSPORT_LORA;
+  big.total_size = KL_FILE_LORA_MAX_SIZE + 1;
+  big.total_chunks = kl_file_total_chunks(big.total_size, big.chunk_data);
+  CHECK(!kl_file_manifest_validate(&big));
+  CHECK(kl_file_encode_manifest(&big, buf, sizeof(buf)) == 0);
+
+  uint8_t cdata[KL_FILE_CHUNK_DATA];
+  for (int i = 0; i < KL_FILE_CHUNK_DATA; ++i) cdata[i] = (uint8_t)(255 - i);
+  const size_t clen = kl_file_encode_chunk(m.transfer_id, 7, cdata, KL_FILE_CHUNK_DATA, buf, sizeof(buf));
+  CHECK(clen == 13u + KL_FILE_CHUNK_DATA);
+  uint64_t tid = 0;
+  uint32_t seq = 0;
+  const uint8_t *rp = nullptr;
+  uint8_t rlen = 0;
+  CHECK(kl_file_decode_chunk(buf, clen, &tid, &seq, &rp, &rlen));
+  CHECK(tid == m.transfer_id && seq == 7 && rlen == KL_FILE_CHUNK_DATA && memcmp(rp, cdata, rlen) == 0);
+  CHECK(!kl_file_decode_chunk(buf, clen - 1, &tid, &seq, &rp, &rlen));
+
+  kl_file_ack_t ack;
+  memset(&ack, 0, sizeof(ack));
+  ack.transfer_id = m.transfer_id;
+  ack.window_start = 300;
+  ack.bitmap[0] = 0x05; /* seq 300 и 302 получены */
+  ack.received = 301;
+  ack.status = KL_FILE_ACK_PROGRESS;
+  const size_t alen = kl_file_encode_ack(&ack, buf, sizeof(buf));
+  CHECK(alen == 49);
+  kl_file_ack_t ad;
+  CHECK(kl_file_decode_ack(buf, alen, &ad));
+  CHECK(ad.window_start == 300 && ad.bitmap[0] == 0x05 && ad.received == 301);
+
+  /* Окно отправителя: in-flight ограничен, ACK продвигает, дыры досылаются. */
+  KlintoFileWindowSender s;
+  s.reset(10, 4);
+  uint32_t q = 0xFFFFFFFFu;
+  CHECK(s.take(1000, &q) && q == 0);
+  CHECK(s.take(1000, &q) && q == 1);
+  CHECK(s.take(1000, &q) && q == 2);
+  CHECK(s.take(1000, &q) && q == 3);
+  CHECK(!s.take(1000, &q)); /* окно полно */
+  uint8_t bm[32] = {0};
+  bm[0] = 0x0B; /* 0,1,3 получены; 2 потерян */
+  CHECK(s.apply_ack(0, bm, sizeof(bm)));
+  CHECK(s.base() == 2);
+  CHECK(s.received() == 3); /* 0,1 базовые + бит дальше не считается: база 2, бит0 пуст, бит1(3) — итого 3 */
+  CHECK(s.take(1100, &q) && q == 4); /* 2 ещё in-flight: дыра дождётся expire */
+  CHECK(s.take(1100, &q) && q == 5);
+  /* Истечение in-flight возвращает seq только по таймауту. */
+  CHECK(s.expire(1200, 500) == 0);
+  CHECK(s.expire(2000, 500) == 3); /* 0,1,3 ушли в ACK; висят 2,4,5 */
+  CHECK(s.take(2000, &q) && q == 2);
+  memset(bm, 0, sizeof(bm));
+  bm[0] = 0xFF;
+  bm[1] = 0x03;
+  CHECK(s.apply_ack(2, bm, sizeof(bm))); /* 2..9 */
+  CHECK(s.done() && s.base() == 10 && s.received() == 10);
+  /* Resume отправителя: base/биты переживают сериализацию, in-flight сброшен. */
+  KlintoFileWindowSender s2;
+  s2.reset(10, 4);
+  CHECK(s2.take(0, &q) && q == 0);
+  CHECK(s2.take(0, &q) && q == 1);
+  memset(bm, 0, sizeof(bm));
+  bm[0] = 0x01; /* только 0 */
+  CHECK(s2.apply_ack(0, bm, sizeof(bm)));
+  uint8_t saved[32];
+  CHECK(s2.serialize(saved, sizeof(saved)) == 17);
+  KlintoFileWindowSender s3;
+  CHECK(s3.deserialize(saved, 17));
+  CHECK(s3.base() == 1 && s3.total() == 10 && s3.inflight() == 0);
+  CHECK(s3.take(5000, &q) && q == 1);
+  CHECK(!s3.deserialize(saved, 10));
+
+  /* Приёмник: сдвиг окна, дубли не считаются, ack_bitmap от низшего недостающего. */
+  KlintoFileWindowReceiver r;
+  r.reset(10);
+  CHECK(r.on_chunk(1));
+  CHECK(r.on_chunk(1)); /* дубль */
+  CHECK(r.received() == 1 && r.base() == 0);
+  uint8_t rb[KL_FILE_WINDOW_BYTES];
+  r.ack_bitmap(rb);
+  CHECK(rb[0] == 0x02);
+  CHECK(r.on_chunk(0));
+  CHECK(r.base() == 2 && r.received() == 2); /* 0 и 1 закрывают голову окна */
+  CHECK(r.on_chunk(9));
+  CHECK(r.has(9) && r.has(0) && !r.has(5));
+  CHECK(!r.on_chunk(10));
+  for (uint32_t i = 2; i < 9; ++i) CHECK(r.on_chunk(i));
+  CHECK(r.complete() && r.received() == 10 && r.base() == 10);
+  /* Вне окна (seq >= base+256) не принимается. */
+  KlintoFileWindowReceiver r2;
+  r2.reset(1000);
+  CHECK(!r2.on_chunk(256));
+  CHECK(r2.on_chunk(255));
+  CHECK(r2.received() == 1);
+  /* Resume приёмника: round-trip и отсев несовпадающего счётчика. */
+  uint8_t rsaved[64];
+  CHECK(r2.serialize(rsaved, sizeof(rsaved)) == 44);
+  KlintoFileWindowReceiver r3;
+  CHECK(r3.deserialize(rsaved, 44));
+  CHECK(r3.received() == 1 && r3.has(255) && !r3.has(0));
+  rsaved[4] ^= 0xFF; /* received врёт */
+  KlintoFileWindowReceiver r4;
+  CHECK(!r4.deserialize(rsaved, 44));
+  CHECK(r4.received() == 0);
+
+  /* Транзит: дубль в окне 1.5 с дропается, токены не дают шторм. */
+  KlintoFileTransit tr;
+  tr.reset();
+  CHECK(tr.should_forward(0xABC, 5, 1000));
+  CHECK(!tr.should_forward(0xABC, 5, 1200));
+  CHECK(tr.should_forward(0xABC, 5, 3000));
+  CHECK(tr.should_forward(0xDEF, 5, 3000));
+  KlintoFileTransit tr2;
+  tr2.reset();
+  int forwarded = 0;
+  for (uint32_t i = 0; i < 20; ++i) forwarded += tr2.should_forward(0x1234, i, 5000) ? 1 : 0;
+  CHECK(forwarded == 8); /* бакет на 8, дальше — только по refill */
+
+  /* BLE FILE_UP: владелец кладёт чанк в роутер пакетом FILE_CHUNK на шлюз. */
+  BridgeWorld bw;
+  memset(&bw, 0, sizeof(bw));
+  kl_config_t cfg;
+  kl_config_defaults(&cfg);
+  cfg.node_id = 33;
+  cfg.role = KL_ROLE_CLIENT;
+  KlintoRouter rt;
+  kl_router_sink_t sk = {&bw, bw_send, bw_deliver, bw_status, bw_archive, NULL, NULL};
+  rt.init(&cfg, &sk);
+  FakeLink link;
+  KlintoFlashQueue fq;
+  KlintoClientBridge br;
+  kl_bridge_sink_t bsink = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+  br.init(&rt, &cfg, &link, &fq, &bsink);
+  bw.bridge_ctx.bridge = &br;
+  uint8_t payload[64];
+  payload[0] = KL_FILE_KIND_CHUNK;
+  kl_write_le32(payload + 1, KL_ANY_GATEWAY_ID);
+  uint8_t small[4] = {1, 2, 3, 4};
+  const size_t codec_len = kl_file_encode_chunk(0xFEED, 3, small, 4, payload + 5, sizeof(payload) - 5);
+  CHECK(codec_len == 13u + 4u);
+  uint8_t frame[256];
+  const size_t flen = build_client_frame(frame, KL_CF_FILE_UP, payload, 5 + codec_len);
+  link.out_len = 0;
+  bw.world.sent_count = 0;
+  br.on_link_data(frame, flen);
+  bool have_file = false;
+  for (int i = 0; i < bw.world.sent_count; ++i) {
+    if (bw.world.sent[i].type == KL_TYPE_FILE_CHUNK && bw.world.sent[i].dst_id == KL_ANY_GATEWAY_ID) {
+      have_file = true;
+      uint64_t t2 = 0;
+      uint32_t s2v = 0;
+      const uint8_t *d2 = nullptr;
+      uint8_t l2 = 0;
+      CHECK(kl_file_decode_chunk(bw.world.sent[i].payload, bw.world.sent[i].payload_len, &t2, &s2v, &d2, &l2));
+      CHECK(t2 == 0xFEED && s2v == 3 && l2 == 4 && d2 && d2[3] == 4);
+    }
+  }
+  CHECK(have_file);
+  /* FILE_DOWN: входящий FILE_ACK уходит владельцу кадром FILE_DOWN. */
+  kl_packet_t ackpkt;
+  kl_packet_init(&ackpkt, KL_TYPE_FILE_ACK, 99, 33, 33, 0);
+  kl_file_ack_t fa;
+  memset(&fa, 0, sizeof(fa));
+  fa.transfer_id = 0xFEED;
+  fa.window_start = 4;
+  fa.received = 4;
+  const size_t falen = kl_file_encode_ack(&fa, ackpkt.payload, sizeof(ackpkt.payload));
+  ackpkt.payload_len = (uint8_t)falen;
+  link.out_len = 0;
+  br.deliver_mesh(&ackpkt);
+  CHECK(link.out_len > KL_CLIENT_HEADER_SIZE);
+  if (link.out_len > KL_CLIENT_HEADER_SIZE) {
+    CHECK(link.out[3] == KL_CF_FILE_DOWN);
+    CHECK(link.out[KL_CLIENT_HEADER_SIZE] == KL_FILE_KIND_ACK);
+  }
+}
+
 #include "test_mesh.inc"
 #include "test_extra.inc"
 
@@ -1729,6 +1934,7 @@ int main(void) {
   test_owner_identity();
   test_multi_transport_bridge();
   test_load_and_voice_iface();
+  test_file_transfer();
   test_mesh();
   test_extra();
   printf("%d checks, %d failures\n", g_checks, g_failures);

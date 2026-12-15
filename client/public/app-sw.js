@@ -23,7 +23,9 @@
  * документ father-app при навигации попадал в кэш под ключом '/index.html'
  * (navigationNetworkFirst канонизирует любой 200-навигацию в оболочку) и
  * отравлял офлайн-старт клиента; SDK при этом замораживался cache-first. */
-const CACHE_VERSION = 3;
+/* v4: тот же байпас для /wallet-app (зеркало father-app): иначе навигация
+ * iframe wallet-app на origin клиента писалась в кэш оболочки '/index.html'. */
+const CACHE_VERSION = 4;
 const CACHE_NAME = 'klinto-shell-v' + CACHE_VERSION;
 
 /** Минимальная оболочка для офлайн-старта (без API и пользовательских данных). */
@@ -171,13 +173,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Father mini-app — чужой документ со своим жизненным циклом (iframe в MiniFrame,
-  // origin hub.*): SW его не ведёт. Иначе navigationNetworkFirst запишет его HTML
-  // в кэш оболочки '/index.html' и офлайн/не-200 старт отдаст пользователю father-app
-  // вместо клиента; а fallback к оболочке для самого /father-app/ тоже не нужен.
+  // Father/wallet mini-apps — чужие документы со своим жизненным циклом (iframe в MiniFrame,
+  // origin hub.*): SW их не ведёт. Иначе navigationNetworkFirst запишет их HTML
+  // в кэш оболочки '/index.html' и офлайн/не-200 старт отдаст пользователю mini-app
+  // вместо клиента; а fallback к оболочке для самих /father-app/ и /wallet-app/ не нужен.
   // SDK (/kinto-mini.js) мини-приложения грузят сами — cache-first навсегда морозил бы
   // его версию, поэтому тоже мимо SW (HTTP-кэш/серверные заголовки — как раньше).
-  if (pathname === '/father-app' || pathname.startsWith('/father-app/') || pathname === '/kinto-mini.js') {
+  if (
+    pathname === '/father-app' || pathname.startsWith('/father-app/') ||
+    pathname === '/wallet-app' || pathname.startsWith('/wallet-app/') ||
+    pathname === '/kinto-mini.js'
+  ) {
     return;
   }
 

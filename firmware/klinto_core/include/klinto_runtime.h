@@ -24,6 +24,7 @@
 #include "klinto_mesh_api.h"
 #include "klinto_ota.h"
 #include "klinto_router.h"
+#include "klinto_transfer.h"
 
 class KlintoNode {
  public:
@@ -145,6 +146,8 @@ class KlintoNode {
   HttpGatewayTransport http_gateway_;
   KlintoGateway gateway_;
   KlintoOta ota_;
+  /** Файловый транзит native-пути: дедуп (transferId,seq) перед uplink на шлюзе. */
+  KlintoFileTransit file_transit_;
   KlintoCellManager cell_;
   char hardware_id_[24];
   volatile bool started_;

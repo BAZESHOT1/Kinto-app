@@ -204,6 +204,9 @@ void KlintoClientBridge::handle_frame(uint8_t client, uint8_t type, uint8_t flag
     case KL_CF_OTA:
       if (owner && sink_.ota) sink_.ota(sink_.ctx, payload, len);
       break;
+    case KL_CF_FILE_UP:
+      if (owner) handle_file_up(client, payload, len);
+      break;
     case KL_CF_SET_OWNER: /* действует только с подписью Hub */
       handle_set_owner(payload, len);
       break;

@@ -24,7 +24,25 @@
  */
 import React from 'react';
 import { AppState, Platform, type AppStateStatus } from 'react-native';
-import * as ScreenCapture from 'expo-screen-capture';
+import type * as ScreenCapture from 'expo-screen-capture';
+
+/*
+ * expo-screen-capture грузится лениво под try/catch: его JS-обёртка делает
+ * requireNativeModule на верхнем уровне, а файл импортируется из AppShell —
+ * недоступный модуль не должен ронять старт приложения на всех экранах.
+ */
+type ScreenCaptureModule = typeof import('expo-screen-capture');
+let screenCaptureMod: ScreenCaptureModule | null | undefined;
+function screenCapture(): ScreenCaptureModule | null {
+  if (screenCaptureMod !== undefined) return screenCaptureMod;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    screenCaptureMod = require('expo-screen-capture') as ScreenCaptureModule;
+  } catch {
+    screenCaptureMod = null;
+  }
+  return screenCaptureMod;
+}
 import { syncKv } from '../storage/kv';
 import type { ViewMessage } from '../data/messaging';
 
@@ -81,11 +99,13 @@ export function useSecretCaptureGuard(active: boolean, onScreenshot: () => void)
   callbackRef.current = onScreenshot;
   React.useEffect(() => {
     if (!active || Platform.OS === 'web') return undefined;
+    const capture = screenCapture();
+    if (!capture) return undefined;
     let alive = true;
-    void ScreenCapture.preventScreenCaptureAsync(CAPTURE_KEY).catch(() => undefined);
+    void capture.preventScreenCaptureAsync(CAPTURE_KEY).catch(() => undefined);
     let subscription: ReturnType<typeof ScreenCapture.addScreenshotListener> | null = null;
     try {
-      subscription = ScreenCapture.addScreenshotListener(() => {
+      subscription = capture.addScreenshotListener(() => {
         if (alive) callbackRef.current();
       });
     } catch {
@@ -94,7 +114,7 @@ export function useSecretCaptureGuard(active: boolean, onScreenshot: () => void)
     return () => {
       alive = false;
       subscription?.remove();
-      void ScreenCapture.allowScreenCaptureAsync(CAPTURE_KEY).catch(() => undefined);
+      void capture.allowScreenCaptureAsync(CAPTURE_KEY).catch(() => undefined);
     };
   }, [active]);
 }

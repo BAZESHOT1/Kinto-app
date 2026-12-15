@@ -365,11 +365,33 @@ bool KlintoNode::begin() {
     if (strlen(ssid)) {
       WiFi.mode(WIFI_STA);
       WiFi.setSleep(false);
+      /* STA коннектимся только в HT20: AP на HT40 с каналами 12/13 ESP32 часто не
+       * отвечает на auth (reason=2), а ESP-NOW-сотe HT40 всё равно не нужен. */
+      esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
       /* ESP32-C3 Super Mini: из-за антенны/питания на полной мощности роутер не
        * отвечает на auth (reason=2 AUTH_EXPIRE). 8.5 дБм подключается стабильно. */
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
       WiFi.setTxPower(WIFI_POWER_8_5dBm);
 #endif
+      {
+        /* Дефолтная страна драйвера ("01", каналы 1..11) запрещает STA-ассоциацию с AP на
+         * каналах 12/13: скан AP видит, auth не отвечает (reason=2). Ручной CN = 1..13. */
+        wifi_country_t country;
+        memset(&country, 0, sizeof(country));
+        strncpy(country.cc, "CN", sizeof(country.cc) - 1);
+        country.schan = 1;
+        country.nchan = 13;
+        country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+        esp_wifi_set_country(&country);
+      }
+      {
+        wifi_country_t country;
+        memset(&country, 0, sizeof(country));
+        if (esp_wifi_get_country(&country) == ESP_OK) {
+          Serial.printf("[klinto3] wifi country=%s first=%d count=%d policy=%d\n", country.cc,
+                        country.schan, country.nchan, (int)country.policy);
+        }
+      }
       /* ESP-NOW: только b/g/n. LR-PHY (802.11 long range) на паре C3-шлюз +
        * ESP32-классик даёт нестабильный приём/передачу (вплоть до зависания
        * mesh-задачи) — маяки до носимых не доходят. Дальность важнее
@@ -378,10 +400,25 @@ bool KlintoNode::begin() {
       // Диагностика: какие сети реально видны ESP32 (только 2.4 ГГц).
       const int found = WiFi.scanNetworks();
       Serial.printf("[klinto3] wifi scan: %d networks\n", found);
-      for (int i = 0; i < found && i < 12; ++i) {
-        Serial.printf("[klinto3]   ssid=%s ch=%d rssi=%d enc=%d\n", WiFi.SSID(i).c_str(),
-                      (int)WiFi.channel(i), (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i));
+      uint8_t ap_channel = 0;
+      uint8_t ap_bssid[6] = {0};
+      for (int i = 0; i < found; ++i) {
+        if (i < 12) {
+          Serial.printf("[klinto3]   ssid=%s ch=%d rssi=%d enc=%d\n", WiFi.SSID(i).c_str(),
+                        (int)WiFi.channel(i), (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i));
+        }
+        /* Канал AP из скана: сота шлюза обязана совпасть с ним (одно радио), а не с KL_MESH_CHANNEL/NVS.
+         * BSSID пиним тоже: без него скан при коннекте уходит по всем каналам и auth на ch12/13 срывается. */
+        if (!ap_channel && WiFi.SSID(i) == ssid) {
+          const int ch = (int)WiFi.channel(i);
+          if (ch >= 1 && ch <= KL_CHANNEL_COUNT) {
+            ap_channel = (uint8_t)ch;
+            const uint8_t *b = WiFi.BSSID(i);
+            if (b) memcpy(ap_bssid, b, sizeof(ap_bssid));
+          }
+        }
       }
+      if (ap_channel) cfg_.wifi_channel = ap_channel;
       /* Причина отказа STA (auth/no AP/…) — без неё «status=6» ничего не говорит. */
       WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
         if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
@@ -391,9 +428,18 @@ bool KlintoNode::begin() {
       });
       /* Переподключением управляет шлюзовой транспорт (wifi_tick), иначе непрерывный поиск уводит радио с канала. */
       WiFi.setAutoReconnect(false);
-      WiFi.begin(ssid, pass);
+      const uint8_t *ap_bssid_ptr = ap_channel ? ap_bssid : nullptr;
+      WiFi.begin(ssid, pass, ap_channel, ap_bssid_ptr);
       const uint32_t start = millis();
       while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(200);
+      if (WiFi.status() != WL_CONNECTED) {
+        /* Драйвер после reason=2 (AUTH_EXPIRE) сам не переподключается: одна явная повторная попытка. */
+        WiFi.disconnect();
+        delay(300);
+        WiFi.begin(ssid, pass, ap_channel, ap_bssid_ptr);
+        const uint32_t start2 = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - start2 < 10000) delay(200);
+      }
       if (WiFi.status() == WL_CONNECTED) {
         cfg_.wifi_channel = (uint8_t)WiFi.channel();
         Serial.printf("[klinto3] wifi up ssid=%s channel=%u ip=%s\n", ssid,
@@ -655,9 +701,11 @@ void KlintoNode::loop() {
         Serial.printf("[klinto] gateway follows AP channel=%d\n", wifi_channel);
         cell_.lock_gateway((uint8_t)wifi_channel, millis());
       }
-    } else if (cfg_.espnow_enabled) {
+    } else if (cfg_.espnow_enabled && !http_gateway_.wifiAttempting()) {
       /* STA переподключается и сам обходит каналы — возвращаем радио соты на
-       * рабочий канал, чтобы маяки не терялись между попытками. */
+       * рабочий канал, чтобы маяки не терялись между попытками. Но НЕ во время
+       * попытки подключения: сдвиг радио посреди auth к AP на другом канале
+       * рвёт handshake (reason=2) и STA не поднимается никогда. */
       espnow_.setChannel(cell_.channel());
     }
   }
@@ -686,7 +734,9 @@ bool KlintoNode::sinkSend(void *ctx, const kl_packet_t *pkt, uint8_t iface, uint
            pkt->type == KL_TYPE_OTA_NACK) {
     priority = KL_PRIO_OTA_IDLE;
   } else if (pkt->type == KL_TYPE_GW_BEACON || pkt->type == KL_TYPE_NODE_PRESENCE ||
-           pkt->type == KL_TYPE_RREQ) {
+           pkt->type == KL_TYPE_RREQ || pkt->type == KL_TYPE_FILE_MANIFEST ||
+           pkt->type == KL_TYPE_FILE_CHUNK || pkt->type == KL_TYPE_FILE_ACK) {
+    /* Файловый поток — фон: голос/сообщения идут вперёд, чанки по остатку эфира. */
     priority = KL_PRIO_LOW;
   }
   if (iface == KL_IFACE_LORA) {
@@ -740,6 +790,29 @@ void KlintoNode::sinkDeliver(void *ctx, const kl_packet_t *pkt, int16_t rssi, ui
   if (pkt->type == KL_TYPE_GW_BEACON || pkt->type == KL_TYPE_ACK || pkt->type == KL_TYPE_RREQ ||
       pkt->type == KL_TYPE_RREP) {
     return;
+  }
+  /* Файловый native-путь на шлюзе: дубль (transferId,seq) от второго ретранслятора
+   * не поднимаем на Hub повторно — файл на модуле не хранится, дедуп только кольцом. */
+  if ((pkt->type == KL_TYPE_FILE_MANIFEST || pkt->type == KL_TYPE_FILE_CHUNK ||
+       pkt->type == KL_TYPE_FILE_ACK) &&
+      (self->cfg_.role == KL_ROLE_GATEWAY || self->router_.mobile_gateway_active()) &&
+      ((pkt->flags & KL_FLAG_TO_INTERNET) || pkt->dst_id == KL_ANY_GATEWAY_ID)) {
+    uint64_t tid = 0;
+    uint32_t seq = 0;
+    bool parsed = false;
+    if (pkt->type == KL_TYPE_FILE_CHUNK) {
+      parsed = kl_file_decode_chunk(pkt->payload, pkt->payload_len, &tid, &seq, nullptr, nullptr);
+    } else if (pkt->type == KL_TYPE_FILE_MANIFEST) {
+      kl_file_manifest_t m = {};
+      parsed = kl_file_decode_manifest(pkt->payload, pkt->payload_len, &m);
+      tid = m.transfer_id;
+    } else {
+      kl_file_ack_t a = {};
+      parsed = kl_file_decode_ack(pkt->payload, pkt->payload_len, &a);
+      tid = a.transfer_id;
+      seq = a.window_start;
+    }
+    if (parsed && tid && !self->file_transit_.should_forward(tid, seq, kl_uptime_ms())) return;
   }
   if ((self->cfg_.role == KL_ROLE_GATEWAY || self->router_.mobile_gateway_active()) &&
       ((pkt->flags & KL_FLAG_TO_INTERNET) || pkt->dst_id == KL_ANY_GATEWAY_ID)) {

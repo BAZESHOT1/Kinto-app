@@ -25,6 +25,15 @@ bool starts_with(const char *s, const char *prefix) {
   return s && prefix && strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+/* Код mbedTLS последней TLS-ошибки: без него «status=-1» неотличим от обрыва TCP. */
+void log_tls_error(WiFiClientSecure &client) {
+  char err[96];
+  err[0] = '\0';
+  client.lastError(err, sizeof(err));
+  Serial.printf("[gw] tls err heap=%u largest=%u: %s\n", (unsigned)ESP.getFreeHeap(),
+                (unsigned)ESP.getMaxAllocHeap(), err);
+}
+
 void trim_trailing_slashes(char *url) {
   if (!url) return;
   size_t n = strlen(url);
@@ -77,7 +86,11 @@ void HttpGatewayTransport::init(const kl_config_t *cfg) {
     kl_hex_encode(cfg_.temp_mesh_key, sizeof(cfg_.temp_mesh_key), key_hex_, sizeof(key_hex_),
                   false);
   }
-  if (tls_) tls_client_.setInsecure();
+  if (tls_) {
+    tls_client_.setInsecure();
+    tls_client_.setHandshakeTimeout(30);
+  }
+  if (cfg_.wifi_channel >= 1 && cfg_.wifi_channel <= 13) wifi_channel_ = cfg_.wifi_channel;
   cursor_ = 0;
   body_len_ = 0;
   parse_pos_ = 0;
@@ -142,9 +155,11 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
       memcpy(sta.sta.ssid, ssid, strnlen(ssid, sizeof(sta.sta.ssid)));
       memcpy(sta.sta.password, pass, strnlen(pass, sizeof(sta.sta.password)));
     }
-    /* Каждая третья попытка (и все, пока канал неизвестен) — по всем каналам: роутер мог сменить канал. */
-    sta.sta.channel = (wifi_attempts_ % 3 == 0) ? 0 : wifi_channel_;
-    sta.sta.bssid_set = false;
+    /* Известный канал AP — подключаемся сразу на нём; неизвестен (никогда не подключались) — 0 = полный скан.
+     * Во время попытки радио не трогаем вообще (см. KlintoNode::loop): сдвиг канала посреди auth = reason=2. */
+    sta.sta.channel = wifi_channel_;
+    /* bssid_set не сбрасываем: драйверный конфиг после boot-begin уже пинит BSSID AP,
+     * а без пина auth на HT40/ch12-13 срывается чаще. */
     esp_wifi_disconnect();
     esp_wifi_set_config(WIFI_IF_STA, &sta);
   }
@@ -159,9 +174,11 @@ bool HttpGatewayTransport::connected() const {
 }
 
 bool HttpGatewayTransport::open_request(const String &url) {
-  http_.setReuse(true);
-  http_.setTimeout(4000);
-  http_.setConnectTimeout(5000);
+  /* TLS держим без reuse: сервер/Cloudflare закрывает простаивающее соединение, а повторное
+   * использование мёртвого TLS-контекста даёт транспортный -1 до ответа. Plain HTTP keep-alive оставляем. */
+  http_.setReuse(!tls_);
+  http_.setTimeout(tls_ ? 15000 : 4000);
+  http_.setConnectTimeout(tls_ ? 15000 : 5000);
   /* Память C3: TLS-контекст занимает ~45 КБ. Старый обязан освободиться до нового рукопожатия, а без запаса кучи
    * рукопожатие не начинаем — иначе Wi-Fi остаётся без буферов и шлюз встаёт целиком. */
   if (tls_ && !tls_client_.connected()) {
@@ -282,6 +299,7 @@ bool HttpGatewayTransport::post(const String &url, const char *body, size_t len)
     Serial.printf("[TRACE 3/4] GW->HUB: uplink ok status=%d\n", code);
   } else {
     Serial.printf("[TRACE 3/4] GW->HUB: uplink failed status=%d\n", code);
+    if (code < 0 && tls_) log_tls_error(tls_client_);
   }
   return ok;
 }
@@ -371,6 +389,7 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   add_auth_headers();
   const int code = http_.GET();
   if (code < 200 || code >= 300) {
+    if (code < 0 && tls_) log_tls_error(tls_client_);
     http_.end();
     if (code < 0) release();
     Serial.printf("[gw] downlink poll failed: %d\n", code);

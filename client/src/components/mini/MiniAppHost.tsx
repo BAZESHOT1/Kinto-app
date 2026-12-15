@@ -183,12 +183,20 @@ export function clearMiniPool() {
  * Хост пула в _layout: поверх стека. Полный экран edge-to-edge: хост растянут на всё
  * окно (отрицательные смещения отменяют отступы padded-контента AppShell — абсолютная
  * позиция в RN/web считается от padding-box родителя, поэтому прежние положительные
- * shell.padding* вдвойне урезали кадр). Никакого дополнительного padding кадра нет:
- * страница внутри iframe/WebView сама обрабатывает safe-area (viewport-fit=cover +
- * env(safe-area-inset-*)); без viewport-fit платформенный viewport и так урезан
- * системой. Контейнер кадра прозрачен — до загрузки страницы виден фон приложения,
- * после — только фон самой страницы во всю ширину/высоту, включая зоны под
- * island/home-indicator. Хост существует только при непустом пуле (absolutely
+ * shell.padding* вдвойне урезали кадр).
+ *
+ * Safe-area: padding кадра — в MiniEntry ниже, НЕ здесь: бокс кадра
+ * получает padding = insets (useShellMetrics), поэтому контент приложения
+ * начинается ниже Dynamic Island/статус-бара и выше home-indicator. До этого
+ * кадр был edge-to-edge до краёв окна и контент уходил под вырезы в расчёте
+ * на то, что страница сама держит env(safe-area-inset-*) — на практике
+ * контент оказывался под островом. Контейнер прозрачен: в safe-area зонах
+ * виден фон приложения, а не страницы, — фон страницы под остров больше не
+ * течёт, зато контент читаем (осознанный трейдофф). Страница внутри уже
+ * ужатого кадра видит его viewport: её env(safe-area) относительно кадра
+ * внутри паддированного бокса ≈ 0, двойного отступа нет. Оверлеи хоста и
+ * кнопка закрытия — вне паддированного бокса (см. MiniEntry).
+ * Хост существует только при непустом пуле (absolutely
  * positioned) — на раскладку AppShell и позицию скролла чатов не влияет.
  */
 export function MiniAppHost() {
@@ -244,7 +252,9 @@ const METHODS = new Set([
 function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const theme = useTheme();
   // Только настоящие safe-area инсеты (без shell-довесков +16/+12): кнопка закрытия
-  // сидит на insets.top/left + 12, сам кадр при этом edge-to-edge (см. MiniAppHost).
+  // сидит на insets.top/left + 12 от края окна, а бокс кадра ниже паддится ровно
+  // инсетами — кнопка оказывается в 12px внутри контентной зоны кадра, без двойного
+  // смещения (сама кнопка вне паддированного бокса, см. разметку).
   const shell = useShellMetrics();
   const id = desc.id;
   // Офлайн-запись пула: кадр и grants-снапшот поднимаются сразу из кэша запуска (без сети).
@@ -816,9 +826,23 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Полный экран без рамки: радиуса/полей нет, фон прозрачен (страница красит
-          всё окно сама; splash/error-оверлеи ниже при этом имеют свой фон). */}
+      {/* Полный экран без рамки: радиуса/полей нет, фон прозрачен. Кадр (iframe/
+          WebView) живёт в паддированном по safe-area-инсетам боксе — контент
+          приложения не уходит под Dynamic Island/статус-бар/home-indicator.
+          Паддинг применяется одинаково к активному и неактивному (пул, opacity 0)
+          кадрам: MiniEntry рендерится в одной структуре независимо от active,
+          геометрия при переактивации не прыгает. Splash/error-оверлеи ниже —
+          siblings снаружи паддированного бокса (full-bleed на всё окно, свой фон). */}
       <View style={{ flex: 1, overflow: 'hidden', backgroundColor: 'transparent' }}>
+        <View
+          style={{
+            flex: 1,
+            paddingTop: shell.insets.top || 0,
+            paddingRight: shell.insets.right || 0,
+            paddingBottom: shell.insets.bottom || 0,
+            paddingLeft: shell.insets.left || 0,
+          }}
+        >
         {!failed && info ? (
           <MiniFrame
             key={mountKey}
@@ -837,6 +861,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             controlsRef={controls}
           />
         ) : null}
+        </View>
         {failed ? (
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
             <AppIcon app={iconApp} size={64} />
@@ -856,8 +881,11 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           </View>
         ) : null}
       </View>
-      {/* Кнопка закрытия: отступ только safe-area (insets + 12), иначе ушла бы
-          под Dynamic Island/статус-бар. Прозрачность 60% в покое (не мешает тапам
+      {/* Кнопка закрытия: отступ только safe-area (insets + 12 от края окна), иначе ушла бы
+          под Dynamic Island/статус-бар. Стоит ВНЕ паддированного бокса кадра: её
+          insets+12 считается от края окна, а контент кадра начинается с insets —
+          итого кнопка на 12px внутри контентной зоны, без двойного смещения.
+          Прозрачность 60% в покое (не мешает тапам
           по контенту приложения сильнее нынешнего), полное стекло при нажатии. */}
       <Pressable
         onPress={close}

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.23",
+    "version": "1.32.24",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "automatic",
@@ -114,7 +114,10 @@
         ],
         "FirebaseAppDelegateProxyEnabled": true,
         "NSMicrophoneUsageDescription": "Kinto использует микрофон для записи голосовых сообщений.",
-        "NSPhotoLibraryUsageDescription": "Kinto открывает галерею, чтобы отправлять фото и видео и ставить фон чатов и профиля."
+        "NSPhotoLibraryUsageDescription": "Kinto открывает галерею, чтобы отправлять фото и видео и ставить фон чатов и профиля.",
+        "NSFaceIDUsageDescription": "Kinto использует Face ID, чтобы разблокировать приложение без ввода PIN-кода.",
+        "NSCameraUsageDescription": "Kinto открывает камеру в мини-приложениях, только когда вы сами её запускаете.",
+        "NSSpeechRecognitionUsageDescription": "Kinto распознаёт голосовые сообщения в текст на устройстве, без отправки звука в сеть."
       }
     },
     "android": {

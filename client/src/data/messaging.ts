@@ -153,6 +153,10 @@ export interface AttachSendOptions {
   replyTo?: string;
   clientId?: string;
   signal?: AbortSignal;
+  /** Принудительно отправить файлы через kMesh (тест mesh-пути при живом интернете). */
+  forceMeshFile?: boolean;
+  /** Профиль транспорта mesh-файла: 'espnow' | 'lora' (без него — по INFO модуля). */
+  meshFileTransport?: 'espnow' | 'lora';
   /** Сжать как аватар (меньше maxDim). */
   avatar?: boolean;
   /** Опубликовать от имени канала (для owner/admin/mod с правом publish). */
@@ -269,6 +273,8 @@ export async function sendMessage(
     httpOnly?: boolean;
     /** Опрос (kind='poll'): метаданные уйдут в header.poll (hub-visible). */
     poll?: { question: string; options: string[]; multiple: boolean; anonymous: boolean };
+    /** Пропустить HTTP и сразу отдать конверт в kMesh (mesh-файл: объект уже на Hub). */
+    forceMeshEnvelope?: boolean;
   } = {},
 ): Promise<ViewMessage> {
   const clientId = opts.clientId ?? `loc-${Math.random().toString(16).slice(2, 10)}-${Date.now()}`;
@@ -453,6 +459,7 @@ export async function sendMessage(
   try {
     // Нет транспорта — не ждём HTTP-таймаут, сразу mesh/outbox.
     if (skipHttp) throw timeoutError('offline_transport');
+    if (opts.forceMeshEnvelope) throw timeoutError('forced_mesh');
     const uploadBudget = online && !meshAvailable
       ? MESH_UPLOAD_TIMEOUT_MS
       : Math.max(1_500, Math.min(MESH_UPLOAD_TIMEOUT_MS, STARTUP_HTTP_BUDGET_MS - (Date.now() - httpStartedAt)));
@@ -514,9 +521,21 @@ export async function sendMessage(
     // deliverMeshText — серверный чат уходит на Hub через шлюз (Hub превратит маркер в медиа),
     // E2E-чат — только напрямую пиру под ключом чата: открытую запись Hub получать не должен.
     const voice = payload.file?.mime === MESH_VOICE_MIME ? payload.file : undefined;
-    const viaMesh = voice?.data
-      ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1, voice.name), clientId)
-      : await sendViaMesh(chatId, item);
+    // Mesh-файл: объект уже собран Hub'ом — конверт регистрируем через Hub (mesh-envelope),
+    // чтобы получатель вне кластера отправителя нашёл сообщение и объект (куски — по открытию).
+    let viaMesh = false;
+    if (!voice?.data && opts.forceMeshEnvelope) {
+      const { sendEnvelopeViaData } = await import('../modules/meshHttp');
+      viaMesh = await sendEnvelopeViaData(chatId, {
+        kind, nonce, ciphertext,
+        scheme: header.scheme, keyVersion: header.keyVersion, clientId, replyTo: opts.replyTo,
+      }).catch(() => false);
+    }
+    if (!viaMesh) {
+      viaMesh = voice?.data
+        ? await sendTextViaMesh(chatId, meshVoiceText(voice.data, voice.duration ?? 1, voice.name), clientId)
+        : await sendViaMesh(chatId, item);
+    }
     console.log('[msg]', 'http failed, via mesh', { viaMesh, chatId });
     if (viaMesh) {
       // Оставляем сообщение в очереди: получатель уже увидел его через mesh,
@@ -1680,6 +1699,10 @@ export async function attachManyAndSendWithProgress(
       assertMediaTransport();
     }
     const prepared: NonNullable<MessagePayload['files']> = [];
+    // Офлайн (или принудительно для теста): файлы уходят чанками по kMesh на Hub,
+    // а не uploadBytesWithProgress (тот по HTTP не пройдёт без интернета).
+    const wantMeshFile = !opts.scheduledAt && (opts.forceMeshFile === true || !useStore.getState().transportOnline);
+    const meshEncIndexes: number[] = [];
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i]!;
       if (opts.signal?.aborted) throw abortError();
@@ -1709,15 +1732,38 @@ export async function attachManyAndSendWithProgress(
       }
       const sketch = await blurOfImage(compressed.bytes, compressed.mime);
       callbacks.onStage?.('encrypt');
-      const encrypted = encryptFileBytes(compressed.bytes);
-      const uploaded = await uploadBytesWithProgress(encrypted.bytes, {
-        onStage: (stage) => callbacks.onStage?.(stage),
-        onProgress: (progress) => callbacks.onProgress?.((i + progress) / files.length),
-        signal: opts.signal,
-      });
+      let uploaded: { objectId: string } | null = null;
+      let fileKeyB64 = '';
+      if (wantMeshFile) {
+        // Шифртекст кэшируем под clientId: повтор после убийства приложения
+        // продолжит ту же mesh-передачу с последнего ACK-чанка (resume).
+        const { meshEncryptedCached, uploadEncryptedViaMesh } = await import('../modules/meshFile');
+        callbacks.onStage?.('upload');
+        const encCached = await meshEncryptedCached(clientId, i, compressed.bytes, {
+          name: file.name, mime: compressed.mime, chatId,
+        });
+        fileKeyB64 = toB64u(encCached.rawKey);
+        meshEncIndexes.push(i);
+        uploaded = await uploadEncryptedViaMesh(encCached.bytes, chatId, {
+          name: file.name,
+          mime: compressed.mime,
+          transport: opts.meshFileTransport,
+          transferId: `${clientId}-${i}`,
+          signal: opts.signal,
+          onProgress: (p) => callbacks.onProgress?.((i + 0.25 + p.fraction * 0.65) / files.length),
+        });
+      } else {
+        const encrypted = encryptFileBytes(compressed.bytes);
+        fileKeyB64 = toB64u(encrypted.rawKey);
+        uploaded = await uploadBytesWithProgress(encrypted.bytes, {
+          onStage: (stage) => callbacks.onStage?.(stage),
+          onProgress: (progress) => callbacks.onProgress?.((i + progress) / files.length),
+          signal: opts.signal,
+        });
+      }
       prepared.push({
         id: uploaded.objectId,
-        key: toB64u(encrypted.rawKey),
+        key: fileKeyB64,
         name: file.name,
         mime: compressed.mime,
         size: compressed.bytes.length,
@@ -1740,6 +1786,7 @@ export async function attachManyAndSendWithProgress(
           clientId,
           signal: opts.signal,
           asChannel: opts.asChannel,
+          ...(wantMeshFile ? { forceMeshEnvelope: true } : {}),
         });
     // Конверт доставлен / запланирован / надёжно в outbox — байты больше не нужны.
     // localFallback (нет ключей) ничего durable не создаёт: байты тогда оставляем для повтора.
@@ -1747,7 +1794,15 @@ export async function attachManyAndSendWithProgress(
       message.delivered ||
       Boolean(message.scheduledId) ||
       (await listOutbox().catch(() => [] as OutboxItem[])).some((i) => i.clientId === clientId || i.id === clientId);
-    if (durable) await clearPersistedBytes(clientId).catch(() => undefined);
+    if (durable) {
+      await clearPersistedBytes(clientId).catch(() => undefined);
+      // Кэш шифртекста mesh-пути: чистим и когда повтор ушёл обычным HTTP-путём
+      // (предыдущая офлайн-попытка с тем же clientId могла его создать).
+      const { clearMeshEncryptedCached } = await import('../modules/meshFile');
+      for (const idx of meshEncIndexes.length ? meshEncIndexes : files.map((_, i2) => i2)) {
+        await clearMeshEncryptedCached(clientId, idx).catch(() => undefined);
+      }
+    }
     callbacks.onDone?.(message);
     return message;
   } catch (e) {
@@ -1880,7 +1935,17 @@ export async function openMessageFile(vm: ViewMessage): Promise<{ bytes: Uint8Ar
   if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
     return { bytes: await meshVoiceToWav(vm.file.data, vm.file.name), mime: 'audio/wav', name: vm.file.name };
   }
-  const bytes = await downloadObject(vm.file.id);
+  let bytes = await downloadObject(vm.file.id);
+  if (!bytes) {
+    // Офлайн-получатель: объект на Hub, телефон дотягивается только по kMesh —
+    // тянем кусками mesh-part (resume по кускам в kv, сверка sha256 в конце).
+    try {
+      const { downloadObjectViaMesh } = await import('../modules/meshFile');
+      bytes = await downloadObjectViaMesh(vm.file.id);
+    } catch {
+      bytes = null;
+    }
+  }
   if (!bytes) return null;
   const plain = decryptFileBytes(fromB64u(vm.file.key), bytes);
   return { bytes: plain, mime: vm.file.mime, name: vm.file.name };
