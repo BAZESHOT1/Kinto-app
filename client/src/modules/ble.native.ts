@@ -33,6 +33,7 @@ import {
 import { updateClusterFromModule } from '../mesh/ClusterAwarenessService';
 import { parseModuleBleName } from './identity';
 import { AccessSession } from './accessSession';
+import { recordTrafficBytes } from './trafficReport';
 import { moduleInfoFromV1 } from './v1info';
 import { ClientFrameDecoder, ClientFrameType, encodeClientFrame } from '../kmesh/v1/protocol';
 
@@ -854,7 +855,14 @@ export class NativeBleTransport implements ModuleConnection {
     return this.info ?? info;
   }
 
+  /** Подсказка атрибуции трафика: текущий INFO этого соединения (до INFO — unknown). */
+  private trafficHint(): { hardwareId?: string; bleMod6?: string } {
+    return this.info ? { hardwareId: this.info.hardwareId, bleMod6: this.info.bleMod6 } : {};
+  }
+
   private handleChunk(chunk: Uint8Array): void {
+    // Koin-счётчик: все байты TX-характеристики до разбора кадров (см. trafficReport.ts).
+    if (chunk.length) recordTrafficBytes('down', chunk.length, this.trafficHint());
     if (chunk.length) {
       this.lastDataMs = Date.now();
       dbg(`rx ${chunk.length}b`);
@@ -1078,6 +1086,8 @@ export class NativeBleTransport implements ModuleConnection {
         } finally {
           if (timer) clearTimeout(timer);
         }
+        // Koin-счётчик: только фактически записанные куски GATT (упавшие — не считаем).
+        recordTrafficBytes('up', chunk.length, this.trafficHint());
         onProgress?.(Math.min(offset + chunkSize, frame.length), frame.length);
         if (offset + chunkSize < frame.length) await delay(withoutResponse ? 8 : 24);
       }

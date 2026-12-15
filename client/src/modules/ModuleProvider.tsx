@@ -35,6 +35,7 @@ import { emitKmeshFeed, emitKmeshHistory, emitKmeshSearch, emitKmeshAudio, emitK
 import { setActiveKMeshV1 } from '../kmesh/v1/runtime';
 import { startMobileGateway, type MobileGatewayHandle } from '../kmesh/v1/mobileGateway';
 import { startMeshForegroundService, stopMeshForegroundService } from './background';
+import { flushKoinTraffic, getTrafficReporter, rememberKoinModuleMacs } from './trafficReport';
 import { watchModuleLinks } from './linkNotice';
 import { classifyModuleName, decodeOwnerClaimToken, parseModuleBleName } from './identity';
 import { loadCachedIdentity, refreshCachedIdentity, saveCachedIdentity } from '../kmesh/v1/identity';
@@ -243,6 +244,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const detachCurrent = useCallback(async () => {
+    // Koin: перед закрытием сессии пробуем унести накопленные BLE-дельты.
+    void flushKoinTraffic().catch(() => undefined);
     mobileGatewayRef.current?.stop();
     mobileGatewayRef.current = null;
     unsubEnvelopeRef.current?.();
@@ -343,6 +346,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       unsubDisconnectRef.current?.();
       unsubDisconnectRef.current = transport.onDisconnect(() => {
         if (connectionRef.current !== transport) return;
+        // Koin: разрыв модуля — удобный момент отправить накопленные дельты.
+        void flushKoinTraffic().catch(() => undefined);
         mobileGatewayRef.current?.stop();
         mobileGatewayRef.current = null;
         // Службу не останавливаем: без неё Android замораживает приложение в фоне и замену модулю никто не найдёт.
@@ -1430,6 +1435,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
           for (const item of remote.modules ?? []) {
             if (item.mod6) ownedMod6.add(String(item.mod6).toLowerCase());
           }
+          // Koin-трафик: карта mod6→MAC сеет атрибуцию для INFO без hardwareId.
+          rememberKoinModuleMacs(remote.modules ?? []);
           // Запоминаем список своих модулей: без интернета автоподключение работает по нему.
           void kv.set('kl:owned-mod6', JSON.stringify([...ownedMod6])).catch?.(() => undefined);
         } catch {
@@ -1739,6 +1746,17 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
       unsub();
     };
+  }, []);
+
+  /* Koin-трафик: пока приложение в foreground, раз в 15 минут уносим
+   * накопленные BLE-дельты, если они есть (пустой flush запрос не шлёт). */
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (AppState.currentState !== 'active') return;
+      if (!getTrafficReporter().pendingBytes()) return;
+      void flushKoinTraffic().catch(() => undefined);
+    }, 15 * 60_000);
+    return () => clearInterval(timer);
   }, []);
 
   /* Страховка от «connect/close»-цикла: если GATT уже открыт и модуль прислал

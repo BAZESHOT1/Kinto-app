@@ -19,6 +19,7 @@ import {
 } from './protocol';
 import { ClientFrameDecoder, ClientFrameType } from '../kmesh/v1/protocol';
 import { AccessSession } from './accessSession';
+import { recordTrafficBytes } from './trafficReport';
 import { moduleInfoFromV1 } from './v1info';
 import {
   ModuleTransportError,
@@ -744,10 +745,16 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
     });
   }
 
+  private trafficHint(): { hardwareId?: string; bleMod6?: string } {
+    return this.info ? { hardwareId: this.info.hardwareId, bleMod6: this.info.bleMod6 } : {};
+  }
+
   private readonly onRxValue = (event: { target?: { value?: DataView | null } }) => {
     const view = event.target?.value;
     if (!view) return;
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    // Koin-счётчик: байты TX до разбора кадров (см. trafficReport.ts).
+    if (bytes.byteLength) recordTrafficBytes('down', bytes.byteLength, this.trafficHint());
     for (const handler of this.rawHandlers) {
       try {
         handler(bytes.slice());
@@ -863,6 +870,8 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
         const chunk = frame.slice(offset, offset + this.chunkSize);
         try {
           await target.writeValue(chunk);
+          // Koin-счётчик: только фактически записанные куски GATT.
+          recordTrafficBytes('up', chunk.length, this.trafficHint());
           offset += chunk.length;
         } catch (error) {
           /* Длинную запись принимают не все стеки: дальше шлём по 20 байт. */

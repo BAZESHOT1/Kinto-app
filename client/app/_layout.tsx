@@ -50,6 +50,7 @@ import { takeUnsentMeshTexts, queueMeshTextForServer } from '../src/modules/mesh
 import { onLongMessage } from '../src/data/longText';
 import { invalidateStickerInfo } from '../src/data/stickers';
 import { flushPeerPending, onPeerEvent } from '../src/modules/meshPeer';
+import { flushKoinTraffic } from '../src/modules/trafficReport';
 import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
@@ -844,6 +845,8 @@ function RealtimeBridge() {
       void probeHub();
       forceReconnect();
       catchUp();
+      // Koin: накопленные BLE-счётчики уходят дельтами (пусто — без запроса).
+      void flushKoinTraffic().catch(() => undefined);
     });
 
     // Fallback, пока сокет недоступен: проверяем Hub по HTTP и возвращаем

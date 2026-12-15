@@ -389,6 +389,15 @@ export interface KoinBuyResult {
   sellerUsername?: string | null;
 }
 
+/** Один отчёт о BLE-трафике через модуль за день (POST /v1/koin/traffic). */
+export interface KoinTrafficReport {
+  moduleMac: string;
+  bytesUp: number;
+  bytesDown: number;
+  /** UTC-день потока в формате YYYY-MM-DD. */
+  day: string;
+}
+
 /** Идемпотентный clientId для денежных операций Hub (transfer/buyModule). */
 function koinClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -3167,6 +3176,12 @@ export const api = {
     req<{ ok: true; modules: KoinMarketModule[] }>('/v1/koin/modules-for-sale'),
   koinMyEscrows: () =>
     req<{ ok: true; asBuyer?: KoinEscrow[]; asSeller?: KoinEscrow[]; escrows?: KoinEscrow[] }>('/v1/koin/escrows'),
+  /** Дельты BLE-трафика по модулям за дни (Hub копит upsert'ом; свои модули не тарифицируются). */
+  koinReportTraffic: (reports: KoinTrafficReport[]) =>
+    req<{ ok: true; accepted: number }>('/v1/koin/traffic', {
+      method: 'POST',
+      body: JSON.stringify({ reports }),
+    }),
   koinConfirmHandover: (escrowId: string) =>
     req<{ ok: true; status?: string }>(`/v1/koin/escrows/${encodeURIComponent(escrowId)}/confirm-handover`, { method: 'POST' }),
   koinAppealEscrow: (escrowId: string, reason: string) =>
