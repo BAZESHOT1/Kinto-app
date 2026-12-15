@@ -35,6 +35,7 @@ import {
   KeyboardController,
   useKeyboardHandler,
 } from 'react-native-keyboard-controller';
+import { runOnJS } from 'react-native-reanimated';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
 import { useShellMetrics } from '../../../src/components/AppShell';
@@ -1571,6 +1572,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // События KC: iOS шлёт start с полной высотой, Android — move с текущей,
   // поэтому open выводим из height>0 || progress>0 на любом событии; стейт и
   // панель трогаем только на переходе флага.
+  // ВАЖНО: KC вызывает обработчики на UI-потоке (worklet-обёртка в internal.ts
+  // зовёт functionToCall напрямую), поэтому хендлеры обязаны быть worklet'ами,
+  // а JS-состояние трогаем только через runOnJS. Обычная функция здесь приходит
+  // на UI-рантайм host-объектом и падает «Object is not a function» при первом
+  // же событии клавиатуры (краш 1.32.21, класс perf.ts useFrameCallback).
   function syncKeyboardOpen(open: boolean) {
     if (keyboardOpenRef.current === open) return;
     keyboardOpenRef.current = open;
@@ -1579,11 +1585,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }
   useKeyboardHandler(
     {
-      onStart: (e) => syncKeyboardOpen(e.height > 0 || e.progress > 0),
-      onMove: (e) => syncKeyboardOpen(e.height > 0 || e.progress > 0),
-      onInteractive: (e) => syncKeyboardOpen(e.height > 0 || e.progress > 0),
+      onStart: (e) => {
+        "worklet";
+        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+      },
+      onMove: (e) => {
+        "worklet";
+        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+      },
+      onInteractive: (e) => {
+        "worklet";
+        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+      },
       onEnd: (e) => {
-        syncKeyboardOpen(e.height > 0 || e.progress > 0);
+        "worklet";
+        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
         // Прокрутки по клавиатуре нет: KAV уже поднял композер, позицию ленты
         // держит неизменный inverted-offset. Автоскролл — только по append'у хвоста.
       },
