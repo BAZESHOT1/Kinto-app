@@ -1,7 +1,10 @@
 /** Окно мини-приложения (Android/iOS): WebView, навигация ограничена адресом приложения. Протокол — см. MiniFrame.tsx.
  *
  * Надёжность: watchdog 8 секунд после загрузки (onLoadEnd) без ответа SDK 'ready'
- * -> onLoadError; onError/onHttpError(>=400) до первого успешного init -> onLoadError;
+ * -> onLoadError; до первого onLoadEnd действует стартовый grace-период 20 секунд
+ * (холодный WebView на слабом устройстве может грузиться дольше 8 секунд — иначе
+ * watchdog срабатывал до загрузки страницы); onError/onHttpError(>=400)/
+ * onRenderProcessGone до первого успешного init -> onLoadError;
  * вызовы onCall ограничены таймаутом 15 секунд. canGoBack отслеживается через
  * onNavigationStateChange и отдаётся хосту через controls.goBack()/onNavState —
  * так Android hardware back сначала уходит в историю приложения (см. MiniAppHost).
@@ -36,6 +39,9 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { MiniFrameProps, MiniRpcResult } from './MiniFrame';
 
 const READY_WATCHDOG_MS = 8000;
+/** Grace до первого onLoadEnd: холодный старт WebView на слабом Android-устройстве
+ *  (спавн рендерера + TLS + парсинг) может превышать обычные 8 секунд watchdog'а. */
+const INITIAL_WATCHDOG_MS = 20000;
 const CALL_TIMEOUT_MS = 15000;
 
 /** Гонка с таймаутом: зависший onCall не должен вешать мини-приложение навсегда. */
@@ -95,18 +101,19 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     live.current.onLoadError?.(reason);
   }, [clearWatchdog]);
 
-  /** Watchdog «ready»: 8с с монтирования, перезапуск по onLoadEnd (8с ПОСЛЕ загрузки). */
-  const armWatchdog = React.useCallback(() => {
+  /** Watchdog «ready»: при монтировании — стартовый grace (INITIAL_WATCHDOG_MS),
+   *  перезапуск по onLoadEnd (READY_WATCHDOG_MS ПОСЛЕ загрузки). */
+  const armWatchdog = React.useCallback((ms: number = READY_WATCHDOG_MS) => {
     clearWatchdog();
     if (failed.current || readyOk.current) return;
-    watchdog.current = setTimeout(() => fail('timeout'), READY_WATCHDOG_MS);
+    watchdog.current = setTimeout(() => fail('timeout'), ms);
   }, [clearWatchdog, fail]);
 
   React.useEffect(() => {
     failed.current = false;
     readyOk.current = false;
     canGoBack.current = false;
-    armWatchdog();
+    armWatchdog(INITIAL_WATCHDOG_MS);
     return clearWatchdog;
   }, [url, armWatchdog, clearWatchdog]);
 
@@ -174,8 +181,12 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
         canGoBack.current = s.canGoBack;
         live.current.onNavState?.(s.canGoBack);
       }}
-      onLoadEnd={armWatchdog}
+      onLoadEnd={() => armWatchdog()}
       onError={() => fail('load')}
+      // Рендерер убит системой (нехватка памяти): страница мертва, но без этого
+      // обработчика кадр молча ждал бы watchdog; fail сразу показывает «Повторить»
+      // (retry перемонтирует WebView с новым рендерером).
+      onRenderProcessGone={() => fail('render_gone')}
       onHttpError={(e) => {
         const status = e.nativeEvent.statusCode;
         if (status >= 400) fail(`http_${status}`);

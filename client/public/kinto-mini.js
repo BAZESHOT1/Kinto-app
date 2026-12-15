@@ -92,7 +92,6 @@
  * id чата, хост создаст/откроет прямой чат с ним и вернёт его chatId.
  */
 (function () {
-  var native = typeof window.ReactNativeWebView !== 'undefined';
   var waiting = [];
   var pending = {};
   var backHandlers = [];
@@ -109,7 +108,11 @@
   }
   function post(msg) {
     msg.kinto = 1;
-    if (native) window.ReactNativeWebView.postMessage(JSON.stringify(msg));
+    // Нативный мост проверяем при каждой отправке, а не один раз при загрузке SDK:
+    // интерфейс может появиться позже выполнения скрипта — тогда ready() ушёл бы
+    // в window.parent (в нативном WebView это сам кадр, сообщение теряется навсегда).
+    var rnw = typeof window.ReactNativeWebView !== 'undefined' ? window.ReactNativeWebView : null;
+    if (rnw && typeof rnw.postMessage === 'function') rnw.postMessage(JSON.stringify(msg));
     else window.parent.postMessage(msg, '*');
   }
   function call(method, params) {
