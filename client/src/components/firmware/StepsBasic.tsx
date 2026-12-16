@@ -34,7 +34,7 @@ export function BoardStep({
             onChange({
               board: board.id,
               lora: config.lora
-                ? { ...config.lora, pins: recommendedPins(board.id) }
+                ? { ...config.lora, pins: recommendedPins(board.id, config.lora.chip) }
                 : config.lora,
               battery: config.battery
                 ? { ...config.battery, pin: recommendedBatteryPin(board.id) }

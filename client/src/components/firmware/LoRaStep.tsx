@@ -9,7 +9,9 @@ import { EmptyState } from '../EmptyState';
 import { SettingsInput } from '../settings/SettingsWidgets';
 import { Note, PillGroup, StepCard } from './FirmwareUI';
 import {
+  boardPreset,
   checkLoraPins,
+  chipNeedsBusy,
   formatSyncWord,
   parseSyncWord,
   recommendedPins,
@@ -120,6 +122,8 @@ export function LoRaStep({
   const issues = checkLoraPins(lora, config.board, config.battery?.enabled ? config.battery.pin : undefined);
   const errors = issues.filter((issue) => issue.kind === 'error');
   const warnings = issues.filter((issue) => issue.kind === 'warning');
+  const defaults = recommendedPins(config.board, lora.chip);
+  const busyNeeded = chipNeedsBusy(lora.chip);
 
   return (
     <View>
@@ -130,13 +134,18 @@ export function LoRaStep({
           { value: 'sx1278' as LoraChip, label: 'SX1278' },
           { value: 'sx1276' as LoraChip, label: 'SX1276' },
           { value: 'sx1262' as LoraChip, label: 'SX1262' },
+          { value: 'llcc68' as LoraChip, label: 'LLCC68' },
         ]}
         onChange={(chip) => {
-          const nextBusy =
-            chip === 'sx1262' && lora.pins.busy === undefined
-              ? recommendedPins(config.board).busy
-              : lora.pins.busy;
-          updateLora({ chip, pins: { ...lora.pins, busy: nextBusy } });
+          const chipDefaults = recommendedPins(config.board, chip);
+          updateLora({
+            chip,
+            pins: {
+              ...lora.pins,
+              // SX127x: BUSY нет; SX126x/LLCC68: сохраняем введённый, иначе рекомендуемый.
+              busy: chipNeedsBusy(chip) ? (lora.pins.busy ?? chipDefaults.busy) : undefined,
+            },
+          });
         }}
       />
 
@@ -190,7 +199,7 @@ export function LoRaStep({
           ПИНЫ ПОДКЛЮЧЕНИЯ
         </Text>
         <Text
-          onPress={() => updatePins(recommendedPins(config.board))}
+          onPress={() => updatePins(recommendedPins(config.board, lora.chip))}
           accessibilityRole="button"
           accessibilityLabel="Сбросить пины на рекомендуемые"
           style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}
@@ -220,13 +229,20 @@ export function LoRaStep({
           ))}
           <PinField
             label="BUSY"
-            optional={lora.chip !== 'sx1262'}
+            optional={!busyNeeded}
             value={lora.pins.busy}
             onChange={(value) => updatePins({ busy: value })}
-            placeholder={lora.chip === 'sx1262' ? 'обязателен' : 'только SX1262'}
+            placeholder={busyNeeded ? 'обязателен' : 'только SX126x/LLCC68'}
           />
         </View>
       </StepCard>
+
+      <Note icon="hardware-chip-outline" tone="accent">
+        По умолчанию для {boardPreset(config.board).title} + {lora.chip.toUpperCase()}: SCK {defaults.sck} · MISO{' '}
+        {defaults.miso} · MOSI {defaults.mosi} · CS {defaults.cs} · RST {defaults.rst} · IRQ {defaults.dio0}
+        {busyNeeded ? ` · BUSY ${defaults.busy ?? '—'}` : ''}. Такой модуль можно припаять заранее, до прошивки;
+        поля выше меняйте, только если разводка другая.
+      </Note>
 
       <View style={{ height: 12 }} />
       {errors.map((issue) => (
@@ -244,9 +260,9 @@ export function LoRaStep({
           Конфликтов пинов не найдено. Проверьте пайку и питание модуля 3.3 В.
         </Note>
       ) : null}
-      {lora.chip === 'sx1262' ? (
+      {busyNeeded ? (
         <Note icon="information-circle-outline" tone="accent">
-          Для SX1262 линия BUSY обязательна — без неё драйвер не дождётся готовности чипа.
+          Для {lora.chip.toUpperCase()} линия BUSY обязательна — без неё драйвер не дождётся готовности чипа.
         </Note>
       ) : null}
     </View>

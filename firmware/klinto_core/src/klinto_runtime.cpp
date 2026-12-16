@@ -242,7 +242,9 @@ bool KlintoNode::loadConfig() {
   if (KL_USE_LORA) {
     cfg_.lora_present = true;
 #ifdef KL_LORA_CHIP_ID
-    cfg_.lora.chip = (uint8_t)KL_LORA_CHIP_ID; /* 0 sx1278, 1 sx1262, 2 sx1276, 3 lr2021 */
+    cfg_.lora.chip = (uint8_t)KL_LORA_CHIP_ID; /* 0 sx1278, 1 sx1262, 2 sx1276, 3 lr2021, 4 llcc68 */
+#elif defined(KL_LORA_CHIP_LLCC68) && KL_LORA_CHIP_LLCC68
+    cfg_.lora.chip = KL_LORA_LLCC68;
 #else
     cfg_.lora.chip = KL_LORA_CHIP_SX1262 ? KL_LORA_SX1262 : KL_LORA_SX1278;
 #endif
@@ -528,7 +530,8 @@ bool KlintoNode::begin() {
     uint8_t radio_caps = 0;
     if (cfg_.lora_present) {
       radio_caps |= KL_RADIO_LORA;
-      radio_caps |= (cfg_.lora.chip == KL_LORA_SX1262 || cfg_.lora.chip == KL_LORA_LR2021) ? KL_RADIO_SX1262 : KL_RADIO_SX127X;
+      radio_caps |= (cfg_.lora.chip == KL_LORA_SX1262 || cfg_.lora.chip == KL_LORA_LLCC68 ||
+                     cfg_.lora.chip == KL_LORA_LR2021) ? KL_RADIO_SX1262 : KL_RADIO_SX127X;
     }
 #if KL_HAS_BLE
     radio_caps |= KL_RADIO_BLE;
@@ -1240,7 +1243,7 @@ static bool hw_parse(const char *p, HwParsed *o) {
         o->has_b = true; o->b_pin = v[0]; o->b_ratio = v[1];
         break;
       case 'c':
-        if (!hw_parse_ints(val, v, 1) || v[0] < 0 || v[0] > 3) return false;
+        if (!hw_parse_ints(val, v, 1) || v[0] < 0 || v[0] > (int)KL_LORA_LLCC68) return false;
         o->has_c = true; o->chip = v[0];
         break;
       case 'l':

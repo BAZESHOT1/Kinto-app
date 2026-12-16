@@ -15,6 +15,7 @@ import { nodeIdFromMac } from './ClusterMap';
 
 const CHIPS: Array<{ code: number; title: string }> = [
   { code: 1, title: 'SX1262' },
+  { code: 4, title: 'LLCC68' },
   { code: 0, title: 'SX1278' },
   { code: 2, title: 'SX1276' },
   { code: 3, title: 'LR2021' },

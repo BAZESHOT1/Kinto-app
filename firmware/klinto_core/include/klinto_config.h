@@ -119,11 +119,13 @@ enum kl_role_t : uint8_t {
   KL_ROLE_GATEWAY = 2  /* стационарный интернет-шлюз */
 };
 
+/* ID чипа попадает в NVS и в телеметрию: новые значения только в конец. */
 enum kl_lora_chip_t : uint8_t {
   KL_LORA_SX1278 = 0,
   KL_LORA_SX1262 = 1,
   KL_LORA_SX1276 = 2,
-  KL_LORA_LR2021 = 3
+  KL_LORA_LR2021 = 3,
+  KL_LORA_LLCC68 = 4
 };
 
 struct kl_lora_config_t {

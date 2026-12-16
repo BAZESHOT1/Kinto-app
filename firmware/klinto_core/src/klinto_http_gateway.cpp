@@ -119,9 +119,11 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
     release();
     Serial.println("[gw] wifi lost: mesh stays on the channel");
   }
-  /* Драйвер иногда «застревает» в отказах (reason=15) до перезагрузки, хотя роутер исправен. */
-  if (now_ms - wifi_down_since_ >= 300000u) {
-    Serial.println("[gw] wifi down 5 min: restart");
+  /* Драйвер иногда «застревает» в отказах (reason=15, а после flap'а connect отвечает
+   * ESP_ERR_WIFI_NOT_STARTED) до перезагрузки, хотя роутер исправен. 90 с: дольше без
+   * аплинка шлюз всё равно бесполезен для меша, а ребут поднимает драйвер заново. */
+  if (now_ms - wifi_down_since_ >= 90000u) {
+    Serial.println("[gw] wifi down 90s: restart");
     Serial.flush();
     ESP.restart();
   }
@@ -163,7 +165,13 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
     esp_wifi_disconnect();
     esp_wifi_set_config(WIFI_IF_STA, &sta);
   }
-  const esp_err_t rc = esp_wifi_connect();
+  esp_err_t rc = esp_wifi_connect();
+  /* ESP_ERR_WIFI_NOT_STARTED (0x300A): драйвер остановился после flap'а — поднимаем и пробуем ещё.
+   * Без этого все попытки до ребута возвращали 12298 и шлюз простаивал минуты. */
+  if (rc == ESP_ERR_WIFI_NOT_STARTED) {
+    esp_wifi_start();
+    rc = esp_wifi_connect();
+  }
   Serial.printf("[gw] wifi attempt %u rc=%d\n", (unsigned)wifi_attempts_, (int)rc);
 }
 

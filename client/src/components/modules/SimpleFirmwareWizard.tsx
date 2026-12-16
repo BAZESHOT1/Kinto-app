@@ -19,6 +19,7 @@ import { SettingsInput, StatusBadge } from '../settings/SettingsWidgets';
 import {
   BOARDS,
   boardPreset,
+  chipNeedsBusy,
   recommendedBatteryPin,
   recommendedPins,
   type LoraChip,
@@ -151,12 +152,13 @@ export function SimpleFirmwareWizard({
   const [moduleName, setModuleName] = React.useState('');
   const [batteryRatio, setBatteryRatio] = React.useState(2);
   const [loraChip, setLoraChip] = React.useState<LoraChip>('sx1262');
-  const [loraPins, setLoraPins] = React.useState<LoraPins>(() => recommendedPins('esp32c3'));
+  const [loraPins, setLoraPins] = React.useState<LoraPins>(() => recommendedPins('esp32c3', 'sx1262'));
   const [ledPin, setLedPin] = React.useState<number | undefined>(undefined);
 
   React.useEffect(() => {
-    setLoraPins(recommendedPins(board));
-    setLoraChip(board === 'esp32' ? 'sx1278' : 'sx1262');
+    const preset = boardPreset(board);
+    setLoraChip(preset.defaultChip);
+    setLoraPins(recommendedPins(board, preset.defaultChip));
   }, [board]);
   const [ssid, setSsid] = React.useState('');
   const [password, setPassword] = React.useState('');
@@ -267,6 +269,7 @@ export function SimpleFirmwareWizard({
   const usbHint = (id: FirmwareBoard): string => {
     if (id === 'esp32') return 'USB: micro-USB (обычно CP210x). Для прошивки подойдёт и UART-переходник.';
     if (id === 'esp32s3') return 'USB: нативный USB-OTG — используйте USB-порт, а не UART.';
+    if (id === 'esp32c6') return 'USB: нативный USB-C (USB Serial/JTAG).';
     if (id === 'esp32c5') return 'USB: нативный USB-C. Mesh работает в диапазоне 2.4 ГГц.';
     return 'USB: нативный USB-C, драйвер не нужен.';
   };
@@ -671,6 +674,7 @@ export function SimpleFirmwareWizard({
             {(
               [
                 { id: 'sx1262', title: 'SX1262', text: '868/915 МГц · нужен BUSY' },
+                { id: 'llcc68', title: 'LLCC68', text: '868/915 МГц · нужен BUSY · SF до 11' },
                 { id: 'sx1278', title: 'SX1278', text: 'Ra-02 · частота сети 868 МГц' },
                 { id: 'sx1276', title: 'SX1276', text: '868/915 МГц · RFM95' },
                 { id: 'lr2021', title: 'LR2021', text: 'новое поколение Semtech · нужен BUSY' },
@@ -683,12 +687,16 @@ export function SimpleFirmwareWizard({
                 subtitle={chip.text}
                 description=""
                 selected={loraChip === chip.id}
-                onPress={() => setLoraChip(chip.id)}
+                onPress={() => {
+                  setLoraChip(chip.id);
+                  // BUSY нужен только SX126x/LLCC68/LR2021: у SX127x поле убираем.
+                  setLoraPins((prev) => ({ ...prev, busy: recommendedPins(board, chip.id).busy }));
+                }}
               />
             ))}
             <StepCard>
-              {(Object.keys(recommendedPins(board)) as Array<keyof LoraPins>)
-                .filter((key) => key !== 'busy' || loraChip === 'sx1262' || loraChip === 'lr2021')
+              {(Object.keys(recommendedPins(board, loraChip)) as Array<keyof LoraPins>)
+                .filter((key) => key !== 'busy' || chipNeedsBusy(loraChip))
                 .map((key) => (
                   <SettingsInput
                     key={key}
@@ -706,13 +714,19 @@ export function SimpleFirmwareWizard({
                       }
                     }}
                     keyboardType="numeric"
-                    placeholder={`GPIO (реком. ${recommendedPins(board)[key] ?? '—'})`}
+                    placeholder={`GPIO (реком. ${recommendedPins(board, loraChip)[key] ?? '—'})`}
                     accessibilityLabel={`Пин LoRa ${key}`}
                     maxLength={2}
                   />
                 ))}
             </StepCard>
             <View style={{ height: 10 }} />
+            <Note icon="hardware-chip-outline" tone="accent">
+              {(() => {
+                const d = recommendedPins(board, loraChip);
+                return `По умолчанию для ${boardPreset(board).title} + ${loraChip.toUpperCase()}: SCK ${d.sck} · MISO ${d.miso} · MOSI ${d.mosi} · CS ${d.cs} · RST ${d.rst} · IRQ ${d.dio0}${chipNeedsBusy(loraChip) ? ` · BUSY ${d.busy ?? '—'}` : ''}. Такой модуль можно припаять заранее, до прошивки.`;
+              })()}
+            </Note>
             <Note icon="information-circle-outline" tone="neutral">
               Частоту и модуляцию LoRa (868.95 МГц, SF7, BW250) задаёт сервер — они общие для всей сети.
             </Note>

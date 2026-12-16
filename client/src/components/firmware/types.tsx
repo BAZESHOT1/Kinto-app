@@ -9,7 +9,7 @@ export type FirmwareBoard = 'esp32c3' | 'esp32' | 'esp32s3' | 'esp32c6' | 'esp32
 export type FirmwareRole = 'gateway' | 'repeater' | 'wearable';
 /** wifi — Wi-Fi mesh (ESP-NOW); lora — только LoRa; wifi_lora — оба канала с мостом между ними. */
 export type FirmwareConnectivity = 'wifi' | 'wifi_lora' | 'lora';
-export type LoraChip = 'sx1278' | 'sx1276' | 'sx1262' | 'lr2021';
+export type LoraChip = 'sx1278' | 'sx1276' | 'sx1262' | 'lr2021' | 'llcc68';
 export type LoraFrequency = 433 | 868 | 915;
 export type LoraBandwidth = 125 | 250 | 500;
 
@@ -81,7 +81,10 @@ export interface BoardPreset {
   short: string;
   description: string;
   icon: 'hardware-chip-outline' | 'phone-portrait-outline' | 'flash-outline';
+  /** Пины LoRa по умолчанию (SPI + управление); BUSY нужен только SX126x/LLCC68/LR2021. */
   pins: LoraPins;
+  /** Чип LoRa, который предлагается первым для этой платы. */
+  defaultChip: LoraChip;
   batteryPin: number;
   /** Пины, занятые USB/UART — использовать для LoRa нельзя. */
   usbPins: number[];
@@ -91,6 +94,11 @@ export interface BoardPreset {
   inputOnlyPins: number[];
 }
 
+/**
+ * Платы и рекомендуемые пины LoRa.
+ * ВАЖНО: зеркало services/hub/src/routes/firmware.ts и services/firmware-builder/server.mjs;
+ * полная таблица с обоснованием каждого пина — docs/firmware-pinout.md.
+ */
 export const BOARDS: BoardPreset[] = [
   {
     id: 'esp32c3',
@@ -98,7 +106,9 @@ export const BOARDS: BoardPreset[] = [
     short: 'C3 · Wi-Fi + BLE 5 · USB-C',
     description: 'Компактная плата с нативным USB. Хороша для носимых модулей и ретрансляторов.',
     icon: 'hardware-chip-outline',
-    pins: { sck: 4, miso: 5, mosi: 6, cs: 7, rst: 3, dio0: 2, busy: 10 },
+    // USB 18/19, strapping 2/8/9, АЦП батареи обычно GPIO0.
+    pins: { sck: 4, miso: 5, mosi: 6, cs: 7, rst: 3, dio0: 1, busy: 10 },
+    defaultChip: 'sx1262',
     batteryPin: 0,
     usbPins: [18, 19],
     strappingPins: [2, 8, 9],
@@ -110,7 +120,9 @@ export const BOARDS: BoardPreset[] = [
     short: 'ESP32 · Wi-Fi + BLE · micro-USB',
     description: 'Классический ESP32 с большим числом выводов и внешней антенной. Для шлюзов и стационарных точек.',
     icon: 'flash-outline',
-    pins: { sck: 18, miso: 19, mosi: 23, cs: 5, rst: 14, dio0: 26, busy: 27 },
+    // Flash 6–11, PSRAM 16/17, strapping 0/2/5/12/15, USB-UART 1/3.
+    pins: { sck: 18, miso: 19, mosi: 23, cs: 21, rst: 22, dio0: 26, busy: 27 },
+    defaultChip: 'sx1278',
     batteryPin: 34,
     usbPins: [1, 3],
     strappingPins: [0, 2, 5, 12, 15],
@@ -122,7 +134,9 @@ export const BOARDS: BoardPreset[] = [
     short: 'S3 · Wi-Fi + BLE 5 · USB-OTG',
     description: 'Двухъядерная плата с PSRAM-опциями. Подходит для шлюза с LoRa и OTA.',
     icon: 'hardware-chip-outline',
+    // Flash/PSRAM 26–37, USB 19/20, strapping 0/3/45/46.
     pins: { sck: 12, miso: 13, mosi: 11, cs: 10, rst: 9, dio0: 8, busy: 7 },
+    defaultChip: 'sx1262',
     batteryPin: 1,
     usbPins: [19, 20],
     strappingPins: [0, 3, 45, 46],
@@ -134,7 +148,9 @@ export const BOARDS: BoardPreset[] = [
     short: 'C6 · Wi-Fi 6 + BLE 5 · USB-C',
     description: 'Wi-Fi 6 и BLE 5 с нативным USB. Подходит для носимых модулей, ретрансляторов и шлюзов.',
     icon: 'hardware-chip-outline',
-    pins: { sck: 6, miso: 5, mosi: 4, cs: 7, rst: 3, dio0: 2, busy: 10 },
+    // Flash 24–30, USB 12/13, strapping 8/9/15.
+    pins: { sck: 4, miso: 5, mosi: 6, cs: 7, rst: 3, dio0: 2, busy: 10 },
+    defaultChip: 'sx1262',
     batteryPin: 0,
     usbPins: [12, 13],
     strappingPins: [8, 9, 15],
@@ -146,7 +162,8 @@ export const BOARDS: BoardPreset[] = [
     short: 'C5 · Wi-Fi 6 (2.4/5 ГГц) + BLE 5',
     description: 'Двухдиапазонный Wi-Fi 6 и BLE 5. Mesh работает в диапазоне 2.4 ГГц.',
     icon: 'hardware-chip-outline',
-    pins: { sck: 6, miso: 5, mosi: 4, cs: 7, rst: 3, dio0: 2, busy: 10 },
+    pins: { sck: 4, miso: 5, mosi: 6, cs: 7, rst: 3, dio0: 2, busy: 10 },
+    defaultChip: 'sx1262',
     batteryPin: 1,
     usbPins: [13, 14],
     strappingPins: [2, 7, 25, 27, 28],
@@ -184,7 +201,7 @@ export function defaultConfig(): FirmwareConfig {
     moduleToken: '',
     claimToken: '',
     lora: {
-      chip: 'sx1278',
+      chip: preset.defaultChip,
       frequencyMhz: 433,
       spreadingFactor: 9,
       bandwidthKhz: 125,
@@ -201,9 +218,21 @@ export function defaultConfig(): FirmwareConfig {
   };
 }
 
-/** Рекомендуемые пины LoRa для платы (кнопка «Сбросить на рекомендуемые»). */
-export function recommendedPins(board: FirmwareBoard): LoraPins {
-  return { ...boardPreset(board).pins };
+/** Чипы, которым для работы нужна линия BUSY (SX126x-семейство). */
+export const LORA_CHIPS_WITH_BUSY: LoraChip[] = ['sx1262', 'llcc68', 'lr2021'];
+
+export function chipNeedsBusy(chip: LoraChip | undefined): boolean {
+  return chip !== undefined && LORA_CHIPS_WITH_BUSY.includes(chip);
+}
+
+/**
+ * Рекомендуемые пины LoRa для платы и чипа (кнопка «Сбросить на рекомендуемые»
+ * и подстановка в визарде). У SX127x линии BUSY нет — поле остаётся пустым.
+ */
+export function recommendedPins(board: FirmwareBoard, chip?: LoraChip): LoraPins {
+  const preset = boardPreset(board);
+  const selected = chip ?? preset.defaultChip;
+  return { ...preset.pins, busy: chipNeedsBusy(selected) ? preset.pins.busy : undefined };
 }
 
 /** Рекомендуемый ADC-пин батареи для платы. */
@@ -245,18 +274,20 @@ export function checkLoraPins(lora: LoraConfig, board: FirmwareBoard, batteryPin
 
   for (const [, value, label] of entries) {
     if (value === undefined) continue;
+    // -1 = «линии нет» (BUSY у SX127x): не ошибка диапазона.
+    if (value === -1) continue;
     if (!Number.isInteger(value) || value < 0 || value > 48) {
       issues.push({ kind: 'error', message: `${label}: пин должен быть целым числом 0–48.` });
     }
   }
 
-  if (lora.chip === 'sx1262' && (lora.pins.busy === undefined || Number.isNaN(lora.pins.busy))) {
-    issues.push({ kind: 'error', message: 'Для SX1262 обязателен пин BUSY.' });
+  if (chipNeedsBusy(lora.chip) && (lora.pins.busy === undefined || Number.isNaN(lora.pins.busy))) {
+    issues.push({ kind: 'error', message: `Для ${lora.chip.toUpperCase()} обязателен пин BUSY.` });
   }
 
   const used = new Map<number, string>();
   for (const [, value, label] of entries) {
-    if (value === undefined || !Number.isInteger(value)) continue;
+    if (value === undefined || value === -1 || !Number.isInteger(value)) continue;
     const other = used.get(value);
     if (other) {
       issues.push({ kind: 'error', message: `Пины ${other} и ${label} совпадают (GPIO ${value}).` });

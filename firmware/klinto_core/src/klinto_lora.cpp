@@ -80,9 +80,14 @@ bool LoraInterface::init(const kl_config_t &cfg) {
   int16_t state = RADIOLIB_ERR_UNKNOWN;
   chip_ = cfg.lora.chip;
   irq_pin_ = (int)irq;
-  if (cfg.lora.chip == KL_LORA_SX1262) {
+  if (cfg.lora.chip == KL_LORA_SX1262 || cfg.lora.chip == KL_LORA_LLCC68) {
     module_ = new Module(cs, irq, rst, busy, SPI);
-    SX1262 *r = new SX1262(module_);
+    /* LLCC68 — подмножество SX1262 (RadioLib: class LLCC68 : public SX1262), поэтому
+     * общий код ниже работает через базовый указатель. Отличия чипа (SF ≤ 11,
+     * только 125/250/500 кГц) проверяет сам класс LLCC68. */
+    SX1262 *r = nullptr;
+    if (cfg.lora.chip == KL_LORA_LLCC68) r = new LLCC68(module_);
+    else r = new SX1262(module_);
     phys_ = r;
     radio_ = r;
     /* TCXO: RadioLib сам пробует 1.6 В и откатывается на кварц, если TCXO нет. */
@@ -165,7 +170,8 @@ bool LoraInterface::setSync(uint8_t sync_word) {
   if (!radio_) return false;
   int16_t st = RADIOLIB_ERR_UNKNOWN;
   switch (chip_) {
-    case KL_LORA_SX1262: st = static_cast<SX1262 *>(radio_)->setSyncWord(sync_word); break;
+    case KL_LORA_SX1262:
+    case KL_LORA_LLCC68: st = static_cast<SX1262 *>(radio_)->setSyncWord(sync_word); break;
     case KL_LORA_LR2021: st = static_cast<LR2021 *>(radio_)->setSyncWord(sync_word); break;
     case KL_LORA_SX1276: st = static_cast<SX1276 *>(radio_)->setSyncWord(sync_word); break;
     default: st = static_cast<SX1278 *>(radio_)->setSyncWord(sync_word); break;
