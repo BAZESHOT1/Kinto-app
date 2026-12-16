@@ -100,11 +100,12 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
   const storeGateway = useStore((s) => s.transportGateway);
   const directPeer = useStore((s) => s.transportDirectPeer);
   const transportModule = useStore((s) => s.transportModule);
+  const poolGateway = useStore((s) => s.meshGateway);
   const moduleConnection = useModuleConnection();
 
   const info = moduleConnection.connected ? moduleConnection.info : null;
   const modulePresent = Boolean(transportModule) || moduleConnection.connected;
-  const gatewayPath = storeGateway || Boolean(info?.gateway) || Boolean(info?.mobile);
+  const gatewayPath = storeGateway || poolGateway || Boolean(info?.gateway) || Boolean(info?.mobile);
 
   // Кандидат в «потерю сети»: офлайн без модуля/шлюза/пира и без идущего
   // подключения модуля. transportKnown для этого непригоден (никогда не выставляется).

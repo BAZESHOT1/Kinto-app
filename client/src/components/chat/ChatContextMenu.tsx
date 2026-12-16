@@ -3,13 +3,13 @@
  * Показывает только реальные действия; анимация уважает reduced motion.
  */
 import React from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { motion } from '../../theme/motion';
-import { usePerfReduced } from '../../theme/perf';
+import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
 
 interface MenuAction {
   key: string;
@@ -22,6 +22,7 @@ interface MenuAction {
 
 export function ChatContextMenu({
   visible,
+  anchor,
   title,
   pinned,
   muted,
@@ -38,6 +39,8 @@ export function ChatContextMenu({
   canDelete = true,
 }: {
   visible: boolean;
+  /** Рамка удержанной строки чата в координатах окна: карточка растёт рядом с ней. */
+  anchor?: OverlayFrame | null;
   title: string;
   pinned: boolean;
   muted: boolean;
@@ -56,7 +59,6 @@ export function ChatContextMenu({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
-  const perfReduced = usePerfReduced();
 
   const actions: MenuAction[] = [
     {
@@ -108,22 +110,24 @@ export function ChatContextMenu({
   ];
 
   return (
-    <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}>
-      <Pressable style={[styles.backdrop, { backgroundColor: theme.overlay }]} onPress={onClose} accessibilityLabel="Закрыть меню">
-        <MotiView
-          from={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94, translateY: 12 }}
-          animate={{ opacity: 1, scale: 1, translateY: 0 }}
-          transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-          style={[
-            styles.menu,
-            theme.shadow,
-            {
-              backgroundColor: theme.dark ? 'rgba(20,28,42,0.95)' : 'rgba(255,255,255,0.97)',
-              borderColor: theme.glassBorder,
-            },
-            Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
-          ]}
-        >
+    <FloatingActionOverlay
+      visible={visible}
+      anchor={anchor}
+      onClose={onClose}
+      label="Меню чата"
+      backdropLabel="Закрыть меню"
+      maxWidth={360}
+    >
+      <View
+        style={[
+          styles.menu,
+          theme.shadow,
+          {
+            backgroundColor: theme.dark ? 'rgba(20,28,42,0.95)' : 'rgba(255,255,255,0.97)',
+            borderColor: theme.glassBorder,
+          },
+        ]}
+      >
           <View style={styles.head}>
             <Text style={{ color: theme.textPrimary, fontWeight: '700', fontSize: 14.5 }} numberOfLines={1}>
               {title}
@@ -174,17 +178,15 @@ export function ChatContextMenu({
               </MotiView>
             );
           })}
-        </MotiView>
-      </Pressable>
-    </Modal>
+      </View>
+    </FloatingActionOverlay>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 22 },
   menu: {
     width: '100%',
-    maxWidth: 360,
+    flexShrink: 1,
     borderRadius: 20,
     borderWidth: 1,
     paddingVertical: 8,

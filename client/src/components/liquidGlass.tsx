@@ -3,16 +3,21 @@ import type React from 'react';
 import type { StyleProp, ViewStyle } from 'react-native';
 
 export const LIQUID_GLASS_SUPPORTED = false;
+/** Нативной вью стекла вне iOS нет. */
+export const NATIVE_GLASS_VIEW = false;
 
 export interface LiquidGlassProps {
   children?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   radius?: number;
   clear?: boolean;
-  interactive?: boolean;
   tint?: string;
   scheme?: 'light' | 'dark';
   pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
+  /** Прогрессивная маска края (испарение под шапкой/полем ввода): непрозрачно у края экрана. */
+  fade?: 'top' | 'bottom';
+  /** 'glass' — нативное стекло iOS 26 (если доступно), 'blur' — обычный материал. */
+  material?: 'glass' | 'blur';
 }
 
 export function useLiquidGlass(): boolean {

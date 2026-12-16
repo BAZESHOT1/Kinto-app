@@ -1566,6 +1566,8 @@ export default function RootLayout() {
     if (!ready) return;
     const inAuth = segments.length === 0 || segments[0] === 'auth' || segments[0] === '(auth)';
     const isJoin = segments[0] === 'join';
+    // Публичная База знаний: открыта всем, включая незарегистрированных.
+    const isPublicDocs = segments[0] === 'kb';
     const hasSession = Boolean(sessionState) || getSession() !== null;
     // Открытый редирект: `//evil.com` тоже начинается с '/'. Пускаем только
     // внутренние пути без двойного слеша/бэкслэша и без схемы.
@@ -1591,7 +1593,7 @@ export default function RootLayout() {
     if (hasSession && inAuth && verifying) {
       if (segments[segments.length - 1] !== 'verify') go(`/verify?email=${encodeURIComponent(String(useStore.getState().pendingVerifyEmail))}`);
     } else if (hasSession && inAuth) go(nextPath);
-    else if (!hasSession && !inAuth && !isJoin) go('/login');
+    else if (!hasSession && !inAuth && !isJoin && !isPublicDocs) go('/login');
   }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify]);
 
   return (

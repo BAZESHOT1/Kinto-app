@@ -37,10 +37,16 @@ export function DocView({ source }: { source: string }) {
         out.push({ t: 'code', text: buf.join('\n') });
         continue;
       }
-      if (l.startsWith('### ')) out.push({ t: 'h3', text: l.slice(4) });
+      if (l.startsWith('#### ')) out.push({ t: 'h3', text: l.slice(5) });
+      else if (l.startsWith('### ')) out.push({ t: 'h3', text: l.slice(4) });
       else if (l.startsWith('## ')) out.push({ t: 'h2', text: l.slice(3) });
       else if (l.startsWith('# ')) out.push({ t: 'h1', text: l.slice(2) });
-      else if (l.startsWith('- ')) out.push({ t: 'li', text: l.slice(2) });
+      else if (l.startsWith('- ') || l.startsWith('* ')) out.push({ t: 'li', text: l.slice(2) });
+      // Нумерованные списки и цитаты рендерим тем же пунктом: цифра/маркер
+      // остаётся в тексте и читается агентами как обычный Markdown.
+      else if (/^\d+\.\s/.test(l)) out.push({ t: 'li', text: l });
+      else if (l.startsWith('> ')) out.push({ t: 'p', text: l.slice(2) });
+      else if (/^---+$/.test(l.trim())) out.push({ t: 'p', text: '────────' });
       else if (l.trim()) out.push({ t: 'p', text: l });
       i += 1;
     }

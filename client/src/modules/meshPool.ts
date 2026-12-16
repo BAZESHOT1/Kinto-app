@@ -42,6 +42,11 @@ const closers = new Map<string, () => void>();
 
 function changed(): void {
   snapshot = { settings, links, nearby };
+  // Хотя бы один подключённый модуль видит шлюз (сам шлюз или маршрут к нему):
+  // по этому признаку чат подписывается «kMesh», а не «kMesh offline».
+  const anyGateway = links.some((l) => l.transport.isOpen && (l.info.gateway || l.info.role === 'gateway'));
+  const st = useStore.getState();
+  if (st.meshGateway !== anyGateway) st.setMeshGateway(anyGateway);
   listeners.forEach((l) => l());
 }
 

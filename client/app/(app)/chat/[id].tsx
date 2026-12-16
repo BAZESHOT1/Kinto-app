@@ -42,6 +42,7 @@ import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
 import { useShellMetrics } from '../../../src/components/AppShell';
 import { contentWidth, listBottomReserve, spacing } from '../../../src/theme/layout';
 import { Wallpaper } from '../../../src/components/Wallpaper';
+import { PaneBackdrop } from '../../../src/components/chat/PaneBackdrop';
 import { ActiveCallBanner } from '../../../src/components/chat/ActiveCallBanner';
 import { TopicsBar } from '../../../src/components/chat/TopicsBar';
 import { HoldOverlay } from '../../../src/components/chat/HoldOverlay';
@@ -123,7 +124,7 @@ import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
 import type { PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
-import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage } from '../../../src/data/queries';
+import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage, useUserProfile } from '../../../src/data/queries';
 import { flushSendQueue, hydrateQueuedSends, removeQueuedSend, retryQueuedSend } from '../../../src/state/sendQueue';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -609,7 +610,7 @@ const BOTTOM_H_KEY = 'sg:chat-bottom-h';
 function readBottomHEstimate(): number {
   try {
     const v = Number(syncKv.getString(BOTTOM_H_KEY));
-    return Number.isFinite(v) && v > 0 ? Math.min(v, 260) : 0;
+    return Number.isFinite(v) && v > 0 ? Math.min(v, 200) : 0;
   } catch {
     return 0;
   }
@@ -709,6 +710,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const topHRef = useRef(0); // последний закоммиченный topH (порог троттлинга)
   const bottomHRawRef = useRef(0);
   const bottomHRef = useRef(readBottomHEstimate()); // последний закоммиченный bottomH (порог троттлинга + revealList)
+  /** Панель эмодзи открыта: её слот входит в bottomH и не должен попадать в кэш следующего открытия. */
+  const panelOpenRef = useRef(false);
   const commitTopH = useCallback((h: number) => {
     const v = Math.round(h);
     topHRawRef.current = v;
@@ -724,7 +727,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       bottomHRef.current = v;
       setBottomH(v);
       // Запоминаем для следующего открытия: первый кадр без ожидания layout.
-      try { syncKv.setString(BOTTOM_H_KEY, String(v)); } catch { /* хранилище недоступно */ }
+      // С открытой панелью эмодзи высота включает её слот — такое значение
+      // нельзя переносить на следующее открытие (лента встала бы с большим зазором).
+      if (!panelOpenRef.current) {
+        try { syncKv.setString(BOTTOM_H_KEY, String(v)); } catch { /* хранилище недоступно */ }
+      }
     }
   }, []);
   useEffect(() => {
@@ -775,6 +782,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const transportGateway = useStore((s) => s.transportGateway);
   const transportModule = useStore((s) => s.transportModule);
   const transportDirect = useStore((s) => s.transportDirectPeer);
+  const meshGateway = useStore((s) => s.meshGateway);
   const pushEvent = useStore((s) => s.pushEvent);
   const pushToast = useStore((s) => s.pushToast);
   const sounds = useSounds();
@@ -936,6 +944,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [atBottom, setAtBottom] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
   const [unreadReady, setUnreadReady] = useState(false);
+  /**
+   * Разделитель «Новые сообщения» держится по id первого непрочитанного до низа ленты,
+   * а не по счётчику unreadCount: иначе строка исчезала сразу после просмотра
+   * непрочитанных и лента сдвигалась на её высоту (прыжок в момент открытия/чтения).
+   */
+  const [unreadDividerId, setUnreadDividerId] = useState<string | null>(null);
   const [flashIds, setFlashIds] = useState<Record<string, true>>({});
   /** Идёт переход к сообщению вне загруженного окна (пагинация к цели). */
   const [seeking, setSeeking] = useState(false);
@@ -953,6 +967,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const audioVisible = useVoiceCapsuleVisible();
   useEffect(() => setVoiceDraft(null), [chatId]);
   const [panelOpen, setPanelOpen] = useState(false);
+  panelOpenRef.current = panelOpen;
   const titleRef = useRef<View | null>(null);
   /** Локально учтённые просмотры (после markMessageView). */
   const [viewCounts, setViewCounts] = useState<Record<string, number>>({});
@@ -1040,6 +1055,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const unreadSeenRef = useRef<Set<string>>(new Set());
   // Рефы для стабильных колбэков списка: свежие строки/поиск без пересоздания обработчиков.
   const visibleRowsRef = useRef<Row[]>([]);
+  /** listData последнего рендера: оценки смещения для прыжка к цели открытия. */
+  const listDataRef = useRef<Row[]>([]);
   const matchedRowsRef = useRef<Row[]>([]);
   const searchActiveRef = useRef(false);
   const loadOlderRef = useRef<(opts?: { holdSpinner?: boolean }) => Promise<boolean>>(async () => false);
@@ -1114,6 +1131,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const chatRef = useRef<ChatExt | null>(null);
   const queryFetchedRef = useRef(false);
   const msgTargetRef = useRef('');
+  /** Seek к ?msg= приземлился (или сдался): settle держит ленту скрытой до этого момента. */
+  const msgJumpLandedRef = useRef(false);
   const seekTokenRef = useRef(0);
   const seekingRef = useRef(false);
   /** Начальное позиционирование решено (settle прошёл ожидание окна): живые onScroll-события и снимок animateEnter-порога считаются после этого момента. Reveal гейтит отдельно openPositionDoneRef. */
@@ -1545,6 +1564,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   useEffect(() => {
     messageIndexRef.current = new Map(allMessages.map((m, index) => [m.id, index]));
+    // Догрузка старых страниц сдвигает индексы: граница непрочитанного
+    // пересчитывается по id разделителя, а не живёт устаревшим числом.
+    if (unreadDividerId) {
+      const idx = allMessages.findIndex((m) => m.id === unreadDividerId);
+      if (idx >= 0) firstUnreadIndexRef.current = idx;
+    }
     // Чистка стабильных хендлеров строк: ключ — clientId ?? id живого сообщения.
     if (rowHandlersRef.current.size) {
       const live = new Set(allMessages.map((m) => m.clientId ?? m.id));
@@ -1552,7 +1577,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         if (!live.has(key)) rowHandlersRef.current.delete(key);
       }
     }
-  }, [allMessages]);
+  }, [allMessages, unreadDividerId]);
 
   // Сервер подтвердил сообщение (появился clientId) — убираем оптимистичную копию.
   // Важно: только реально сохранённые сервером сообщения (seq>0), иначе
@@ -1627,6 +1652,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setNewCount(0);
     setUnreadCount(0);
     setUnreadReady(false);
+    setUnreadDividerId(null);
+    msgJumpLandedRef.current = false;
     firstUnreadIndexRef.current = 0;
     firstUnreadIdRef.current = null;
     unreadSeenRef.current = new Set();
@@ -1816,6 +1843,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }, [liveChat.data, liveChat.dataUpdatedAt]);
 
   const peer = chat?.members.find((m) => m.username !== myUsername);
+  // Онлайн/последний визит собеседника для строки под именем: профиль кэшируется
+  // и обновляется presence-поллингом (src/data/presence.ts), сеть не блокирует чат.
+  const peerProfileQuery = useUserProfile(chat?.type === 'direct' && peer ? peer.username : null);
   const title = chat
     ? chat.type === 'direct'
       ? peer?.displayName || peer?.username || chat.title
@@ -2107,6 +2137,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       }
       applyScrollDateLabel(majorityScrollDateLabel(stamps));
     }
+    // До reveal лента может стоять на промежуточном кадре (низ перед прыжком к
+    // непрочитанному): квитанции, бейдж и списание непрочитанных по нему не
+    // считаем — иначе весь unread-блок помечался прочитанным до прыжка.
+    if (!openPositionDoneRef.current) return;
     // Бейдж кнопки «вниз» пересчитывается ниже, после квитанций: сначала queueReceiptsUpTo
     // поднимает maxViewedSeqRef по только что увиденному, затем recomputeBadgeBelow считает
     // непрочитанные ниже вьюпорта от актуальных порогов (сырой счётчик строк ниже вьюпорта
@@ -2223,12 +2257,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // Экран приватности удалён вместе со специальным видом секретного чата:
   // он выглядит и ведёт себя как обычный личный чат.
 
-  // «kMesh» — Hub достижим через шлюз модулей; «kMesh offline» — через модуль или соседа без выхода к Hub.
+  // «kMesh» — Hub достижим через шлюз модулей (рабочего или любого в пуле);
+  // «kMesh offline» — через модуль или соседа без выхода к Hub.
+  const meshPresent = Boolean(transportModule) || transportDirect || meshGateway;
+  const gatewayPath = transportGateway || meshGateway;
   const channel: ChatChannel = transportOnline
     ? 'internet'
-    : transportModule && transportGateway
+    : gatewayPath && meshPresent
       ? 'kmesh'
-      : transportModule || transportDirect
+      : meshPresent
         ? 'kmeshOffline'
         : 'waiting';
 
@@ -2677,20 +2714,24 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const currentMatchIndex = highlightedIndex >= 0 ? highlightedIndex : matchIndex;
   const visibleRows = useMemo<Row[]>(() => {
     if (searchActive) return matchedRows.map((r) => ({ m: r.m, group: 'single' as BubbleGroup }));
-    if (unreadCount <= 0 || !unreadReady) return rows;
+    // Разделитель живёт до низа ленты (unreadDividerId сбрасывается там), а не до
+    // «все непрочитанные увидены»: исчезновение строки сдвигало ленту на её высоту.
+    if (!unreadDividerId) return rows;
     // Разделитель — перед строкой первого непрочитанного (по id; индекс allMessages
     // не совпадает со строками при фильтре топика).
-    const byId = firstUnreadIdRef.current
-      ? rows.findIndex((r) => r.m.id === firstUnreadIdRef.current || Boolean(r.album?.some((a) => a.id === firstUnreadIdRef.current)))
-      : -1;
-    const boundary = byId >= 0 ? byId : firstUnreadIndexRef.current;
+    const byId = rows.findIndex((r) => r.m.id === unreadDividerId || Boolean(r.album?.some((a) => a.id === unreadDividerId)));
+    // Фолбэк тоже в пространстве СТРОК: firstUnreadIndexRef — индекс allMessages,
+    // а не rows (топики/альбомы), поэтому переводим его через карту сообщений.
+    const boundary = byId >= 0
+      ? byId
+      : rows.findIndex((r) => (messageIndexRef.current.get(r.m.id) ?? Infinity) >= firstUnreadIndexRef.current);
     if (boundary <= 0 || boundary >= rows.length) return rows;
     return [
       ...rows.slice(0, boundary),
       { m: rows[boundary].m, group: 'single' as BubbleGroup, divider: true },
       ...rows.slice(boundary),
     ];
-  }, [searchActive, matchedRows, rows, unreadCount, unreadReady]);
+  }, [searchActive, matchedRows, rows, unreadDividerId]);
   visibleRowsRef.current = visibleRows;
   // Граница режимов: visibleRowsRef остаётся ХРОНОЛОГИЧЕСКИМ (вся логика выше — по нему).
   // Inverted (native): FlashList получает reversed-копию: reversed[0] = новейшее. Разделитель
@@ -2698,62 +2739,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // (визуально — перед ним, как раньше); ссылки на Row те же (шаринг и RLV stable-id целы).
   // Web: хронологический массив как есть (см. LIST_INVERTED выше).
   const listData = useMemo<Row[]>(() => (LIST_INVERTED ? [...visibleRows].reverse() : visibleRows), [visibleRows]);
+  listDataRef.current = listData;
   /*
-   * Первый кадр — сразу на цели открытия, ДО первого рендера FlashList.
-   * Источники синхронны на первом рендере: строки из кэша первого окна
-   * (useChatMessages initialData/getCachedMessages) + chatInfo из кэша чата
-   * (unread/lastReadSeq). Правило messenger: нет unread — низ (inverted 0 /
-   * web последний); есть unread и граница внутри загруженного окна — первое
-   * непрочитанное (с учётом разделителя, как в settle: post-divider chrono-
-   * индекс, конверсия от post-divider длины; на native она даёт точный
-   * reversed-индекс и в pre-divider массиве первого рендера, на web — ±1
-   * строку, которую settle за opacity-гейтом доводит до viewPosition 0.85).
-   * Граница вне окна (unread ≥ окна без lastRead внутри) и явные цели
-   * (?msg=/поиск) — фолбэк вниз: settle/seek довезут за гейтом.
-   * FlashList 1.7.3 передаёт initialScrollIndex в RLV как initialRenderIndex
-   * в data-координатах (inverted — только CSS-flip обёртка), поэтому здесь
-   * именно data-индекс: inverted — reversed, web — хронологический.
+   * Первый кадр сразу у низа: native inverted — data-индекс 0 (новейшее,
+   * визуальный низ), web — последняя хронологическая строка. Точную позицию
+   * подтверждает settle за opacity-гейтом (landAtBottom). Позицию
+   * непрочитанного в initialScrollIndex больше не закладываем: индекс считался
+   * по кэшу ДО мержа серверной страницы и после роста данных указывал на чужую
+   * строку — лента открывалась в случайном месте.
    */
-  if ((!initialIndexRef.current || initialIndexRef.current.chatId !== chatId) && visibleRows.length > 0) {
-    let openIndex = LIST_INVERTED ? 0 : visibleRows.length - 1;
-    const snapChatInit = chat && chat.id === chatId ? chat : null;
-    const unreadSnapInit = snapChatInit ? Math.max(0, Number(snapChatInit.unread ?? 0)) : 0;
-    if (!searchActive && !String(params.msg ?? '') && unreadSnapInit > 0 && rows.length > 0 && topicMessages.length > 0) {
-      const msgsInit = topicMessages;
-      const lastReadSeqInit = Math.max(0, Number(snapChatInit?.lastReadSeq ?? 0) || 0);
-      let firstUnreadMsgIdx = -1;
-      if (lastReadSeqInit > 0) {
-        let hasRead = false;
-        let firstGreater = -1;
-        msgsInit.forEach((m, idx) => {
-          const s = Number(m.seq);
-          if (!(s > 0) || s === Number.MAX_SAFE_INTEGER) return;
-          if (s <= lastReadSeqInit) hasRead = true;
-          if (s > lastReadSeqInit && firstGreater < 0) firstGreater = idx;
-        });
-        if (hasRead && firstGreater >= 0) firstUnreadMsgIdx = firstGreater;
-      }
-      if (firstUnreadMsgIdx < 0) {
-        const cachedReadIdInit = getLastReadMessageId(chatId);
-        const cri = cachedReadIdInit ? msgsInit.findIndex((m) => m.id === cachedReadIdInit) : -1;
-        if (cri >= 0 && cri + 1 < msgsInit.length) firstUnreadMsgIdx = cri + 1;
-      }
-      if (firstUnreadMsgIdx < 0) {
-        const totalUnreadInit = Math.min(unreadSnapInit, msgsInit.length);
-        if (totalUnreadInit > 0 && totalUnreadInit < msgsInit.length) firstUnreadMsgIdx = msgsInit.length - totalUnreadInit;
-      }
-      const fuInitId = firstUnreadMsgIdx >= 0 ? msgsInit[firstUnreadMsgIdx]?.id : undefined;
-      const fuRowIdx = fuInitId
-        ? rows.findIndex((r) => r.m.id === fuInitId || Boolean(r.album?.some((a) => a.id === fuInitId)))
-        : -1;
-      if (fuRowIdx >= 0) {
-        const dividerWillInsertInit = fuRowIdx > 0 && fuRowIdx < rows.length;
-        const adjustedInit = dividerWillInsertInit ? fuRowIdx + 1 : fuRowIdx;
-        const totalPostInit = rows.length + (dividerWillInsertInit ? 1 : 0);
-        openIndex = LIST_INVERTED ? totalPostInit - 1 - adjustedInit : adjustedInit;
-      }
-    }
-    initialIndexRef.current = { chatId, index: openIndex };
+  if ((!initialIndexRef.current || initialIndexRef.current.chatId !== chatId) && listData.length > 0) {
+    initialIndexRef.current = { chatId, index: LIST_INVERTED ? 0 : listData.length - 1 };
   }
 
   useEffect(() => {
@@ -2828,11 +2824,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         // без таймеров и без «прыжка» на промежуточных рендерах. Взводим только
         // на append хвоста: повторное появление старых id (refetch вернул усечённое
         // окно и оно догрузилось обратно) — не новое входящее, прыгать некуда.
-        if (atBottomRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) armPendingScrollToEnd();
+        // Во время settle (лента ещё скрыта) не взводим ни автоскролл, ни компенсацию:
+        // входящее в этот момент не должно уводить ленту с позиции открытия.
+        const opening = !openPositionDoneRef.current;
+        if (!opening && atBottomRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) armPendingScrollToEnd();
         // Inverted, поднятая позиция: unshift хвоста сдвинет строки в data-координатах —
         // снимок для компенсации offset+delta в onContentSizeChange (у низа ведёт pending-автоскролл).
         // Web: append хвоста строки не сдвигает — компенсация не нужна и не взводится.
-        if (LIST_INVERTED && !atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
+        if (!opening && LIST_INVERTED && !atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
           tailShiftCompRef.current = { offset: lastScrollYRef.current, contentH: lastContentHRef.current, seq: userScrollSeqRef.current, at: Date.now() };
         }
         if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -2887,7 +2886,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       // тот в data-координатах уводит к самому старому).
       listRef.current?.scrollToIndex({ index: 0, animated, viewPosition: 0 });
     } else {
-      listRef.current?.scrollToEnd({ animated });
+      // Web: scrollToEnd у FlashList мог молча не сработать до измерения контента,
+      // а atBottomRef инициализирован true и «подтверждал» несуществующий низ.
+      // Идём тем же scrollToIndex к последней строке с viewPosition 1.
+      const last = Math.max(0, listDataRef.current.length - 1);
+      listRef.current?.scrollToIndex({ index: last, animated, viewPosition: 1 });
     }
   }
   function progScrollToIndex(index: number, animated: boolean, viewPosition = 0.45) {
@@ -2922,118 +2925,54 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // onContentSizeChange) больше нет: позиционированием владеет только settle ниже.
 
   /**
-   * Граница unread внутри загруженного окна? seq-путь (есть и seq ≤ снимка
-   * lastReadSeq, и seq больше), кэш-lastRead со следующим сообщением в окне —
-   * любой; иначе счётчик: unreadSnap строго меньше длины окна. Нет — первое
-   * непрочитанное старше окна, догружаем страницы (pageOlderUntilUnreadCovered).
+   * Гарантированное приземление у низа ленты: на экране всегда самые новые
+   * сообщения (inverted-список читается снизу вверх, от новых к старым).
+   *  - native inverted: offset 0 и есть новейшее — возвращаемся туда;
+   *  - web (хронологический): прыжок к последней строке и проверка, что хвост
+   *    реально во viewable (atBottomRef стартует true и не является доказательством).
    */
-  function unreadBoundaryCovered(msgs: ViewMessage[], unreadSnap: number, lastReadSeqSnap: number): boolean {
-    if (unreadSnap <= 0) return true;
-    if (lastReadSeqSnap > 0) {
-      let hasRead = false;
-      let hasUnread = false;
-      for (const m of msgs) {
-        const s = Number(m.seq);
-        if (!(s > 0) || s === Number.MAX_SAFE_INTEGER) continue;
-        if (s <= lastReadSeqSnap) hasRead = true;
-        else hasUnread = true;
-        if (hasRead && hasUnread) return true;
-      }
+  async function landAtBottom(): Promise<boolean> {
+    if (LIST_INVERTED) {
+      markProgrammaticScroll(false);
+      listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      await sleepMs(80);
+      return lastScrollYRef.current <= 2;
     }
-    const cachedReadId = getLastReadMessageId(chatId);
-    if (cachedReadId) {
-      const idx = msgs.findIndex((m) => m.id === cachedReadId);
-      if (idx >= 0 && idx < msgs.length - 1) return true;
+    const tailIndex = Math.max(0, listDataRef.current.length - 1);
+    const atTail = () => {
+      const r = viewableIndicesRef.current;
+      return r !== null && r.max >= tailIndex - 2;
+    };
+    const deadline = Date.now() + 1200;
+    let attempt = 0;
+    while (Date.now() < deadline) {
+      if (openPositionDoneRef.current) return false;
+      if (chatIdRef.current !== chatId || userScrolledRef.current) return false;
+      if (atTail()) return true;
+      markProgrammaticScroll(false);
+      if (attempt % 2 === 0) listRef.current?.scrollToIndex({ index: tailIndex, animated: false, viewPosition: 1 });
+      // Заведомо больше контента: скролл-вью clamпит к максимуму, это гарантированный низ.
+      else listRef.current?.scrollToOffset({ offset: Math.max(lastContentHRef.current, 1e7), animated: false });
+      attempt += 1;
+      await sleepMs(90);
     }
-    return unreadSnap < msgs.length;
+    return atTail();
   }
 
   /**
-   * Догрузка старых страниц ДО reveal, пока граница unread не войдёт в окно.
-   * Без этого settle по счётчику встал бы на старейшее загруженное сообщение —
-   * середину unread-блока при unread > окна. Бюджет — SEEK_MAX_PAGES страниц;
-   * дальше reveal на лучшей достигнутой позиции (старейшее загруженное).
-   * Пилюля seeking видна, лента скрыта opacity-гейтом. Смена чата и жест
-   * пользователя останавливают цикл (его позиция главнее).
-   */
-  async function pageOlderUntilUnreadCovered(unreadSnap: number, lastReadSeqSnap: number, maxPages = SEEK_MAX_PAGES): Promise<void> {
-    if (unreadBoundaryCovered(allMessagesRef.current, unreadSnap, lastReadSeqSnap)) return;
-    const token = ++seekTokenRef.current;
-    seekingRef.current = true;
-    setSeeking(true);
-    let pages = 0;
-    let stalls = 0;
-    while (pages < maxPages) {
-      if (chatIdRef.current !== chatId || userScrolledRef.current) break;
-      if (unreadBoundaryCovered(allMessagesRef.current, unreadSnap, lastReadSeqSnap)) break;
-      if (!hasMoreRef.current) break;
-      const progressed = await loadOlderRef.current().catch(() => false);
-      if (chatIdRef.current !== chatId) break;
-      if (!progressed) {
-        // Конкурентный полёт (префетч/поиск) — подождать render-коммита, не сдаваться.
-        if (loadingOlderRef.current && stalls < 10) {
-          stalls += 1;
-          await sleepMs(150);
-          continue;
-        }
-        break;
-      }
-      stalls = 0;
-      pages += 1;
-      // Страница доезжает до allMessagesRef только после рендера older — подождать.
-      for (let i = 0; i < 10; i += 1) {
-        await sleepMs(50);
-        if (chatIdRef.current !== chatId || userScrolledRef.current) break;
-        if (unreadBoundaryCovered(allMessagesRef.current, unreadSnap, lastReadSeqSnap)) break;
-      }
-    }
-    if (token === seekTokenRef.current) {
-      seekingRef.current = false;
-      setSeeking(false);
-    }
-  }
-
-  /**
-   * Reveal — только ПОСЛЕ фактического приземления, не по слепому таймеру:
-   * strictCheck (цель во viewable / свежий viewable у низа) либо стабилизировавшийся
-   * offset при looseCheck (цель рядом со вьюпортом / у низа). Бюджет 900 мс —
-   * дальше reveal на лучшей текущей позиции, а не вечное ожидание.
-   */
-  async function waitForOpenLanding(strictCheck: () => boolean, looseCheck: () => boolean): Promise<void> {
-    const startedAt = Date.now();
-    let lastY = lastScrollYRef.current;
-    let stableSince = startedAt;
-    while (Date.now() - startedAt < 900) {
-      if (chatIdRef.current !== chatId || userScrolledRef.current) return;
-      if (strictCheck()) return;
-      const y = lastScrollYRef.current;
-      if (y !== lastY) {
-        lastY = y;
-        stableSince = Date.now();
-      } else if (Date.now() - stableSince >= 200 && looseCheck()) {
-        return;
-      }
-      await sleepMs(50);
-    }
-  }
-
-  /**
-   * Единый проход начального позиционирования (заменяет прежние конкурирующие таймеры).
-   * Messenger-правило открытия: ?msg= (ведёт seek, как раньше) → unread>0 (первое
-   * непрочитанное; если граница вне окна — страницы вверх за гейтом) → низ ленты.
-   * Сохранённого якоря скролла больше нет: повторное открытие НЕ встаёт на место
-   * прошлой сессии. Лента скрыта до finishOpen(), а он — только после waitForOpenLanding.
+   * Единый проход начального позиционирования.
+   * Правило открытия: ?msg= (явный переход к сообщению, ведёт seek) → всегда низ
+   * ленты, то есть самые новые сообщения. Непрочитанные только размечаются
+   * разделителем и счётчиком и НЕ двигают открытие: раньше прыжок к границе
+   * unread мог показать старые сообщения вместо новых. Сохранённого якоря
+   * прошлой сессии нет. Лента скрыта до finishOpen().
    */
   async function settleInitialPosition() {
     if (restoreDoneRef.current) return;
     const chatSnap = chatRef.current;
     if (!chatSnap) return;
-    const cachedAtSettleStart = allMessagesRef.current.length > 0;
-    // Cache-first: локальная лента уже есть — позиционируемся по ней сразу,
-    // не дожидаясь серверного фетча (ответ мержится в allMessages на месте,
-    // структурный шаринг сохраняет строки). Сеть ждём только на холодном
-    // входе, когда показывать нечего и на экране скелетон: кэш мог дать лишь
-    // часть окна, максимум ~900 мс (дальше — что есть).
+    // Cache-first: локальная лента уже есть — позиционируемся по ней сразу.
+    // Сеть ждём только на холодном входе (скелетон), максимум ~900 мс.
     if (!allMessagesRef.current.length) {
       for (let i = 0; i < 9 && !queryFetchedRef.current; i += 1) {
         if (userScrolledRef.current) break;
@@ -3043,128 +2982,71 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
     restoreDoneRef.current = true;
     clearPendingScroll();
-    // Единственная легальная точка снятия opacity-гейта в settle: позиция уже на цели.
-    // Pending-автоскролл к низу заодно гасим: взведённый входящим во время
-    // paging/landing запрос иначе сработал бы в onContentSizeChange уже ПОСЛЕ
-    // reveal и увёл ленту вниз с первого непрочитанного.
+    // Единственная легальная точка снятия opacity-гейта в settle.
     const finishOpen = () => {
+      // Устаревший settle старого чата не должен открывать новый.
+      if (chatIdRef.current !== chatId) return;
       clearPendingScroll();
       openPositionDoneRef.current = true;
+      setUnreadReady(true);
       revealList();
     };
-    let msgs = allMessagesRef.current;
+    const msgs = allMessagesRef.current;
     if (!msgs.length) {
       finishOpen();
       return;
     }
+    // Разметка непрочитанных (на позицию не влияет): граница по серверному
+    // lastReadSeq, затем по локальному last-read id, затем по счётчику.
     const unreadSnap = Math.max(0, Number(chatSnap.unread ?? 0));
     const lastReadSeqSnap = lastReadSnapshotDoneRef.current
       ? lastReadSnapshotRef.current
       : Math.max(0, Number(chatSnap.lastReadSeq ?? 0) || 0);
-    if (unreadSnap > 0 && !msgTargetRef.current && !userScrolledRef.current) {
-      // С локальной лентой не гоняемся за границей непрочитанного по сети дольше
-      // двух страниц: открытие важнее идеальной позиции, остальное догрузит скролл.
-      // Холодный вход (кэша не было) сохраняет прежний бюджет.
-      await pageOlderUntilUnreadCovered(unreadSnap, lastReadSeqSnap, cachedAtSettleStart ? 2 : SEEK_MAX_PAGES);
-      if (chatIdRef.current !== chatId) return;
+    let totalUnread = Math.max(0, Math.min(unreadSnap, msgs.length));
+    let firstUnread = Math.max(0, msgs.length - totalUnread);
+    if (totalUnread > 0) {
+      const confirmedSeq = (m: ViewMessage) => {
+        const s = Number(m.seq);
+        return s > 0 && s !== Number.MAX_SAFE_INTEGER;
+      };
+      if (lastReadSeqSnap > 0) {
+        const idx = msgs.findIndex((m) => confirmedSeq(m) && Number(m.seq) > lastReadSeqSnap);
+        if (idx >= 0) firstUnread = idx;
+        else if (msgs.some((m) => confirmedSeq(m) && Number(m.seq) <= lastReadSeqSnap)) {
+          // Всё загруженное уже прочитано: серверный счётчик устарел.
+          totalUnread = 0;
+          firstUnread = msgs.length;
+        }
+      } else {
+        const cachedReadId = getLastReadMessageId(chatId);
+        const idx = cachedReadId ? msgs.findIndex((m) => m.id === cachedReadId) : -1;
+        if (idx >= 0) firstUnread = Math.min(msgs.length, idx + 1);
+      }
     }
-    msgs = allMessagesRef.current;
-    if (!msgs.length) {
-      finishOpen();
-      return;
-    }
-    const totalUnread = Math.max(0, Math.min(Number(chatSnap.unread ?? 0), msgs.length));
-    const firstUnread = Math.max(0, msgs.length - totalUnread);
     firstUnreadIndexRef.current = firstUnread;
     firstUnreadIdRef.current = totalUnread > 0 ? msgs[firstUnread]?.id ?? null : null;
     unreadSeenRef.current = new Set();
     setUnreadCount(totalUnread);
+    // Разделитель «Новые» остаётся в ленте (виден при скролле вверх) и снимается
+    // при первом возвращении к низу — его удаление у низа не сдвигает вьюпорт.
+    setUnreadDividerId(totalUnread > 0 && firstUnread > 0 ? msgs[firstUnread]?.id ?? null : null);
     setUnreadReady(true);
-    if (userScrolledRef.current || msgTargetRef.current) {
-      finishOpen();
-      return;
-    }
-    if (totalUnread > 0) {
-      const cachedReadId = getLastReadMessageId(chatId);
-      const cachedReadIndex = cachedReadId ? msgs.findIndex((m) => m.id === cachedReadId) : -1;
-      const targetId =
-        cachedReadIndex >= 0
-          ? msgs[Math.min(msgs.length - 1, cachedReadIndex + 1)]?.id
-          : msgs[Math.max(0, firstUnread - 1)]?.id;
-      const visibleIndex = targetId
-        ? visibleRowsRef.current.findIndex((r) => r.m.id === targetId || Boolean(r.album?.some((a) => a.id === targetId)))
-        : -1;
-      let landListIndex = -1;
-      let landTargetId: string | undefined;
-      if (visibleIndex >= 0) {
-        // Разделитель «Новые сообщения» ещё не вставлен (unreadReady только что подняли):
-        // строки с границы недочитаны сдвинутся на 1 после перерендера — учитываем, как раньше.
-        const hasDivider = visibleRowsRef.current.some((r) => r.divider);
-        const boundary = !hasDivider && firstUnreadIdRef.current
-          ? visibleRowsRef.current.findIndex((r) => r.m.id === firstUnreadIdRef.current)
-          : -1;
-        const adjusted = boundary >= 0 && visibleIndex >= boundary ? visibleIndex + 1 : visibleIndex;
-        // Конверсия по ПОСЛЕразделительной длине (adjusted — уже пост-разделительный
-        // chrono-индекс): web берёт его как есть, inverted зеркалит от totalPost.
-        // Прыжок точен ещё до перерендера с разделителем в обоих режимах.
-        const dividerWillInsert = !hasDivider && boundary > 0 && boundary < visibleRowsRef.current.length;
-        const totalPost = visibleRowsRef.current.length + (dividerWillInsert ? 1 : 0);
-        landListIndex = toListIndex(Math.min(adjusted, totalPost - 1), totalPost);
-        landTargetId = targetId;
+
+    // ?msg=: позицией владеет seek (msg-эффект ниже) — держим гейт до приземления.
+    if (msgTargetRef.current) {
+      for (let i = 0; i < 120 && !msgJumpLandedRef.current; i += 1) {
+        if (chatIdRef.current !== chatId || userScrolledRef.current) break;
+        await sleepMs(50);
       }
-      else {
-        // visibleRows ещё без разделителя/строки цели — прежняя оценка по allMessages.
-        const fallbackIndex = Math.max(0, msgs.length - totalUnread - 1);
-        landListIndex = toListIndex(fallbackIndex);
-        landTargetId = msgs[fallbackIndex]?.id;
-      }
-      progScrollToIndex(landListIndex, false, 0.85);
-      const firstUnreadLandId = firstUnreadIdRef.current;
-      // Initial-индекс уже стоит ровно на цели (native inverted, конверсия с
-      // учётом будущего разделителя): лента в первом кадре там же — landing-poll
-      // не нужен. Если индексы разошлись (web ±1, топики/альбомы) — ждём, как раньше.
-      const alreadyLanded =
-        LIST_INVERTED &&
-        initialIndexRef.current?.chatId === chatId &&
-        initialIndexRef.current.index === landListIndex;
-      if (!alreadyLanded) {
-        await waitForOpenLanding(
-          () => Boolean(
-            (landTargetId && viewableIdsRef.current.has(landTargetId)) ||
-            (firstUnreadLandId && viewableIdsRef.current.has(firstUnreadLandId)),
-          ),
-          () => {
-            const r = viewableIndicesRef.current;
-            return r !== null && landListIndex >= r.min - 2 && landListIndex <= r.max + 2;
-          },
-        );
-      } else {
-        // Лента уже стоит на цели: короткое окно, чтобы layout-кадры первого
-        // показа не были приняты за жест пользователя.
-        markProgrammaticScroll(false);
-      }
-      if (chatIdRef.current !== chatId) return;
-      finishOpen();
-      return;
-    }
-    // Прочитанный чат: явно встаём у конца. Inverted лента и так стартует с
-    // индекса 0 (initialScrollIndex) — приземление уже в первом кадре, landing-poll
-    // не нужен. Web на initialScrollIndex=последний мог бы приземлиться по
-    // оценкам высот — там scrollToEnd и ожидание остаются.
-    if (LIST_INVERTED && initialIndexRef.current?.chatId === chatId && initialIndexRef.current.index === 0) {
-      // Уже у конца в первом кадре: без landing-poll, но с коротким окном
-      // подавления layout-кадров как «пользовательского» скролла.
       markProgrammaticScroll(false);
       finishOpen();
       return;
     }
-    const issueAtBottom = Date.now();
-    progScrollToEnd(false);
-    await waitForOpenLanding(
-      () => atBottomRef.current && viewableUpdatedAtRef.current > issueAtBottom,
-      () => atBottomRef.current,
-    );
-    if (chatIdRef.current !== chatId) return;
+    if (userScrolledRef.current) {
+      finishOpen();
+      return;
+    }
+    await landAtBottom();
     finishOpen();
   }
   settleRef.current = settleInitialPosition;
@@ -3259,6 +3141,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         userScrolledRef.current = false;
         setNewCount(0);
         setUnreadCount(0);
+        // Разделитель «Новые сообщения» живёт до первого достижения низа:
+        // снимаем его только здесь (не по счётчику при просмотре) — иначе
+        // исчезающая строка сдвигает ленту на свою высоту.
+        setUnreadDividerId(null);
         // Сброс только на переходе через порог — без setState на каждый scroll-кадр.
         if (belowCountRef.current !== 0) {
           belowCountRef.current = 0;
@@ -3523,6 +3409,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const highlight = opts.highlight !== false;
     const seekChatId = chatId;
     const seqAtSeekStart = userScrollSeqRef.current;
+    // Открытие по ?msg=: лента ещё скрыта settle'ом, прыжок должен быть мгновенным,
+    // а settle ждёт msgJumpLandedRef (см. settleInitialPosition).
+    const openSeek = !openPositionDoneRef.current;
     const ok = await ensureMessageLoaded(messageId).catch(() => false);
     const target = allMessagesRef.current.find((m) => m.id === messageId || m.clientId === messageId);
     const resolvedId = target?.id ?? messageId;
@@ -3530,10 +3419,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (searchActiveRef.current) closeSearch(false);
     const wasScrolled = userScrolledRef.current;
     for (let i = 0; i < 40; i += 1) {
-      if (chatIdRef.current !== seekChatId) return;
+      if (chatIdRef.current !== seekChatId) {
+        if (openSeek && chatIdRef.current === seekChatId) msgJumpLandedRef.current = true;
+        return;
+      }
       // Пользователь сам ушёл в любой момент seek'а (догрузка старых страниц
       // в inverted offset не двигает) — финальный прыжок не нужен.
-      if (userScrollSeqRef.current !== seqAtSeekStart) return;
+      if (userScrollSeqRef.current !== seqAtSeekStart) {
+        if (openSeek && chatIdRef.current === seekChatId) msgJumpLandedRef.current = true;
+        return;
+      }
       const idx = visibleRowsRef.current.findIndex(
         (r) =>
           r.m.id === resolvedId ||
@@ -3541,7 +3436,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           Boolean(r.album?.some((a) => a.id === resolvedId || a.id === messageId)),
       );
       if (idx >= 0) {
-        progScrollToIndex(toListIndex(idx), true, 0.45);
+        progScrollToIndex(toListIndex(idx), !openSeek, 0.45);
+        if (openSeek && chatIdRef.current === seekChatId) msgJumpLandedRef.current = true;
         if (highlight) flashMessage(resolvedId);
         // Приземление seek'а у границы загруженного окна: оценка префетча после
         // завершения анимированного прыжка (окно animated-программного скролла
@@ -3552,9 +3448,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         }, 1050);
         return;
       }
-      if (userScrolledRef.current && !wasScrolled) return;
+      if (userScrolledRef.current && !wasScrolled) {
+        if (openSeek && chatIdRef.current === seekChatId) msgJumpLandedRef.current = true;
+        return;
+      }
       await sleepMs(80);
     }
+    if (openSeek && chatIdRef.current === seekChatId) msgJumpLandedRef.current = true;
     if (highlight && !ok) pushToast({ kind: 'info', message: 'Сообщение не загружено — проверьте соединение' });
   }
   seekToMessageRef.current = seekToMessage;
@@ -4983,6 +4883,18 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     return map;
   }, [chat]);
   const peerPresence = chat?.type === 'direct' && peer ? memberPresence.get(peer.username) : undefined;
+  // Строка присутствия под именем: «В сети» / «Был(а) …». Пока профиль не загружен
+  // и обводок нет, ничего не выдумываем. node/module online считается онлайном сразу.
+  const peerProfile = peerProfileQuery.data;
+  const peerPresenceKnown =
+    Boolean(peerProfile) || Boolean(peerPresence?.nodeOnline || peerPresence?.moduleOnline);
+  const peerPresenceInfo =
+    chat?.type === 'direct' && peer && !isBotDirect && peerPresenceKnown
+      ? {
+          online: Boolean(peerProfile?.online) || Boolean(peerPresence?.nodeOnline || peerPresence?.moduleOnline),
+          lastSeenAt: peerProfile?.lastSeenAt ?? null,
+        }
+      : null;
 
   // Стабильные renderItem/keyExtractor: FlatList не пересоздаёт все ячейки
   // на каждый рендер экрана. Свежие значения читаются через ref.
@@ -5326,6 +5238,23 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         }}
       >
         <Wallpaper image={chat?.background ?? null} bleed />
+        {/* ПК: обои уходят и под панель списка чатов — приглушаем их ровно на её
+            площади (размытие + затемнение), не трогая сам диалог. */}
+        {shell.wide && chat?.background ? (
+          <View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              top: 0,
+              bottom: 0,
+              left: (shell.insets.left || 0) + SIDEBAR_WIDTH,
+              width: LIST_PANE_WIDTH,
+              zIndex: 5,
+            }}
+          >
+            <PaneBackdrop />
+          </View>
+        ) : null}
         {/* Шапка и всё, что под ней, — прозрачный оверлей: история уходит под него и плавно размывается к краю. */}
         <View
           pointerEvents="box-none"
@@ -5367,6 +5296,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onBotAppPress={openBotMiniApp}
           nodeOnline={isBotDirect ? undefined : peerPresence?.nodeOnline}
           moduleOnline={isBotDirect ? undefined : peerPresence?.moduleOnline}
+          presence={peerPresenceInfo}
           avatar={chat?.type === 'direct' ? peerPresence?.avatar ?? null : chat?.avatar ?? null}
           chatType={chat?.type}
           membersCount={chat?.membersCount}
@@ -5492,7 +5422,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               }
             />
           ) : (
-            <View style={{ flex: 1, opacity: listShown ? 1 : 0 }}>
+            // Пока позиция не подтверждена, лента невидима И не принимает касания:
+            // случайный жест по скрытому списку отменял бы settle и открывал «где попало».
+            <View style={{ flex: 1, opacity: listShown ? 1 : 0 }} pointerEvents={listShown ? 'auto' : 'none'}>
             <FlashList
               // key по чату: при смене чата тем же маунтом список перемонтируется
               // и initialScrollIndex ниже честно применяется к новому чату
@@ -5501,6 +5433,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               ref={listRef}
               inverted={LIST_INVERTED}
               initialScrollIndex={initialIndexRef.current?.index}
+              showsVerticalScrollIndicator={false}
               data={listData}
               keyExtractor={chatRowKey}
               estimatedItemSize={72}
@@ -5562,6 +5495,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 // обходится): следующую страницу в цепочке решает раннер после паузы
                 // на layout, а после капа — следующее событие скролла/viewable.
                 recomputeNearOldestByScroll(_h);
+                // Settle владеет позицией до reveal: компенсации и автоскролл в это
+                // окно не вмешиваются (иначе рост контента от догрузки страниц или
+                // разделителя уводил ленту с цели открытия).
+                if (restoreDoneRef.current && !openPositionDoneRef.current) {
+                  tailShiftCompRef.current = null;
+                  prependShiftCompRef.current = null;
+                  clearPendingScroll();
+                  return;
+                }
                 // Компенсация unshift'а хвоста (inverted): входящее при поднятой позиции
                 // сдвигает строки в data-координатах на delta высоты контента — offset+delta
                 // возвращает прежние строки в вьюпорт. При взведённом pending-автоскролле
@@ -5623,11 +5565,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 // info.index — уже reversed-индекс FlashList: НЕ конвертировать через toListIndex.
                 const seqAtFail = userScrollSeqRef.current;
                 const failChatId = chatIdRef.current;
+                // Прыжок settle: после reveal его ретраи уже не должны двигать ленту.
+                const settleJump = !openPositionDoneRef.current;
                 progScrollToOffset(Math.max(0, info.averageItemLength * info.index), false);
                 let attempts = 0;
                 const retry = () => {
                   attempts += 1;
                   if (userScrollSeqRef.current !== seqAtFail || chatIdRef.current !== failChatId) return;
+                  if (settleJump && openPositionDoneRef.current) return;
                   const maxIndex = Math.max(0, visibleRowsRef.current.length - 1);
                   progScrollToIndex(Math.min(info.index, maxIndex), false, 0.45);
                   if (attempts < 3) setTimeout(retry, 120);
@@ -5649,6 +5594,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               setAtBottom(true);
               setNewCount(0);
               setUnreadCount(0);
+              // Разделитель снимаем после анимации прокрутки: мгновенное удаление
+              // строки сдвинуло бы ленту на её высоту прямо под пальцем. Таймер
+              // привязан к чату: смена диалога не снимет разделитель следующего.
+              const dividerChatId = chatIdRef.current;
+              setTimeout(() => {
+                if (chatIdRef.current === dividerChatId) setUnreadDividerId(null);
+              }, 320);
               belowCountRef.current = 0;
               setBelowCount(0);
               scrollToEnd(true);
@@ -5908,8 +5860,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             style={[
               styles.input,
               {
-                // Плотная подложка: на светлых обоях и пузырях под полем текст сливался с фоном.
-                backgroundColor: theme.surfaceElevated,
+                // Подложку даёт Glass-капсула (нативное стекло/размытие + заливка):
+                // собственная непрозрачная заливка поля прятала стекло под вводом.
+                backgroundColor: 'transparent',
                 color: theme.textPrimary,
                 borderWidth: 0,
                 maxWidth: contentWidth.chat,
@@ -6090,6 +6043,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         >
           <HoldOverlay
             anchor={menuAnchor}
+            pane={{ left: contentLeft, width: paneW }}
             mine={Boolean((reactionTarget ?? sheetMessage)?.mine)}
             onClose={closeHoldMenu}
             bubble={
@@ -6112,9 +6066,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 />
               ) : null
             }
-            reactions={(onHeight) => (
+            reactions={(onHeight, frame) => (
               <ReactionPicker
                 inline
+                inlineFrame={frame}
                 visible
                 anchor={menuAnchor}
                 onClose={closeHoldMenu}
@@ -6127,9 +6082,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 mine={Boolean((reactionTarget ?? sheetMessage)?.mine)}
               />
             )}
-            actions={(onHeight) => (
+            actions={(onHeight, frame) => (
               <MessageActionSheet
                 inline
+                inlineFrame={frame}
                 message={sheetMessage}
                 anchor={menuAnchor}
                 onLayoutHeight={onHeight}

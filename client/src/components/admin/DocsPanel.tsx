@@ -4,6 +4,8 @@
  */
 import React, { useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { router } from 'expo-router';
 import { useQuery } from '@tanstack/react-query';
 import * as rawApi from '../../data/api';
 import { useTheme } from '../../theme/useTheme';
@@ -193,6 +195,29 @@ export function DocsPanel() {
 
   return (
     <View style={{ gap: 10, marginBottom: 12 }}>
+      {/* Единая точка входа в админскую Базу знаний (/kb/admin): те же материалы
+          плюс кластер, деплой, бэкапы и релизы в структурированном виде. */}
+      <Pressable
+        onPress={() => router.push('/kb/admin' as never)}
+        accessibilityRole="button"
+        accessibilityLabel="Открыть админскую базу знаний"
+        style={({ pressed }) => ({
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 7,
+          alignSelf: 'flex-start',
+          paddingHorizontal: 12,
+          height: 32,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: theme.accent,
+          backgroundColor: theme.accentSoft,
+          opacity: pressed ? 0.7 : 1,
+        })}
+      >
+        <Ionicons name="book-outline" size={14} color={theme.accent} />
+        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>База знаний для админов</Text>
+      </Pressable>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
         {(list.data ?? []).map((item) => {
           const active = item.name === current;

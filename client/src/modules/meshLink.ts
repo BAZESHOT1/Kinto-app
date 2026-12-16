@@ -146,8 +146,8 @@ function emitQueue(): void {
   }
 }
 
-/** Одна отправка в модуль не дольше 45 с: зависшая не блокирует всю очередь. */
-const V1_SEND_TIMEOUT_MS = 30_000;
+/** Одна отправка в модуль не дольше 45 с: внутри уже есть 25 с на BLE-запись и ~5 с на ключ чата. */
+const V1_TEXT_ATTEMPT_LIMIT_MS = 45_000;
 
 let flushingV1 = false;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
@@ -189,7 +189,7 @@ async function flushV1Queue(): Promise<void> {
         const ok = await Promise.race([
           v1Sender(item.chatId, item.text, item.clientId),
           // Длинный текст идёт частями несколько минут.
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_SEND_TIMEOUT_MS * 3)),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_TEXT_ATTEMPT_LIMIT_MS)),
         ]);
         if (!ok) {
           if (!v1Sender) break;

@@ -479,7 +479,7 @@ const styles = StyleSheet.create({
 
 export default function UserProfileScreenScreen() {
   return (
-    <ScreenTransition kind="origin">
+    <ScreenTransition kind="origin" webOnly>
       <UserProfileScreen />
     </ScreenTransition>
   );

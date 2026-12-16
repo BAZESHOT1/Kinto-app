@@ -1,0 +1,664 @@
+/**
+ * Полный редактор папок чатов (телефон и ПК).
+ *
+ * Открывается из меню ⋯ шапки списка чатов и удержанием пилюли папки.
+ * Два экрана в одном листе:
+ *  - список папок: мастер-переключатель строки пилюль, видимость, порядок,
+ *    создание своей папки;
+ *  - редактор своей папки: название, иконка, правила (типы/непрочитанные/без
+ *    звука) и явный выбор чатов с поиском.
+ * Изменения уходят в onChange сразу (store + локальное зеркало + /me),
+ * «Сохранить» в редакторе фиксирует папку; удаление двухшаговое.
+ */
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useTheme } from '../../theme/useTheme';
+import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
+import { useHaptics } from '../useHaptics';
+import { useReducedMotion } from '../useReducedMotion';
+import {
+  ALL_FOLDER_ID,
+  FOLDER_ICON_CHOICES,
+  STANDARD_FOLDERS,
+  createFolder,
+  folderIcon,
+  folderLabel,
+  type ChatFolder,
+  type ChatFoldersConfig,
+  type FolderChatType,
+} from '../../state/chatFolders';
+
+export interface FolderChatOption {
+  id: string;
+  title: string;
+  type: FolderChatType;
+  unread: number;
+  muted: boolean;
+}
+
+const TYPE_OPTIONS: { key: FolderChatType; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
+  { key: 'direct', label: 'Личные', icon: 'person-outline' },
+  { key: 'group', label: 'Группы', icon: 'people-outline' },
+  { key: 'channel', label: 'Каналы', icon: 'megaphone-outline' },
+  { key: 'saved', label: 'Избранное', icon: 'bookmark-outline' },
+  { key: 'support', label: 'Поддержка', icon: 'help-buoy-outline' },
+];
+
+export function ChatFoldersSheet({
+  visible,
+  anchor,
+  config,
+  chats,
+  counts,
+  initialFolderId,
+  onChange,
+  onClose,
+}: {
+  visible: boolean;
+  /** Рамка вызвавшего контрола (строка «Папки чатов» / пилюля папки) в координатах окна. */
+  anchor?: OverlayFrame | null;
+  config: ChatFoldersConfig;
+  chats: FolderChatOption[];
+  /** Сколько чатов подходит под каждую папку (id → число). */
+  counts: Record<string, number>;
+  /** Какая папка открыта по удержанию (null — просто список). */
+  initialFolderId?: string | null;
+  onChange: (next: ChatFoldersConfig) => void;
+  onClose: () => void;
+}) {
+  const theme = useTheme();
+  const haptics = useHaptics();
+  const reduced = useReducedMotion();
+  /** null — список папок; иначе редактируемая копия (ещё не применённая). */
+  const [editing, setEditing] = useState<ChatFolder | null>(null);
+  const [isNew, setIsNew] = useState(false);
+  const [query, setQuery] = useState('');
+  const [deleteArmed, setDeleteArmed] = useState(false);
+
+  // Открытие по удержанию пилюли: своя папка сразу открывает редактор.
+  useEffect(() => {
+    if (!visible) {
+      setEditing(null);
+      setQuery('');
+      setDeleteArmed(false);
+      return;
+    }
+    if (!initialFolderId) return;
+    const folder = config.folders.find((f) => f.id === initialFolderId);
+    if (folder?.kind === 'custom') {
+      setEditing({ ...folder });
+      setIsNew(false);
+    }
+  }, [visible, initialFolderId]);
+
+  const totalChats = chats.length;
+  const update = (next: ChatFoldersConfig) => {
+    haptics.tap();
+    onChange(next);
+  };
+  const patchFolder = (id: string, patch: Partial<ChatFolder>) => {
+    update({ ...config, folders: config.folders.map((f) => (f.id === id ? { ...f, ...patch } : f)) });
+  };
+  const moveFolder = (id: string, dir: -1 | 1) => {
+    const list = [...config.folders];
+    const idx = list.findIndex((f) => f.id === id);
+    const next = idx + dir;
+    if (idx < 0 || next < 0 || next >= list.length) return;
+    [list[idx], list[next]] = [list[next], list[idx]];
+    update({ ...config, folders: list });
+  };
+  const startCreate = () => {
+    haptics.tap();
+    setEditing(createFolder());
+    setIsNew(true);
+    setQuery('');
+    setDeleteArmed(false);
+  };
+  const saveEditing = () => {
+    if (!editing) return;
+    const title = editing.title?.trim() || 'Новая папка';
+    const nextFolder: ChatFolder = { ...editing, title };
+    const exists = config.folders.some((f) => f.id === nextFolder.id);
+    update({
+      ...config,
+      folders: exists ? config.folders.map((f) => (f.id === nextFolder.id ? nextFolder : f)) : [...config.folders, nextFolder],
+    });
+    setEditing(null);
+    setIsNew(false);
+  };
+  const deleteEditing = () => {
+    if (!editing) return;
+    if (!deleteArmed) {
+      setDeleteArmed(true);
+      haptics.tap();
+      return;
+    }
+    update({ ...config, folders: config.folders.filter((f) => f.id !== editing.id) });
+    setEditing(null);
+    setDeleteArmed(false);
+  };
+
+  const filteredChats = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = q ? chats.filter((c) => c.title.toLowerCase().includes(q)) : chats;
+    return [...list].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+  }, [chats, query]);
+
+  const toggleChat = (id: string) => {
+    if (!editing) return;
+    const ids = editing.chatIds ?? [];
+    haptics.tap();
+    setEditing({ ...editing, chatIds: ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id] });
+  };
+  const toggleType = (type: FolderChatType) => {
+    if (!editing) return;
+    const types = editing.rules?.types ?? [];
+    haptics.tap();
+    setEditing({
+      ...editing,
+      rules: {
+        ...editing.rules,
+        types: types.includes(type) ? types.filter((t) => t !== type) : [...types, type],
+      },
+    });
+  };
+
+  return (
+    <FloatingActionOverlay
+      visible={visible}
+      anchor={anchor}
+      onClose={onClose}
+      label="Папки чатов"
+      backdropLabel="Закрыть настройки папок"
+      maxWidth={560}
+    >
+      <View
+        style={[
+          styles.sheet,
+          theme.shadow,
+          {
+            backgroundColor: theme.surface,
+            borderColor: theme.line,
+          },
+        ]}
+      >
+          {editing ? (
+            <>
+              <View style={styles.headRow}>
+                <Pressable
+                  onPress={() => {
+                    haptics.tap();
+                    setEditing(null);
+                    setIsNew(false);
+                    setDeleteArmed(false);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Назад к папкам"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="chevron-back" size={22} color={theme.textPrimary} />
+                </Pressable>
+                <Text style={[styles.title, { color: theme.textPrimary }]}>
+                  {isNew ? 'Новая папка' : 'Настроить папку'}
+                </Text>
+                <Pressable
+                  onPress={saveEditing}
+                  accessibilityRole="button"
+                  accessibilityLabel="Сохранить папку"
+                  hitSlop={8}
+                  style={({ pressed }) => [
+                    styles.saveBtn,
+                    { backgroundColor: theme.accent, opacity: pressed ? 0.8 : 1 },
+                  ]}
+                >
+                  <Ionicons name="checkmark" size={18} color={theme.onAccent} />
+                </Pressable>
+              </View>
+
+              <ScrollView style={{ flexShrink: 1 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 14 }}>
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>Название</Text>
+                  <TextInput
+                    value={editing.title ?? ''}
+                    onChangeText={(t) => setEditing({ ...editing, title: t })}
+                    placeholder="Например, Работа"
+                    placeholderTextColor={theme.textDisabled}
+                    maxLength={48}
+                    accessibilityLabel="Название папки"
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: theme.surfacePressed,
+                        borderColor: theme.line,
+                        color: theme.textPrimary,
+                      },
+                    ]}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>Иконка</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+                    {FOLDER_ICON_CHOICES.map((icon) => {
+                      const active = (editing.icon ?? 'folder-outline') === icon;
+                      return (
+                        <Pressable
+                          key={icon}
+                          onPress={() => {
+                            haptics.tap();
+                            setEditing({ ...editing, icon });
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Иконка ${icon}`}
+                          accessibilityState={{ selected: active }}
+                          style={[
+                            styles.iconChoice,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.surfacePressed,
+                              borderColor: active ? theme.accent : theme.line,
+                            },
+                          ]}
+                        >
+                          <Ionicons name={icon as keyof typeof Ionicons.glyphMap} size={19} color={active ? theme.accent : theme.textSecondary} />
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>Автоматически включать</Text>
+                  <View style={styles.wrapRow}>
+                    {TYPE_OPTIONS.map((t) => {
+                      const active = (editing.rules?.types ?? []).includes(t.key);
+                      return (
+                        <Pressable
+                          key={t.key}
+                          onPress={() => toggleType(t.key)}
+                          accessibilityRole="button"
+                          accessibilityLabel={t.label}
+                          accessibilityState={{ selected: active }}
+                          style={[
+                            styles.ruleChip,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.surfacePressed,
+                              borderColor: active ? theme.accent : theme.line,
+                            },
+                          ]}
+                        >
+                          <Ionicons name={t.icon} size={13} color={active ? theme.accent : theme.textSecondary} />
+                          <Text style={{ color: active ? theme.accent : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
+                            {t.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <SwitchRow
+                    icon="mail-unread-outline"
+                    label="Только непрочитанные"
+                    hint="В папку попадут чаты с новыми сообщениями"
+                    value={Boolean(editing.rules?.unreadOnly)}
+                    onValueChange={(v) => setEditing({ ...editing, rules: { ...editing.rules, unreadOnly: v } })}
+                  />
+                  <SwitchRow
+                    icon="notifications-off-outline"
+                    label="Только без звука"
+                    hint="Только приглушённые чаты"
+                    value={Boolean(editing.rules?.mutedOnly)}
+                    onValueChange={(v) => setEditing({ ...editing, rules: { ...editing.rules, mutedOnly: v } })}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <View style={styles.selectionHead}>
+                    <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>Чаты вручную</Text>
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '800' }}>
+                      {editing.chatIds?.length ?? 0} / {totalChats}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.searchField,
+                      { backgroundColor: theme.surfacePressed, borderColor: theme.line },
+                    ]}
+                  >
+                    <Ionicons name="search" size={16} color={theme.textSecondary} />
+                    <TextInput
+                      value={query}
+                      onChangeText={setQuery}
+                      placeholder="Найти чат"
+                      placeholderTextColor={theme.textDisabled}
+                      accessibilityLabel="Поиск чата для папки"
+                      style={{ flex: 1, color: theme.textPrimary, fontSize: 14, paddingVertical: 8 }}
+                    />
+                    {query ? (
+                      <Pressable onPress={() => setQuery('')} accessibilityLabel="Очистить поиск" hitSlop={6}>
+                        <Ionicons name="close-circle" size={16} color={theme.textSecondary} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                  <ScrollView
+                    nestedScrollEnabled
+                    showsVerticalScrollIndicator={false}
+                    style={[styles.chatListBox, { borderColor: theme.line }]}
+                  >
+                    {filteredChats.length ? (
+                      filteredChats.map((c) => {
+                        const checked = Boolean(editing.chatIds?.includes(c.id));
+                        return (
+                          <Pressable
+                            key={c.id}
+                            onPress={() => toggleChat(c.id)}
+                            accessibilityRole="checkbox"
+                            accessibilityLabel={c.title}
+                            accessibilityState={{ checked }}
+                            style={({ pressed }) => [
+                              styles.chatRow,
+                              { borderBottomColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                            ]}
+                          >
+                            <View style={[styles.chatDot, { backgroundColor: checked ? theme.accent : theme.surfacePressed }]}>
+                              <Ionicons
+                                name={checked ? 'checkmark' : c.type === 'group' ? 'people-outline' : c.type === 'channel' ? 'megaphone-outline' : 'person-outline'}
+                                size={12}
+                                color={checked ? theme.onAccent : theme.textSecondary}
+                              />
+                            </View>
+                            <Text numberOfLines={1} style={{ flex: 1, color: theme.textPrimary, fontSize: 14, fontWeight: '600' }}>
+                              {c.title}
+                            </Text>
+                            {c.unread > 0 ? (
+                              <View style={[styles.countBadge, { backgroundColor: theme.accentSoft }]}>
+                                <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '800' }}>{c.unread > 99 ? '99+' : c.unread}</Text>
+                              </View>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })
+                    ) : (
+                      <Text style={{ color: theme.textSecondary, fontSize: 13, padding: 14, textAlign: 'center' }}>
+                        Ничего не найдено
+                      </Text>
+                    )}
+                  </ScrollView>
+                </View>
+
+                {!isNew ? (
+                  <Pressable
+                    onPress={deleteEditing}
+                    accessibilityRole="button"
+                    accessibilityLabel={deleteArmed ? 'Подтвердить удаление папки' : 'Удалить папку'}
+                    style={({ pressed }) => [
+                      styles.deleteBtn,
+                      { backgroundColor: theme.dangerSoft, borderColor: theme.danger, opacity: pressed ? 0.75 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="trash-outline" size={16} color={theme.danger} />
+                    <Text style={{ color: theme.danger, fontSize: 14, fontWeight: '800' }}>
+                      {deleteArmed ? 'Нажмите ещё раз, чтобы удалить' : 'Удалить папку'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </ScrollView>
+            </>
+          ) : (
+            <>
+              <View style={styles.headRow}>
+                <Text style={[styles.title, { color: theme.textPrimary }]}>Папки чатов</Text>
+                <Pressable
+                  onPress={onClose}
+                  accessibilityRole="button"
+                  accessibilityLabel="Закрыть"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="close" size={22} color={theme.textPrimary} />
+                </Pressable>
+              </View>
+
+              <ScrollView style={{ flexShrink: 1 }} showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 4 }}>
+                <SwitchRow
+                  icon="folder-open-outline"
+                  label="Показывать папки"
+                  hint="Строка пилюль над списком чатов"
+                  value={config.enabled}
+                  onValueChange={(enabled) => update({ ...config, enabled })}
+                />
+
+                <View style={[styles.listBox, { borderColor: theme.line }]}>
+                  <FolderRow
+                    icon="chatbubbles-outline"
+                    label="Все"
+                    count={counts[ALL_FOLDER_ID] ?? totalChats}
+                    hideable={false}
+                  />
+                  {config.folders.map((f, idx) => (
+                    <FolderRow
+                      key={f.id}
+                      icon={folderIcon(f)}
+                      label={folderLabel(f)}
+                      count={counts[f.id] ?? 0}
+                      hidden={Boolean(f.hidden)}
+                      disabled={!config.enabled}
+                      onToggleHidden={() => patchFolder(f.id, { hidden: !f.hidden })}
+                      onEdit={
+                        f.kind === 'custom'
+                          ? () => {
+                              haptics.tap();
+                              setEditing({ ...f });
+                              setIsNew(false);
+                              setQuery('');
+                              setDeleteArmed(false);
+                            }
+                          : undefined
+                      }
+                      onUp={idx > 0 ? () => moveFolder(f.id, -1) : undefined}
+                      onDown={idx < config.folders.length - 1 ? () => moveFolder(f.id, 1) : undefined}
+                    />
+                  ))}
+                </View>
+
+                <Pressable
+                  onPress={startCreate}
+                  accessibilityRole="button"
+                  accessibilityLabel="Создать папку"
+                  style={({ pressed }) => [
+                    styles.createBtn,
+                    {
+                      backgroundColor: theme.surfacePressed,
+                      borderColor: theme.line,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="add-circle-outline" size={19} color={theme.accent} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>Создать папку</Text>
+                </Pressable>
+
+                <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16, paddingHorizontal: 4, marginTop: 2 }}>
+                  Настройка синхронизируется между устройствами. Удерживайте пилюлю папки над списком чатов, чтобы
+                  быстро её настроить.
+                </Text>
+              </ScrollView>
+            </>
+          )}
+      </View>
+    </FloatingActionOverlay>
+  );
+}
+
+/** Строка папки в списке: иконка, подпись, счётчик, видимость, порядок, правка. */
+function FolderRow({
+  icon,
+  label,
+  count,
+  hidden,
+  hideable = true,
+  disabled,
+  onToggleHidden,
+  onEdit,
+  onUp,
+  onDown,
+}: {
+  icon: string;
+  label: string;
+  count: number;
+  hidden?: boolean;
+  hideable?: boolean;
+  disabled?: boolean;
+  onToggleHidden?: () => void;
+  onEdit?: () => void;
+  onUp?: () => void;
+  onDown?: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.folderRow, { borderBottomColor: theme.line }]}>
+      <View style={[styles.folderIcon, { backgroundColor: theme.accentSoft }]}>
+        <Ionicons name={icon as keyof typeof Ionicons.glyphMap} size={16} color={theme.accent} />
+      </View>
+      <Pressable
+        onPress={onEdit}
+        disabled={!onEdit}
+        accessibilityRole={onEdit ? 'button' : undefined}
+        accessibilityLabel={onEdit ? `Настроить папку ${label}` : label}
+        style={{ flex: 1, minWidth: 0 }}
+      >
+        <Text numberOfLines={1} style={{ color: hidden ? theme.textSecondary : theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>
+          {label}
+        </Text>
+        <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+          {count} {count === 1 ? 'чат' : count < 5 && count > 0 ? 'чата' : 'чатов'}
+        </Text>
+      </Pressable>
+      {onUp ? (
+        <Pressable onPress={onUp} accessibilityLabel={`Поднять папку ${label}`} hitSlop={4} style={styles.miniBtn}>
+          <Ionicons name="chevron-up" size={17} color={theme.textSecondary} />
+        </Pressable>
+      ) : null}
+      {onDown ? (
+        <Pressable onPress={onDown} accessibilityLabel={`Опустить папку ${label}`} hitSlop={4} style={styles.miniBtn}>
+          <Ionicons name="chevron-down" size={17} color={theme.textSecondary} />
+        </Pressable>
+      ) : null}
+      {hideable ? (
+        <Pressable
+          onPress={onToggleHidden}
+          disabled={disabled}
+          accessibilityRole="switch"
+          accessibilityLabel={`Показывать папку ${label}`}
+          accessibilityState={{ checked: !hidden, disabled: Boolean(disabled) }}
+          hitSlop={4}
+          style={[styles.miniBtn, { opacity: disabled ? 0.4 : 1 }]}
+        >
+          <Ionicons name={hidden ? 'eye-off-outline' : 'eye-outline'} size={18} color={hidden ? theme.textSecondary : theme.accent} />
+        </Pressable>
+      ) : (
+        <View style={styles.miniBtn}>
+          <Ionicons name="lock-closed-outline" size={14} color={theme.textDisabled} />
+        </View>
+      )}
+      {onEdit ? (
+        <Pressable onPress={onEdit} accessibilityLabel={`Изменить папку ${label}`} hitSlop={4} style={styles.miniBtn}>
+          <Ionicons name="pencil-outline" size={17} color={theme.textSecondary} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+/** Строка с переключателем (в стиле настроек). */
+function SwitchRow({
+  icon,
+  label,
+  hint,
+  value,
+  disabled,
+  onValueChange,
+}: {
+  icon: keyof typeof Ionicons.glyphMap;
+  label: string;
+  hint?: string;
+  value: boolean;
+  disabled?: boolean;
+  onValueChange?: (v: boolean) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      onPress={disabled || !onValueChange ? undefined : () => onValueChange(!value)}
+      disabled={disabled || !onValueChange}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value, disabled: Boolean(disabled || !onValueChange) }}
+      accessibilityLabel={`${label}: ${value ? 'включено' : 'выключено'}`}
+      style={({ pressed }) => [styles.switchRow, { opacity: disabled ? 0.45 : pressed ? 0.7 : 1 }]}
+    >
+      <Ionicons name={icon} size={17} color={theme.accent} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }}>
+          {label}
+        </Text>
+        {hint ? (
+          <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+            {hint}
+          </Text>
+        ) : null}
+      </View>
+      <View
+        style={[
+          styles.switch,
+          { backgroundColor: value ? theme.accent : theme.surfacePressed, borderColor: value ? theme.accent : theme.line },
+        ]}
+      >
+        <View style={[styles.knob, { backgroundColor: value ? theme.onAccent : theme.textSecondary, alignSelf: value ? 'flex-end' : 'flex-start' }]} />
+      </View>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  sheet: {
+    borderRadius: 24,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 12,
+    flexShrink: 1,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
+  headRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6, marginBottom: 4 },
+  title: { flex: 1, fontSize: 17, fontWeight: '800' },
+  iconBtn: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+  saveBtn: { width: 34, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  listBox: { borderWidth: 1, borderRadius: 16, overflow: 'hidden', marginTop: 4 },
+  folderRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth },
+  folderIcon: { width: 32, height: 32, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+  miniBtn: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 46, paddingVertical: 6, paddingHorizontal: 4 },
+  switch: { width: 38, height: 22, borderRadius: 999, borderWidth: 1, padding: 2, justifyContent: 'center', flexShrink: 0 },
+  knob: { width: 16, height: 16, borderRadius: 9 },
+  createBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44, borderRadius: 14, borderWidth: 1, marginTop: 8 },
+  sectionLabel: { fontSize: 12, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.4 },
+  input: { height: 44, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, fontSize: 15 },
+  iconChoice: { width: 40, height: 40, borderRadius: 12, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  wrapRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  ruleChip: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 999, borderWidth: 1 },
+  selectionHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  searchField: { flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 12, borderWidth: 1, paddingHorizontal: 10 },
+  chatListBox: { borderWidth: 1, borderRadius: 14, overflow: 'hidden', maxHeight: 260 },
+  chatRow: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth },
+  chatDot: { width: 24, height: 24, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  countBadge: { minWidth: 20, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: 'center', justifyContent: 'center' },
+  deleteBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, minHeight: 44, borderRadius: 14, borderWidth: 1, marginTop: 2 },
+});

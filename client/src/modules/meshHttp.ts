@@ -19,6 +19,7 @@ import { randomBytes } from '../crypto/random';
 import { decodeEnvelope, encodeEnvelope, SCHEME_SESSION } from '../kmesh/v2/envelope';
 import { onKmeshDataPayload, onKmeshDataSegment } from '../kmesh/v1/events';
 import { sendKmeshDataPayload } from '../kmesh/v1/runtime';
+import { useStore } from '../state/useStore';
 import { canSendViaMesh, emitMeshEnvelope, getMeshCapabilities } from './meshLink';
 
 export interface MeshHttpResponse {
@@ -45,7 +46,9 @@ export const MAX_SEGMENTS = 255;
 export function segmentCount(envelopeBytes: number): number {
   return envelopeBytes + 2 <= 200 ? 1 : Math.ceil(envelopeBytes / SEGMENT_MAX);
 }
-const REQUEST_TIMEOUT_MS = 45_000;
+/** Потолок одного запроса через mesh: короче прежних 45 с, чтобы потерянный
+ *  сегмент не держал очередь отправки почти минуту до повтора. */
+const REQUEST_TIMEOUT_MS = 30_000;
 /** Команды звонка: через столько без ответа уходит ещё один запрос, а прежние продолжают ждать. */
 const JOIN_HEDGE_MS = 7_000;
 const JOIN_WAIT_MS = 30_000;
@@ -269,9 +272,13 @@ function wire(): void {
   }, 30_000);
 }
 
-/** Доступен ли туннель: есть ключ и подключённый модуль с шлюзом. */
+/** Доступен ли туннель: есть ключ и подключённый модуль, у которого (или у соседа в пуле) есть шлюз. */
 export function meshHttpAvailable(): boolean {
-  return Boolean(getSession()?.meshRelayKey && canSendViaMesh() && getMeshCapabilities().gateway);
+  return Boolean(
+    getSession()?.meshRelayKey &&
+      canSendViaMesh() &&
+      (getMeshCapabilities().gateway || useStore.getState().meshGateway),
+  );
 }
 
 /**

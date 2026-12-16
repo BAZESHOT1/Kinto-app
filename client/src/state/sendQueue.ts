@@ -18,6 +18,7 @@
 import { useEffect } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { sendMessage, type ViewMessage } from '../data/messaging';
+import { canSendViaMesh } from '../modules/meshLink';
 import { listOutbox } from '../data/db';
 import { getCachedMessages, saveMessages } from '../data/cache';
 import { syncKv } from '../storage/kv';
@@ -453,17 +454,29 @@ let pumpUsers = 0;
 let pumpTimer: ReturnType<typeof setInterval> | null = null;
 let pumpUnsub: (() => void) | null = null;
 
+/**
+ * Есть ли хоть какой-то путь отправки: интернет ИЛИ mesh-модуль.
+ * Раньше насос ждал только transportOnline, и без интернета очередь после
+ * первой неудачи не повторялась вовсе (только ручная кнопка) — сообщение
+ * висело «часиками» минутами, хотя kMesh был на связи.
+ */
+function canAttemptSend(): boolean {
+  return useStore.getState().transportOnline || canSendViaMesh();
+}
+
 /** Запустить фоновый насос (refcount): интервал + немедленный слив при появлении сети. */
 export function startSendQueuePump(): () => void {
   pumpUsers += 1;
   if (!pumpTimer) {
     pumpTimer = setInterval(() => {
-      if (useStore.getState().transportOnline) void flushSendQueue();
+      if (canAttemptSend()) void flushSendQueue();
     }, PUMP_INTERVAL_MS);
     pumpUnsub = useStore.subscribe((state, prev) => {
-      if (state.transportOnline && !prev.transportOnline) void flushSendQueue();
+      const wasReady = prev.transportOnline || prev.meshGateway || prev.transportModule !== null;
+      const isReady = state.transportOnline || state.meshGateway || state.transportModule !== null;
+      if (isReady && !wasReady && hasDueNow()) void flushSendQueue();
     });
-    if (useStore.getState().transportOnline) void flushSendQueue();
+    if (canAttemptSend()) void flushSendQueue();
   }
   let stopped = false;
   return () => {

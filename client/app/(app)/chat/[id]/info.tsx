@@ -1069,7 +1069,7 @@ const styles = StyleSheet.create({
 
 export default function ChatInfoScreenRouteScreen() {
   return (
-    <ScreenTransition kind="origin">
+    <ScreenTransition kind="origin" webOnly>
       <ChatInfoScreenRoute />
     </ScreenTransition>
   );

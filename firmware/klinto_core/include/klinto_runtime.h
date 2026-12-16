@@ -134,8 +134,10 @@ class KlintoNode {
     int16_t rssi;
     uint8_t iface;
   };
-  /* Только шлюзу (HTTP uplink) нужна очередь; у носимого ESP32 DRAM впритык — минимальный размер. */
-  static constexpr uint8_t kRamUpSlots = KL_HAS_MQTT ? 24 : 2;
+  /* Только шлюзу (HTTP uplink) нужна очередь; у носимого ESP32 DRAM впритык.
+   * HTTP-шлюзу 8 слотов: несколько сегментов одного сообщения уходят на Hub одним
+   * batch-POST вместо восьми отдельных TLS-запросов (каждый ~1 с задержки). */
+  static constexpr uint8_t kRamUpSlots = KL_HAS_MQTT ? 24 : 8;
   RamUp ram_up_[kRamUpSlots];
   volatile uint8_t ram_up_head_ = 0;
   volatile uint8_t ram_up_tail_ = 0;

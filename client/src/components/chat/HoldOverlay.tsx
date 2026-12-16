@@ -7,18 +7,23 @@
  *  - снизу не хватает места для действий — они переносятся наверх, над реакции;
  *  - сверху не хватает места для реакций — реакции переносятся под сообщение, между ним и действиями.
  * Если всё равно не помещается — колонка просто прокручивается.
+ *
+ * По горизонтали копия сообщения и меню привязываются к реальным границам пузыря
+ * (anchor из measureInWindow), а не к краям окна: на широком экране диалог живёт
+ * в своей колонке (pane), и меню не должно улетать под соседнюю панель.
  */
 import React from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
-import { BlurView } from '../AppBlur';
+import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { MotiView } from 'moti';
-import { useTheme } from '../../theme/useTheme';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';
-import { usePerfReduced } from '../../theme/perf';
-import { NATIVE_BLUR_OK } from '../blurSupport';
+import { OverlayBackdrop } from './FloatingActionOverlay';
 
 export type HoldFrame = { x: number; y: number; width: number; height: number };
+/** Горизонтальная рамка меню в координатах окна: края пузыря и границы колонки диалога. */
+export type HoldSlotFrame = { left: number; right: number; paneLeft: number; paneRight: number };
 const GAP = 8;
+/** Горизонтальный отступ колонки оверлея (paddingHorizontal ScrollView). */
+const PAD_X = 12;
 
 export function HoldOverlay({
   anchor,
@@ -27,22 +32,21 @@ export function HoldOverlay({
   bubble,
   reactions,
   actions,
+  pane,
 }: {
   anchor: HoldFrame | null;
   mine: boolean;
   onClose: () => void;
   /** Копия сообщения (текст выделяется). */
   bubble: React.ReactNode;
-  /** Панель реакций: получает колбэк измерения высоты. */
-  reactions: (onHeight: (h: number) => void) => React.ReactNode;
-  /** Меню действий: получает колбэк измерения высоты. */
-  actions: (onHeight: (h: number) => void) => React.ReactNode;
+  /** Панель реакций: получает колбэк измерения высоты и горизонтальную рамку. */
+  reactions: (onHeight: (h: number) => void, frame: HoldSlotFrame) => React.ReactNode;
+  /** Меню действий: получает колбэк измерения высоты и горизонтальную рамку. */
+  actions: (onHeight: (h: number) => void, frame: HoldSlotFrame) => React.ReactNode;
+  /** Границы колонки диалога в координатах окна (без неё — всё окно). */
+  pane?: { left: number; width: number } | null;
 }) {
-  const theme = useTheme();
   const insets = useLayoutInsets();
-  // Облегчённый режим качества (theme/perf): оверлей — единственный слой размытия меню,
-  // в reduced-режиме вместо него плотная затемняющая заливка.
-  const perfReduced = usePerfReduced();
   const { width: W, height: H } = useWindowDimensions();
   const [msgH, setMsgH] = React.useState(anchor?.height ?? 60);
   const [rH, setRH] = React.useState(58);
@@ -92,50 +96,51 @@ export function HoldOverlay({
   const maxTop = Math.max(topInset, H - bottomInset - total);
   const stackTop = Math.max(topInset, Math.min(desiredTop, maxTop));
 
-  const fillDim = theme.dark ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.38)';
-  // Reduced-режим: размытия нет, поэтому дим чуть плотнее — иначе резкий чат под меню спорит за внимание.
-  const fillDimReduced = theme.dark ? 'rgba(0,0,0,0.62)' : 'rgba(255,255,255,0.55)';
-  const dimFill = perfReduced ? fillDimReduced : fillDim;
+  // Горизонталь: реальные границы пузыря, зажатые в колонку диалога.
+  const paneLeft = pane ? Math.max(0, pane.left) : 0;
+  const paneRight = pane ? Math.min(W, pane.left + pane.width) : W;
+  const innerLeft = paneLeft + PAD_X;
+  const innerRight = paneRight - PAD_X;
+  const bubbleW = Math.max(0, Math.min(a.width, innerRight - innerLeft));
+  const bubbleLeft = Math.max(innerLeft, Math.min(a.x, innerRight - bubbleW));
+  const bubbleRight = bubbleLeft + bubbleW;
+  const slotFrame: HoldSlotFrame = { left: bubbleLeft, right: bubbleRight, paneLeft, paneRight };
+
   const parts: Record<'R' | 'M' | 'A', React.ReactNode> = {
-    R: <View key="R">{reactions(onR)}</View>,
+    R: <View key="R">{reactions(onR, slotFrame)}</View>,
     M: (
       <View
         key="M"
         onLayout={(e) => { measured.current.m = true; const h = Math.round(e.nativeEvent.layout.height); setMsgH((p) => (Math.abs(p - h) > 1 ? h : p)); }}
         // Нажатие по сообщению не закрывает оверлей (иначе нельзя выделить текст); долгое нажатие по тексту — выделение.
         onStartShouldSetResponder={() => true}
-        style={{ alignSelf: mine ? 'flex-end' : 'flex-start', maxWidth: '100%' }}
+        style={
+          pane
+            ? {
+                // Копия живёт в колонке диалога, а не во всём окне: на узком экране
+                // это ровно прежняя ширина (paneLeft = 0), на широком — колонка чата.
+                marginLeft: paneLeft,
+                width: Math.max(0, paneRight - paneLeft - PAD_X * 2),
+              }
+            : { alignSelf: mine ? 'flex-end' : 'flex-start', maxWidth: '100%' }
+        }
       >
         {bubble}
       </View>
     ),
-    A: <View key="A">{actions(onA)}</View>,
+    A: <View key="A">{actions(onA, slotFrame)}</View>,
   };
 
   return (
     <View style={StyleSheet.absoluteFill}>
       {/* Размытие и затемнение всего экрана; нажатие по пустому месту закрывает. */}
-      <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Закрыть меню сообщения" style={StyleSheet.absoluteFill}>
-        {Platform.OS === 'web' ? (
-          React.createElement('div', {
-            style: {
-              position: 'absolute', left: 0, top: 0, right: 0, bottom: 0,
-              ...(perfReduced ? null : { backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)' }),
-              background: dimFill,
-            },
-          })
-        ) : perfReduced || !NATIVE_BLUR_OK ? (
-          <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: theme.dark ? 'rgba(0,0,0,0.82)' : 'rgba(255,255,255,0.8)' }]} />
-        ) : (
-          <BlurView intensity={45} tint={theme.dark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} pointerEvents="none" />
-        )}
-      </Pressable>
+      <OverlayBackdrop onClose={onClose} label="Закрыть меню сообщения" />
 
       <ScrollView
         style={StyleSheet.absoluteFill}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingTop: stackTop, paddingBottom: bottomInset, paddingHorizontal: 12, minHeight: H }}
+        contentContainerStyle={{ paddingTop: stackTop, paddingBottom: bottomInset, paddingHorizontal: PAD_X, minHeight: H }}
       >
         {/* Пустые места колонки тоже закрывают оверлей, а вложенные элементы получают свои нажатия. */}
         <Pressable onPress={onClose} accessible={false} style={{ gap: GAP }}>

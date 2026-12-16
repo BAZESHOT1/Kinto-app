@@ -6,16 +6,17 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
 import { useReducedMotion } from '../useReducedMotion';
-import { ConnectionIndicator, type ConnectionPhase } from '../ConnectionStatus';
+import type { ConnectionPhase } from '../ConnectionStatus';
 import { PressableScale } from './PressableScale';
 import { motion } from '../../theme/motion';
 import { getMotionScale } from '../../theme/perf';
-import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
+import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
 import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
 import { SCREEN_TRANSITION_ENTER_MS } from '../transitions/ScreenTransition';
 import { plural } from './roles';
 import { BotBadge } from './BotBadge';
 import { coerceTypingMap, useStore } from '../../state/useStore';
+import { presenceLabel } from './presenceLabel';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
 export type ChatChannel = 'internet' | 'kmesh' | 'kmeshOffline' | 'waiting';
@@ -79,30 +80,142 @@ function StatusDot({ color, waiting }: { color: string; waiting: boolean }) {
 
 type TypingMember = { username: string; displayName?: string | null };
 
+/** Слайд строки статуса: присутствие, соединение или запасная подпись. */
+export interface StatusSlide {
+  key: string;
+  text: string;
+  color?: string;
+  waiting?: boolean;
+  /** Событие соединения/kMesh: показывается ограниченное время вместо присутствия. */
+  event?: boolean;
+}
+
+/** Сколько одно статусное событие держится в строке. */
+const STATUS_EVENT_MS = 3000;
+/** Общее окно показа событий с момента первого; дальше строка возвращается к присутствию. */
+const STATUS_WINDOW_MS = 9000;
+/** Повтор того же статуса раньше этого срока не ставится в очередь (антиспам). */
+const STATUS_DEDUPE_MS = 12_000;
+
 /**
- * Подпись «печатает…»: сама подписана на typing-стор чата и сама тикает раз в
- * секунду, только пока есть печатающие, — перерисовывается только эта строка
- * шапки, а не весь экран чата. Без печатающих показывает fallback-подпись.
+ * Очередь статусных событий шапки: «Соединение», «Обновление», «kMesh».
+ *
+ * События приходят из уже существующих источников (фаза соединения и
+ * активный kMesh-канал/шлюз), ставятся в очередь по одному, показываются не
+ * дольше 3 секунд каждое и только внутри 9-секундного окна от первого.
+ * Одинаковый статус не повторяется 12 секунд. Когда очередь и окно пусты,
+ * возвращается обычная строка присутствия.
+ */
+function useStatusEvents(input: {
+  phase: ConnectionPhase;
+  meshActive: boolean;
+  /** Известно ли реальное состояние сокета (useStore.transportKnown). */
+  transportKnown: boolean;
+}): StatusSlide | null {
+  const theme = useTheme();
+  const [queue, setQueue] = React.useState<StatusSlide[]>([]);
+  const [current, setCurrent] = React.useState<StatusSlide | null>(null);
+  const windowEndRef = React.useRef(0);
+  const lastSeenRef = React.useRef(new Map<string, number>());
+  const currentRef = React.useRef<StatusSlide | null>(null);
+  const queueRef = React.useRef<StatusSlide[]>([]);
+  currentRef.current = current;
+  queueRef.current = queue;
+
+  const enqueue = React.useCallback((slide: StatusSlide) => {
+    const now = Date.now();
+    if (now - (lastSeenRef.current.get(slide.key) ?? 0) < STATUS_DEDUPE_MS) return;
+    if (currentRef.current?.key === slide.key || queueRef.current.some((s) => s.key === slide.key)) return;
+    lastSeenRef.current.set(slide.key, now);
+    if (now >= windowEndRef.current) windowEndRef.current = now + STATUS_WINDOW_MS;
+    setQueue((q) => [...q, slide]);
+  }, []);
+
+  // Фаза соединения: переход в «Соединение»/«Обновление»/«kMesh».
+  const prevPhaseRef = React.useRef<ConnectionPhase>(input.phase);
+  React.useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = input.phase;
+    if (prev === input.phase) return;
+    if (input.phase === 'connecting') {
+      enqueue({ key: 'event:connecting', text: 'Соединение', color: theme.warning, waiting: true, event: true });
+    } else if (input.phase === 'updating') {
+      enqueue({ key: 'event:updating', text: 'Обновление', color: theme.accent, event: true });
+    } else if (input.phase === 'mesh') {
+      enqueue({ key: 'event:kmesh', text: 'kMesh', color: theme.accent, event: true });
+    }
+  }, [input.phase, enqueue, theme.warning, theme.accent]);
+
+  // Состояние сокета перестало быть известным (обрыв до переподключения) — «Соединение».
+  const prevKnownRef = React.useRef(input.transportKnown);
+  React.useEffect(() => {
+    const prev = prevKnownRef.current;
+    prevKnownRef.current = input.transportKnown;
+    if (prev && !input.transportKnown) {
+      enqueue({ key: 'event:connecting', text: 'Соединение', color: theme.warning, waiting: true, event: true });
+    }
+  }, [input.transportKnown, enqueue, theme.warning]);
+
+  // kMesh стал активен (модуль-шлюз или канал через модуль/соседа).
+  const prevMeshRef = React.useRef(input.meshActive);
+  React.useEffect(() => {
+    const prev = prevMeshRef.current;
+    prevMeshRef.current = input.meshActive;
+    if (input.meshActive && !prev) {
+      enqueue({ key: 'event:kmesh', text: 'kMesh', color: theme.accent, event: true });
+    }
+  }, [input.meshActive, enqueue, theme.accent]);
+
+  // Показ строго по одному, пока не истекло окно.
+  React.useEffect(() => {
+    if (current || !queue.length) return;
+    if (Date.now() >= windowEndRef.current) {
+      setQueue([]);
+      return;
+    }
+    setCurrent(queue[0]);
+    setQueue((q) => q.slice(1));
+  }, [queue, current]);
+
+  // Не дольше 3 секунд и не дольше остатка окна.
+  React.useEffect(() => {
+    if (!current) return undefined;
+    const left = Math.max(0, Math.min(STATUS_EVENT_MS, windowEndRef.current - Date.now()));
+    const t = setTimeout(() => setCurrent(null), left);
+    return () => clearTimeout(t);
+  }, [current]);
+
+  return current;
+}
+
+/**
+ * Подпись под именем: «печатает…» (высший приоритет), иначе ротация слайдов
+ * присутствия и соединения со слайд-анимацией. Сама подписана на typing-стор
+ * чата и тикает раз в секунду только пока есть печатающие.
  */
 function TypingSubtitle({
   chatId,
   members,
   myUsername,
-  channel,
   fallback,
   viaMesh,
   dotColor,
   meshColor,
+  slides,
+  eventSlide,
 }: {
   chatId?: string;
   members?: ReadonlyArray<TypingMember>;
   myUsername: string;
-  channel: ChatChannel;
-  /** Подпись без typing: участники / статус соединения / канал доставки. */
+  /** Подпись без typing и без слайдов: участники / канал. */
   fallback: string;
   viaMesh: string;
   dotColor: string;
   meshColor: string;
+  /** Слайды ротации присутствия в порядке показа. */
+  slides?: StatusSlide[];
+  /** Статусное событие (соединение/обновление/kMesh): временно заменяет присутствие. */
+  eventSlide?: StatusSlide | null;
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
@@ -139,28 +252,97 @@ function TypingSubtitle({
         ? `${names[0]} и ${names[1]} печатают…`
         : `${names[0]} и ещё ${names.length - 1} печатают…`
     : null;
-  const subtitle = label ?? fallback;
-  // Канал kMesh виден и там, где подпись занята участниками или статусом собеседника.
-  const showMesh = !label && Boolean(viaMesh) && subtitle !== viaMesh;
 
+  // Печатает — единственный слайд; иначе присутствие/соединение по очереди,
+  // пусто — запасная подпись (участники, канал).
+  const items = React.useMemo<StatusSlide[]>(() => {
+    if (label) return [{ key: `typing:${label}`, text: label, color: theme.accent }];
+    // Событие соединения временно вытесняет присутствие целиком.
+    if (eventSlide) return [eventSlide];
+    const list = (slides ?? []).filter((s) => s.text);
+    if (list.length) return list;
+    const fb = fallback || viaMesh;
+    return fb ? [{ key: `fallback:${fb}`, text: fb }] : [];
+  }, [label, eventSlide, slides, fallback, viaMesh, theme.accent]);
+  const signature = items.map((s) => s.key).join('|');
+
+  const [index, setIndex] = React.useState(0);
+  React.useEffect(() => setIndex(0), [signature]);
+  React.useEffect(() => {
+    if (items.length < 2 || reduced) return undefined;
+    const t = setInterval(() => setIndex((i) => (i + 1) % items.length), 4000);
+    return () => clearInterval(t);
+  }, [signature, items.length, reduced]);
+  const active = items.length ? items[Math.min(index, items.length - 1)] : null;
+
+  // Слайд: пока въезжает новая строка, под ней ещё живёт предыдущая.
+  const [shown, setShown] = React.useState<StatusSlide | null>(active);
+  const [prev, setPrev] = React.useState<StatusSlide | null>(null);
+  const progress = useSharedValue(1);
+  const activeKey = active?.key;
+  React.useEffect(() => {
+    if (!active) {
+      setShown(null);
+      setPrev(null);
+      return;
+    }
+    if (shown?.key === active.key) return;
+    if (reduced) {
+      setShown(active);
+      setPrev(null);
+      return;
+    }
+    setPrev(shown);
+    setShown(active);
+    progress.value = 0;
+    progress.value = withTiming(1, { duration: 220 });
+    // shown намеренно не в зависимостях: сравниваем по ключу выше.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeKey, reduced]);
+  const currentStyle = useAnimatedStyle(() => ({
+    opacity: progress.value,
+    transform: [{ translateX: (1 - progress.value) * 12 }],
+  }));
+  const previousStyle = useAnimatedStyle(() => ({
+    opacity: 1 - progress.value,
+    transform: [{ translateX: -progress.value * 12 }],
+  }));
+  if (!active) return null;
+  const colorOf = (s: StatusSlide) => s.color ?? (s.text === viaMesh ? meshColor : theme.textSecondary);
+  // У событий текст ровно «Соединение»/«Обновление»/«kMesh» — без хвоста канала.
+  const withMesh = (s: StatusSlide) => (s.event ? s.text : s.text + (viaMesh && s.text !== viaMesh && !label ? ` · ${viaMesh}` : ''));
+  const current = shown ?? active;
   return (
-    <MotiView
-      key={`${label ? 'typing' : channel}-${subtitle}`}
-      from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 3 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' }}
-    >
-      {!label && channel === 'waiting' ? <StatusDot color={dotColor} waiting /> : null}
-      <Text
-        numberOfLines={1}
-        style={{ color: label ? theme.accent : subtitle === viaMesh && viaMesh ? meshColor : theme.textSecondary, fontSize: 13.5, flexShrink: 1 }}
-      >
-        {subtitle}
-        {showMesh ? <Text style={{ color: meshColor }}>{`${subtitle ? ' · ' : ''}${viaMesh}`}</Text> : null}
-      </Text>
-    </MotiView>
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%', height: 18 }}>
+      {!label && active.waiting ? <StatusDot color={dotColor} waiting /> : null}
+      <View style={{ flexShrink: 1, minWidth: 0, height: 18, justifyContent: 'center' }}>
+        {prev && !reduced ? (
+          <Reanimated.View style={[previousStyle, { position: 'absolute', left: 0, right: 0 }]} pointerEvents="none">
+            <Text numberOfLines={1} style={{ color: colorOf(prev), fontSize: 13.5 }}>
+              {withMesh(prev)}
+            </Text>
+          </Reanimated.View>
+        ) : null}
+        <Reanimated.View style={currentStyle}>
+          <Text numberOfLines={1} style={{ color: colorOf(current), fontSize: 13.5 }}>
+            {withMesh(current)}
+          </Text>
+        </Reanimated.View>
+      </View>
+    </View>
   );
+}
+
+/** Тик раз в минуту для относительного «Был(а) N мин назад», пока есть присутствие. */
+function useMinuteTick(active: boolean): number {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
 }
 
 /** Компактная шапка чата: стеклянная капсула с названием и статусом под шапкой диалога. */
@@ -185,6 +367,7 @@ export function ChatHeader({
   membersCount,
   statusText,
   statusPhase,
+  presence,
   isBot = false,
   botMiniAppId,
   onBotAppPress,
@@ -221,8 +404,10 @@ export function ChatHeader({
   statusText?: string | null;
   /** Количество участников/подписчиков. */
   membersCount?: number;
-  /** Анимированный статус вместо имени: «Соединение» / «Обновление». */
+  /** Фаза соединения: её подпись встаёт в ротацию строки статуса. */
   statusPhase?: ConnectionPhase;
+  /** Онлайн собеседника: «В сети» / «Был(а) 23 мин назад» — чередуется со статусом соединения. */
+  presence?: { online?: boolean; lastSeenAt?: string | null } | null;
   /** Прямой чат с ботом: чип «бот» у имени, без presence-точки. */
   isBot?: boolean;
   /** Привязанное мини-приложение бота. В прямом чате кнопка живёт в композере (между «+» и полем ввода) и здесь не показывается; в шапке остаётся только для не-прямых чатов. */
@@ -403,6 +588,25 @@ export function ChatHeader({
   const viaMesh = channel === 'kmesh' || channel === 'kmeshOffline' ? STATUS_LABEL[channel] : '';
   const meshColor = channel === 'kmeshOffline' ? theme.danger : theme.textSecondary;
 
+  // Присутствие пересчитывается раз в минуту, чтобы «23 мин назад» не застывало.
+  const presenceNow = useMinuteTick(Boolean(presence));
+  const presenceText = presence ? presenceLabel({ ...presence, now: presenceNow }) : null;
+  // События соединения/kMesh: берём уже существующие источники — фазу
+  // соединения и факт активного kMesh-шлюза/канала. Событие временно
+  // заменяет строку присутствия (3 с на статус внутри 9-секундного окна),
+  // затем возвращается «В сети»/«Был(а) …».
+  const transportModule = useStore((s) => s.transportModule);
+  const transportGateway = useStore((s) => s.transportGateway);
+  const transportKnown = useStore((s) => s.transportKnown);
+  const meshActive =
+    channel === 'kmesh' ||
+    channel === 'kmeshOffline' ||
+    Boolean(transportModule && transportGateway);
+  const eventSlide = useStatusEvents({ phase: statusPhase ?? null, meshActive, transportKnown });
+  const statusSlides: StatusSlide[] = presenceText
+    ? [{ key: `presence:${presenceText}`, text: presenceText, color: presenceText === 'В сети' ? theme.success : theme.textSecondary }]
+    : [];
+
   // Шапка по макету: стеклянная «назад», капсула с названием и статусом, квадратный аватар справа.
   const titleSize = wide ? 17 : 20;
   return (
@@ -451,42 +655,32 @@ export function ChatHeader({
         >
           <Glass radius={24} fill={GLASS_FILL_BUTTON} intensity={72} style={[styles.pill, wide && { height: 50 }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', maxWidth: '100%' }}>
-              {statusPhase === 'connecting' || statusPhase === 'updating' ? (
-                <MotiView
-                  key={`phase-${statusPhase}`}
-                  from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 3 }}
-                  animate={{ opacity: 1, translateY: 0 }}
-                  transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-                >
-                  <ConnectionIndicator phase={statusPhase} size="large" />
-                </MotiView>
-              ) : (
-                <MotiView
-                  key={`title-${title}`}
-                  from={reduced ? { opacity: 1 } : { opacity: 0, translateY: -3 }}
-                  animate={{ opacity: 1, translateY: 0 }}
-                  transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
-                >
-                  <Text numberOfLines={1} style={{ color: theme.textPrimary, fontWeight: '800', fontSize: titleSize, flexShrink: 1 }}>
-                    {title || 'Диалог'}
-                  </Text>
-                  {isBot ? (
-                    <View style={{ marginLeft: 6 }}>
-                      <BotBadge />
-                    </View>
-                  ) : null}
-                </MotiView>
-              )}
+              <MotiView
+                key={`title-${title}`}
+                from={reduced ? { opacity: 1 } : { opacity: 0, translateY: -3 }}
+                animate={{ opacity: 1, translateY: 0 }}
+                transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
+              >
+                <Text numberOfLines={1} style={{ color: theme.textPrimary, fontWeight: '800', fontSize: titleSize, flexShrink: 1 }}>
+                  {title || 'Диалог'}
+                </Text>
+                {isBot ? (
+                  <View style={{ marginLeft: 6 }}>
+                    <BotBadge />
+                  </View>
+                ) : null}
+              </MotiView>
             </View>
             <TypingSubtitle
               chatId={chatId}
               members={typingMembers}
               myUsername={myUsername ?? ''}
-              channel={channel}
               fallback={subtitle}
               viaMesh={viaMesh}
               dotColor={dotColor}
               meshColor={meshColor}
+              slides={statusSlides}
+              eventSlide={eventSlide}
             />
           </Glass>
         </PressableScale>

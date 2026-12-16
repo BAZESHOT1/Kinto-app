@@ -86,6 +86,8 @@ void KlintoCellManager::lock_gateway(uint8_t channel, uint32_t now_ms) {
   state_ = KL_CELL_LOCKED;
   apply(channel);
   pref_channel_ = channel;
+  /* Шлюз сам себе шлюз: маяки других шлюзов не должны уводить его с канала AP. */
+  locked_gateway_ = cfg_.node_id;
   recover_started_ms_ = 0;
   last_beacon_ms_ = now_ms;
   last_scan_ms_ = now_ms;
@@ -138,6 +140,17 @@ void KlintoCellManager::on_beacon(uint32_t gateway_id, uint8_t hops, int16_t rss
                                   uint32_t now_ms, uint8_t advertised_channel) {
   const bool channel_valid = advertised_channel >= 1 && advertised_channel <= KL_CHANNEL_COUNT;
   if (state_ == KL_CELL_SCANNING || state_ == KL_CELL_OFFLINE) {
+    /* Прежний шлюз в слышимом диапазоне выигрывает скан сразу: возврат к нему
+     * стабильнее, чем каждый раз заново выбирать по случайному первому маяку. */
+    if (locked_gateway_ && gateway_id == locked_gateway_ && rssi >= cell_.handover_rssi) {
+      found_ = true;
+      best_channel_ = channel_valid ? advertised_channel : current_channel_;
+      best_gateway_ = gateway_id;
+      best_rssi_ = rssi;
+      best_hops_ = hops;
+      lock_now_ = true;
+      return;
+    }
     if (!found_ || rssi > best_rssi_ + 3 || (rssi >= best_rssi_ - 3 && hops < best_hops_)) {
       found_ = true;
       best_channel_ = channel_valid ? advertised_channel : current_channel_;
@@ -151,6 +164,16 @@ void KlintoCellManager::on_beacon(uint32_t gateway_id, uint8_t hops, int16_t rss
   }
 
   if (state_ == KL_CELL_LOCKED) {
+    /* Маяк чужого шлюза не двигает канал и не продлевает жизнь соты: в кластере
+     * бывает два шлюза на разных каналах AP (11 и 12), и раньше каждый маяк
+     * переключал радио туда-обратно по несколько раз в секунду. Пакеты при этом
+     * терялись, а отправка ждала таймаута. Исключение — своей соты давно не
+     * слышно: тогда доверяем другому шлюзу и дальше держимся уже его канала. */
+    const bool mine = !locked_gateway_ || gateway_id == locked_gateway_;
+    if (!mine) {
+      if (last_beacon_ms_ && now_ms - last_beacon_ms_ < cell_.beacon_timeout_ms) return;
+      locked_gateway_ = gateway_id;
+    }
     last_beacon_ms_ = now_ms;
     relayed_ = hops > 0;
     missed_beacons_ = 0;
@@ -190,6 +213,7 @@ void KlintoCellManager::lock_best(uint32_t now_ms, uint8_t reason) {
   state_ = KL_CELL_LOCKED;
   apply(best_channel_);
   pref_channel_ = best_channel_;
+  locked_gateway_ = best_gateway_;
   recover_started_ms_ = 0;
   last_beacon_ms_ = now_ms;
   last_scan_ms_ = now_ms;

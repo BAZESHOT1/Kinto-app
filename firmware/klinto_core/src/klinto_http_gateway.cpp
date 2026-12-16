@@ -182,9 +182,11 @@ bool HttpGatewayTransport::connected() const {
 }
 
 bool HttpGatewayTransport::open_request(const String &url) {
-  /* TLS держим без reuse: сервер/Cloudflare закрывает простаивающее соединение, а повторное
-   * использование мёртвого TLS-контекста даёт транспортный -1 до ответа. Plain HTTP keep-alive оставляем. */
-  http_.setReuse(!tls_);
+  /* Keep-alive и для TLS: опрос downlink идёт каждые 0.7 с, и новое рукопожатие на каждый
+   * запрос стоило ~1 с, 45 КБ кучи и давало 20-секундные паузы шлюза при её нехватке.
+   * Если сервер закрыл соединение, HTTPClient увидит Connection: close или ошибку, и
+   * post()/опрос повторят запрос с нового соединения. */
+  http_.setReuse(true);
   http_.setTimeout(tls_ ? 15000 : 4000);
   http_.setConnectTimeout(tls_ ? 15000 : 5000);
   /* Память C3: TLS-контекст занимает ~45 КБ. Старый обязан освободиться до нового рукопожатия, а без запаса кучи

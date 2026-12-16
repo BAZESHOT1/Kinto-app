@@ -5,20 +5,29 @@ import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modu
 import { useStore } from '../state/useStore';
 
 const native = requireOptionalNativeModule<{ isAvailable: boolean }>('KlintoGlass');
+/** Нативный эффект iOS 26 доступен (ОС + SDK сборки). */
 export const LIQUID_GLASS_SUPPORTED = Boolean(native?.isAvailable);
+/**
+ * Нативная вью модуля есть на любой iOS: на старых ОС она рисует обычный
+ * материал с маской (прогрессивное размытие работает и там).
+ */
+export const NATIVE_GLASS_VIEW = Boolean(native);
 
 export interface LiquidGlassProps {
   children?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   radius?: number;
   clear?: boolean;
-  interactive?: boolean;
   tint?: string;
   scheme?: 'light' | 'dark';
   pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
+  /** Прогрессивная маска края (испарение под шапкой/полем ввода): непрозрачно у края экрана. */
+  fade?: 'top' | 'bottom';
+  /** 'glass' — нативное стекло iOS 26 (если доступно), 'blur' — обычный материал. */
+  material?: 'glass' | 'blur';
 }
 
-const NativeGlass: React.ComponentType<LiquidGlassProps> | null = LIQUID_GLASS_SUPPORTED
+const NativeGlass: React.ComponentType<LiquidGlassProps> | null = NATIVE_GLASS_VIEW
   ? requireNativeViewManager<LiquidGlassProps>('KlintoGlass')
   : null;
 

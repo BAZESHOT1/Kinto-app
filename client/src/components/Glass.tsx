@@ -95,7 +95,6 @@ export function Glass({
       <LiquidGlass
         style={[{ borderRadius: radius, borderWidth, borderColor: effBorder, overflow: 'hidden' }, style]}
         radius={radius}
-        interactive
         scheme={theme.dark ? 'dark' : 'light'}
       >
         <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: effFill }]} />

@@ -1859,7 +1859,8 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
     const uint32_t now = kl_uptime_ms();
     {
       /* Пакеты из радио-пути: HTTP-публикация (при отказе — во флеш-очередь) здесь, не под блокировкой роутера. */
-      static RamUp items[KL_HAS_MQTT ? 8 : 1];
+      /* Вся RAM-очередь за один проход: publish_archives склеит их в один batch-POST. */
+      static RamUp items[kRamUpSlots];
       constexpr int kBatch = (int)(sizeof(items) / sizeof(items[0]));
       KlintoGateway::Up list[kBatch];
       int count = 0;

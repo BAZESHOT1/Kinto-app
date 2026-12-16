@@ -8,8 +8,7 @@ import * as Clipboard from 'expo-clipboard';
 import { useTheme } from '../../../src/theme/useTheme';
 import { GlassCard, SettingsPage, SettingsSection } from '../../../src/components/settings/SettingsUI';
 import { Btn } from '../../../src/components/Btn';
-import { DocButton } from '../../../src/components/DocView';
-import { CLIENT_API_DOC } from '../../../src/docs/clientApi';
+import { KbButton } from '../../../src/components/kb/KbButton';
 import * as api from '../../../src/data/api';
 
 type KeyItem = api.ApiKeyItem;
@@ -93,7 +92,7 @@ export default function ApiKeysScreen() {
         <GlassCard>
           <View style={{ padding: 12, gap: 8 }}>
             <Text style={small}>Методы, права, примеры запросов и ответов, коды ошибок.</Text>
-            <DocButton title="Читать документацию по API" source={CLIENT_API_DOC} />
+            <KbButton title="Читать документацию по API" section="client-api" />
           </View>
         </GlassCard>
       </SettingsSection>

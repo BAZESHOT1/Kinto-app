@@ -15,6 +15,7 @@ import { AppState, Platform, Pressable, ScrollView, Text, TextInput, View } from
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useFocusEffect } from 'expo-router';
+import { useQueryClient } from '@tanstack/react-query';
 import { api, type ModuleRow, type ModuleTransferRow } from '../../src/data/api';
 import {
   humanError,
@@ -427,6 +428,7 @@ function ConnectedModuleCard({
 export default function ModulesScreen() {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const qc = useQueryClient();
   const localConnection = useModuleConnection();
   const modules = useModules();
   const unbind = useUnbindModule();
@@ -652,19 +654,32 @@ export default function ModulesScreen() {
   const confirmDelete = async () => {
     const target = deleteTarget;
     if (!target) return;
-    try {
-      if (target.legacy && !String(target.legacy.id).startsWith('local:')) {
-        await unbind.mutateAsync(target.legacy.id).catch(() => undefined);
+    const errors: string[] = [];
+    if (target.legacy && !String(target.legacy.id).startsWith('local:')) {
+      try {
+        await unbind.mutateAsync(target.legacy.id);
+      } catch (error) {
+        errors.push(humanError(error));
       }
-      if (target.mesh) await api.kmeshV1DeleteModule(target.mesh.moduleMac).catch(() => undefined);
-      await reloadMeshModules();
-      void modules.refetch();
-      useStore.getState().pushToast({ kind: 'success', message: 'Модуль удалён' });
-    } catch (error) {
-      useStore.getState().pushToast({ kind: 'error', message: humanError(error) });
-    } finally {
-      setDeleteTarget(null);
     }
+    if (target.mesh) {
+      try {
+        await api.kmeshV1DeleteModule(target.mesh.moduleMac);
+      } catch (error) {
+        errors.push(humanError(error));
+      }
+    }
+    await reloadMeshModules();
+    void modules.refetch();
+    // Та же строка могла остаться в кэшах страницы kMesh и профилей доступа.
+    void qc.invalidateQueries({ queryKey: ['kmesh-home'] });
+    void qc.invalidateQueries({ queryKey: ['kmesh-access'] });
+    useStore.getState().pushToast(
+      errors.length
+        ? { kind: 'error', message: errors[0]! }
+        : { kind: 'success', message: 'Модуль удалён. Серверные данные удалятся через 3 дня.' },
+    );
+    setDeleteTarget(null);
   };
 
   const confirmBlock = async () => {
@@ -1537,7 +1552,7 @@ export default function ModulesScreen() {
       <SettingsConfirm
         visible={deleteTarget !== null}
         title="Удалить модуль?"
-        message={`«${deleteTarget?.name ?? ''}» будет отвязан от аккаунта. Плату можно будет добавить снова.`}
+        message={`«${deleteTarget?.name ?? ''}» будет отвязан от аккаунта. Данные на сервере хранятся 3 дня и затем удаляются; плату можно привязать снова. Пока идёт продажа или передача, удаление недоступно.`}
         confirmLabel="Удалить"
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => void confirmDelete()}

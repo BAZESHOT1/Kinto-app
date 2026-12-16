@@ -7,6 +7,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { usePerfReduced } from '../../theme/perf';
 import type { ViewMessage } from '../../data/messaging';
+import type { HoldSlotFrame } from './HoldOverlay';
 
 /** Текст самого меню не выделяется (выделяется только текст сообщения). */
 const NO_SELECT = { userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none' } as never;
@@ -61,6 +62,7 @@ export function MessageActionSheet({
   allowCopy = true,
   anchor,
   inline = false,
+  inlineFrame,
   onLayoutHeight,
   canDeleteAll = false,
   onDeleteMe,
@@ -86,6 +88,8 @@ export function MessageActionSheet({
   anchor?: { x: number; y: number; width: number; height: number } | null;
   /** Встроенный режим: меню лежит в потоке оверлея и прокручивается вместе с сообщением. */
   inline?: boolean;
+  /** Горизонтальная рамка пузыря и колонки диалога для inline-режима (из HoldOverlay). */
+  inlineFrame?: HoldSlotFrame | null;
   onLayoutHeight?: (h: number) => void;
   /** Можно ли удалить сообщение у всех (своё сообщение или права на удаление чужих). */
   canDeleteAll?: boolean;
@@ -141,11 +145,18 @@ export function MessageActionSheet({
     items.push({ key: 'delete', icon: 'eye-off-outline', label: 'Удалить у меня', onPress: onDeleteMe ?? onDelete, danger: true });
   }
 
-  const cardW = Math.min(276, screenW - 24);
+  // Горизонталь: край пузыря (своё — правый, чужое — левый), зажатый в колонку
+  // диалога. В inline-режиме рамку даёт HoldOverlay: на широком экране это
+  // колонка чата, а не всё окно.
+  const paneLeft = inlineFrame ? inlineFrame.paneLeft : 0;
+  const paneRight = inlineFrame ? Math.min(screenW, inlineFrame.paneRight) : screenW;
+  const cardW = Math.min(276, screenW - 24, Math.max(120, paneRight - paneLeft - 24));
   const cardH = HEADER_H + items.length * ROW_H + 12;
   const mine = Boolean(message?.mine);
-  const rawLeft = anchor ? (mine ? anchor.x + anchor.width - cardW : anchor.x) : (screenW - cardW) / 2;
-  const left = Math.max(12, Math.min(rawLeft, screenW - cardW - 12));
+  const edgeLeft = inlineFrame ? inlineFrame.left : anchor ? anchor.x : 12;
+  const edgeRight = inlineFrame ? inlineFrame.right : anchor ? anchor.x + anchor.width : screenW - 12;
+  const rawLeft = inlineFrame || anchor ? (mine ? edgeRight - cardW : edgeLeft) : (screenW - cardW) / 2;
+  const left = Math.max(paneLeft + 12, Math.min(rawLeft, paneRight - cardW - 12));
   let top = anchor ? anchor.y + anchor.height + 10 : screenH * 0.35;
   // Не помещается снизу — поднимаем меню, чтобы оно целиком было на экране.
   if (top + cardH > screenH - 12) top = Math.max(12, screenH - cardH - 12);
@@ -164,12 +175,28 @@ export function MessageActionSheet({
   const cardBg = perfReduced ? theme.glassStrong : inline ? 'transparent' : undefined;
 
   return (
-    <View pointerEvents="box-none" style={[inline ? { alignSelf: mine ? 'flex-end' : 'flex-start' } : styles.root, NO_SELECT]}>
+    <View
+      pointerEvents="box-none"
+      style={[
+        inline ? { alignSelf: inlineFrame ? 'stretch' : mine ? 'flex-end' : 'flex-start' } : styles.root,
+        NO_SELECT,
+      ]}
+    >
       <MotiView
         from={{ opacity: 0, scale: 0.88, translateY: -8 }}
         animate={{ opacity: 1, scale: 1, translateY: 0 }}
         transition={{ type: 'spring', damping: 22, stiffness: 320 }}
-        style={[styles.card, inline ? { borderColor: border, width: cardW } : { borderColor: border, position: 'absolute' as const, left, top, width: cardW }, cardBg ? { backgroundColor: cardBg } : null]}
+        style={[
+          styles.card,
+          inline
+            ? {
+                borderColor: border,
+                width: cardW,
+                ...(inlineFrame ? { alignSelf: 'flex-start' as const, marginLeft: left - 12 } : null),
+              }
+            : { borderColor: border, position: 'absolute' as const, left, top, width: cardW },
+          cardBg ? { backgroundColor: cardBg } : null,
+        ]}
         onLayout={(e) => onLayoutHeight?.(Math.round(e.nativeEvent.layout.height))}
       >
         {showBlur ? (

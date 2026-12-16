@@ -7,6 +7,7 @@ import { Platform } from 'react-native';
 import { storage, toB64u, type Session } from '../crypto/core';
 import { beginRequest, endRequest } from './loading';
 import { useStore } from '../state/useStore';
+import type { ChatFoldersConfig } from '../state/chatFolders';
 
 export type { Session } from '../crypto/core';
 
@@ -792,6 +793,8 @@ export interface User {
   mutedChats?: string[];
   /** История поиска (последние 20), синхронизируется между устройствами. */
   searchHistory?: SearchHistoryEntry[];
+  /** Папки чатов (стандартные + свои), синхронизируются между устройствами. */
+  chatFolders?: ChatFoldersConfig;
   /** Обводка: у пользователя есть узел в статусе online. */
   nodeOnline?: boolean;
   /** Обводка: у пользователя есть ESP32-модуль в статусе online. */
@@ -1964,6 +1967,7 @@ export const api = {
           locale?: string;
           mutedChats?: string[];
           searchHistory?: SearchHistoryEntry[];
+          chatFolders?: ChatFoldersConfig;
         }
       | string,
   ) =>

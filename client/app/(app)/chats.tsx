@@ -54,7 +54,7 @@ import { loadChatMessages, searchMessagesAcrossChats, type MessageSearchHit } fr
 import { getServerChatKey } from '../../src/data/chatkit';
 import { loadCachedMessages, saveMessages } from '../../src/data/cache';
 import { Avatar } from '../../src/components/Avatar';
-import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
@@ -63,7 +63,19 @@ import { ConnectionIndicator, useConnectionPhase } from '../../src/components/Co
 import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
 import { BotBadge } from '../../src/components/chat/BotBadge';
-import { MobileChatHeader, type ChatFolderKey, type ChatFoldersConfig } from '../../src/components/chat/MobileChatHeader';
+import { MobileChatHeader } from '../../src/components/chat/MobileChatHeader';
+import { ChatsHeaderMenu } from '../../src/components/chat/ChatsHeaderMenu';
+import { ChatFoldersSheet } from '../../src/components/chat/ChatFoldersSheet';
+import {
+  ALL_FOLDER_ID,
+  folderIcon,
+  folderLabel,
+  matchFolder,
+  visibleFolders,
+  type ChatFolder,
+  type FolderChatType,
+  type FolderMatchContext,
+} from '../../src/state/chatFolders';
 import { AUDIO_CAPSULE_COLLAPSED_H, AudioCapsule } from '../../src/components/chat/AudioCapsule';
 import { useVoiceCapsuleVisible } from '../../src/components/chat/voicePlayback';
 import { syncKv } from '../../src/storage/kv';
@@ -72,6 +84,7 @@ import { beginChatOpenTransition, clearChatOpenTransition, useChatOpenTransition
 import { getMotionScale, useMotionScale } from '../../src/theme/perf';
 import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
+import type { OverlayFrame } from '../../src/components/chat/FloatingActionOverlay';
 import { SelectionToolbar } from '../../src/components/chat/SelectionToolbar';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { FlashList } from '@shopify/flash-list';
@@ -303,49 +316,6 @@ type SearchRow =
 
 type SearchFilter = 'all' | 'people' | 'chats' | 'groups' | 'channels' | 'messages';
 
-/** Клиентский фильтр основного списка (выводится из уже загруженных чатов, без сети). */
-type ListFilter = 'all' | 'unread' | 'groups' | 'channels';
-
-const LIST_FILTERS: { key: ListFilter; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-  { key: 'all', label: 'Все', icon: 'chatbubbles-outline' },
-  { key: 'unread', label: 'Непрочитанные', icon: 'mail-unread-outline' },
-  { key: 'groups', label: 'Группы', icon: 'people-outline' },
-  { key: 'channels', label: 'Каналы', icon: 'megaphone-outline' },
-];
-
-/**
- * Видимость папок-фильтров: персист только на устройстве (syncKv,
- * `sg:chat-folders-v1`, формат {enabled, hidden[]}).
- *
- * Серверного generic-«мешка» настроек в Hub нет: PATCH /v1/me принимает
- * только явные колонки (theme_name, accent_name, locale, muted_chats,
- * search_history, …), поэтому папки на сервере не синхронизируются —
- * каждый девайс держит свою конфигурацию. Десктоп без UI редактора
- * просто уважает сохранённое на том же устройстве значение.
- * Чтение синхронное (как скорость голосовых): без вспышки «все видны»;
- * по умолчанию — прежнее поведение, все папки показаны.
- */
-const CHAT_FOLDERS_KEY = 'sg:chat-folders-v1';
-const CHAT_FOLDER_KEYS: readonly ChatFolderKey[] = ['unread', 'groups', 'channels'];
-const DEFAULT_CHAT_FOLDERS: ChatFoldersConfig = { enabled: true, hidden: [] };
-
-function normalizeChatFolders(raw: unknown): ChatFoldersConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CHAT_FOLDERS, hidden: [] };
-  const row = raw as Partial<ChatFoldersConfig>;
-  const hidden = Array.isArray(row.hidden)
-    ? CHAT_FOLDER_KEYS.filter((k) => (row.hidden as unknown[]).includes(k))
-    : [];
-  return { enabled: row.enabled !== false, hidden };
-}
-
-function loadChatFolders(): ChatFoldersConfig {
-  try {
-    return normalizeChatFolders(syncKv.getJSON<unknown>(CHAT_FOLDERS_KEY));
-  } catch {
-    return { ...DEFAULT_CHAT_FOLDERS, hidden: [] };
-  }
-}
-
 /**
  * Закреплённые чаты: зеркало в syncKv рядом с основным `pinned_chats` в db.
  * Холодный старт: секция «Закреплённые» видна в первом кадре (syncKv читается
@@ -558,7 +528,7 @@ function SwipeChatRow(props: {
   onToggleMute: () => void;
   onDelete: () => void;
   onOpen: () => void;
-  onMenu: () => void;
+  onMenu: (frame?: OverlayFrame) => void;
   /** Активировался горизонтальный свайп — отменяем отложенное закрытие. */
   onSwipeStart?: () => void;
   /** Свайп завершён (release/terminate). */
@@ -1164,40 +1134,37 @@ export function ChatsList() {
     marginLeft: interpolate(searchProgress.value, [0, 1], [8, 0]),
   }));
   const [filter, setFilter] = useState<SearchFilter>('all');
-  const [listFilter, setListFilter] = useState<ListFilter>('all');
-  // Папки чатов (syncKv, синхронная загрузка без флэша). «Все» не скрывается;
-  // если скрыты все остальные папки (или мастер выключен) — строки нет вовсе.
-  const [chatFolders, setChatFolders] = useState<ChatFoldersConfig>(loadChatFolders);
-  const handleChatFoldersChange = useCallback(
-    (next: ChatFoldersConfig) => {
-      const normalized = normalizeChatFolders(next);
-      setChatFolders(normalized);
-      try {
-        syncKv.setJSON(CHAT_FOLDERS_KEY, normalized);
-      } catch {
-        /* хранилище недоступно — конфигурация живёт до перезапуска */
-      }
-      // Активная вкладка скрылась — сразу сбрасываем на «Все» (один рендер).
-      if (listFilter !== 'all' && (!normalized.enabled || normalized.hidden.includes(listFilter))) {
-        setListFilter('all');
-      }
-    },
-    [listFilter],
-  );
-  // Страховка на случай расхождения конфига и активной вкладки (например, старт).
-  useEffect(() => {
-    if (listFilter !== 'all' && (!chatFolders.enabled || chatFolders.hidden.includes(listFilter))) {
-      setListFilter('all');
+  // Папки чатов: конфигурация в store (локальное зеркало + синхронизация /me),
+  // активная пилюля — локальное состояние экрана.
+  const chatFolders = useStore((s) => s.chatFolders);
+  const setChatFolders = useStore((s) => s.setChatFolders);
+  const [activeFolderId, setActiveFolderId] = useState<string>(ALL_FOLDER_ID);
+  const [foldersSheet, setFoldersSheet] = useState<{ open: boolean; initialFolderId: string | null; anchor: OverlayFrame | null }>({
+    open: false,
+    initialFolderId: null,
+    anchor: null,
+  });
+  const openFoldersSheet = useCallback((folderId: string | null = null, anchor: OverlayFrame | null = null) => {
+    setFoldersSheet({ open: true, initialFolderId: folderId, anchor });
+  }, []);
+  // Строка пилюль папок: якорь для редактора при удержании пилюли (сам узел занят
+  // ref'ом тура, поэтому меряем вложенную обёртку).
+  const chipsAnchorRef = useRef<View>(null);
+  const openFoldersFromChips = useCallback((id: string) => {
+    const node = chipsAnchorRef.current;
+    if (!node) {
+      openFoldersSheet(id);
+      return;
     }
-  }, [chatFolders, listFilter]);
-  const visibleListFilters = useMemo(
-    () =>
-      chatFolders.enabled
-        ? LIST_FILTERS.filter((f) => f.key === 'all' || !chatFolders.hidden.includes(f.key))
-        : [],
-    [chatFolders],
-  );
-  const showListFilterRow = visibleListFilters.length > 1;
+    node.measureInWindow((x, y, width, height) => openFoldersSheet(id, { x, y, width, height }));
+  }, [openFoldersSheet]);
+  // Активная папка скрылась/удалилась или мастер выключен — возвращаемся к «Все».
+  useEffect(() => {
+    if (activeFolderId === ALL_FOLDER_ID) return;
+    const stillVisible = chatFolders.enabled && visibleFolders(chatFolders).some((f) => f.id === activeFolderId);
+    if (!stillVisible) setActiveFolderId(ALL_FOLDER_ID);
+  }, [chatFolders, activeFolderId]);
+  const showListFilterRow = chatFolders.enabled && visibleFolders(chatFolders).length > 1;
   const [meshHits, setMeshHits] = useState<Array<{ entityId: number; type: number; name: string }>>([]);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
@@ -1235,6 +1202,16 @@ export function ChatsList() {
   }, []);
   const [readingAll, setReadingAll] = useState(false);
   const [menuChat, setMenuChat] = useState<Chat | null>(null);
+  // Якорь меню чата: рамка удержанной строки (долгое нажатие/правый клик).
+  const [menuAnchor, setMenuAnchor] = useState<OverlayFrame | null>(null);
+  const openChatMenu = useCallback((chat: Chat, anchor?: OverlayFrame | null) => {
+    setMenuAnchor(anchor ?? null);
+    setMenuChat(chat);
+  }, []);
+  const closeChatMenu = useCallback(() => {
+    setMenuChat(null);
+    setMenuAnchor(null);
+  }, []);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -1990,6 +1967,7 @@ export function ChatsList() {
     setSelecting(true);
     setSelected(new Set([chat.id]));
     setMenuChat(null);
+    setMenuAnchor(null);
     setOpenRowId(null);
   }, []);
 
@@ -2190,7 +2168,7 @@ export function ChatsList() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (menuChat) {
-          setMenuChat(null);
+          closeChatMenu();
           return;
         }
         if (confirm) {
@@ -2287,25 +2265,61 @@ export function ChatsList() {
     [openRowId, searchFocused, search, setSearchHiddenAnimated],
   );
 
-  const listFilterCounts = useMemo(
-    () => ({
-      all: allChats.length,
-      unread: allChats.filter((c) => (c.unread ?? 0) > 0).length,
-      groups: allChats.filter((c) => c.type === 'group').length,
-      channels: allChats.filter((c) => c.type === 'channel').length,
+  /** Контекст оценки папки: те же поля, что видит matchFolder. */
+  const folderContextOf = useCallback(
+    (c: Chat): FolderMatchContext => ({
+      id: c.id,
+      type: c.type as FolderChatType,
+      unread: c.unread ?? 0,
+      muted: mutedSet.has(c.id),
     }),
-    [allChats],
+    [mutedSet],
   );
+
+  /** Счётчики всех папок (и скрытых): пилюли и редактор показывают одно число. */
+  const folderCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const all: ChatFolder = { id: ALL_FOLDER_ID, kind: 'all' };
+    for (const f of [all, ...chatFolders.folders]) {
+      counts[f.id] = allChats.filter((c) => matchFolder(f, folderContextOf(c))).length;
+    }
+    return counts;
+  }, [allChats, chatFolders.folders, folderContextOf]);
+
+  const folderPills = useMemo(
+    () =>
+      visibleFolders(chatFolders).map((f) => ({
+        id: f.id,
+        label: folderLabel(f),
+        icon: folderIcon(f),
+        count: folderCounts[f.id] ?? 0,
+      })),
+    [chatFolders, folderCounts],
+  );
+
+  /** Строки для редактора папок: все чаты (включая архив) с готовыми подписями. */
+  const folderChatOptions = useMemo(
+    () =>
+      everyChat.map((c) => ({
+        id: c.id,
+        title: titleOf(c, myUsername),
+        type: c.type as FolderChatType,
+        unread: c.unread ?? 0,
+        muted: mutedSet.has(c.id),
+      })),
+    [everyChat, myUsername, mutedSet],
+  );
+
+  const activeFolder = useMemo<ChatFolder | null>(() => {
+    if (activeFolderId === ALL_FOLDER_ID) return { id: ALL_FOLDER_ID, kind: 'all' };
+    return chatFolders.folders.find((f) => f.id === activeFolderId) ?? null;
+  }, [activeFolderId, chatFolders.folders]);
 
   const chatRows = useMemo<ChatListRow[]>(() => {
     const filtered =
-      listFilter === 'all'
-        ? allChats
-        : listFilter === 'unread'
-          ? allChats.filter((c) => (c.unread ?? 0) > 0)
-          : listFilter === 'groups'
-            ? allChats.filter((c) => c.type === 'group')
-            : allChats.filter((c) => c.type === 'channel');
+      activeFolder && activeFolder.id !== ALL_FOLDER_ID
+        ? allChats.filter((c) => matchFolder(activeFolder, folderContextOf(c)))
+        : allChats;
     // «Избранное» по умолчанию не закреплено: сортируется по активности наравне
     // со всеми и попадает в «Закреплённые» только после ручного закрепления.
     // Фильтры выше оставляют его во «Все» и в «Непрочитанных» при unread>0;
@@ -2324,7 +2338,7 @@ export function ChatsList() {
       rest.forEach((chat) => rows.push({ kind: 'chat', chat }));
     }
     return rows;
-  }, [allChats, isPinned, chatPage, listFilter]);
+  }, [allChats, isPinned, chatPage, activeFolder, folderContextOf]);
 
   // Ремонт превью: прежняя версия перетирала текст последнего сообщения пустым превью из ленты
   // kMesh («Сообщение»). Восстанавливаем текст из кэша сообщений чата.
@@ -2460,7 +2474,7 @@ export function ChatsList() {
 
 
   const noChats = allChats.length === 0 && archivedChats.length === 0;
-  const filteredEmpty = !chats.isLoading && !noChats && listFilter !== 'all' && chatRows.length === 0;
+  const filteredEmpty = !chats.isLoading && !noChats && activeFolderId !== ALL_FOLDER_ID && chatRows.length === 0;
   const queryTooShort = Boolean(search.trim()) && search.trim().replace(/^@+/, '').length < 2;
   const queryActive = search.trim().length >= 2;
   const noResults = Boolean(activeQuery) && !searching && total === 0;
@@ -2544,7 +2558,7 @@ export function ChatsList() {
                     selecting={selecting}
                     selected={selected.has(chat.id)}
                     onToggleSelect={() => toggleSelect(chat.id)}
-                    onMenu={() => setMenuChat(chat)}
+                    onMenu={(frame) => openChatMenu(chat, frame)}
                     onOpen={() => {
                       if (selecting) toggleSelect(chat.id);
                       else void onPressChatRow(item);
@@ -2565,7 +2579,7 @@ export function ChatsList() {
                   onToggleMute={() => toggleMuted(chat.id)}
                   onDelete={() => requestDelete([chat], titleOf(chat, myUsername))}
                   onOpen={() => void onPressChatRow(item)}
-                  onMenu={() => setMenuChat(chat)}
+                  onMenu={(frame) => openChatMenu(chat, frame)}
                   onSwipeStart={onSwipeStartRow}
                   onSwipeEnd={onSwipeEndRow}
                 />
@@ -2616,12 +2630,12 @@ export function ChatsList() {
       >
       <View style={wide ? styles.header : [styles.header, styles.mobileHeader]} onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
         {wide ? (
-          <>
-        {wide ? null : (
-          <Reanimated.View style={[styles.headerTitle, headerTitleStyle]}>
-            <Text style={[styles.headerTitleText, { color: theme.textPrimary }]}>Чаты</Text>
-          </Reanimated.View>
-        )}
+          // Полупрозрачная стеклянная полоса на весь ряд управления: ⋯, поиск и «+»
+          // сгруппированы, а строки чатов видны под ней при скролле. Не сплошная
+          // подложка шапки: чипсы папок и капсула соединения остаются снаружи.
+          <Glass radius={26} fill={GLASS_FILL_DOCK} intensity={72} style={styles.headerGlass}>
+        {/* ПК-шапка как на телефоне: меню ⋯ слева, поиск в центре, «+» справа. */}
+        <ChatsHeaderMenu onOpenFolders={(anchor) => openFoldersSheet(null, anchor)} />
         <View
           ref={searchHostRef}
           nativeID="sg-chats-search"
@@ -2673,7 +2687,7 @@ export function ChatsList() {
         <Reanimated.View style={[styles.headerCreate, headerCreateStyle]}>
           <HeaderCreateMenu />
         </Reanimated.View>
-          </>
+          </Glass>
         ) : (
           <MobileChatHeader
             phase={connectionPhase}
@@ -2715,14 +2729,20 @@ export function ChatsList() {
             chips={
               !selecting && showListFilterRow ? (
                 <View ref={tourAnchorRef('chips')} onLayout={tourAnchorLayout('chips')}>
-                  <ListFilterChips theme={theme} variant="mobile" filters={visibleListFilters} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+                  <View ref={chipsAnchorRef} collapsable={false}>
+                    <ListFilterChips
+                      theme={theme}
+                      variant="mobile"
+                      folders={folderPills}
+                      value={activeFolderId}
+                      onChange={setActiveFolderId}
+                      onLongPress={openFoldersFromChips}
+                    />
+                  </View>
                 </View>
               ) : null
             }
-            unreadCount={listFilterCounts.unread}
-            onReadAll={() => void readAll()}
-            chatFolders={chatFolders}
-            onChatFoldersChange={handleChatFoldersChange}
+            onOpenFolders={(anchor) => openFoldersSheet(null, anchor)}
           />
         )}
       </View>
@@ -2733,7 +2753,15 @@ export function ChatsList() {
 
       {wide && !selecting && showListFilterRow ? (
         <View ref={tourAnchorRef('chips')} onLayout={tourAnchorLayout('chips')}>
-          <ListFilterChips theme={theme} filters={visibleListFilters} value={listFilter} counts={listFilterCounts} onChange={setListFilter} />
+          <View ref={chipsAnchorRef} collapsable={false}>
+            <ListFilterChips
+              theme={theme}
+              folders={folderPills}
+              value={activeFolderId}
+              onChange={setActiveFolderId}
+              onLongPress={openFoldersFromChips}
+            />
+          </View>
         </View>
       ) : null}
 
@@ -2829,23 +2857,11 @@ export function ChatsList() {
         </View>
       ) : filteredEmpty ? (
         <EmptyState
-          icon={listFilter === 'unread' ? 'mail-unread-outline' : listFilter === 'groups' ? 'people-outline' : 'megaphone-outline'}
-          title={
-            listFilter === 'unread'
-              ? 'Нет непрочитанных чатов'
-              : listFilter === 'groups'
-                ? 'Нет групп'
-                : 'Нет каналов'
-          }
-          subtitle={
-            listFilter === 'unread'
-              ? 'Все сообщения прочитаны. Новые непрочитанные чаты появятся здесь.'
-              : listFilter === 'groups'
-                ? 'Вы пока не состоите в группах. Найдите группу через поиск.'
-                : 'Вы пока не подписаны на каналы. Найдите канал через поиск.'
-          }
+          icon={folderIcon(activeFolder ?? { id: ALL_FOLDER_ID, kind: 'all' }) as keyof typeof Ionicons.glyphMap}
+          title={`В папке «${folderLabel(activeFolder ?? { id: ALL_FOLDER_ID, kind: 'all' })}» пусто`}
+          subtitle="Ни один чат не подходит под эту папку. Измените папку или покажите все чаты."
           actionLabel="Показать все чаты"
-          onAction={() => setListFilter('all')}
+          onAction={() => setActiveFolderId(ALL_FOLDER_ID)}
         />
       ) : (
         // Список поднимается под прозрачную шапку: отрицательный marginTop
@@ -2856,6 +2872,7 @@ export function ChatsList() {
             ref={chatsListRef}
             data={chatRows}
             keyExtractor={chatListKey}
+            showsVerticalScrollIndicator={false}
             onEndReached={() => setChatPage((n) => n + 30)}
             onEndReachedThreshold={0.6}
             keyboardShouldPersistTaps="handled"
@@ -2878,7 +2895,7 @@ export function ChatsList() {
               paddingBottom: wide ? listBottomReserve(insets.bottom) : insets.bottom + 92,
             }}
             ListFooterComponent={
-              listFilter === 'all' && archivedChats.length ? (
+              activeFolderId === ALL_FOLDER_ID && archivedChats.length ? (
                 <ArchiveSection
                   theme={theme}
                   reduced={reduced}
@@ -2889,7 +2906,7 @@ export function ChatsList() {
                   mutedSet={mutedSet}
                   pinned={pinned}
                   onOpen={(chat) => openChat(chat)}
-                  onMenu={setMenuChat}
+                  onMenu={(chat, frame) => openChatMenu(chat, frame)}
                 />
               ) : null
             }
@@ -2950,7 +2967,7 @@ export function ChatsList() {
           messageProgress={messageSearch.progress}
           meshSearching={meshSearching}
           onCreate={() => router.push('/compose?mode=direct' as never)}
-          onMenuChat={setMenuChat}
+          onMenuChat={(chat, frame) => openChatMenu(chat, frame)}
           onTogglePin={togglePin}
           onToggleMute={toggleMuted}
         />
@@ -2976,15 +2993,27 @@ export function ChatsList() {
         </View>
       ) : null}
 
+      <ChatFoldersSheet
+        visible={foldersSheet.open}
+        anchor={foldersSheet.anchor}
+        config={chatFolders}
+        chats={folderChatOptions}
+        counts={folderCounts}
+        initialFolderId={foldersSheet.initialFolderId}
+        onChange={setChatFolders}
+        onClose={() => setFoldersSheet((s) => ({ ...s, open: false }))}
+      />
+
       <ChatContextMenu
         visible={Boolean(menuChat)}
+        anchor={menuAnchor}
         title={menuChat ? titleOf(menuChat, myUsername) : ''}
         pinned={menuChat ? isPinned(menuChat.id) : false}
         muted={menuChat ? mutedSet.has(menuChat.id) : false}
         archived={Boolean(menuChat?.archived)}
         unread={menuChat?.unread ?? 0}
         canMarkRead={Boolean(menuChat && (menuChat.unread ?? 0) > 0)}
-        onClose={() => setMenuChat(null)}
+        onClose={closeChatMenu}
         onTogglePin={() => menuChat && togglePin(menuChat.id)}
         onToggleMute={() => menuChat && toggleMuted(menuChat.id)}
         onMarkRead={() => menuChat && void markRead(menuChat)}
@@ -3230,22 +3259,22 @@ function MeshLoadingBar({ theme, label }: { theme: ReturnType<typeof useTheme>; 
 function ListFilterChips({
   theme,
   value,
-  counts,
+  folders,
   onChange,
+  onLongPress,
   variant,
-  filters,
 }: {
   theme: ReturnType<typeof useTheme>;
-  value: ListFilter;
-  counts: Record<ListFilter, number>;
-  onChange: (f: ListFilter) => void;
+  value: string;
+  /** Видимые папки с готовыми подписями, иконками и счётчиками. */
+  folders: { id: string; label: string; icon: string; count: number }[];
+  onChange: (id: string) => void;
+  /** Удержание пилюли: настройка папки (как в Telegram). */
+  onLongPress?: (id: string) => void;
   /** mobile — стеклянная шапка <900px: активный чип светлее, бейдж в акцентном мягком тоне. */
   variant?: 'mobile';
-  /** Видимые папки (редактор в ⋯; по умолчанию — все LIST_FILTERS). */
-  filters?: typeof LIST_FILTERS;
 }) {
   const mobile = variant === 'mobile';
-  const visibleFilters = filters ?? LIST_FILTERS;
   return (
     <ScrollView
       horizontal
@@ -3254,15 +3283,18 @@ function ListFilterChips({
       contentContainerStyle={{ gap: 6, paddingVertical: 4, paddingBottom: 6 }}
       keyboardShouldPersistTaps="handled"
     >
-      {visibleFilters.map((f) => {
-        const active = value === f.key;
-        const count = counts[f.key];
+      {folders.map((f) => {
+        const active = value === f.id;
+        const count = f.count;
         return (
           <Pressable
-            key={f.key}
-            onPress={() => onChange(f.key)}
+            key={f.id}
+            onPress={() => onChange(f.id)}
+            onLongPress={onLongPress ? () => onLongPress(f.id) : undefined}
+            delayLongPress={320}
             accessibilityRole="button"
             accessibilityLabel={`${f.label}: ${count}`}
+            accessibilityHint={onLongPress ? 'Удерживайте, чтобы настроить папку' : undefined}
             accessibilityState={{ selected: active }}
             style={({ pressed }) => [
               styles.filterTab,
@@ -3282,7 +3314,7 @@ function ListFilterChips({
               },
             ]}
           >
-            <Ionicons name={f.icon} size={14} color={active ? (mobile ? theme.accent : theme.onAccent) : theme.textSecondary} />
+            <Ionicons name={f.icon as keyof typeof Ionicons.glyphMap} size={14} color={active ? (mobile ? theme.accent : theme.onAccent) : theme.textSecondary} />
             <Text style={{ color: active ? (mobile ? theme.textPrimary : theme.onAccent) : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
               {f.label}
             </Text>
@@ -3426,7 +3458,7 @@ function SearchResults({
   messageProgress: number;
   meshSearching: boolean;
   onCreate: () => void;
-  onMenuChat: (chat: Chat) => void;
+  onMenuChat: (chat: Chat, frame?: OverlayFrame) => void;
   onTogglePin: (id: string) => void;
   onToggleMute: (id: string) => void;
 }) {
@@ -3515,6 +3547,7 @@ function SearchResults({
         data={rows}
         keyExtractor={(r, i) => `${rowKey(r)}-${i}`}
         keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
         estimatedItemSize={72}
         contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD }}
         renderItem={({ item, index }) => {
@@ -3556,7 +3589,7 @@ function SearchResults({
                 pinned={Boolean(pinned[item.chat.id])}
                 muted={mutedSet.has(item.chat.id)}
                 onOpen={() => onOpenChat(item.chat)}
-                onMenu={() => onMenuChat(item.chat)}
+                onMenu={(frame) => onMenuChat(item.chat, frame)}
               />
             );
           } else if (item.kind === 'user') {
@@ -3654,7 +3687,8 @@ export function ChatRow({
   /** Не подгружать чат при наведении (админка поддержки: наведение не должно вводить администратора в чат). */
   noWarmUp?: boolean;
   onToggleSelect?: () => void;
-  onMenu?: () => void;
+  /** Меню чата; рамка строки в координатах окна приходит из долгого нажатия/правого клика. */
+  onMenu?: (frame?: OverlayFrame) => void;
   onOpen: () => void;
   /**
    * Пан-жест свайпа родителя (SwipeChatRow): тап/лонгпресс строки объявляются
@@ -3676,6 +3710,8 @@ export function ChatRow({
   const pathname = usePathname();
   const href = chatHref(chat, myUsername);
   const active = !selecting && Boolean(pathname) && (pathname === href || pathname.startsWith(`${href}/`));
+  // Рамка строки для меню удержания: карточка растёт от строки, а не по центру экрана.
+  const rowRef = useRef<View>(null);
   // Тёплый старт: наведение/нажатие заранее подтягивает метаданные и историю.
   const warmUp = React.useCallback(() => {
     if (noWarmUp) return;
@@ -3817,7 +3853,9 @@ export function ChatRow({
       ? ({
           onContextMenu: (e: { preventDefault?: () => void }) => {
             e.preventDefault?.();
-            onMenu();
+            const node = rowRef.current;
+            if (node) node.measureInWindow((x, y, width, height) => onMenu?.({ x, y, width, height }));
+            else onMenu?.();
           },
         } as object)
       : {};
@@ -3844,7 +3882,12 @@ export function ChatRow({
   }, []);
   const runRowLongPress = useCallback(() => {
     const a = rowActionRef.current;
-    if (a.selecting) a.onToggleSelect?.();
+    if (a.selecting) {
+      a.onToggleSelect?.();
+      return;
+    }
+    const node = rowRef.current;
+    if (node) node.measureInWindow((x, y, width, height) => a.onMenu?.({ x, y, width, height }));
     else a.onMenu?.();
   }, []);
   const pressSV = useSharedValue(0);
@@ -3897,6 +3940,8 @@ export function ChatRow({
       {({ hovered }) => (
         <GestureDetector gesture={rowGesture}>
           <View
+            ref={rowRef}
+            collapsable={false}
             style={[
               styles.row,
               {
@@ -4300,7 +4345,7 @@ function ArchiveSection({
   mutedSet: Set<string>;
   pinned: Record<string, boolean>;
   onOpen: (chat: Chat) => void;
-  onMenu: (chat: Chat) => void;
+  onMenu: (chat: Chat, frame?: OverlayFrame) => void;
 }) {
   return (
     <View style={{ marginTop: 16 }}>
@@ -4333,7 +4378,7 @@ function ArchiveSection({
               pinned={Boolean(pinned[chat.id])}
               muted={mutedSet.has(chat.id)}
               onOpen={() => onOpen(chat)}
-              onMenu={() => onMenu(chat)}
+              onMenu={(frame) => onMenu(chat, frame)}
             />
           ))}
         </View>
@@ -4397,6 +4442,9 @@ const styles = StyleSheet.create({
   topChrome: { position: 'relative', zIndex: 70, elevation: 70, flexShrink: 0 },
   listPane: { flex: 1 },
   header: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, minHeight: 44, position: 'relative', backgroundColor: 'transparent', zIndex: 70, elevation: 70 },
+  // Стеклянная полоса группирует ⋯, поиск и «+»; низкая заливка (6% белого)
+  // оставляет строки списка читаемыми под размытием.
+  headerGlass: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 6, paddingVertical: 4, minWidth: 0 },
   mobileHeader: { flexDirection: 'column', alignItems: 'stretch', marginBottom: 4 },
   searchLayer: { position: 'absolute', left: -16, right: -16, bottom: -200, zIndex: 65, elevation: 65, paddingHorizontal: 16, paddingTop: 2 },
   // Телефон: корень уже выдвинут на 6px (инсет 10), поэтому слой поиска доходит

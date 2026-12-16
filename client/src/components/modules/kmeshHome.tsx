@@ -2,9 +2,9 @@
 import React from 'react';
 import { Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api, type KmeshAccessItem, type KmeshModuleAccess, type KmeshSignedConfig } from '../../data/api';
-import { humanError } from '../../data/queries';
+import { humanError, MODULES_KEY } from '../../data/queries';
 import { useModuleConnection } from '../../modules/ModuleProvider';
 import { useMeshPool } from '../../modules/meshPool';
 import type { ModuleInfo } from '../../modules/types';
@@ -58,6 +58,27 @@ export function useKmesh() {
     : { text: 'Поиск модулей', tone: 'neutral', hint: 'Подключимся, когда модуль окажется рядом.' };
   const reload = () => { void modules.refetch(); void access.refetch(); };
   return { connection, pool, modules, access, devices, linked, state, reload, primary };
+}
+
+type KmeshModulesData = Awaited<ReturnType<typeof api.kmeshV1Modules>>;
+type KmeshAccessData = Awaited<ReturnType<typeof api.kmeshAccess>>;
+
+/**
+ * Мгновенно убирает модуль из кэшей kMesh (список устройств и доступы), затем
+ * перезапрашивает их с Hub. Нужен и для оптимистичного удаления, и для отката:
+ * при ошибке invalidate вернёт строку из сервера.
+ */
+export function forgetModuleFromCaches(qc: QueryClient, mac: string): void {
+  const needle = mac.toLowerCase();
+  qc.setQueriesData<KmeshModulesData>({ queryKey: ['kmesh-home'] }, (prev) =>
+    prev ? { ...prev, modules: prev.modules.filter((m) => m.moduleMac.toLowerCase() !== needle) } : prev,
+  );
+  qc.setQueriesData<KmeshAccessData>({ queryKey: ['kmesh-access'] }, (prev) =>
+    prev ? { ...prev, modules: prev.modules.filter((m) => m.moduleMac.toLowerCase() !== needle) } : prev,
+  );
+  void qc.invalidateQueries({ queryKey: ['kmesh-home'] });
+  void qc.invalidateQueries({ queryKey: ['kmesh-access'] });
+  void qc.invalidateQueries({ queryKey: [MODULES_KEY] });
 }
 
 /** Донести подписанную команду до модуля: через шлюз она уже ушла, а если телефон подключён — передаём и напрямую. */

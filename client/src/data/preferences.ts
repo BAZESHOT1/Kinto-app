@@ -11,6 +11,8 @@ import { api, type SearchHistoryEntry, type User } from './api';
 import { useStore, type ThemeName } from '../state/useStore';
 import { ACCENTS, type AccentName } from '../theme/theme';
 import { kv } from '../crypto/storage';
+import { syncKv } from '../storage/kv';
+import { CHAT_FOLDERS_PENDING_KEY, normalizeChatFolders, type ChatFoldersConfig } from '../state/chatFolders';
 
 /** Пока true — изменения store пришли с сервера и не должны отправляться назад. */
 let applyingRemote = false;
@@ -71,6 +73,7 @@ type PrefSnapshot = {
   locale: string;
   mutedChats: string[];
   searchHistory: SearchHistoryEntry[];
+  chatFolders: ChatFoldersConfig;
 };
 
 function snapshot(): PrefSnapshot {
@@ -81,6 +84,7 @@ function snapshot(): PrefSnapshot {
     locale: s.locale,
     mutedChats: [...s.mutedChats],
     searchHistory: [...s.searchHistory],
+    chatFolders: s.chatFolders,
   };
 }
 
@@ -127,8 +131,9 @@ function samePrefs(a: PrefSnapshot, b: PrefSnapshot): boolean {
     a.locale === b.locale &&
     a.mutedChats.length === b.mutedChats.length &&
     a.mutedChats.every((id, i) => id === b.mutedChats[i]) &&
-    // История — массив объектов; порядок важен (последние сверху), сравниваем целиком.
-    JSON.stringify(a.searchHistory) === JSON.stringify(b.searchHistory)
+    // История и папки — структуры; порядок важен, сравниваем целиком.
+    JSON.stringify(a.searchHistory) === JSON.stringify(b.searchHistory) &&
+    JSON.stringify(a.chatFolders) === JSON.stringify(b.chatFolders)
   );
 }
 
@@ -172,6 +177,32 @@ export function applyServerPreferences(user: Partial<User> | null): void {
     if (Array.isArray(user.searchHistory)) {
       useStore.getState().setSearchHistory(parseHistory(user.searchHistory));
     }
+    // Папки чатов: незакоммиченная локальная правка (pending в syncKv) выигрывает
+    // у серверной и досылается, как тема. Пустой серверный массив = «ещё не
+    // настроено»: локальную конфигурацию (в т.ч. миграцию v1) не затираем, а
+    // поднимаем на сервер. Иначе применяем серверную конфигурацию.
+    if (user.chatFolders != null) {
+      let pending = false;
+      try {
+        pending = syncKv.getString(CHAT_FOLDERS_PENDING_KEY) === '1';
+      } catch {
+        /* хранилище недоступно */
+      }
+      const server = normalizeChatFolders(user.chatFolders);
+      const local = useStore.getState().chatFolders;
+      // «Настроено» = есть свои папки/скрытые/выключенный мастер. Дефолтную
+      // конфигурацию сервера не считаем источником правды: локальную (в т.ч.
+      // миграцию старого формата v1) не затираем, а поднимаем на сервер.
+      const configured = (c: ChatFoldersConfig) =>
+        c.folders.some((f) => f.kind === 'custom' || f.hidden) || !c.enabled;
+      if (!configured(server) && configured(local)) {
+        setTimeout(() => schedulePushImpl?.(true), 0);
+      } else if (pending && JSON.stringify(server) !== JSON.stringify(local)) {
+        setTimeout(() => schedulePushImpl?.(true), 0);
+      } else {
+        useStore.getState().hydrateChatFolders(server);
+      }
+    }
   } finally {
     applyingRemote = false;
   }
@@ -206,12 +237,21 @@ export function initPreferenceSync(): () => void {
           locale: current.locale,
           mutedChats: current.mutedChats,
           searchHistory: current.searchHistory,
+          chatFolders: current.chatFolders,
         })
         .then(() => {
           // Тема ушла на сервер и совпала с текущей — флаг «незакоммичено» снимаем.
           // Не удалось (reject ниже) — флаг остаётся для следующего запуска.
           if (localThemePending && localThemePending === current.themeName && useStore.getState().themeName === current.themeName) {
             clearThemePending();
+          }
+          // То же для папок: снимаем pending только если локально не успели изменить снова.
+          if (JSON.stringify(useStore.getState().chatFolders) === JSON.stringify(current.chatFolders)) {
+            try {
+              syncKv.delete(CHAT_FOLDERS_PENDING_KEY);
+            } catch {
+              /* хранилище недоступно */
+            }
           }
         })
         .catch(() => undefined);

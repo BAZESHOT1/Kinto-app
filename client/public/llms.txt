@@ -1,0 +1,12 @@
+# Kinto
+
+Kinto is a messenger that works over the internet (Hub) and over its own mesh network (kMesh).
+Clients: iOS, Android, web, Windows (Electron), mini apps, and wearable modules.
+
+Documentation for agents:
+- /kb.md - user and developer knowledge base (kMesh user API, Mini Apps API, Bots API, Client API, how it all works)
+- /kb-admin.md - admin and operator knowledge base (Hub, cluster, database, deploy, releases, moderation)
+- /kb - human-readable knowledge base (public, no login required)
+- /kb/admin - admin knowledge base (requires an administrator account)
+
+All Markdown files are generated from the same source as the in-app knowledge base.

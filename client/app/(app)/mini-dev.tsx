@@ -11,10 +11,9 @@ import { pickImage, uploadImage } from '../../src/data/imageUpload';
 import { Avatar } from '../../src/components/Avatar';
 import { pickFiles } from '../../src/components/stickers/pickFiles';
 import { useTheme } from '../../src/theme/useTheme';
-import { DocButton } from '../../src/components/DocView';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { AppIcon } from '../../src/components/mini/AppIcon';
-import { MINI_API_DOC } from '../../src/docs/miniApi';
+import { KbButton } from '../../src/components/kb/KbButton';
 
 const STATUS: Record<string, string> = { pending: 'На проверке', approved: 'Опубликовано', rejected: 'Отклонено', suspended: 'Приостановлено' };
 
@@ -68,7 +67,8 @@ export default function MiniDevScreen() {
         <Text style={{ color: theme.textPrimary, fontSize: 22, fontWeight: '800' }}>Мои приложения</Text>
       </Pressable>
 
-      <DocButton title="Документация Mini: разработчикам и пользователям" source={MINI_API_DOC} />
+      {/* Единая База знаний: Mini Apps, Bots, kMesh и клиентский API в одном месте. */}
+      <KbButton title="Документация Mini и Bots" section="mini-api" />
 
       {secret ? (
         <View style={{ padding: 14, borderRadius: 16, borderWidth: 1, borderColor: theme.accent, backgroundColor: theme.surface, gap: 6 }}>
@@ -292,6 +292,9 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
   return (
     <View style={{ gap: 12 }}>
       <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 18 }}>Боты</Text>
+
+      {/* Документация Bots API живёт в общей Базе знаний вместе с Mini и kMesh. */}
+      <KbButton title="Документация Bots API" section="bots-api" />
 
       <Pressable
         onPress={() => void openBotsChat()}

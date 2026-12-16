@@ -92,6 +92,14 @@ const SECTION_ROWS: SectionRow[] = [
     keywords: ['api', 'ключ', 'ключи', 'токен', 'разработчик', 'виджет', 'интеграция'],
   },
   {
+    key: 'knowledge',
+    icon: 'book-outline',
+    title: 'База знаний',
+    subtitle: 'kMesh, Mini Apps, боты, API и как всё устроено',
+    route: '/kb',
+    keywords: ['база знаний', 'документация', 'docs', 'kb', 'api', 'kmesh', 'mini', 'боты', 'разработчикам', 'справка', 'помощь'],
+  },
+  {
     key: 'storage',
     icon: 'archive-outline',
     title: 'Хранилище',

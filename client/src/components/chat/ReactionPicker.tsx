@@ -16,6 +16,7 @@ import * as api from '../../data/api';
 import { StickerView } from '../stickers/StickerView';
 import { PressableScale } from './PressableScale';
 import { motion } from '../../theme/motion';
+import type { HoldSlotFrame } from './HoldOverlay';
 
 export const QUICK_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🔥', '🙏'] as const;
 
@@ -41,6 +42,7 @@ export function ReactionPicker({
   anchor,
   mine = false,
   inline = false,
+  inlineFrame,
   onLayoutHeight,
 }: {
   visible: boolean;
@@ -54,6 +56,8 @@ export function ReactionPicker({
   mine?: boolean;
   /** Встроенный режим: панель лежит в потоке оверлея (он сам расставляет меню и прокручивается). */
   inline?: boolean;
+  /** Горизонтальная рамка пузыря и колонки диалога для inline-режима (из HoldOverlay). */
+  inlineFrame?: HoldSlotFrame | null;
   onLayoutHeight?: (h: number) => void;
 }) {
   const theme = useTheme();
@@ -67,10 +71,16 @@ export function ReactionPicker({
     if (!visible) setExpanded(false);
   }, [visible]);
 
-  const cardW = Math.min(expanded ? 372 : 396, screenW - 24);
-  const right = anchor ? anchor.x + anchor.width : screenW - 12;
-  const rawLeft = anchor ? (mine ? right - cardW : anchor.x) : (screenW - cardW) / 2;
-  const left = Math.max(12, Math.min(rawLeft, screenW - cardW - 12));
+  // Горизонталь: край пузыря (своё — правый, чужое — левый), зажатый в колонку
+  // диалога. В inline-режиме рамку даёт HoldOverlay: на широком экране это
+  // колонка чата, а не всё окно.
+  const paneLeft = inlineFrame ? inlineFrame.paneLeft : 0;
+  const paneRight = inlineFrame ? Math.min(screenW, inlineFrame.paneRight) : screenW;
+  const cardW = Math.min(expanded ? 372 : 396, screenW - 24, Math.max(120, paneRight - paneLeft - 24));
+  const edgeLeft = inlineFrame ? inlineFrame.left : anchor ? anchor.x : 12;
+  const edgeRight = inlineFrame ? inlineFrame.right : anchor ? anchor.x + anchor.width : screenW - 12;
+  const rawLeft = inlineFrame || anchor ? (mine ? edgeRight - cardW : edgeLeft) : (screenW - cardW) / 2;
+  const left = Math.max(paneLeft + 12, Math.min(rawLeft, paneRight - cardW - 12));
   // Панель над сообщением; если сверху мало места — под ним.
   const flip = anchor ? anchor.y < 80 : false;
   const position = anchor
@@ -90,7 +100,13 @@ export function ReactionPicker({
 
   const Wrapper = inline ? View : View;
   return (
-    <Wrapper pointerEvents="box-none" style={[inline ? { alignSelf: mine ? 'flex-end' : 'flex-start' } : StyleSheet.absoluteFill, NO_SELECT]}>
+    <Wrapper
+      pointerEvents="box-none"
+      style={[
+        inline ? { alignSelf: inlineFrame ? 'stretch' : mine ? 'flex-end' : 'flex-start' } : StyleSheet.absoluteFill,
+        NO_SELECT,
+      ]}
+    >
       <MotiView
         from={{ opacity: 0, scale: reduced ? 1 : 0.86, translateY: reduced ? 0 : 10 }}
         animate={{ opacity: 1, scale: 1, translateY: 0 }}
@@ -98,7 +114,13 @@ export function ReactionPicker({
         style={[
           styles.card,
           expanded ? styles.cardExpanded : null,
-          inline ? { borderColor: border, width: cardW } : { borderColor: border, position: 'absolute' as const, left, width: cardW, ...position },
+          inline
+            ? {
+                borderColor: border,
+                width: cardW,
+                ...(inlineFrame ? { alignSelf: 'flex-start' as const, marginLeft: left - 12 } : null),
+              }
+            : { borderColor: border, position: 'absolute' as const, left, width: cardW, ...position },
           cardBg ? { backgroundColor: cardBg } : null,
         ]}
         onLayout={(e) => onLayoutHeight?.(Math.round(e.nativeEvent.layout.height))}

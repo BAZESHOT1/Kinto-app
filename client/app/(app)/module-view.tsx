@@ -5,10 +5,11 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, type KmeshModuleAccess } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
-import { IconTile, ProfilePicker, toast, useApplyConfig, useKmesh } from '../../src/components/modules/kmeshHome';
+import { forgetModuleFromCaches, IconTile, ProfilePicker, toast, useApplyConfig, useKmesh } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { SettingsConfirm, StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
 import { ModuleApiKey, ModuleFirmware, ModuleStats } from '../../src/components/modules/ModulePanels';
+import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { Btn } from '../../src/components/Btn';
 import { useTheme } from '../../src/theme/useTheme';
 
@@ -25,6 +26,7 @@ function Tile({ label, value }: { label: string; value: string }) {
 export default function ModuleViewScreen() {
   const theme = useTheme();
   const qc = useQueryClient();
+  const connection = useModuleConnection();
   const params = useLocalSearchParams<{ mac?: string }>();
   const k = useKmesh();
   const apply = useApplyConfig();
@@ -67,12 +69,19 @@ export default function ModuleViewScreen() {
   };
   const remove = async () => {
     setRemoving(false);
+    const mac = d.mac;
+    // Оптимистично: карточка исчезает сразу, не дожидаясь ответа Hub.
+    forgetModuleFromCaches(qc, mac);
     try {
-      await api.kmeshV1DeleteModule(d.mac);
-      void qc.invalidateQueries({ queryKey: ['kmesh-home'] });
+      await api.kmeshV1DeleteModule(mac);
+      // Отключаемся, чтобы автоподключение не привязало модуль обратно сразу после удаления.
+      await connection.disconnect().catch(() => undefined);
+      toast('success', 'Модуль удалён из аккаунта. Серверные данные удалятся через 3 дня.');
       router.replace('/modules' as never);
     } catch (e) {
       toast('error', humanError(e));
+      // Откат: перезапрос вернёт строку, если сервер её не удалил.
+      forgetModuleFromCaches(qc, mac);
     }
   };
   const granted = (k.access.data?.incoming ?? []).filter((g) => g.status === 'granted' && g.mod6 === d.mod6);
@@ -164,7 +173,7 @@ export default function ModuleViewScreen() {
           <SettingsRow icon="trash-outline" title="Удалить из аккаунта" danger onPress={() => setRemoving(true)} />
         </GlassCard>
       </SettingsSection>
-      <SettingsConfirm visible={removing} title="Удалить модуль?" message="Модуль отвяжется от аккаунта, гостевые разрешения перестанут действовать." confirmLabel="Удалить" danger
+      <SettingsConfirm visible={removing} title="Удалить модуль?" message="Модуль отвяжется от аккаунта, гостевые разрешения перестанут действовать. Данные на сервере хранятся 3 дня и затем удаляются; привязать плату снова можно в любой момент. Пока идёт продажа или передача, удаление недоступно." confirmLabel="Удалить" danger
         onConfirm={() => void remove()} onClose={() => setRemoving(false)} />
     </SettingsPage>
   );

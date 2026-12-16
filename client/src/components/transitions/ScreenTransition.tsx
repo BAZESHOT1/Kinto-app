@@ -10,6 +10,7 @@
  */
 import React from 'react';
 import { Platform, StyleSheet, useWindowDimensions } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import Animated, { Easing, runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useReducedMotion } from '../useReducedMotion';
 import { consumeOrigin, registerExit, type Rect } from './transitionState';
@@ -42,6 +43,7 @@ export function ScreenTransition({
   const active = !(webOnly && Platform.OS !== 'web') && !reduced;
   const p = useSharedValue(active ? 0 : 1);
   const origin = React.useRef<Rect | null>(kind === 'origin' ? consumeOrigin() : null);
+  const focused = useIsFocused();
 
   React.useEffect(() => {
     if (!active) return undefined;
@@ -50,12 +52,20 @@ export function ScreenTransition({
     raf(() => raf(() => {
       p.value = withTiming(1, { duration: SCREEN_TRANSITION_ENTER_MS[kind], easing: EASE_OUT });
     }));
+    return undefined;
+  }, [active, kind, p]);
+
+  // Выход регистрируется только на сфокусированном экране: иначе safeBack с
+  // верхнего экрана без своего перехода проигрывал анимацию нижнего (профиль
+  // уезжал под редактором профиля).
+  React.useEffect(() => {
+    if (!active || !focused) return undefined;
     return registerExit((done) => {
       p.value = withTiming(0, { duration: SCREEN_TRANSITION_EXIT_MS[kind], easing: EASE_IN }, (finished) => {
         if (finished) runOnJS(done)();
       });
     });
-  }, [active, kind, p]);
+  }, [active, focused, kind, p]);
 
   const style = useAnimatedStyle(() => {
     const t = p.value;

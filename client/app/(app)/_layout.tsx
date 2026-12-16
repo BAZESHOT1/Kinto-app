@@ -13,6 +13,12 @@ import { useMe } from '../../src/data/queries';
 import { MiniAppHost } from '../../src/components/mini/MiniAppHost';
 import { ErrorBoundary, type ErrorBoundaryZone } from '../../src/components/ErrorBoundary';
 
+/**
+ * Якорь стека: диплинк/уведомление сразу на /chat/x получает «Чаты» под собой,
+ * иначе в стеке один экран и iOS отключает жест назад (viewControllers < 2).
+ */
+export const unstable_settings = { initialRouteName: 'chats' };
+
 /** Нативный жест назад доступен всем экранам, кроме корневых вкладок. */
 const backGesture = {
   gestureEnabled: true,
@@ -160,8 +166,11 @@ function AppStack() {
         <Stack.Screen name="admin" options={backGesture} />
         <Stack.Screen name="chat/[id]" options={backGesture} />
         <Stack.Screen name="chat/[id]/call" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
-        <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'none' }} />
-        <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'none' }} />
+        {/* animation 'none' не даёт интерактивному жесту назад анимироваться (UIKit
+            не может скраббить нулевую длительность), поэтому здесь нативный push:
+            origin-переход этих экранов остаётся только на web (ScreenTransition webOnly). */}
+        <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
+        <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
         <Stack.Screen name="user/[username]/edit" options={backGesture} />
         <Stack.Screen name="compose" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
       </Stack>

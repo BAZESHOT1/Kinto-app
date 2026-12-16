@@ -4,6 +4,13 @@ import { syncKv } from '../storage/kv';
 import { saveChatPreview, type ChatPreview } from '../data/cache';
 import type { Chat, SearchHistoryEntry, User } from '../data/api';
 import type { AccentName } from '../theme/theme';
+import {
+  CHAT_FOLDERS_KEY,
+  CHAT_FOLDERS_PENDING_KEY,
+  loadChatFolders,
+  normalizeChatFolders,
+  type ChatFoldersConfig,
+} from './chatFolders';
 
 export type ThemeName = 'dark' | 'light' | 'system';
 
@@ -66,6 +73,13 @@ interface AppState {
   /** Есть ли путь к серверам через mesh-шлюз. */
   transportGateway: boolean;
   setTransportGateway: (v: boolean) => void;
+  /**
+   * Путь к шлюзу есть хотя бы у одного подключённого модуля пула (не только у
+   * рабочего). Рабочий модуль мог быть ретранслятором без маршрута в эту секунду,
+   * пока шлюз доступен через соседний модуль: подпись kMesh не должна гаснуть.
+   */
+  meshGateway: boolean;
+  setMeshGateway: (v: boolean) => void;
   /** Пользователи, видимые в mesh (profile presence). */
   meshPeers: Record<string, { userId: string; username: string; publicId?: string; lastSeen: number }>;
   setMeshPeer: (peer: { userId: string; username: string; publicId?: string }) => void;
@@ -101,6 +115,11 @@ interface AppState {
   /** Серверная история поиска (последние 20); персист и синк — в preferences.ts. */
   searchHistory: SearchHistoryEntry[];
   setSearchHistory: (entries: SearchHistoryEntry[]) => void;
+  /** Папки чатов: стандартные + свои, порядок пилюль; синхронизируются через /me. */
+  chatFolders: ChatFoldersConfig;
+  setChatFolders: (next: ChatFoldersConfig) => void;
+  /** Применение серверной конфигурации: без пометки «локально не отправлено». */
+  hydrateChatFolders: (next: ChatFoldersConfig) => void;
   toasts: Toast[];
   pushToast: (t: Omit<Toast, 'id'>) => void;
   dismissToast: (id: string) => void;
@@ -227,6 +246,8 @@ export const useStore = create<AppState>((set, get) => ({
   setTransportModule: (transportModule) => set({ transportModule }),
   transportGateway: false,
   setTransportGateway: (transportGateway) => set({ transportGateway }),
+  meshGateway: false,
+  setMeshGateway: (meshGateway) => set({ meshGateway }),
   meshPeers: {},
   setMeshPeer: (peer) => {
     if (!peer?.username) return;
@@ -313,6 +334,31 @@ export const useStore = create<AppState>((set, get) => ({
   searchHistory: [],
   // Только set: запись в kv и отправку на сервер делает preferences.ts.
   setSearchHistory: (searchHistory) => set({ searchHistory }),
+  chatFolders: loadChatFolders(),
+  setChatFolders: (next) => {
+    const normalized = normalizeChatFolders(next);
+    set({ chatFolders: normalized });
+    // Синхронное зеркало для первого кадра следующего запуска; pending-флаг не
+    // даёт серверному значению откатить ещё не отправленную правку.
+    try {
+      syncKv.setJSON(CHAT_FOLDERS_KEY, normalized);
+      syncKv.setString(CHAT_FOLDERS_PENDING_KEY, '1');
+      syncKv.flushSync();
+    } catch {
+      /* хранилище недоступно — конфигурация живёт до перезапуска */
+    }
+  },
+  hydrateChatFolders: (next) => {
+    const normalized = normalizeChatFolders(next);
+    set({ chatFolders: normalized });
+    try {
+      syncKv.setJSON(CHAT_FOLDERS_KEY, normalized);
+      syncKv.delete(CHAT_FOLDERS_PENDING_KEY);
+      syncKv.flushSync();
+    } catch {
+      /* хранилище недоступно */
+    }
+  },
   toasts: [],
   pushToast: (t) => {
     const id = `t-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;

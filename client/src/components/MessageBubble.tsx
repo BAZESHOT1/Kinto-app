@@ -442,8 +442,10 @@ function MessageBubbleBase({
   }, []);
   const replyGesture = React.useMemo(
     () =>
+      // Только влево: жест ответа раньше активировался и вправо и перехватывал
+      // касание у левого края, из-за чего нативный свайп-назад срабатывал через раз.
       Gesture.Pan()
-        .activeOffsetX([-15, 15])
+        .activeOffsetX(-15)
         .failOffsetY([-10, 10])
         .onUpdate((event) => {
           if (event.translationX < 0) {
