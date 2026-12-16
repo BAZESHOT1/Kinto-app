@@ -272,7 +272,9 @@ export function useChatMessages(chat: Chat | null) {
       if (!chat) return [];
       const me = useStore.getState().me;
       try {
+        const t0 = Date.now();
         const messages = await loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
+        console.log('[perf]', 'firstPage', { chatId: chat.id, ms: Date.now() - t0, count: messages.length });
         // «Часики» снимает только подтверждение: копия того же сообщения от Hub. Отсутствие в какой-либо очереди
         // доставкой не является — так неотправленное по kMesh показывалось как дошедшее.
         const confirmed = new Set(messages.filter((m) => !m.pending && m.clientId).map((m) => m.clientId));
