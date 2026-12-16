@@ -701,6 +701,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // layout композера (на медленных устройствах он приходит через секунды после
   // открытия). Реальный замер перезапишет значение (commitBottomH).
   const [bottomH, setBottomH] = useState(readBottomHEstimate);
+  // До первого замера композера резерв считаем по консервативному максимуму:
+  // лишний зазор над полем ввода безвреден, а скрытый диалог в ожидании layout — нет.
+  const BOTTOM_H_FALLBACK = 110 + insets.bottom;
+  const effectiveBottomH = bottomH > 0 ? bottomH : BOTTOM_H_FALLBACK;
   const topHRawRef = useRef(0);
   const topHRef = useRef(0); // последний закоммиченный topH (порог троттлинга)
   const bottomHRawRef = useRef(0);
@@ -729,7 +733,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // Начальное позиционирование уже завершено (settle успел раньше замера
     // композера): показываем ленту на следующем кадре, без 60мс-паузы.
     if (openPositionDoneRef.current) {
-      console.log('[perf]', 'bottomHReady', { ms: Date.now() - openedAtRef.current, bottomH: bottomHRef.current });
       const frame = requestAnimationFrame(() => setListShown(true));
       return () => cancelAnimationFrame(frame);
     }
@@ -1009,14 +1012,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // Показываем ленту только когда известна высота поля ввода: иначе последнее сообщение оказывается под ним.
   const revealList = useCallback(() => {
     requestAnimationFrame(() => {
-      if (bottomHRef.current > 0) {
+      // Резерв под композер есть всегда (замер или консервативный fallback):
+      // показываем сразу после settle, не дожидаясь layout нижней зоны.
+      if (bottomHRef.current > 0 || openPositionDoneRef.current) {
         setListShown(true);
         if (!revealLoggedRef.current) {
           revealLoggedRef.current = true;
           console.log('[perf]', 'chatReveal', { chatId: chatIdRef.current, ms: Date.now() - openedAtRef.current });
         }
-      } else {
-        console.log('[perf]', 'revealDeferred', { ms: Date.now() - openedAtRef.current, bottomH: bottomHRef.current });
       }
     });
   }, []);
@@ -3025,7 +3028,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (restoreDoneRef.current) return;
     const chatSnap = chatRef.current;
     if (!chatSnap) return;
-    console.log('[perf]', 'settleStart', { ms: Date.now() - openedAtRef.current, cached: allMessagesRef.current.length, unread: chatSnap.unread, lr: chatSnap.lastReadSeq, init: initialIndexRef.current });
     const cachedAtSettleStart = allMessagesRef.current.length > 0;
     // Cache-first: локальная лента уже есть — позиционируемся по ней сразу,
     // не дожидаясь серверного фетча (ответ мержится в allMessages на месте,
@@ -3046,7 +3048,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // paging/landing запрос иначе сработал бы в onContentSizeChange уже ПОСЛЕ
     // reveal и увёл ленту вниз с первого непрочитанного.
     const finishOpen = () => {
-      console.log('[perf]', 'finishOpen', { ms: Date.now() - openedAtRef.current });
       clearPendingScroll();
       openPositionDoneRef.current = true;
       revealList();
@@ -3201,7 +3202,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           return;
         }
         openPositionDoneRef.current = true;
-        if (bottomHRef.current > 0) setListShown(true);
+        setListShown(true);
       }, ms);
     };
     arm(2500);
@@ -5520,8 +5521,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 // после flip'а визуальный верх = paddingBottom, визуальный низ = paddingTop —
                 // значения просто поменяны местами против не-inverted варианта (web ниже).
                 // Историю не прячем: сверху/снизу резерв под оверлеи (новейшее сообщение не оказывается под полем ввода).
-                paddingTop: LIST_INVERTED ? bottomH + 12 : topReserve + 12,
-                paddingBottom: LIST_INVERTED ? topReserve + 12 : bottomH + 12,
+                paddingTop: LIST_INVERTED ? effectiveBottomH + 12 : topReserve + 12,
+                paddingBottom: LIST_INVERTED ? topReserve + 12 : effectiveBottomH + 12,
                 ...({ maxWidth: contentWidth.chat, width: '100%', alignSelf: 'center' } as object),
               }}
               extraData={listExtraData}
@@ -5640,7 +5641,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           {/* Бейдж — только локальный belowCount (recomputeBadgeBelow): серверный unreadCount
               отстаёт от квитанций по видимости и не должен попадать в счётчик кнопки «вниз». */}
           <ScrollToBottom
-            bottomOffset={bottomH}
+            bottomOffset={effectiveBottomH}
             visible={!searchActive && (!atBottom || belowCount > 0)}
             count={belowCount}
             onPress={() => {
