@@ -3275,6 +3275,7 @@ function ListFilterChips({
   variant?: 'mobile';
 }) {
   const mobile = variant === 'mobile';
+  const haptics = useHaptics();
   return (
     <ScrollView
       horizontal
@@ -3287,10 +3288,23 @@ function ListFilterChips({
         const active = value === f.id;
         const count = f.count;
         return (
-          <Pressable
+          <PressableScale
             key={f.id}
+            // Сжатие вместо точечной подмены цвета: удержание заметно и не ломает
+            // горизонтальную прокрутку (transform не влияет на layout).
+            pressedScale={0.95}
+            // Haptic нужен именно на срабатывании удержания, а не на коротком тапе.
+            haptic={false}
             onPress={() => onChange(f.id)}
-            onLongPress={onLongPress ? () => onLongPress(f.id) : undefined}
+            onLongPress={
+              onLongPress
+                ? () => {
+                    // Удержание ощутимее тапа: receive() на native даёт medium impact.
+                    haptics.receive();
+                    onLongPress(f.id);
+                  }
+                : undefined
+            }
             delayLongPress={320}
             accessibilityRole="button"
             accessibilityLabel={`${f.label}: ${count}`}
@@ -3323,7 +3337,7 @@ function ListFilterChips({
                 <Text style={{ color: active ? (mobile ? theme.accent : theme.onAccent) : theme.accent, fontSize: 10, fontWeight: '800' }}>{count}</Text>
               </View>
             ) : null}
-          </Pressable>
+          </PressableScale>
         );
       })}
     </ScrollView>

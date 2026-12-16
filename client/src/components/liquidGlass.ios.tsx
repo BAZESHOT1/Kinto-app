@@ -22,7 +22,7 @@ export interface LiquidGlassProps {
   scheme?: 'light' | 'dark';
   pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
   /** Прогрессивная маска края (испарение под шапкой/полем ввода): непрозрачно у края экрана. */
-  fade?: 'top' | 'bottom';
+  fade?: 'top' | 'bottom' | 'left' | 'right';
   /** 'glass' — нативное стекло iOS 26 (если доступно), 'blur' — обычный материал. */
   material?: 'glass' | 'blur';
 }

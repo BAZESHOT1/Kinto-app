@@ -17,6 +17,7 @@ import { plural } from './roles';
 import { BotBadge } from './BotBadge';
 import { coerceTypingMap, useStore } from '../../state/useStore';
 import { presenceLabel } from './presenceLabel';
+import { useHaptics } from '../useHaptics';
 
 /** Канал доставки — влияет на подпись и цвет точки статуса. */
 export type ChatChannel = 'internet' | 'kmesh' | 'kmeshOffline' | 'waiting';
@@ -416,8 +417,22 @@ export function ChatHeader({
 }) {
   const theme = useTheme();
   const reduced = useReducedMotion();
+  const haptics = useHaptics();
   const { width } = useWindowDimensions();
   const wide = width >= 900;
+  // Удержание шапки: тактильный отклик + всплывающая подсказка, затем поиск.
+  const [searchHint, setSearchHint] = React.useState(false);
+  const hintTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdSearch = React.useCallback(() => {
+    haptics.tap();
+    setSearchHint(true);
+    if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+    hintTimerRef.current = setTimeout(() => setSearchHint(false), 1100);
+    onSearch?.();
+  }, [haptics, onSearch]);
+  React.useEffect(() => () => {
+    if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+  }, []);
 
   // Появление шапки при открытии чата: мягкий fade + сдвиг сверху.
   const enter = React.useRef(new Animated.Value(reduced ? 1 : 0)).current;
@@ -628,7 +643,7 @@ export function ChatHeader({
             долгое нажатие жило только на капсуле названия. Короткий тап по
             фону ничего не делает — onPress не задан. */}
         <Pressable
-          onLongPress={onSearch}
+          onLongPress={holdSearch}
           delayLongPress={380}
           accessibilityElementsHidden
           importantForAccessibility="no-hide-descendants"
@@ -646,7 +661,7 @@ export function ChatHeader({
         <PressableScale
           pressedScale={0.97}
           onPress={onOpenInfo}
-          onLongPress={onSearch}
+          onLongPress={holdSearch}
           delayLongPress={380}
           accessibilityRole="button"
           accessibilityLabel={`${title || 'Диалог'}: информация, удержание — поиск по чату`}
@@ -728,6 +743,16 @@ export function ChatHeader({
           </Reanimated.View>
         </PressableScale>
       </View>
+      {/* Подсказка удержания шапки: живёт вне потока, поверх ленты, и гаснет сама. */}
+      <MotiView
+        animate={{ opacity: searchHint ? 1 : 0, translateY: searchHint ? 0 : -4 }}
+        transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
+        pointerEvents="none"
+        style={[styles.searchHint, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}
+      >
+        <Ionicons name="search" size={12} color={theme.accent} />
+        <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '700' }}>Поиск по чату</Text>
+      </MotiView>
     </Animated.View>
   );
 }
@@ -740,6 +765,19 @@ const styles = StyleSheet.create({
   longPressLayer: { position: 'absolute', top: -14, left: -12, right: -12, bottom: 0 },
   round: { width: 56, height: 56, alignItems: 'center', justifyContent: 'center' },
   pill: { height: 58, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18, alignSelf: 'stretch' },
+  searchHint: {
+    position: 'absolute',
+    top: 6,
+    alignSelf: 'center',
+    zIndex: 30,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   dotWrap: { width: 9, height: 9, alignItems: 'center', justifyContent: 'center' },
   dot: { width: 7, height: 7, borderRadius: 4 },
   pulseRing: { position: 'absolute', width: 7, height: 7, borderRadius: 4 },

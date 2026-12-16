@@ -15,6 +15,7 @@ import { Platform, StyleSheet, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../theme/useTheme';
 import { usePerfReduced } from '../../theme/perf';
+import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 import { BlurView } from '../AppBlur';
 import { NATIVE_BLUR_OK } from '../blurSupport';
 
@@ -24,6 +25,7 @@ const EDGE_FADE = 12;
 export function PaneBackdrop() {
   const theme = useTheme();
   const perfReduced = usePerfReduced();
+  const liquid = useLiquidGlass();
   const dark = theme.dark;
   // Скрим продолжает затемнение обоев (Wallpaper dim) и добавляет плотности
   // под списком; к правому краю слабеет, чтобы граница с диалогом была мягкой.
@@ -42,8 +44,8 @@ export function PaneBackdrop() {
             right: 0,
             top: 0,
             bottom: 0,
-            backdropFilter: perfReduced ? undefined : 'blur(18px) saturate(1.2)',
-            WebkitBackdropFilter: perfReduced ? undefined : 'blur(18px) saturate(1.2)',
+            backdropFilter: perfReduced ? undefined : 'blur(24px) saturate(1.4)',
+            WebkitBackdropFilter: perfReduced ? undefined : 'blur(24px) saturate(1.4)',
             background: `linear-gradient(to right, ${scrim[0]}, ${scrim[1]})`,
             maskImage: mask,
             WebkitMaskImage: mask,
@@ -57,7 +59,17 @@ export function PaneBackdrop() {
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
       {!perfReduced && NATIVE_BLUR_OK ? (
-        <BlurView intensity={40} tint={dark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} />
+        liquid ? (
+          <LiquidGlass
+            style={StyleSheet.absoluteFill}
+            material="glass"
+            scheme={dark ? 'dark' : 'light'}
+            fade="left"
+            pointerEvents="none"
+          />
+        ) : (
+          <BlurView intensity={40} tint={dark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} />
+        )
       ) : null}
       <LinearGradient colors={scrim} start={{ x: 0, y: 0.5 }} end={{ x: 1, y: 0.5 }} style={StyleSheet.absoluteFill} />
     </View>

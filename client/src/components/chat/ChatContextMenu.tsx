@@ -8,6 +8,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
+import { usePerfReduced } from '../../theme/perf';
 import { motion } from '../../theme/motion';
 import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
 

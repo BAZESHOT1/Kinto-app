@@ -28,7 +28,7 @@ public class KlintoGlassModule: Module {
       }
       // Прогрессивная маска края: непрозрачно у края экрана, прозрачно к внутренней границе.
       Prop("fade") { (view: KlintoGlassView, fade: String?) in
-        view.fade = fade == "top" || fade == "bottom" ? fade : nil
+        view.fade = (fade == "top" || fade == "bottom" || fade == "left" || fade == "right") ? fade : nil
         view.setNeedsLayout()
       }
       // "glass" (по умолчанию) — нативное стекло iOS 26, если доступно; "blur" — обычный материал.
@@ -188,11 +188,25 @@ final class KlintoGlassView: ExpoView {
       let soft = UIColor.black.withAlphaComponent(0.75).cgColor
       let lighter = UIColor.black.withAlphaComponent(0.35).cgColor
       let clearColor = UIColor.clear.cgColor
-      // top: непрозрачно у верхнего края экрана; bottom: у нижнего.
-      // Стопы совпадают с web-маской ProgressiveBlur (рампа без ступеней).
-      fadeMask.colors = fade == "top"
-        ? [opaque, soft, lighter, clearColor]
-        : [clearColor, lighter, soft, opaque]
+      // Прогрессивная маска: непрозрачно у края экрана, прозрачно к внутренней границе.
+      // top/bottom — вертикальная рампа, left/right — горизонтальная.
+      if fade == "top" {
+        fadeMask.startPoint = CGPoint(x: 0.5, y: 0)
+        fadeMask.endPoint = CGPoint(x: 0.5, y: 1)
+        fadeMask.colors = [opaque, soft, lighter, clearColor]
+      } else if fade == "bottom" {
+        fadeMask.startPoint = CGPoint(x: 0.5, y: 0)
+        fadeMask.endPoint = CGPoint(x: 0.5, y: 1)
+        fadeMask.colors = [clearColor, lighter, soft, opaque]
+      } else if fade == "left" {
+        fadeMask.startPoint = CGPoint(x: 0, y: 0.5)
+        fadeMask.endPoint = CGPoint(x: 1, y: 0.5)
+        fadeMask.colors = [opaque, soft, lighter, clearColor]
+      } else {
+        fadeMask.startPoint = CGPoint(x: 0, y: 0.5)
+        fadeMask.endPoint = CGPoint(x: 1, y: 0.5)
+        fadeMask.colors = [clearColor, lighter, soft, opaque]
+      }
       fadeMask.locations = [0, 0.35, 0.7, 1]
       // Маска на своей вью, а не на effectView: cornerConfiguration стекла
       // (iOS 26) может жить отдельно и не перетирать градиент.

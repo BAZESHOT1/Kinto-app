@@ -19,10 +19,20 @@ import { ErrorBoundary, type ErrorBoundaryZone } from '../../src/components/Erro
  */
 export const unstable_settings = { initialRouteName: 'chats' };
 
-/** Нативный жест назад доступен всем экранам, кроме корневых вкладок. */
+/**
+ * Нативный жест назад доступен всем экранам, кроме корневых вкладок.
+ * Включаем полноэкранный pan с зоной 44pt от левого края: gestureResponseDistance
+ * задаёт горизонтальный диапазон [start, end], поэтому свайп ловится не только
+ * с самой кромки экрана. Зона не конфликтует со свайпом-ответом на сообщение:
+ * ответ срабатывает только при движении влево, а жест назад ведёт вправо.
+ * customAnimationOnGesture точечно включается там, где анимация перехода
+ * кастомная (chat/[id]/info, user/[username]); с дефолтной анимацией iOS он
+ * не нужен, а на остальных экранах может дать snap в 1-2 кадра.
+ */
 const backGesture = {
   gestureEnabled: true,
-  fullScreenGestureEnabled: false,
+  fullScreenGestureEnabled: true,
+  gestureResponseDistance: { start: 0, end: 44 },
 } as const;
 
 /** Каркас приложения: маршрут без сессии всегда уводит на /login. */
@@ -128,9 +138,10 @@ function AppStack() {
           contentStyle: content,
           animation: 'slide_from_right',
           animationDuration: 240,
-          // Обычный свайп от левого края. Полноэкранный жест и кастомная
-          // анимация жеста отключены: в react-native-screens они вызывают
-          // snap в 1-2 кадра при отпускании — экран «дёргается» при возврате.
+          // Обычный свайп от левого края по умолчанию. Экраны с backGesture
+          // дополнительно включают полноэкранный pan в зоне 44pt от края.
+          // Кастомная анимация жеста здесь выключена: с дефолтной анимацией
+          // iOS она не нужна и включается точечно (chat/[id]/info, user/[username]).
           gestureEnabled: true,
           fullScreenGestureEnabled: false,
           customAnimationOnGesture: false,
@@ -149,7 +160,7 @@ function AppStack() {
         <Stack.Screen name="mini-app" options={{ animation: 'none' }} />
         <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Все экраны, кроме корневых «Чаты»/«Настройки», поддерживают
-            нативный жест назад от левого края (iOS edge swipe). */}
+            нативный жест назад: edge swipe плюс pan в зоне 44pt от левого края (iOS). */}
         <Stack.Screen name="settings/params" options={backGesture} />
         <Stack.Screen name="settings/notifications" options={backGesture} />
         <Stack.Screen name="settings/appearance" options={backGesture} />

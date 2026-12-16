@@ -22,7 +22,7 @@ import { NATIVE_BLUR_OK } from '../blurSupport';
 import { LiquidGlass, NATIVE_GLASS_VIEW, useLiquidGlass } from '../liquidGlass';
 
 /** Радиус единственного web-слоя. */
-const BLUR_PX = 14;
+const BLUR_PX = 24;
 
 export function ProgressiveBlur({ edge, height }: { edge: 'top' | 'bottom'; height: number }) {
   const theme = useTheme();
@@ -102,7 +102,7 @@ export function ProgressiveBlur({ edge, height }: { edge: 'top' | 'bottom'; heig
       {!perfReduced && NATIVE_BLUR_OK ? (
         <ExpoBlurView
           pointerEvents="none"
-          intensity={45}
+          intensity={60}
           tint={theme.dark ? 'dark' : 'light'}
           experimentalBlurMethod="dimezisBlurView"
           style={StyleSheet.absoluteFill}

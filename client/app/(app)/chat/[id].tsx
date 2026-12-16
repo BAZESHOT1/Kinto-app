@@ -1028,7 +1028,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const revealList = useCallback(() => {
     requestAnimationFrame(() => {
       // Резерв под композер есть всегда (замер или консервативный fallback):
-      // показываем сразу после settle, не дожидаясь layout нижней зоны.
+      // показываем сразу после settle, не дожидаясь layout нижней зоны. Мягкий
+      // fade-in: opacity 0→1 за 120мс, чтобы снятие гейта не было «прыжком».
       if (bottomHRef.current > 0 || openPositionDoneRef.current) {
         setListShown(true);
         if (!revealLoggedRef.current) {
@@ -1097,6 +1098,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const sendScale = useRef(new Animated.Value(1)).current;
   const lastScrollYRef = useRef(0);
   const atBottomRef = useRef(true);
+  /** Когда лента последний раз была у низа (мс): окно 3с для автоскролла к входящему. */
+  const lastAtBottomAtRef = useRef(0);
+  /** Текущее расстояние до низа в px (inverted и web считаются в onScroll). */
+  const distanceFromBottomRef = useRef(0);
+  /** Отошли от низа дальше порога кнопки «вниз» (300px). */
+  const awayFromBottomRef = useRef(false);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   /** Счётчик пользовательских скроллов (drag/колесо вне программных окон): отмена отложенных прыжков. */
   const userScrollSeqRef = useRef(0);
   /** Окно подавления onScroll во время программной прокрутки (settle/seek/автоскролл): события внутри окна — не пользователь. */
@@ -1648,6 +1656,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     prevIdsRef.current = null;
     lastScrollYRef.current = 0;
     atBottomRef.current = true;
+    lastAtBottomAtRef.current = 0;
+    distanceFromBottomRef.current = 0;
+    awayFromBottomRef.current = false;
+    setAwayFromBottom(false);
     setAtBottom(true);
     setNewCount(0);
     setUnreadCount(0);
@@ -2827,11 +2839,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         // Во время settle (лента ещё скрыта) не взводим ни автоскролл, ни компенсацию:
         // входящее в этот момент не должно уводить ленту с позиции открытия.
         const opening = !openPositionDoneRef.current;
-        if (!opening && atBottomRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) armPendingScrollToEnd();
+        // Автоскролл к входящему: у низа всегда; или недавно (≤3с) были у низа
+        // и ушли недалеко (≤300px) — тогда новое сообщение плавно догоняется.
+        const follow =
+          atBottomRef.current ||
+          (Date.now() - lastAtBottomAtRef.current < 3000 && distanceFromBottomRef.current < 300);
+        if (!opening && follow && incoming.some((m) => m.id === data[data.length - 1]?.id)) armPendingScrollToEnd();
         // Inverted, поднятая позиция: unshift хвоста сдвинет строки в data-координатах —
         // снимок для компенсации offset+delta в onContentSizeChange (у низа ведёт pending-автоскролл).
         // Web: append хвоста строки не сдвигает — компенсация не нужна и не взводится.
-        if (!opening && LIST_INVERTED && !atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
+        if (!opening && !follow && LIST_INVERTED && !atBottomRef.current && !searchActiveRef.current && incoming.some((m) => m.id === data[data.length - 1]?.id)) {
           tailShiftCompRef.current = { offset: lastScrollYRef.current, contentH: lastContentHRef.current, seq: userScrollSeqRef.current, at: Date.now() };
         }
         if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -2974,9 +2991,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // Cache-first: локальная лента уже есть — позиционируемся по ней сразу.
     // Сеть ждём только на холодном входе (скелетон), максимум ~900 мс.
     if (!allMessagesRef.current.length) {
-      for (let i = 0; i < 9 && !queryFetchedRef.current; i += 1) {
+      // Сеть не ждём: лента из кэша показывается сразу, серверная страница
+      // догружается в фоне (пользователь видит анимацию перехода ~200-400мс).
+      // Кэш пуст — показываем скелетон и ждём коротко, чтобы не мигать им.
+      for (let i = 0; i < 4 && !queryFetchedRef.current; i += 1) {
         if (userScrolledRef.current) break;
-        await sleepMs(100);
+        await sleepMs(50);
       }
       if (chatIdRef.current !== chatId) return;
     }
@@ -3032,6 +3052,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setUnreadDividerId(totalUnread > 0 && firstUnread > 0 ? msgs[firstUnread]?.id ?? null : null);
     setUnreadReady(true);
 
+    // Всегда низ ленты: самые новые сообщения. Непрочитанные размечены разделителем
+    // и счётчиком, но не двигают открытие.
+    await landAtBottom();
     // ?msg=: позицией владеет seek (msg-эффект ниже) — держим гейт до приземления.
     if (msgTargetRef.current) {
       for (let i = 0; i < 120 && !msgJumpLandedRef.current; i += 1) {
@@ -3101,7 +3124,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const y = contentOffset.y;
     // Низ ленты (новейшее): inverted — offset≈0 в data-координатах; web — остаток
     // контента под вьюпортом < 90 (тот же порог, что до инверсии).
+    const distance = LIST_INVERTED
+      ? Math.max(0, y)
+      : Math.max(0, contentSize.height - (y + layoutMeasurement.height));
     const bottom = LIST_INVERTED ? y < 90 : contentSize.height - (y + layoutMeasurement.height) < 90;
+    distanceFromBottomRef.current = distance;
+    if (bottom) lastAtBottomAtRef.current = Date.now();
+    // Кнопка «вниз»: показываем после ухода на 300px (гистерезис 20px, чтобы
+    // не мигала на границе) независимо от непрочитанных.
+    const away = awayFromBottomRef.current ? distance > 280 : distance > 300;
+    if (away !== awayFromBottomRef.current) {
+      awayFromBottomRef.current = away;
+      setAwayFromBottom(away);
+    }
     // Позицию скролла НЕ сохраняем: открытие чата всегда встаёт по
     // messenger-правилу (низ/первое-непрочитанное), якоря прошлой сессии нет.
 
@@ -5424,7 +5459,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           ) : (
             // Пока позиция не подтверждена, лента невидима И не принимает касания:
             // случайный жест по скрытому списку отменял бы settle и открывал «где попало».
-            <View style={{ flex: 1, opacity: listShown ? 1 : 0 }} pointerEvents={listShown ? 'auto' : 'none'}>
+            <MotiView
+              animate={{ opacity: listShown ? 1 : 0, translateY: listShown ? 0 : 6 }}
+              transition={reduced ? { type: 'timing', duration: 0 } : { type: 'timing', duration: 120 }}
+              pointerEvents={listShown ? 'auto' : 'none'}
+              style={{ flex: 1 }}
+            >
             <FlashList
               // key по чату: при смене чата тем же маунтом список перемонтируется
               // и initialScrollIndex ниже честно применяется к новому чату
@@ -5580,17 +5620,20 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 setTimeout(retry, 160);
               } } as object)}
             />
-            </View>
+            </MotiView>
           )}
 
           {/* Бейдж — только локальный belowCount (recomputeBadgeBelow): серверный unreadCount
               отстаёт от квитанций по видимости и не должен попадать в счётчик кнопки «вниз». */}
           <ScrollToBottom
             bottomOffset={effectiveBottomH}
-            visible={!searchActive && (!atBottom || belowCount > 0)}
+            visible={!searchActive && (awayFromBottom || belowCount > 0)}
             count={belowCount}
             onPress={() => {
               atBottomRef.current = true;
+              lastAtBottomAtRef.current = Date.now();
+              awayFromBottomRef.current = false;
+              setAwayFromBottom(false);
               setAtBottom(true);
               setNewCount(0);
               setUnreadCount(0);
