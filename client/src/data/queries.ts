@@ -303,7 +303,10 @@ export function useChatMessages(chat: Chat | null) {
     staleTime: 0,
     refetchOnMount: 'always',
     refetchOnReconnect: true,
-    refetchOnWindowFocus: true,
+    // Фокус приложения не перечитывает открытую ленту: живые события идут по WS,
+    // а лишний полный fetch (listMessages+decrypt+save ~1с) откладывал первый layout
+    // композера и показ диалога. Пропущенное восстановит catchUp/refetchInterval.
+    refetchOnWindowFocus: false,
     gcTime: 30 * 60_000,
     // Новые сообщения приходят по сокету и вставляются сразу (см. onEnvelope); полная
     // перезагрузка ленты — только страховка на случай потерянного события.

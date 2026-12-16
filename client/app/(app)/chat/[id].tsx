@@ -1,6 +1,7 @@
 import { useCallStore } from '../../../src/call/callStore';
 import { DirectChatResolver, chatHref, directPeerFromParam } from '../../../src/components/chat/DirectChatResolver';
 import { safeBack } from '../../../src/navigation/safeBack';
+import { syncKv } from '../../../src/storage/kv';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -600,6 +601,19 @@ function shallowEqualView(a: ViewMessage, b: ViewMessage): boolean {
 }
 
 const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/**
+ * Кэш высоты нижней зоны (композер + панели): последний замер с прошлого открытия
+ * даёт стартовый резерв, чтобы показ ленты не ждал первый layout композера.
+ */
+const BOTTOM_H_KEY = 'sg:chat-bottom-h';
+function readBottomHEstimate(): number {
+  try {
+    const v = Number(syncKv.getString(BOTTOM_H_KEY));
+    return Number.isFinite(v) && v > 0 ? Math.min(v, 260) : 0;
+  } catch {
+    return 0;
+  }
+}
 /** Пагинация целевого перехода (?msg/пин/цитата): страница и общий потолок прогрузки. */
 const SEEK_PAGE_LIMIT = 40;
 const SEEK_MAX_PAGES = 20;
@@ -683,11 +697,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // анимаций/печать не дёргает paddingTop/paddingBottom списка покадрово.
   // Сырые последние замеры лежат в *RawRef для тех, кому нужно свежее значение.
   const [topH, setTopH] = useState(0);
-  const [bottomH, setBottomH] = useState(0);
+  // Стартовая высота нижней зоны из прошлого замера: reveal не должен ждать первый
+  // layout композера (на медленных устройствах он приходит через секунды после
+  // открытия). Реальный замер перезапишет значение (commitBottomH).
+  const [bottomH, setBottomH] = useState(readBottomHEstimate);
   const topHRawRef = useRef(0);
   const topHRef = useRef(0); // последний закоммиченный topH (порог троттлинга)
   const bottomHRawRef = useRef(0);
-  const bottomHRef = useRef(0); // последний закоммиченный bottomH (порог троттлинга + revealList)
+  const bottomHRef = useRef(readBottomHEstimate()); // последний закоммиченный bottomH (порог троттлинга + revealList)
   const commitTopH = useCallback((h: number) => {
     const v = Math.round(h);
     topHRawRef.current = v;
@@ -702,6 +719,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (Math.abs(v - bottomHRef.current) >= 2) {
       bottomHRef.current = v;
       setBottomH(v);
+      // Запоминаем для следующего открытия: первый кадр без ожидания layout.
+      try { syncKv.setString(BOTTOM_H_KEY, String(v)); } catch { /* хранилище недоступно */ }
     }
   }, []);
   useEffect(() => {
