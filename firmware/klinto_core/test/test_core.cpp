@@ -1275,7 +1275,7 @@ struct FakeOta {
   size_t base_len;
   uint8_t patch[512];
   size_t patch_len;
-  uint8_t target[120];
+  uint8_t target[512];
   size_t target_len;
   uint8_t target_sha[32];
   kl_ota_manifest_t committed;
@@ -1284,6 +1284,17 @@ struct FakeOta {
   bool rebooted;
   bool marked;
   bool aborted;
+  bool finished;
+  int slot_begins;
+  /* Прогресс недокачанного полного образа (как NVS в klinto_ota_esp32). */
+  uint8_t progress[KL_OTA_MAX_CHUNKS / 8];
+  uint16_t progress_window;
+  uint32_t progress_count;
+  uint16_t progress_patch;
+  uint16_t progress_build;
+  bool progress_valid;
+  int progress_saves;
+  int progress_clears;
 };
 
 static bool fake_patch_write(void *ctx, uint32_t off, const uint8_t *data, size_t len) {
@@ -1336,6 +1347,57 @@ static bool fake_verify(void *ctx, const uint8_t *digest, const uint8_t *sig, si
   return f->verify_ok && digest && sig && sig_len == 4 && !memcmp(sig, "SIGN", 4);
 }
 static void fake_mark_valid(void *ctx) { ((FakeOta *)ctx)->marked = true; }
+
+/* Полный образ по радио: слот и битовая карта прогресса. */
+static bool fake_slot_begin(void *ctx, uint32_t size) {
+  FakeOta *f = (FakeOta *)ctx;
+  if (size > sizeof(f->target)) return false;
+  f->slot_begins++;
+  f->target_len = 0;
+  memset(f->target, 0, sizeof(f->target));
+  return true;
+}
+static bool fake_slot_write(void *ctx, uint32_t off, const uint8_t *data, size_t len) {
+  FakeOta *f = (FakeOta *)ctx;
+  if (off + len > sizeof(f->target)) return false;
+  memcpy(f->target + off, data, len);
+  if (off + len > f->target_len) f->target_len = off + len;
+  return true;
+}
+static bool fake_slot_finish(void *ctx, const kl_ota_manifest_t *m) {
+  FakeOta *f = (FakeOta *)ctx;
+  if (!m || m->patch_size > sizeof(f->target)) return false;
+  uint8_t sha[32];
+  kl_sha256(f->target, m->patch_size, sha);
+  if (memcmp(sha, m->target_sha256, 32) != 0) return false;
+  f->finished = true;
+  return true;
+}
+static bool fake_load_progress(void *ctx, uint16_t patch_id, uint16_t target_build, uint8_t *bits,
+                               uint16_t *window_start, uint32_t *received_count) {
+  FakeOta *f = (FakeOta *)ctx;
+  if (!f->progress_valid || f->progress_patch != patch_id || f->progress_build != target_build) return false;
+  memcpy(bits, f->progress, sizeof(f->progress));
+  *window_start = f->progress_window;
+  *received_count = f->progress_count;
+  return true;
+}
+static void fake_store_progress(void *ctx, uint16_t patch_id, uint16_t target_build,
+                                const uint8_t *bits, uint16_t window_start, uint32_t received_count) {
+  FakeOta *f = (FakeOta *)ctx;
+  memcpy(f->progress, bits, sizeof(f->progress));
+  f->progress_patch = patch_id;
+  f->progress_build = target_build;
+  f->progress_window = window_start;
+  f->progress_count = received_count;
+  f->progress_valid = true;
+  f->progress_saves++;
+}
+static void fake_clear_progress(void *ctx) {
+  FakeOta *f = (FakeOta *)ctx;
+  f->progress_valid = false;
+  f->progress_clears++;
+}
 
 static void test_ota(void) {
   FakeOta f;
@@ -1468,6 +1530,21 @@ static void test_ota(void) {
   CHECK(ota3.handle_packet(&pkt, 1000));
   CHECK(ota3.state() == KL_OTA_IDLE);
 
+  /* Патч с чужой базой не принимается: он накладывается на работающий образ,
+   * и скачивать его впустую (на LoRa это часы эфира) незачем. */
+  f.verify_ok = true;
+  KlintoOta ota4;
+  ota4.init(&plat, KL_CHIP_ESP32C3, 120, 120);
+  ota4.set_battery(80, false);
+  kl_ota_manifest_t wrong_base = m;
+  wrong_base.base_build = 119;
+  const size_t wb_len = kl_ota_encode_announce(&wrong_base, payload, sizeof(payload));
+  pkt.payload_len = (uint8_t)wb_len;
+  memcpy(pkt.payload, payload, wb_len);
+  CHECK(ota4.handle_packet(&pkt, 1000));
+  CHECK(ota4.state() == KL_OTA_IDLE);
+  CHECK(ota4.last_reject() == 3);
+
   uint8_t nack[8];
   CHECK(kl_ota_encode_nack(7, 32, 0xA5A5A5A5u, nack, sizeof(nack)) == 8);
   uint16_t pid = 0, win = 0;
@@ -1477,6 +1554,166 @@ static void test_ota(void) {
 
   ota.mark_boot_valid();
   CHECK(f.marked);
+}
+
+/* Полный образ по радио: возобновление после перезагрузки и битый чанк. */
+static void ota_announce(KlintoOta &ota, const kl_ota_manifest_t &m, uint32_t now) {
+  uint8_t payload[200];
+  const size_t len = kl_ota_encode_announce(&m, payload, sizeof(payload));
+  CHECK(len > 0);
+  kl_packet_t pkt;
+  memset(&pkt, 0, sizeof(pkt));
+  pkt.type = KL_TYPE_OTA_ANNOUNCE;
+  pkt.payload_len = (uint8_t)len;
+  memcpy(pkt.payload, payload, len);
+  CHECK(ota.handle_packet(&pkt, now));
+}
+
+static void ota_chunk(KlintoOta &ota, const kl_ota_manifest_t &m, const uint8_t *image,
+                      uint16_t index, uint32_t now, int corrupt_at = -1) {
+  const uint32_t off = (uint32_t)index * KL_OTA_CHUNK_DATA;
+  const uint32_t left = m.patch_size - off;
+  const uint8_t take = (uint8_t)(left > KL_OTA_CHUNK_DATA ? KL_OTA_CHUNK_DATA : left);
+  uint8_t data[KL_OTA_CHUNK_DATA];
+  memcpy(data, image + off, take);
+  if (corrupt_at >= 0 && corrupt_at < take) data[corrupt_at] ^= 0xFF;
+  uint8_t payload[200];
+  const size_t len = kl_ota_encode_chunk(m.patch_id, index, data, take, payload, sizeof(payload));
+  CHECK(len > 0);
+  kl_packet_t pkt;
+  memset(&pkt, 0, sizeof(pkt));
+  pkt.type = KL_TYPE_OTA_CHUNK;
+  pkt.payload_len = (uint8_t)len;
+  memcpy(pkt.payload, payload, len);
+  CHECK(ota.handle_packet(&pkt, now));
+}
+
+static void make_full_manifest(const uint8_t *image, uint32_t size, uint16_t patch_id,
+                               uint16_t target_build, kl_ota_manifest_t *m) {
+  memset(m, 0, sizeof(*m));
+  m->patch_id = patch_id;
+  m->chip = KL_CHIP_ESP32C3;
+  m->base_build = 0; /* у полного образа база не проверяется */
+  m->target_build = target_build;
+  m->patch_size = size;
+  m->total_chunks = (uint16_t)((size + KL_OTA_CHUNK_DATA - 1) / KL_OTA_CHUNK_DATA);
+  kl_sha256(image, size, m->patch_sha256);
+  memcpy(m->target_sha256, m->patch_sha256, 32);
+  m->sig_len = 4;
+  memcpy(m->sig, "SIGN", 4);
+  m->ifc_mask = 1;
+}
+
+static void test_ota_resume(void) {
+  uint8_t image[300];
+  for (size_t i = 0; i < sizeof(image); ++i) image[i] = (uint8_t)(i * 11 + 7);
+  kl_ota_manifest_t m;
+  make_full_manifest(image, sizeof(image), 77, 400, &m);
+
+  /* 1) Возобновление: один чанк уже в слоте и в битовой карте NVS.
+   *    Слот НЕ стирается, принятые чанки не качаются заново. */
+  {
+    FakeOta f;
+    memset(&f, 0, sizeof(f));
+    f.verify_ok = true;
+    kl_ota_platform_t plat = {&f, fake_patch_write, fake_patch_read, fake_patch_erase,
+                              fake_read_running, fake_begin_target, fake_write_target,
+                              fake_commit_target, fake_abort_target, fake_reboot, fake_verify,
+                              fake_mark_valid, fake_slot_begin, fake_slot_write, fake_slot_finish,
+                              nullptr, nullptr, fake_load_progress, fake_store_progress,
+                              fake_clear_progress};
+    KlintoOta ota;
+    ota.init(&plat, KL_CHIP_ESP32C3, 399, 399);
+    ota.set_battery(80, false);
+    memcpy(f.target, image, KL_OTA_CHUNK_DATA);
+    f.progress_valid = true;
+    f.progress_patch = m.patch_id;
+    f.progress_build = m.target_build;
+    f.progress_count = 1;
+    f.progress[0] = 1;
+    ota_announce(ota, m, 1000);
+    CHECK(ota.state() == KL_OTA_DOWNLOADING);
+    CHECK(f.slot_begins == 0);
+    CHECK(ota.received() == 1);
+    ota_chunk(ota, m, image, 0, 1100); /* дубль */
+    CHECK(ota.received() == 1);
+    ota_chunk(ota, m, image, 1, 1200);
+    CHECK(ota.state() == KL_OTA_VERIFYING);
+    ota.tick(1300);
+    CHECK(ota.state() == KL_OTA_PENDING_REBOOT);
+    CHECK(f.finished);
+    CHECK(f.progress_clears > 0);
+    /* Анонс в окне до перезагрузки не должен начинать новую загрузку:
+     * «неактивный» слот теперь — раздел работающей прошивки. */
+    kl_ota_manifest_t other;
+    make_full_manifest(image, sizeof(image), 78, 401, &other);
+    ota_announce(ota, other, 1350);
+    CHECK(ota.state() == KL_OTA_PENDING_REBOOT);
+    CHECK(f.slot_begins == 0);
+    ota.tick(2000);
+    ota.tick(5000);
+    CHECK(f.rebooted);
+  }
+
+  /* 2) Прогресс сохранился уже полным: новых чанков не будет. Раньше это была
+   *    вечная загрузка (каждый анонс возобновлял её и снова ждал чанков),
+   *    теперь сразу проверка SHA слота. */
+  {
+    FakeOta f;
+    memset(&f, 0, sizeof(f));
+    f.verify_ok = true;
+    kl_ota_platform_t plat = {&f, fake_patch_write, fake_patch_read, fake_patch_erase,
+                              fake_read_running, fake_begin_target, fake_write_target,
+                              fake_commit_target, fake_abort_target, fake_reboot, fake_verify,
+                              fake_mark_valid, fake_slot_begin, fake_slot_write, fake_slot_finish,
+                              nullptr, nullptr, fake_load_progress, fake_store_progress,
+                              fake_clear_progress};
+    KlintoOta ota;
+    ota.init(&plat, KL_CHIP_ESP32C3, 399, 399);
+    ota.set_battery(80, false);
+    memcpy(f.target, image, sizeof(image));
+    f.target_len = sizeof(image);
+    f.progress_valid = true;
+    f.progress_patch = m.patch_id;
+    f.progress_build = m.target_build;
+    f.progress_count = m.total_chunks;
+    f.progress[0] = 0x03; /* оба чанка */
+    ota_announce(ota, m, 1000);
+    CHECK(ota.state() == KL_OTA_VERIFYING);
+    ota.tick(1100);
+    CHECK(ota.state() == KL_OTA_PENDING_REBOOT);
+    CHECK(f.finished);
+  }
+
+  /* 3) Битый чанк: SHA слота не сходится. Прогресс очищается, модуль
+   *    возвращается в IDLE на старой прошивке (без перезагрузки) и может
+   *    начать заново. */
+  {
+    FakeOta f;
+    memset(&f, 0, sizeof(f));
+    f.verify_ok = true;
+    kl_ota_platform_t plat = {&f, fake_patch_write, fake_patch_read, fake_patch_erase,
+                              fake_read_running, fake_begin_target, fake_write_target,
+                              fake_commit_target, fake_abort_target, fake_reboot, fake_verify,
+                              fake_mark_valid, fake_slot_begin, fake_slot_write, fake_slot_finish,
+                              nullptr, nullptr, fake_load_progress, fake_store_progress,
+                              fake_clear_progress};
+    KlintoOta ota;
+    ota.init(&plat, KL_CHIP_ESP32C3, 399, 399);
+    ota.set_battery(80, false);
+    ota_announce(ota, m, 1000);
+    const int clears = f.progress_clears;
+    ota_chunk(ota, m, image, 0, 1100, 5 /* испорченный байт */);
+    ota_chunk(ota, m, image, 1, 1200);
+    CHECK(ota.state() == KL_OTA_VERIFYING);
+    ota.tick(1300);
+    CHECK(ota.state() == KL_OTA_FAILED_ROLLBACK);
+    CHECK(f.progress_clears > clears);
+    ota.tick(1400);
+    CHECK(ota.state() == KL_OTA_IDLE);
+    CHECK(!f.finished);
+    CHECK(!f.rebooted);
+  }
 }
 
 static void test_presence_telemetry(void) {
@@ -1930,6 +2167,7 @@ int main(void) {
   test_delta_patcher();
   test_delta_patcher_diff();
   test_ota();
+  test_ota_resume();
   test_presence_telemetry();
   test_owner_identity();
   test_multi_transport_bridge();

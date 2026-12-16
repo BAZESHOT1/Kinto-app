@@ -307,6 +307,10 @@ void KlintoOta::transit_nack(uint16_t patch_id, uint16_t window, uint32_t mask, 
 
 void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {
   if (!has_platform_) return;
+  /* Образ уже проверен, загрузка переключена: до перезагрузки ничего не меняем.
+   * Иначе новый анонс в эти 3 секунды писал бы в «неактивный» слот, который
+   * теперь на самом деле раздел работающей прошивки. */
+  if (state_ == KL_OTA_PENDING_REBOOT) return;
   last_reject_target_ = m.target_build;
   /* Коды причин: 1 чип/вариант, 2 сломанная сборка, 3 не новее, 4 размер, 5 подпись, 6 батарея, 7 слот. */
   last_reject_ = 1;
@@ -326,6 +330,9 @@ void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {
   /* Анти-откат: только монотонно растущий build_number. */
   last_reject_ = 3;
   if (m.target_build <= current_build_ || m.target_build <= stored_build_) return;
+  /* Патч накладывается на работающий образ: база обязана совпасть с текущей
+   * сборкой, иначе чанки качались бы впустую (на LoRa это часы эфира). */
+  if (!kl_ota_manifest_is_full(&m) && m.base_build != current_build_) return;
   last_reject_ = 4;
   if (m.total_chunks == 0 || m.total_chunks > kMaxChunks || m.patch_size == 0) return;
   const uint32_t expected = ((m.patch_size + KL_OTA_CHUNK_DATA - 1) / KL_OTA_CHUNK_DATA);
@@ -379,6 +386,22 @@ void KlintoOta::handle_announce(const kl_ota_manifest_t &m, uint32_t now_ms) {
     memset(received_bits_, 0, sizeof(received_bits_));
     received_count_ = 0;
     window_start_ = 0;
+  }
+  if (resumed && received_count_ >= manifest_.total_chunks) {
+    /* До перезагрузки всё уже было принято: новых чанков не будет, а ждать их —
+     * вечная загрузка (прогресс не очищался). Сразу проверяем SHA слота; если
+     * образ не сошёлся, maybe_finish_download очистит прогресс и следующий
+     * анонс начнёт заново. */
+    last_reject_ = 0;
+    last_packet_ms_ = now_ms;
+    last_nack_ms_ = 0;
+    started_ms_ = now_ms;
+    last_progress_ms_ = now_ms;
+    last_saved_count_ = received_count_;
+    write_fail_ = 0;
+    set_state(KL_OTA_VERIFYING);
+    finish_at_ms_ = now_ms + 50;
+    return;
   }
   last_reject_ = 0;
   last_packet_ms_ = now_ms;
@@ -453,7 +476,8 @@ void KlintoOta::send_nack(uint32_t now_ms) {
   }
   uint8_t payload[8];
   const size_t len = kl_ota_encode_nack(manifest_.patch_id, start, mask, payload, sizeof(payload));
-  if (len) send_packet(KL_TYPE_OTA_NACK, payload, len, true);
+  /* Нулевая маска источнику ничего не даёт: не занимаем эфир (на LoRa это дорого). */
+  if (len && mask) send_packet(KL_TYPE_OTA_NACK, payload, len, true);
   last_nack_ms_ = now_ms;
 }
 
@@ -693,8 +717,14 @@ void KlintoOta::handle_nack(uint16_t patch_id, uint16_t window_start, uint32_t m
     return;
   }
   if (mask == 0) return;
-  resend_window_ = window_start;
-  resend_mask_ = mask;
+  if (resend_mask_ && resend_window_ == window_start) {
+    /* Несколько приёмников в одном окне теряют разные куски: досылаем объединение,
+     * иначе последний NACK затирал бы запросы остальных. */
+    resend_mask_ |= mask;
+  } else {
+    resend_window_ = window_start;
+    resend_mask_ = mask;
+  }
 }
 
 void KlintoOta::gossip_tick(uint32_t now_ms) {

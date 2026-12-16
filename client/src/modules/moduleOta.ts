@@ -64,7 +64,7 @@ export async function updateModule(link: ModuleConnection, mac: string, info: Mo
     await send(1, fromB64(fw.announce));
     let st = await ask(40_000);
     if (!st) throw new Error('Модуль не ответил. Подойдите ближе и повторите.');
-    if (st.state !== 1) throw new Error(REJECT[st.reject] ?? 'Модуль отклонил обновление.');
+    if (st.state !== 1 && st.state !== 2) throw new Error(REJECT[st.reject] ?? 'Модуль отклонил обновление.');
     for (let idle = 0; st.state === 1 && st.next < fw.chunks;) {
       const from = st.next;
       for (let i = from; i < Math.min(fw.chunks, from + WINDOW); i += 1) {
