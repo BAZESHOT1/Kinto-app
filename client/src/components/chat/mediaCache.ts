@@ -1,6 +1,6 @@
 /**
- * Общий кэш расшифрованных изображений сообщений (LRU, лимит 32/128/512 МБ настраивается
- * в «Хранилище», по умолчанию 128 МБ — как байтовый кэш voicePlayback).
+ * Общий кэш расшифрованных изображений сообщений (LRU: ~40 записей и лимит
+ * 32/128/512 МБ из «Хранилища», по умолчанию 128 МБ — как байтовый кэш voicePlayback).
  *
  * Ключ: id объекта файла (+ id ключа файла, если есть в ссылке на файл) — одна и та же
  * картинка в ленте, альбоме и галерее вложений скачивается/расшифровывается один раз.
@@ -12,16 +12,21 @@
  *
  * Учёт — по исходным байтам (bytesLen), как в voicePlayback; сама строка data-URI на ~1/3
  * длиннее сырого массива, это надо помнить, оценивая реальную память на слабых устройствах.
+ * Счётчик записей страхует от десятков мелких картинок: даже если байтовый лимит не выбран,
+ * держим только последние 40 (порядок Map = порядок использования).
  * Повторные одновременные загрузки одного файла дедуплицируются (inflight), как loadAvatar.
  */
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { syncKv } from '../../storage/kv';
 import { isAnimatedWebp } from '../stickers/stickerImage';
+import { isDataSaverActive } from '../../data/dataSaver';
+import { dedupe, LruCache } from '../../utils/lru';
+import { preloadUris } from '../../utils/imagePreload';
 
 /**
  * Лимит кэша задаётся в настройках («Хранилище»): 32/128/512 МБ, ключ syncKv
  * `sg:media-cache-mb`, по умолчанию 128. Применяется к следующим вытеснениям;
- * при уменьшении лимита кэш сразу подрезается (setMediaCacheMaxMb → trimCache).
+ * при уменьшении лимита кэш сразу подрезается (setMediaCacheMaxMb → LruCache.configure).
  */
 export const MEDIA_CACHE_MB_OPTIONS = [32, 128, 512] as const;
 export type MediaCacheMb = (typeof MEDIA_CACHE_MB_OPTIONS)[number];
@@ -40,6 +45,9 @@ function loadMediaCacheMb(): MediaCacheMb {
 let mediaCacheMb: MediaCacheMb = loadMediaCacheMb();
 let cacheMaxBytes = mediaCacheMb * 1024 * 1024;
 
+/** Жёсткий лимит записей: байтовый лимит сам по себе не мешает копить мелкие фото. */
+export const MEDIA_CACHE_MAX_ENTRIES = 40;
+
 export interface MediaCacheEntry {
   uri: string;
   bytesLen: number;
@@ -49,8 +57,11 @@ export interface MediaCacheEntry {
   animated: boolean;
 }
 
-const cache = new Map<string, MediaCacheEntry>();
-let cacheBytes = 0;
+const cache = new LruCache<string, MediaCacheEntry>({
+  maxEntries: MEDIA_CACHE_MAX_ENTRIES,
+  maxBytes: cacheMaxBytes,
+  sizeOf: (entry) => entry.bytesLen,
+});
 const inflight = new Map<string, Promise<string | null>>();
 
 /** Uint8Array → data-URI с нарезкой по 32 КБ (без переполнения стека аргументов). */
@@ -74,43 +85,6 @@ export function mediaCacheKey(item: ViewMessage): string | null {
   return file?.key ? `f:${id}:k:${file.key}` : `f:${id}`;
 }
 
-function touch(key: string, entry: MediaCacheEntry): MediaCacheEntry {
-  cache.delete(key);
-  entry.lastUsed = Date.now();
-  cache.set(key, entry);
-  return entry;
-}
-
-function cacheDelete(key: string): void {
-  const entry = cache.get(key);
-  if (!entry) return;
-  cache.delete(key);
-  cacheBytes -= entry.bytesLen;
-}
-
-/** Вытеснить старейшие записи, пока суммарный размер не влезет в текущий лимит. */
-function trimCache(): void {
-  while (cacheBytes > cacheMaxBytes && cache.size > 0) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    cacheDelete(oldest);
-  }
-}
-
-function cachePut(key: string, entry: MediaCacheEntry): void {
-  if (entry.bytesLen > cacheMaxBytes) return; // один файл больше всего кэша — не держим
-  const prev = cache.get(key);
-  if (prev) cacheBytes -= prev.bytesLen;
-  cache.delete(key);
-  cache.set(key, entry);
-  cacheBytes += entry.bytesLen;
-  while (cacheBytes > cacheMaxBytes && cache.size > 1) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined || oldest === key) break;
-    cacheDelete(oldest);
-  }
-}
-
 /* ------------------------------------------ статистика/лимит (экран «Хранилище») */
 
 export interface MediaCacheStats {
@@ -122,7 +96,7 @@ export interface MediaCacheStats {
 }
 
 export function getMediaCacheStats(): MediaCacheStats {
-  return { bytes: cacheBytes, count: cache.size, maxBytes: cacheMaxBytes, maxMb: mediaCacheMb };
+  return { bytes: cache.bytes, count: cache.size, maxBytes: cache.byteLimit, maxMb: mediaCacheMb };
 }
 
 export function getMediaCacheMaxMb(): MediaCacheMb {
@@ -143,7 +117,7 @@ export function setMediaCacheMaxMb(mb: number): MediaCacheMb {
   } catch {
     /* хранилище недоступно — лимит живёт до перезапуска */
   }
-  trimCache();
+  cache.configure({ maxBytes: cacheMaxBytes });
   return next;
 }
 
@@ -153,7 +127,6 @@ export function setMediaCacheMaxMb(mb: number): MediaCacheMb {
  */
 export function clearMediaCache(): void {
   cache.clear();
-  cacheBytes = 0;
 }
 
 /** Синхронный хит кэша (мгновенный URI без спиннера); заодно двигает запись в хвост LRU. */
@@ -161,7 +134,9 @@ export function getCachedMediaEntry(item: ViewMessage): MediaCacheEntry | null {
   const key = mediaCacheKey(item);
   if (!key) return null;
   const entry = cache.get(key);
-  return entry ? touch(key, entry) : null;
+  if (!entry) return null;
+  entry.lastUsed = Date.now();
+  return entry;
 }
 
 export function getCachedMediaUri(item: ViewMessage): string | null {
@@ -192,25 +167,17 @@ export function loadMediaUri(item: ViewMessage): Promise<string | null> {
     })();
   }
   const hit = cache.get(key);
-  if (hit) return Promise.resolve(touch(key, hit).uri);
-  const pending = inflight.get(key);
-  if (pending) return pending;
-  const task = (async (): Promise<string | null> => {
-    try {
-      const opened = await openMessageFile(item);
-      if (!opened) return null;
-      const mime = opened.mime.toLowerCase();
-      if (!mime.startsWith('image/')) return null;
-      const uri = buildDataUri(opened.bytes, mime);
-      const animated = mime === 'image/gif' || (mime.startsWith('image/webp') && isAnimatedWebp(opened.bytes));
-      cachePut(key, { uri, bytesLen: opened.bytes.length, lastUsed: Date.now(), mime, animated });
-      return uri;
-    } finally {
-      inflight.delete(key);
-    }
-  })();
-  inflight.set(key, task);
-  return task;
+  if (hit) return Promise.resolve(hit.uri);
+  return dedupe(inflight, key, async (): Promise<string | null> => {
+    const opened = await openMessageFile(item);
+    if (!opened) return null;
+    const mime = opened.mime.toLowerCase();
+    if (!mime.startsWith('image/')) return null;
+    const uri = buildDataUri(opened.bytes, mime);
+    const animated = mime === 'image/gif' || (mime.startsWith('image/webp') && isAnimatedWebp(opened.bytes));
+    cache.set(key, { uri, bytesLen: opened.bytes.length, lastUsed: Date.now(), mime, animated });
+    return uri;
+  });
 }
 
 /**
@@ -232,8 +199,27 @@ export async function warmMediaCache(item: ViewMessage): Promise<boolean> {
   }
 }
 
+/**
+ * Прогрев уже доступных локально картинок без сети: LRU-хит или localPreview.
+ * Для открытия чата/галереи: последние N сообщений страницы заранее декодируются
+ * в memory-кэш expo-image, поэтому прокрутка назад не мигает. Уважает экономию
+ * трафика (в saver не греем вовсе). Возвращает число прогретых URI.
+ */
+export function preloadMediaItems(items: readonly ViewMessage[], limit = 6): number {
+  if (limit <= 0 || isDataSaverActive()) return 0;
+  const uris: string[] = [];
+  for (let i = items.length - 1; i >= 0 && uris.length < limit; i -= 1) {
+    const m = items[i];
+    if (!m || m.pending || m.failed) continue;
+    const uri = m.localPreview ?? getCachedMediaUri(m);
+    if (uri) uris.push(uri);
+  }
+  preloadUris(uris);
+  return uris.length;
+}
+
 /** Сбросить запись по сообщению (например, после инвалидации файла на сервере). */
 export function invalidateMedia(item: ViewMessage): void {
   const key = mediaCacheKey(item);
-  if (key) cacheDelete(key);
+  if (key) cache.delete(key);
 }

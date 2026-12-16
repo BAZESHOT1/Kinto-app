@@ -31,6 +31,7 @@ import Head from 'expo-router/head';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { startPresencePolling } from '../src/data/presence';
+import { RealtimeBatcher } from '../src/transport/realtimeQueue';
 import { useTheme, useThemeHydrated, markThemeHydrated } from '../src/theme/useTheme';
 import { SkeletonBlock, SkeletonChatList } from '../src/components/skeletons/Skeleton';
 import { ACCENTS, type AccentName } from '../src/theme/theme';
@@ -54,7 +55,6 @@ import { flushKoinTraffic } from '../src/modules/trafficReport';
 import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
-void loadSeenNonces();
 import { APP_VERSION_LABEL } from '../src/version';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
@@ -69,6 +69,7 @@ import { showMeshLocalNotification } from '../src/push/local';
 import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
 import { flushSignedOfflineBatch } from '../src/mesh/OfflineSyncService';
 import { takeHandoffSession } from '../src/utils/secureContext';
+import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartup';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
 
@@ -191,6 +192,8 @@ function RealtimeBridge() {
     let hubReachableAt = 0;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let disposed = false;
+    // Батчер WS-событий: создаётся при connect, гасится в cleanup эффекта.
+    let realtimeQueue: RealtimeBatcher | null = null;
 
     /** Аккуратно патчим кэш списка чатов (активные и архив). */
     const patchChatLists = (chatId: string, patch: (chat: any) => any) => {
@@ -549,10 +552,8 @@ function RealtimeBridge() {
         if (reconnectAttempt >= 1) startPolling();
         scheduleReconnect();
       };
-      ws.onmessage = (raw) => {
-        lastInboundAt = Date.now();
+      const handleEvent = (event: any): void => {
         try {
-          const event = JSON.parse(String(raw.data));
           if (event.type === 'notice' && typeof event.body === 'string') {
             // Служебное уведомление от администрации (например, блокировка стикера).
             useStore.getState().pushToast({ kind: 'info', message: event.body });
@@ -738,7 +739,25 @@ function RealtimeBridge() {
             }
           }
         } catch {
-          /* игнорируем некорректные фреймы */
+          /* некорректное событие не должно ломать остальной батч */
+        }
+      };
+      // Входящие батчатся: critical (сообщения/звонки/прочтения) разбираются раз в кадр,
+      // фон (статусы/typing/presence) — в idle, одинаковые статусы схлопываются. Это
+      // даёт один рендер на пачку вместо прохода по O(n) массивам на каждое событие.
+      realtimeQueue = new RealtimeBatcher({
+        dispatch: (event) => handleEvent(event),
+        invalidate: (filter) => void qc.invalidateQueries(filter as never),
+        onError: () => undefined,
+      });
+      ws.onmessage = (raw) => {
+        lastInboundAt = Date.now();
+        try {
+          const event = JSON.parse(String(raw.data));
+          // Входящий звонок разбираем сразу, не дожидаясь кадра.
+          realtimeQueue?.push(event, event.type === 'call_incoming');
+        } catch {
+          /* некорректные фреймы */
         }
       };
     };
@@ -1059,6 +1078,8 @@ function RealtimeBridge() {
 
     return () => {
       disposed = true;
+      realtimeQueue?.dispose();
+      realtimeQueue = null;
       stopPolling();
       unsubMesh();
       unsubPeer();
@@ -1325,12 +1346,11 @@ export default function RootLayout() {
   }, [startupReady, mounted]);
 
   // Веб PWA: offline app-shell — регистрируем единый SW (app-sw.js, он же
-  // обслуживает push) после загрузки окна; ошибки глотаем, приложение без SW
+  // обслуживает push) после первого кадра; ошибки глотаем, приложение без SW
   // работает как раньше. Сама регистрация и тост обновления — в src/web/appSw.ts.
-  useEffect(() => {
-    if (Platform.OS !== 'web') return;
+  useAfterFirstFrame(Platform.OS === 'web' && ready, () => {
     void registerAppServiceWorker().catch(() => undefined);
-  }, []);
+  });
 
   // Веб: название вкладки всегда «Kinto». Часть экранов ставит title:'' —
   // react-navigation очищал заголовок, и браузер показывал URL вместо имени.
@@ -1379,18 +1399,22 @@ export default function RootLayout() {
   useEffect(() => {
     void (async () => {
       try {
-        const savedTheme = await kv.get('sg:theme');
+        // Четыре независимых ключа читаем параллельно: последовательные await
+        // давали четыре round-trip'а до markThemeHydrated (стартовый гейт).
+        const [savedTheme, savedVariant, savedAccent, savedLocale] = await Promise.all([
+          kv.get('sg:theme'),
+          kv.get('sg:ui-variant'),
+          kv.get('sg:accent'),
+          kv.get('sg:locale'),
+        ]);
         // На web стор уже инициализирован этим же ключом синхронно (readStoredTheme)
         // — повторный setThemeName только переписывал бы оба хранилища; применяем
         // лишь когда kv расходится со стором (native: AsyncStorage vs MMKV-зеркало).
         if ((savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') && savedTheme !== useStore.getState().themeName) useStore.getState().setThemeName(savedTheme);
         // Акцентная палитра хранится отдельно от темы; неизвестное значение игнорируем.
-        const savedVariant = await kv.get('sg:ui-variant');
         if (savedVariant === 'liquid' || savedVariant === 'brand') useStore.setState({ uiVariant: savedVariant });
-        const savedAccent = await kv.get('sg:accent');
         if (savedAccent && savedAccent in ACCENTS) useStore.getState().setAccent(savedAccent as AccentName);
         // Язык по умолчанию берём локальный; серверные настройки применятся ниже.
-        const savedLocale = await kv.get('sg:locale');
         if (savedLocale) useStore.getState().setLocale(savedLocale);
       } catch {
         /* хранилище недоступно — остаёмся на дефолтной теме, запуск не прерываем */
@@ -1424,10 +1448,6 @@ export default function RootLayout() {
       // Сеть (api.me, refresh) догружается в фоне — без интернета запуск не блокируется.
       useStore.getState().setReady(true);
       setReady(true);
-      void loadProfileCaches();
-      // Ленты чатов — в память заранее, чтобы открытие чата не показывало скелетоны.
-      void preloadMessageCaches();
-      initPreferenceSync();
 
       if (s) {
         void (async () => {
@@ -1458,38 +1478,88 @@ export default function RootLayout() {
     })();
   }, []);
 
+  /* ---- Отложенный старт: всё, что не нужно первому кадру ---------------- */
+  // Гейт: сессия/тема готовы (startupReady) и первый кадр уже смонтирован.
+  // Всё ниже выполняется после interactions, а не в стартовом пути.
+  const deferredReady = mounted && ready && startupReady;
+  const [callHostReady, setCallHostReady] = React.useState(false);
+
+  useAfterFirstFrame(deferredReady, () => {
+    // Вторичные кэши: профили и ленты чатов нужны не списку чатов, а экранам,
+    // которые откроются позже (на web чтение localStorage синхронное).
+    void loadProfileCaches();
+    void preloadMessageCaches();
+    // Список недавних nonce нужен mesh-приёму, а не первому кадру.
+    void loadSeenNonces();
+    // Синхронизация настроек включается после первого кадра: серверные
+    // значения применяются в applyServerPreferences и без неё.
+    initPreferenceSync();
+    // Хост звонка монтируем после кадра: вход в звонок тяжёлый, а входящий
+    // рингтон показывает IncomingCallOverlay в (app)-лейауте.
+    setCallHostReady(true);
+  });
+
   useEffect(() => {
-    if (!sessionState) return undefined;
+    // Регистрация push нужна сессии, но не первому кадру: разрешение и токен
+    // (нативный диалог ОС, сеть) не должны конкурировать со стартом.
+    // Фоновые обработчики FCM/notifee регистрируются ещё при импорте push-модуля,
+    // так что data-сообщения и холодный старт по уведомлению не теряются.
+    if (!sessionState || !ready) return undefined;
     let cancelled = false;
     let cleanup: (() => void) | undefined;
-    void initPush({
-      deviceId: sessionState.deviceId,
-      userId: sessionState.userId,
-      accessToken: sessionState.accessToken,
-    } as never)
-      .then((stop) => {
-        if (cancelled) stop?.();
-        else cleanup = stop;
-      })
-      .catch(() => undefined);
+    const cancel = runAfterFirstFrame(() => {
+      void initPush({
+        deviceId: sessionState.deviceId,
+        userId: sessionState.userId,
+        accessToken: sessionState.accessToken,
+      } as never)
+        .then((stop) => {
+          if (cancelled) stop?.();
+          else cleanup = stop;
+        })
+        .catch(() => undefined);
+    });
     return () => {
       cancelled = true;
+      cancel();
       cleanup?.();
     };
-  }, [sessionState?.userId, sessionState?.deviceId]);
+  }, [sessionState?.userId, sessionState?.deviceId, ready]);
 
-  useEffect(() => {
+  useAfterFirstFrame(Boolean(sessionState) && ready, () => {
     // События Hub по kMesh (входящие звонки без интернета) принимаем всегда, пока есть сессия.
-    if (!sessionState) return;
     void import('../src/modules/meshHttp').then((m) => m.ensureMeshEvents()).catch(() => undefined);
-  }, [sessionState?.userId]);
-
-  useEffect(() => (sessionState ? startPresencePolling(queryClient) : undefined), [sessionState?.userId]);
+  });
 
   useEffect(() => {
+    // Presence-опрос не влияет на список чатов: первый тик и так через 8 с.
+    if (!sessionState || !ready) return undefined;
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    const cancel = runAfterFirstFrame(() => {
+      if (cancelled) return;
+      stop = startPresencePolling(queryClient);
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+      stop?.();
+    };
+  }, [sessionState?.userId, ready]);
+
+  useEffect(() => {
+    // Монитор сети нужен для outbox/presence, а не для первого кадра.
     if (!ready) return undefined;
-    const stop = startNetworkStateMonitor();
-    return () => stop();
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    const cancel = runAfterFirstFrame(() => {
+      if (!cancelled) stop = startNetworkStateMonitor();
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+      stop?.();
+    };
   }, [ready]);
 
   useEffect(() => {
@@ -1552,9 +1622,11 @@ export default function RootLayout() {
               </Stack>
               {!startupReady ? <FullSkeleton detailed={skeletonDetailed} /> : null}
               <ModuleAutoBanner />
-              <ErrorBoundary zone="calls" compact>
-                <CallHost />
-              </ErrorBoundary>
+              {callHostReady ? (
+                <ErrorBoundary zone="calls" compact>
+                  <CallHost />
+                </ErrorBoundary>
+              ) : null}
               <InAppNotifications />
               <ToastHost />
             </>

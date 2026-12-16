@@ -246,6 +246,16 @@ static void test_access(void) {
   s.drop_client(2);
   CHECK(s.depth() == 0);
 
+  /* Файловый поток не задерживает сообщения: DATA_PAYLOAD обгоняет FILE_CHUNK того же владельца. */
+  kl_packet_t filep;
+  kl_packet_init(&filep, KL_TYPE_FILE_CHUNK, 1, 2, 3, 0);
+  kl_packet_init(&p, KL_TYPE_DATA_PAYLOAD, 1, 2, 3, 0);
+  CHECK(s.push(0, true, &filep, 0));
+  CHECK(s.push(0, true, &p, 0));
+  CHECK(s.pop(&p, &who, 0) && p.type == KL_TYPE_DATA_PAYLOAD);
+  CHECK(s.pop(&p, &who, 0) && p.type == KL_TYPE_FILE_CHUNK);
+  CHECK(s.depth() == 0);
+
   /* Радио занято — пакеты ждут в очереди и уходят позже. */
   a.guests_enabled = true;
   b.set_access(a);

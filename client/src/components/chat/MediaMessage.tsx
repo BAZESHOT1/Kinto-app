@@ -30,6 +30,7 @@ import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoice
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
 import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
+import { preloadUris } from '../../utils/imagePreload';
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
 import {
@@ -120,6 +121,17 @@ export function MediaLightbox({
 
   React.useEffect(() => {
     if (index != null) setCurrent(index);
+  }, [index]);
+
+  // Соседние кадры греем заранее: свайп в lightbox без мигания. items
+  // пересоздаётся на каждый рендер, поэтому читаем его через ref, а эффект
+  // зависит только от индекса.
+  const itemsRef = React.useRef(items);
+  itemsRef.current = items;
+  React.useEffect(() => {
+    if (index == null) return;
+    const list = itemsRef.current;
+    preloadUris([list[index - 1]?.uri, list[index + 1]?.uri]);
   }, [index]);
 
   if (index == null || !items.length) return null;
@@ -237,6 +249,17 @@ function MediaImageInner({
       cancelled = true;
     };
   }, [item.id, item.file?.id, item.file?.key, previewUri, saverActive, userRequested]);
+
+  // Прогрев соседних сообщений/альбома мог положить картинку в LRU уже после
+  // монтирования (например, prefetch открытого чата): при появлении на экране
+  // читаем кэш ещё раз — без сети и без спиннера.
+  React.useEffect(() => {
+    if (!visible) return;
+    const hit = getCachedMediaUri(item);
+    if (hit) setLoadedUri((prev) => prev ?? hit);
+    // item намеренно не в зависимостях: эффект нужен только на смену видимости/файла.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, item.id, item.file?.id, item.file?.key]);
 
   const uri = previewUri ?? loadedUri;
   const blur = item.file?.blur;

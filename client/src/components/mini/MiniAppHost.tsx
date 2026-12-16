@@ -361,6 +361,10 @@ function MiniGateSheet({ request, onDone }: {
     </Modal>
   );
 }
+/** Мутации денег в Koin: по kMesh разрешено только чтение (см. docs/koin-kmesh.md). */
+const MONEY_METHODS = new Set([
+  'wallet.transfer', 'wallet.buyModule', 'wallet.confirmHandover', 'wallet.appeal', 'wallet.setSalePrice',
+]);
 const METHODS = new Set([
   'user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history',
   'storage.get', 'storage.set', 'storage.delete', 'storage.keys',
@@ -970,6 +974,16 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         return { ok: true, data: { declared: state.current.declared, granted: state.current.granted, denied: state.current.denied } };
       }
       if (!METHODS.has(method)) return { ok: false, error: 'unknown_method' };
+      // Деньги по kMesh не двигаем (как нативный кошелёк, сервер тоже режет туннель):
+      // туннель не заменяет интернет-канал по доверию и не защищает от повтора. Чтение разрешено.
+      if (MONEY_METHODS.has(method)) {
+        const st = useStore.getState();
+        const meshReady = st.transportGateway || Boolean(st.transportModule?.gateway);
+        if (!st.transportOnline && meshReady) {
+          useStore.getState().pushToast({ kind: 'error', message: 'Переводы и сделки требуют интернет-соединения' });
+          return { ok: false, error: 'internet_required' };
+        }
+      }
       const data = await api.api.miniCall<Record<string, unknown>>(id, method, p);
       if (method === 'user.get') {
         const ref = data.avatarRef as { objectId: string; key: string; mime: string } | undefined;

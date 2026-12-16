@@ -25,7 +25,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useRouter } from 'expo-router';
 import * as api from '../../src/data/api';
 import type { KoinEscrow, KoinMarketModule, KoinMe, ModuleRow } from '../../src/data/api';
-import { MODULES_KEY, useMe, useModules } from '../../src/data/queries';
+import { MODULES_KEY, useMe } from '../../src/data/queries';
 import { useTheme } from '../../src/theme/useTheme';
 import { motion } from '../../src/theme/motion';
 import { CONTENT_BOTTOM_PAD, contentWidth } from '../../src/theme/layout';
@@ -239,6 +239,20 @@ function readCachedHistory(username: string): { ok: true; entries: api.KoinLedge
   }
 }
 
+type KoinEscrowsData = Awaited<ReturnType<typeof api.api.koinMyEscrows>>;
+
+/** Последний удачный список сделок: офлайн важно видеть эскроу, даже если сеть не ответила. */
+function readCachedEscrows(username: string): KoinEscrowsData | undefined {
+  try {
+    const raw = syncKv.getJSON<Partial<KoinEscrowsData>>(cacheKey('escrows', username));
+    if (!raw) return undefined;
+    if (!Array.isArray(raw.asBuyer) && !Array.isArray(raw.asSeller) && !Array.isArray(raw.escrows)) return undefined;
+    return raw as KoinEscrowsData;
+  } catch {
+    return undefined;
+  }
+}
+
 /* ------------------------------------------------------------------ мелочь -- */
 
 function StatusChip({ status }: { status: string }) {
@@ -307,45 +321,92 @@ export default function WalletScreen() {
   const reduced = useReducedMotion();
   const pushToast = useStore((s) => s.pushToast);
   const session = useStore((s) => s.session);
-  const meProfile = useMe();
-  const username = meProfile.data?.username ?? session?.username ?? '';
+  const storedMe = useStore((s) => s.me);
+  const transportOnline = useStore((s) => s.transportOnline);
+  const transportGateway = useStore((s) => s.transportGateway);
+  const transportModule = useStore((s) => s.transportModule);
+
+  // Профиль нужен только ради username: если он уже есть в сессии/кэше, лишний /v1/me не шлём.
+  const knownUsername = storedMe?.username ?? session?.username ?? '';
+  const meProfile = useMe(!knownUsername);
+  const username = knownUsername || meProfile.data?.username || '';
+
+  const meshReady = transportGateway || Boolean(transportModule?.gateway);
+  const webOffline = Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.onLine === false;
+  /** Нет интернета, но kMesh может донести запрос: читаем по kMesh, деньги не двигаем. */
+  const meshMode = !transportOnline && meshReady;
+  const offlineLike = meshMode || (!transportOnline && webOffline);
+
+  /* --- кэш на диске: показываем сразу, сеть обновляет в фоне --- */
+  const cachedMe = React.useMemo(() => (username ? readCachedMe(username) : undefined), [username]);
+  const cachedHistory = React.useMemo(() => (username ? readCachedHistory(username) : undefined), [username]);
+  const cachedEscrows = React.useMemo(() => (username ? readCachedEscrows(username) : undefined), [username]);
+
+  /**
+   * Секции грузятся ступенями: баланс и история сразу, сделки/рынок/модули — когда
+   * пользователь до них долистал (или через паузу, если интернет есть). По kMesh это
+   * ещё и экономия эфира: одновременно в туннеле не больше двух запросов.
+   */
+  const [stage, setStage] = React.useState(0);
+  const advanceStage = React.useCallback((n: number) => setStage((s) => (s >= n ? s : n)), []);
+  React.useEffect(() => {
+    if (!transportOnline) return;
+    const t = setTimeout(() => advanceStage(2), 900);
+    return () => clearTimeout(t);
+  }, [transportOnline, advanceStage]);
+
+  const historyLimit = meshMode ? api.KOIN_MESH_HISTORY_LIMIT : HISTORY_PAGE;
 
   /* --- запросы --- */
   const meQ = useQuery({
-    queryKey: ['koin', 'me'],
+    queryKey: ['koin', 'me', username],
     queryFn: () => api.api.koinMe(),
-    staleTime: 10_000,
+    enabled: Boolean(username),
+    staleTime: 30_000,
     retry: 1,
-    initialData: () => readCachedMe(username),
+    initialData: cachedMe,
     initialDataUpdatedAt: 0,
+    placeholderData: (prev) => prev,
   });
   const historyQ = useInfiniteQuery({
-    queryKey: ['koin', 'history'],
+    queryKey: ['koin', 'history', username],
+    enabled: Boolean(username),
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => api.api.koinHistory(HISTORY_PAGE, pageParam ?? null),
+    queryFn: ({ pageParam }) => api.api.koinHistory(historyLimit, pageParam ?? null),
+    // Страница помнит свой limit (по kMesh он меньше): иначе после смены связи
+    // «Показать ещё» решал бы по чужому размеру страницы.
     getNextPageParam: (last) =>
-      last.entries.length < HISTORY_PAGE ? undefined : String(last.entries[last.entries.length - 1]!.id),
-    staleTime: 10_000,
+      last.entries.length < (last.limit ?? historyLimit) ? undefined : String(last.entries[last.entries.length - 1]!.id),
+    staleTime: 30_000,
     retry: 1,
-    initialData: () => {
-      const cached = readCachedHistory(username);
-      return cached ? { pages: [cached], pageParams: [undefined] } : undefined;
-    },
+    initialData: () => (cachedHistory ? { pages: [cachedHistory], pageParams: [undefined] } : undefined),
     initialDataUpdatedAt: 0,
   });
   const escrowsQ = useQuery({
-    queryKey: ['koin', 'escrows'],
+    queryKey: ['koin', 'escrows', username],
     queryFn: () => api.api.koinMyEscrows(),
-    staleTime: 15_000,
+    enabled: Boolean(username) && stage >= 1,
+    staleTime: 60_000,
     retry: 1,
+    initialData: cachedEscrows,
+    initialDataUpdatedAt: 0,
   });
   const marketQ = useQuery({
-    queryKey: ['koin', 'market'],
+    queryKey: ['koin', 'market', username],
     queryFn: () => api.api.koinMarket(),
-    staleTime: 15_000,
+    enabled: Boolean(username) && stage >= 2,
+    staleTime: 60_000,
     retry: 1,
+    placeholderData: (prev) => prev,
   });
-  const modulesQ = useModules();
+  // Тот же ключ, что у useModules(): общий кэш, но запрос не стартует до stage 2.
+  const modulesQ = useQuery({
+    queryKey: [MODULES_KEY, username],
+    queryFn: () => api.api.listModules(),
+    enabled: Boolean(username) && stage >= 2,
+    staleTime: 60_000,
+    placeholderData: (prev) => prev,
+  });
 
   const me = meQ.data;
   const balanceMilli = me?.balanceMilli;
@@ -356,7 +417,7 @@ export default function WalletScreen() {
     [historyQ.data],
   );
 
-  /* --- офлайн-снимки (последний успешный баланс/история) --- */
+  /* --- офлайн-снимки (последний успешный баланс/история/сделки) --- */
   React.useEffect(() => {
     if (meQ.data && username) syncKv.setJSON(cacheKey('me', username), meQ.data);
   }, [meQ.data, username]);
@@ -364,26 +425,35 @@ export default function WalletScreen() {
     const first = historyQ.data?.pages?.[0];
     if (first && username) syncKv.setJSON(cacheKey('history', username), { ok: true, entries: first.entries });
   }, [historyQ.data, username]);
+  React.useEffect(() => {
+    if (escrowsQ.data && username) syncKv.setJSON(cacheKey('escrows', username), escrowsQ.data);
+  }, [escrowsQ.data, username]);
 
   /* --- count-up баланса при первом показе (пропуск при reduced motion) --- */
-  const [dispMilli, setDispMilli] = React.useState(0);
+  // Тёплый кэш не анимируем с нуля: анимация стартует с уже показанного значения.
+  const [dispMilli, setDispMilli] = React.useState(() => cachedMe?.balanceMilli ?? 0);
+  const shownMilli = React.useRef(dispMilli);
   const countUpDone = React.useRef(false);
   React.useEffect(() => {
     if (balanceMilli == null) return;
     if (countUpDone.current || reduced) {
       countUpDone.current = true;
+      shownMilli.current = balanceMilli;
       setDispMilli(balanceMilli);
       return;
     }
     countUpDone.current = true;
-    const from = 0;
+    const from = shownMilli.current;
+    if (from === balanceMilli) return;
     const start = Date.now();
     const dur = 700;
     let raf = 0;
     const tick = () => {
       const p = Math.min(1, (Date.now() - start) / dur);
       const eased = 1 - Math.pow(1 - p, 3);
-      setDispMilli(Math.round(from + (balanceMilli - from) * eased));
+      const v = Math.round(from + (balanceMilli - from) * eased);
+      shownMilli.current = v;
+      setDispMilli(v);
       if (p < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -430,6 +500,16 @@ export default function WalletScreen() {
   /* --- локальное состояние действий --- */
   const scrollRef = React.useRef<ScrollView>(null);
   const sectionY = React.useRef<Record<string, number>>({});
+  const viewportY = React.useRef(0);
+  const viewportH = React.useRef(0);
+  /** Включить секцию, если её начало уже близко к видимой области (скролл, layout, старт). */
+  const syncStage = React.useCallback(() => {
+    const bottom = viewportY.current + viewportH.current;
+    const escrowsY = sectionY.current['escrows'];
+    const marketY = sectionY.current['market'];
+    if (escrowsY != null && bottom >= escrowsY - 400) advanceStage(1);
+    if (marketY != null && bottom >= marketY - 600) advanceStage(2);
+  }, [advanceStage]);
   const scrollToSection = (id: string) => {
     const y = sectionY.current[id];
     if (y == null || !scrollRef.current) return;
@@ -437,6 +517,7 @@ export default function WalletScreen() {
   };
   const onSectionLayout = (id: string) => (e: { nativeEvent: { layout: { y: number } } }) => {
     sectionY.current[id] = e.nativeEvent.layout.y;
+    syncStage();
   };
 
   const [sendUser, setSendUser] = React.useState('');
@@ -462,6 +543,24 @@ export default function WalletScreen() {
     void qc.invalidateQueries({ queryKey: ['koin', 'escrows'] });
     if (marketToo) void qc.invalidateQueries({ queryKey: ['koin', 'market'] });
   }
+
+  /**
+   * Деньги по kMesh не двигаем: туннель не заменяет интернет-канал по доверию и не защищает
+   * от повторной доставки, поэтому переводы/покупки/сделки требуют обычного интернета.
+   * Чтение (баланс, история, рынок, сделки) по kMesh разрешено.
+   */
+  const blockMoneyOffline = React.useCallback((): boolean => {
+    if (!meshMode && !webOffline) return false;
+    pushToast({ kind: 'error', message: 'Переводы и сделки требуют интернет-соединения' });
+    return true;
+  }, [meshMode, webOffline, pushToast]);
+
+  /** Честный текст ошибки чтения: 413 от туннеля и офлайн не должны выглядеть как «сломалось». */
+  const readErrorText = (err: unknown, fallback: string): string => {
+    if (err instanceof api.ApiError && err.code === 'response_too_large') return api.koinErrorText(err);
+    if (meshMode) return 'Нет ответа по kMesh. Данные обновятся, когда появится связь.';
+    return fallback;
+  };
 
   async function openChatById(chatId: string) {
     router.push(`/chat/${chatId}` as never);
@@ -519,6 +618,7 @@ export default function WalletScreen() {
   /* --- перевод --- */
   const sendMilli = api.parseKoinToMilli(sendAmount);
   function askSendConfirm() {
+    if (blockMoneyOffline()) return;
     setSendError('');
     setSendSuccess(null);
     const user = sendUser.trim().replace(/^@/, '').toLowerCase();
@@ -538,7 +638,7 @@ export default function WalletScreen() {
     setModal({ kind: 'send' });
   }
   async function doTransfer() {
-    if (busyKind) return;
+    if (busyKind || blockMoneyOffline()) return;
     const user = sendUser.trim().replace(/^@/, '').toLowerCase();
     const milli = sendMilli;
     if (milli == null || milli <= 0) return;
@@ -561,7 +661,7 @@ export default function WalletScreen() {
 
   /* --- покупка --- */
   async function doBuy(item: KoinMarketModule) {
-    if (busyKind) return;
+    if (busyKind || blockMoneyOffline()) return;
     setBusyKind('buy');
     setModalError('');
     try {
@@ -582,7 +682,7 @@ export default function WalletScreen() {
 
   /* --- сделки --- */
   async function doHandover(escrow: KoinEscrow) {
-    if (busyKind) return;
+    if (busyKind || blockMoneyOffline()) return;
     setBusyKind('handover');
     setModalError('');
     try {
@@ -598,7 +698,7 @@ export default function WalletScreen() {
     }
   }
   async function doAppeal(escrow: KoinEscrow) {
-    if (busyKind) return;
+    if (busyKind || blockMoneyOffline()) return;
     const reason = appealReason.trim();
     if (!reason) {
       setModalError('Опишите причину спора.');
@@ -621,7 +721,7 @@ export default function WalletScreen() {
 
   /* --- продажа своего модуля (снятие — из карточки модуля) --- */
   async function doUnsale(mac: string) {
-    if (busyKind) return;
+    if (busyKind || blockMoneyOffline()) return;
     setBusyKind('unsale');
     try {
       await api.api.koinSetModuleSale(mac, 0);
@@ -638,7 +738,11 @@ export default function WalletScreen() {
 
   const refreshing = meQ.isRefetching || historyQ.isRefetching || escrowsQ.isRefetching || marketQ.isRefetching || modulesQ.isRefetching;
   const onRefresh = () => {
-    void Promise.allSettled([meQ.refetch(), historyQ.refetch(), escrowsQ.refetch(), marketQ.refetch(), modulesQ.refetch()]);
+    // Жест обновления догружает и отложенные секции: инвалидация разбудит их при включении.
+    // По kMesh секции не форсируем: эфир узкий, лишние запросы вытеснят то, что открыто.
+    if (!meshMode) advanceStage(2);
+    void qc.invalidateQueries({ queryKey: ['koin'] });
+    void qc.invalidateQueries({ queryKey: [MODULES_KEY] });
   };
   const loadMoreHistory = React.useCallback(() => {
     if (historyQ.hasNextPage && !historyQ.isFetchingNextPage && !historyQ.isLoading) {
@@ -732,8 +836,16 @@ export default function WalletScreen() {
         ref={scrollRef}
         showsVerticalScrollIndicator={false}
         scrollEventThrottle={200}
+        onLayout={(e) => {
+          viewportH.current = e.nativeEvent.layout.height;
+          syncStage();
+        }}
         onScroll={(e) => {
           const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
+          viewportY.current = contentOffset.y;
+          viewportH.current = layoutMeasurement.height;
+          // Догрузка секций по мере прокрутки: по kMesh не тратим эфир на то, что не открыто.
+          syncStage();
           if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 500) loadMoreHistory();
         }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} />}
@@ -761,7 +873,9 @@ export default function WalletScreen() {
                     <View style={{ alignItems: 'center', gap: 10, paddingVertical: 8 }}>
                       <Ionicons name="cloud-offline-outline" size={26} color={theme.textDisabled} />
                       <Text style={{ color: theme.textSecondary, fontSize: 13.5, textAlign: 'center' }}>
-                        Не удалось загрузить баланс. Данные могли устареть.
+                        {meshMode
+                          ? 'Нет ответа по kMesh. Баланс появится, когда связь восстановится.'
+                          : 'Не удалось загрузить баланс. Данные могли устареть.'}
                       </Text>
                       <Btn title="Повторить" size="m" onPress={() => void meQ.refetch()} />
                     </View>
@@ -796,10 +910,41 @@ export default function WalletScreen() {
                           Обновлено {updatedAt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}
                         </Text>
                       ) : null}
+                      {offlineLike ? (
+                        <View
+                          accessibilityLabel={meshMode ? 'Данные получены по kMesh в офлайне' : 'Нет сети, показаны сохранённые данные'}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                            marginTop: 6,
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 999,
+                            backgroundColor: theme.surfacePressed,
+                          }}
+                        >
+                          <Ionicons
+                            name={meshMode ? 'radio-outline' : 'cloud-offline-outline'}
+                            size={13}
+                            color={meshMode ? theme.accent : theme.textSecondary}
+                          />
+                          <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
+                            {meshMode
+                              ? meQ.isFetching || historyQ.isFetching
+                                ? 'kMesh · обновление…'
+                                : 'kMesh · офлайн-данные'
+                              : 'Офлайн · сохранённые данные'}
+                          </Text>
+                        </View>
+                      ) : null}
                     </>
                   ) : (
-                    <View accessibilityLabel="Загрузка баланса" style={{ paddingVertical: 10 }}>
+                    <View accessibilityLabel="Загрузка баланса" style={{ paddingVertical: 10, alignItems: 'center', gap: 8 }}>
                       <ActivityIndicator color={theme.accent} />
+                      {meshMode ? (
+                        <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>kMesh · загрузка…</Text>
+                      ) : null}
                     </View>
                   )}
                 </LinearGradient>
@@ -827,7 +972,10 @@ export default function WalletScreen() {
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>История</Text>
               </PressableScale>
               <PressableScale
-                onPress={() => scrollToSection('market')}
+                onPress={() => {
+                  advanceStage(2);
+                  scrollToSection('market');
+                }}
                 accessibilityRole="button"
                 accessibilityLabel="Рынок модулей"
                 style={[styles.quick, { backgroundColor: theme.glass, borderColor: theme.glassBorder }]}
@@ -836,7 +984,10 @@ export default function WalletScreen() {
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Рынок</Text>
               </PressableScale>
               <PressableScale
-                onPress={() => scrollToSection('escrows')}
+                onPress={() => {
+                  advanceStage(1);
+                  scrollToSection('escrows');
+                }}
                 accessibilityRole="button"
                 accessibilityLabel="Мои сделки"
                 style={[styles.quick, { backgroundColor: theme.glass, borderColor: theme.glassBorder }]}
@@ -963,7 +1114,7 @@ export default function WalletScreen() {
                 <GlassCard>
                   <View style={{ padding: 18, alignItems: 'center', gap: 10 }}>
                     <Ionicons name="cloud-offline-outline" size={24} color={theme.textDisabled} />
-                    <Text style={{ color: theme.textSecondary, fontSize: 13.5, textAlign: 'center' }}>Не удалось загрузить историю.</Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 13.5, textAlign: 'center' }}>{readErrorText(historyQ.error, 'Не удалось загрузить историю.')}</Text>
                     <Btn title="Повторить" size="m" onPress={() => void historyQ.refetch()} />
                   </View>
                 </GlassCard>
@@ -1038,7 +1189,7 @@ export default function WalletScreen() {
           {/* ---------------------------------------------------------- сделки -- */}
           <View onLayout={onSectionLayout('escrows')}>
             <SettingsSection title="Сделки" delay={80}>
-              {escrowsQ.isLoading && !escrowsData ? (
+              {escrowsQ.isPending && !escrowsData ? (
                 <GlassCard>
                   <View style={{ padding: 12 }}>
                     <SkeletonRows rows={3} />
@@ -1048,7 +1199,7 @@ export default function WalletScreen() {
                 <GlassCard>
                   <View style={{ padding: 18, alignItems: 'center', gap: 10 }}>
                     <Ionicons name="cloud-offline-outline" size={24} color={theme.textDisabled} />
-                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>Не удалось загрузить сделки.</Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>{readErrorText(escrowsQ.error, 'Не удалось загрузить сделки.')}</Text>
                     <Btn title="Повторить" size="m" onPress={() => void escrowsQ.refetch()} />
                   </View>
                 </GlassCard>
@@ -1081,7 +1232,7 @@ export default function WalletScreen() {
               <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18, marginBottom: 10, paddingHorizontal: 2 }}>
                 Модули, выставленные на продажу. Оплата уходит в эскроу: продавец получит деньги после подтверждения передачи модуля.
               </Text>
-              {marketQ.isLoading && !marketQ.data ? (
+              {marketQ.isPending && !marketQ.data ? (
                 <GlassCard>
                   <View style={{ padding: 12 }}>
                     <SkeletonRows rows={3} />
@@ -1091,7 +1242,7 @@ export default function WalletScreen() {
                 <GlassCard>
                   <View style={{ padding: 18, alignItems: 'center', gap: 10 }}>
                     <Ionicons name="cloud-offline-outline" size={24} color={theme.textDisabled} />
-                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>Не удалось загрузить рынок.</Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>{readErrorText(marketQ.error, 'Не удалось загрузить рынок.')}</Text>
                     <Btn title="Повторить" size="m" onPress={() => void marketQ.refetch()} />
                   </View>
                 </GlassCard>
@@ -1134,6 +1285,7 @@ export default function WalletScreen() {
                           title="Купить"
                           size="m"
                           onPress={() => {
+                            if (blockMoneyOffline()) return;
                             setModalError('');
                             setModal({ kind: 'buy', item: m });
                           }}
@@ -1153,7 +1305,7 @@ export default function WalletScreen() {
               <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18, marginBottom: 10, paddingHorizontal: 2 }}>
                 Укажите цену в KOIN, чтобы выставить модуль на продажу. «Снять» — убрать с рынка.
               </Text>
-              {modulesQ.isLoading && !modulesQ.data ? (
+              {modulesQ.isPending && !modulesQ.data ? (
                 <GlassCard>
                   <View style={{ padding: 12 }}>
                     <SkeletonRows rows={3} />
@@ -1163,7 +1315,7 @@ export default function WalletScreen() {
                 <GlassCard>
                   <View style={{ padding: 18, alignItems: 'center', gap: 10 }}>
                     <Ionicons name="cloud-offline-outline" size={24} color={theme.textDisabled} />
-                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>Не удалось загрузить модули.</Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 13.5 }}>{readErrorText(modulesQ.error, 'Не удалось загрузить модули.')}</Text>
                     <Btn title="Повторить" size="m" onPress={() => void modulesQ.refetch()} />
                   </View>
                 </GlassCard>
@@ -1181,7 +1333,9 @@ export default function WalletScreen() {
                   <MyModuleSaleCard
                     key={`${moduleMacOf(row)}-${row.salePriceMilli ?? 0}`}
                     row={row}
+                    moneyOffline={meshMode || webOffline}
                     onUnsaleRequest={(mac, name) => {
+                      if (blockMoneyOffline()) return;
                       setModalError('');
                       setModal({ kind: 'unsale', mac, name });
                     }}
@@ -1455,6 +1609,7 @@ export default function WalletScreen() {
                   title="Подтвердить передачу"
                   size="m"
                   onPress={() => {
+                    if (blockMoneyOffline()) return;
                     setModalError('');
                     setModal({ kind: 'handover', escrow: e });
                   }}
@@ -1467,6 +1622,7 @@ export default function WalletScreen() {
                   size="m"
                   variant="danger"
                   onPress={() => {
+                    if (blockMoneyOffline()) return;
                     setAppealReason('');
                     setModalError('');
                     setModal({ kind: 'appeal', escrow: e });
@@ -1494,9 +1650,11 @@ export default function WalletScreen() {
 /** Карточка своего модуля: имя/mod6, текущая цена продажи, ввод цены и действия. */
 function MyModuleSaleCard({
   row,
+  moneyOffline,
   onUnsaleRequest,
 }: {
   row: ModuleRow;
+  moneyOffline: boolean;
   onUnsaleRequest: (mac: string, name: string) => void;
 }) {
   const theme = useTheme();
@@ -1513,6 +1671,10 @@ function MyModuleSaleCard({
 
   async function applyPrice() {
     if (busy) return;
+    if (moneyOffline) {
+      pushToast({ kind: 'error', message: 'Изменение цены требует интернет-соединения' });
+      return;
+    }
     const milli = api.parseKoinToMilli(priceText);
     if (milli == null || milli <= 0) {
       setMsgError(true);

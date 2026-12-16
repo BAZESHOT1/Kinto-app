@@ -13,6 +13,7 @@ import {
   encryptForChat,
   getServerChatKey,
   loadChatKey,
+  peekServerChatKey,
   topUpAllKeys,
   type ChatEnvelopeHeader,
   type MessagePayload,
@@ -329,9 +330,20 @@ export async function sendMessage(
   // режим чата определяет схему шифрования; без сети сохраняем прежний E2E-режим,
   // если для чата уже есть локальный ключ
   let chat: Chat | null = null;
+  // Схему знает открытый экран (opts.scheme), а ключ уже локально: getChat не нужен,
+  // это лишний сетевой roundtrip перед шифрованием/загрузкой.
+  const schemeHint: ChatEncryption | null = opts.scheme ?? null;
+  let needChat = !skipHttp && (online || !meshAvailable);
+  if (needChat && schemeHint) {
+    if (schemeHint === 'e2e') {
+      if (!(await loadChatKey(chatId, keys).catch(() => null))) needChat = true;
+    } else if (!(await peekServerChatKey(chatId).catch(() => null))) {
+      needChat = true;
+    }
+  }
   // Если модуль доступен, а сеть ещё не подтверждена / уже потеряна — не ждём
   // 12-секундный HTTP-таймаут getChat: схему определим по локальному ключу.
-  if (!skipHttp && (online || !meshAvailable)) {
+  if (needChat) {
     try {
       const request = api.api.getChat(chatId);
       chat = online && !meshAvailable ? await request : await withDeadline(request, STARTUP_HTTP_BUDGET_MS).catch(() => null);
@@ -339,8 +351,14 @@ export async function sendMessage(
       chat = null;
     }
   }
-  let encryption: ChatEncryption = chat?.encryption === 'e2e' ? 'e2e' : 'server';
-  if (!chat) {
+  let encryption: ChatEncryption = chat?.encryption === 'e2e'
+    ? 'e2e'
+    : chat
+      ? 'server'
+      : schemeHint === 'e2e'
+        ? 'e2e'
+        : 'server';
+  if (!chat && encryption !== 'e2e') {
     const local = await loadChatKey(chatId, keys).catch(() => null);
     if (local) encryption = 'e2e';
   }
@@ -1421,7 +1439,10 @@ export function postReceiptsInBackground(chatId: string, envs: Envelope[], meId:
   })();
 }
 
-export async function loadChatMessages(chat: Chat, myUsername: string, limit = 60): Promise<ViewMessage[]> {
+/** Первая страница истории: только последние сообщения одним indexed-запросом по (chat_id, seq). */
+export const FIRST_PAGE_LIMIT = 50;
+
+export async function loadChatMessages(chat: Chat, myUsername: string, limit = FIRST_PAGE_LIMIT): Promise<ViewMessage[]> {
   const keys = await requireKeys();
   // Ошибку сети не глотаем: вызывающий слой подставит сохранённую ленту,
   // а не затрёт кэш пустым массивом.

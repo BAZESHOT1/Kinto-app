@@ -175,7 +175,22 @@ int KlintoClientScheduler::oldest(int client, int owner, bool voice_only) const 
     if (client >= 0 && s.client != client) continue;
     if (owner >= 0 && s.owner != (owner != 0)) continue;
     if (voice_only && !KL_QOS_IS_VOICE(s.pkt.qos)) continue;
-    if (best < 0 || (int32_t)(s.order - slots_[best].order) < 0) best = i;
+    if (best < 0) {
+      best = i;
+      continue;
+    }
+    /* Файловый поток — фон: сообщения и ответы обгоняют манифест/чанки/ACK того же клиента.
+     * Внутри одного класса порядок прежний (FIFO по order). */
+    const bool background = s.pkt.type == KL_TYPE_FILE_MANIFEST || s.pkt.type == KL_TYPE_FILE_CHUNK ||
+                            s.pkt.type == KL_TYPE_FILE_ACK;
+    const bool best_background = slots_[best].pkt.type == KL_TYPE_FILE_MANIFEST ||
+                                 slots_[best].pkt.type == KL_TYPE_FILE_CHUNK ||
+                                 slots_[best].pkt.type == KL_TYPE_FILE_ACK;
+    if (background != best_background) {
+      if (best_background) best = i;
+      continue;
+    }
+    if ((int32_t)(s.order - slots_[best].order) < 0) best = i;
   }
   return best;
 }

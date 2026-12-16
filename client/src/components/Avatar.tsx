@@ -9,6 +9,8 @@ import { downloadObject } from '../data/chatkit';
 import { decryptFileBytes, fromB64u, toB64 } from '../crypto/core';
 import { getCachedAvatar, loadCachedAvatar, removeCachedAvatar, saveAvatar } from '../data/cache';
 import { reportAvatarBlur } from '../data/blur';
+import { dedupe, LruCache } from '../utils/lru';
+import { preloadUris } from '../utils/imagePreload';
 
 /* Градиентные пары: детерминированно по первой букве имени (Telegram-стиль). */
 const PAIRS: [string, string][] = [
@@ -35,9 +37,22 @@ function pairOf(name: string): [string, string] {
 /**
  * Кэш data-URI по objectId: профиль, список чатов и участники могут
  * показывать один и тот же аватар — скачиваем и расшифровываем один раз.
+ *
+ * LRU, а не безлимитный Map: за долгую сессию встречаются сотни аватарок,
+ * держим последние 200 и не больше ~12 МБ строк base64 (одна аватарка
+ * ограничена MAX_AVATAR_BYTES в data/cache). Вытеснение не ломает уже
+ * показанные фото: <Image> держит свою ссылку на строку.
  */
-const avatarCache = new Map<string, string>();
+const AVATAR_CACHE_MAX_ENTRIES = 200;
+const AVATAR_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+const avatarCache = new LruCache<string, string>({
+  maxEntries: AVATAR_CACHE_MAX_ENTRIES,
+  maxBytes: AVATAR_CACHE_MAX_BYTES,
+  sizeOf: (uri) => uri.length,
+});
 const avatarInflight = new Map<string, Promise<string>>();
+/** Чтения постоянного кэша для preloadAvatars: один проход на objectId. */
+const avatarPreloadInflight = new Map<string, Promise<string | null>>();
 
 /** Сбросить кэш конкретного аватара (например, после перезагрузки фото). */
 export function invalidateAvatar(objectId?: string): void {
@@ -53,10 +68,7 @@ export async function loadAvatar(info: AvatarInfo): Promise<string> {
   const cached = avatarCache.get(info.objectId);
   if (cached) return cached;
 
-  const existing = avatarInflight.get(info.objectId);
-  if (existing) return existing;
-
-  const task = (async () => {
+  return dedupe(avatarInflight, info.objectId, async () => {
     const encrypted = await downloadObject(info.objectId);
     if (!encrypted || !encrypted.length) throw new Error('avatar_unavailable');
     // Ключ приходит base64url, файл зашифрован целиком: [nonce][AES-GCM].
@@ -65,15 +77,40 @@ export async function loadAvatar(info: AvatarInfo): Promise<string> {
     avatarCache.set(info.objectId, uri);
     // Постоянный кэш: следующий офлайн-старт покажет фото без сети.
     saveAvatar(info.objectId, uri);
+    // Декодируем в память expo-image заранее: первый кадр без мигания.
+    preloadUris([uri]);
     return uri;
-  })();
+  });
+}
 
-  avatarInflight.set(info.objectId, task);
-  try {
-    return await task;
-  } finally {
-    avatarInflight.delete(info.objectId);
+/**
+ * Прогрев аватарок, которые вот-вот попадут на экран (видимые/следующая
+ * страница списка чатов). Сеть не трогаем: берём только то, что уже есть в
+ * LRU или постоянном кэше, и заранее декодируем в память expo-image.
+ * Без avatar.key фото всё равно не покажется — такие пропускаем.
+ */
+export function preloadAvatars(infos: ReadonlyArray<AvatarInfo | null | undefined>): void {
+  const uris: string[] = [];
+  for (const info of infos) {
+    const objectId = info?.objectId;
+    if (!objectId || !info?.key) continue;
+    const cached = avatarCache.get(objectId) ?? getCachedAvatar(objectId);
+    if (cached) {
+      avatarCache.set(objectId, cached);
+      uris.push(cached);
+      continue;
+    }
+    // Native: постоянный кэш асинхронный (AsyncStorage). Web localStorage уже
+    // прочитан синхронно выше, поэтому здесь только native-путь.
+    void dedupe(avatarPreloadInflight, objectId, () => loadCachedAvatar(objectId))
+      .then((uri) => {
+        if (!uri) return;
+        avatarCache.set(objectId, uri);
+        preloadUris([uri]);
+      })
+      .catch(() => undefined);
   }
+  preloadUris(uris);
 }
 
 export interface AvatarProps {
@@ -131,13 +168,14 @@ export function Avatar({
   const avatarBlur = avatar?.blur ?? '';
   const [photo, setPhoto] = React.useState<{ id: string; uri: string } | null>(() => {
     if (!avatarObjectId) return null;
-    const uri = avatarCache.get(avatarObjectId) ?? getCachedAvatar(avatarObjectId);
+    // peek: первичное состояние не должно менять порядок LRU прямо в рендере.
+    const uri = avatarCache.peek(avatarObjectId) ?? getCachedAvatar(avatarObjectId);
     return uri ? { id: avatarObjectId, uri } : null;
   });
   const [photoFailed, setPhotoFailed] = React.useState(false);
   // Пока читаем постоянный кэш, не показываем инициалы — иначе будет «мигание».
   const [checkingCache, setCheckingCache] = React.useState(
-    () => Boolean(avatarObjectId && avatarKey) && !avatarCache.get(avatarObjectId) && !getCachedAvatar(avatarObjectId),
+    () => Boolean(avatarObjectId && avatarKey) && !avatarCache.peek(avatarObjectId) && !getCachedAvatar(avatarObjectId),
   );
 
   React.useEffect(() => {
@@ -154,6 +192,8 @@ export function Avatar({
     const cached = avatarCache.get(avatarObjectId) ?? getCachedAvatar(avatarObjectId);
     if (cached) {
       avatarCache.set(avatarObjectId, cached);
+      // Декод в память заранее: строка та же, что отдадим <Image>.
+      preloadUris([cached]);
       setPhoto({ id: avatarObjectId, uri: cached });
       setPhotoFailed(false);
       setCheckingCache(false);
@@ -172,6 +212,7 @@ export function Avatar({
       if (!alive) return;
       if (stored) {
         avatarCache.set(avatarObjectId, stored);
+        preloadUris([stored]);
         setPhoto({ id: avatarObjectId, uri: stored });
         setCheckingCache(false);
         return;

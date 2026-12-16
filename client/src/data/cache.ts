@@ -36,8 +36,10 @@ export const MAX_AVATAR_BYTES = 1_500_000;
 const MAX_ENTRY_CHARS = 4_000_000;
 /** Сколько профилей индексируем для офлайн-загрузки. */
 const MAX_CACHED_PROFILES = 100;
-/** Аватары в памяти: не держим больше, чтобы не раздувать heap. */
-const MAX_MEMORY_AVATARS = 300;
+/** Аватары в памяти: LRU по objectId, чтобы не раздувать heap за долгую сессию. */
+const MAX_MEMORY_AVATARS = 200;
+/** Предохранитель по объёму строк base64 в памяти (одна аватарка ≤ MAX_AVATAR_BYTES). */
+const MAX_MEMORY_AVATAR_BYTES = 24 * 1024 * 1024;
 
 const PREFIX = 'sg:cache:';
 const AVATAR_PREFIX = 'sg:avatar:';
@@ -296,12 +298,17 @@ async function addToProfileIndex(username: string): Promise<void> {
 export function getCachedAvatar(objectId: string | null | undefined): string | null {
   if (!objectId) return null;
   const fromMemory = avatarMemory.get(objectId);
-  if (fromMemory) return fromMemory;
+  if (fromMemory) {
+    // LRU-касание: недавно показанные аватары вытесняются последними.
+    avatarMemory.delete(objectId);
+    avatarMemory.set(objectId, fromMemory);
+    return fromMemory;
+  }
   if (Platform.OS === 'web') {
     try {
       const raw = localStorage.getItem(AVATAR_PREFIX + objectId);
       if (raw) {
-        avatarMemory.set(objectId, raw);
+        rememberAvatar(objectId, raw);
         return raw;
       }
     } catch {
@@ -432,12 +439,26 @@ export async function clearAllCachedAvatars(): Promise<void> {
   }
 }
 
+function memoryAvatarBytes(): number {
+  let bytes = 0;
+  avatarMemory.forEach((uri) => {
+    bytes += uri.length;
+  });
+  return bytes;
+}
+
 function rememberAvatar(objectId: string, uri: string): void {
   try {
+    // Повторная запись/чтение переставляет ключ в хвост — классический LRU на Map.
+    avatarMemory.delete(objectId);
     avatarMemory.set(objectId, uri);
-    if (avatarMemory.size > MAX_MEMORY_AVATARS) {
+    while (
+      avatarMemory.size > MAX_MEMORY_AVATARS ||
+      (avatarMemory.size > 1 && memoryAvatarBytes() > MAX_MEMORY_AVATAR_BYTES)
+    ) {
       const oldest = avatarMemory.keys().next().value;
-      if (oldest && oldest !== objectId) avatarMemory.delete(oldest);
+      if (oldest === undefined) break;
+      avatarMemory.delete(oldest);
     }
   } catch {
     /* ignore */

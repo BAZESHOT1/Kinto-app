@@ -431,6 +431,20 @@ function koinClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * Koin по kMesh: ответ туннеля ограничен 24 КБ (services/hub/src/meshApi.ts, MAX_RESPONSE_BYTES),
+ * поэтому страницы истории и рынка в офлайне меньше обычных. Денежные операции по kMesh не шлём:
+ * туннель не заменяет TLS-доверие интернет-канала и не защищает от повторов, а цена ошибки другая.
+ */
+export const KOIN_MESH_HISTORY_LIMIT = 10;
+export const KOIN_MESH_MARKET_LIMIT = 10;
+
+/** Идёт ли Koin-запрос по kMesh прямо сейчас: нет интернета, но есть модуль/шлюз. */
+function koinOverMesh(): boolean {
+  const s = useStore.getState();
+  return !s.transportOnline && (Boolean(s.transportModule) || s.transportGateway);
+}
+
 /** MAC модуля из строки вида «esp32-aabbccddeeff»/«aa:bb:…» → {mac колонками, mod6}; null — 12 hex не выделилось. */
 export function koinMacParts(raw: string | null | undefined): { mac: string; mod6: string } | null {
   const hex = String(raw ?? '').replace(/^esp32-/i, '').replace(/[^0-9a-f]/gi, '').toLowerCase();
@@ -494,6 +508,7 @@ export function koinErrorText(err: unknown): string {
       case 'permission_denied': return 'Нет доступа: разрешите приложению права кошелька.';
       case 'wallet_app_only': case 'father_app_only': return 'Доступ только из приложения «Koin-кошелёк».';
       case 'offline': case 'timeout': return 'Нет связи с сервером. Попробуйте позже.';
+      case 'response_too_large': return 'Ответ слишком большой для kMesh. Откройте кошелёк при интернет-соединении.';
       default: return err.message || 'Что-то пошло не так.';
     }
   }
@@ -3203,21 +3218,31 @@ export const api = {
 
   /* ---- Koin-кошелёк (session REST; mini-app ходит bridge-вызовами wallet.*) ---- */
   koinMe: () => req<KoinMe>('/v1/koin/me'),
-  /** История ledger; beforeId — id последней показанной записи (страница старше неё, Hub ORDER BY id DESC). */
-  koinHistory: (limit = 50, beforeId?: string | number | null) =>
-    req<{ ok: true; entries: KoinLedgerEntry[] }>(
-      `/v1/koin/history?limit=${limit}${beforeId != null && String(beforeId) !== '' ? `&beforeId=${encodeURIComponent(String(beforeId))}` : ''}`,
-    ),
+  /**
+   * История ledger; beforeId — id последней показанной записи (страница старше неё, Hub ORDER BY id DESC).
+   * По kMesh страница урезается: 30 записей с длинными note могут не влезть в 24 КБ ответа туннеля.
+   */
+  koinHistory: (limit = 50, beforeId?: string | number | null) => {
+    const effLimit = koinOverMesh() ? Math.min(limit, KOIN_MESH_HISTORY_LIMIT) : limit;
+    return req<{ ok: true; entries: KoinLedgerEntry[]; limit?: number }>(
+      `/v1/koin/history?limit=${effLimit}${beforeId != null && String(beforeId) !== '' ? `&beforeId=${encodeURIComponent(String(beforeId))}` : ''}`,
+    ).then((res) => ({ ...res, limit: effLimit }));
+  },
   koinTransfer: (username: string, amountMilli: number, clientId: string = koinClientId('tx')) =>
     req<{ ok: true; balanceMilli?: number }>('/v1/koin/transfer', {
       method: 'POST',
       body: JSON.stringify({ username, toUsername: username, amountMilli, amount_milli: amountMilli, clientId }),
     }),
   /** Рынок: near (необязательно) — координаты вызывающего, Hub вернёт distanceKm и отсортирует по расстоянию. */
-  koinMarket: (near?: { lat: number; lng: number } | null) =>
-    req<{ ok: true; modules: KoinMarketModule[] }>(
-      near ? `/v1/koin/modules-for-sale?nearLat=${near.lat}&nearLng=${near.lng}` : '/v1/koin/modules-for-sale',
-    ),
+  koinMarket: (near?: { lat: number; lng: number } | null) => {
+    const qs: string[] = [];
+    if (near) qs.push(`nearLat=${near.lat}`, `nearLng=${near.lng}`);
+    // По kMesh просим меньше карточек: полный список модулей не влезает в 24 КБ ответа туннеля.
+    if (koinOverMesh()) qs.push(`limit=${KOIN_MESH_MARKET_LIMIT}`);
+    return req<{ ok: true; modules: KoinMarketModule[] }>(
+      `/v1/koin/modules-for-sale${qs.length ? `?${qs.join('&')}` : ''}`,
+    );
+  },
   /** Свои модули с ценами продажи. REST-эндпоинта myModulesSale нет — собираем из GET /v1/modules (salePriceMilli уже в ModuleRow). */
   koinMyModulesSale: async (): Promise<KoinMyModuleSale[]> => {
     const rows = await req<ModuleRow[]>('/v1/modules');

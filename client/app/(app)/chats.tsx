@@ -1126,6 +1126,9 @@ export function ChatsList() {
   const [debounced, setDebounced] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [headerBottom, setHeaderBottom] = useState(56);
+  /** Высота прозрачного верхнего стека (шапка + капсула + чипсы + тулбар):
+   *  список уходит под него, а paddingTop держит первый ряд ниже. */
+  const [topChromeH, setTopChromeH] = useState(0);
   /** Слот аудиокапсулы под шапкой: высота от капсулы (onHeightChange); видна — boolean-примитив без тиков позиции. */
   const [audioSlotH, setAudioSlotH] = useState(0);
   const audioVisible = useVoiceCapsuleVisible();
@@ -2600,6 +2603,17 @@ export function ChatsList() {
     // (theme.background + NEON-градиент AppShell), второй сплошной подложки
     // у списка нет.
     <View style={{ flex: 1, ...(wide ? null : { marginHorizontal: -6 }) }} onTouchStart={onScreenTouch}>
+      {/* Прозрачный верхний стек: шапка, аудиокапсула, чипсы, тулбар выбора и
+          строки ошибок/сети. Он рисуется НАД списком (zIndex), а список
+          поднимается под него ровно на измеренную высоту: paddingTop контента
+          держит первый ряд ниже шапки, при скролле строки уезжают под неё. */}
+      <View
+        style={styles.topChrome}
+        onLayout={(e) => {
+          const h = e.nativeEvent.layout.height;
+          setTopChromeH((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
+        }}
+      >
       <View style={wide ? styles.header : [styles.header, styles.mobileHeader]} onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
         {wide ? (
           <>
@@ -2792,6 +2806,7 @@ export function ChatsList() {
           <MeshLoadingBar theme={theme} label="Обновление чатов через kMesh…" />
         </MotiView>
       ) : null}
+      </View>
 
       {chats.isLoading ? (
         <MotiView
@@ -2833,7 +2848,10 @@ export function ChatsList() {
           onAction={() => setListFilter('all')}
         />
       ) : (
-        <View style={{ flex: 1 }}>
+        // Список поднимается под прозрачную шапку: отрицательный marginTop
+        // компенсирует её высоту, а paddingTop контента возвращает первый ряд
+        // на прежнее место (при скролле строки видны под шапкой).
+        <View style={[styles.listPane, topChromeH > 0 ? { marginTop: -topChromeH } : null]}>
           <FlashList
             ref={chatsListRef}
             data={chatRows}
@@ -2843,6 +2861,8 @@ export function ChatsList() {
             keyboardShouldPersistTaps="handled"
             onRefresh={() => void refreshAll()}
             refreshing={refreshing}
+            // Спиннер pull-to-refresh — ниже прозрачной шапки, а не под ней.
+            progressViewOffset={topChromeH}
             onScrollBeginDrag={() => {
               if (!swipingRef.current) setOpenRowId(null);
             }}
@@ -2851,6 +2871,7 @@ export function ChatsList() {
             estimatedItemSize={86}
             drawDistance={900}
             contentContainerStyle={{
+              paddingTop: topChromeH,
               // Док плавающий. ПК — прежний резерв из layout-токенов (inset+108).
               // Телефон: док закрывает inset+76 (64 высота + 12 зазор), поэтому
               // только здесь inset+92 — запас 16px; общий listBottomReserve не трогаем.
@@ -4371,6 +4392,10 @@ function OnboardingCard() {
 /* --------------------------------------------------------------- стили */
 
 const styles = StyleSheet.create({
+  // Верхний стек — прозрачный оверлей над списком. zIndex/elevation выше
+  // строк: шапка остаётся кликабельной, а список уезжает под неё.
+  topChrome: { position: 'relative', zIndex: 70, elevation: 70, flexShrink: 0 },
+  listPane: { flex: 1 },
   header: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, minHeight: 44, position: 'relative', backgroundColor: 'transparent', zIndex: 70, elevation: 70 },
   mobileHeader: { flexDirection: 'column', alignItems: 'stretch', marginBottom: 4 },
   searchLayer: { position: 'absolute', left: -16, right: -16, bottom: -200, zIndex: 65, elevation: 65, paddingHorizontal: 16, paddingTop: 2 },

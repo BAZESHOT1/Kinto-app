@@ -35,7 +35,7 @@ import { parseModuleBleName } from './identity';
 import { AccessSession } from './accessSession';
 import { recordTrafficBytes } from './trafficReport';
 import { moduleInfoFromV1 } from './v1info';
-import { ClientFrameDecoder, ClientFrameType, encodeClientFrame } from '../kmesh/v1/protocol';
+import { ClientFrameDecoder, ClientFrameType, RpcOp, encodeClientFrame } from '../kmesh/v1/protocol';
 
 let sharedManager: BleManager | null = null;
 
@@ -93,6 +93,18 @@ const INFO_TIMEOUT_MS = 2500;
 const HELLO_WAIT_MS = 1600;
 /** Общий предел на запись кадра: дольше — GATT завис. */
 const FRAME_WRITE_LIMIT_MS = 20_000;
+/**
+ * Максимальный ATT MTU (BLE 4.2+): 517, полезная нагрузка записи — MTU-3 = 514.
+ * Прошивка klinto_core настраивает NimBLE на 247 (payload 244), поэтому реально
+ * договоримся до 247; если прошивку поднимут выше, клиент сам начнёт писать крупнее.
+ */
+const BLE_MAX_MTU = 517;
+/** Проверенный размер для отката, если телефон не принял большой MTU. */
+const BLE_FALLBACK_MTU = 185;
+/** ATT не отдаёт в одной записи больше MTU-3; выше 517 MTU не бывает. */
+const BLE_MAX_WRITE_PAYLOAD = 512;
+/** Фоновая запись, заждавшаяся столько, обгоняет свежие приоритетные (иначе статусы голодают). */
+const WRITE_AGING_MS = 4000;
 /** Ранняя остановка скана: минимум времени и ожидание имени из scan response. */
 const SCAN_EARLY_MIN_MS = 1000;
 const SCAN_EARLY_NAMELESS_MS = 2200;
@@ -274,8 +286,71 @@ async function hasWriteChar(deviceId: string): Promise<boolean> {
 }
 
 /**
+ * Приоритет записи в BLE: 0 — действия пользователя (сообщения, открытие чата,
+ * ответы/квитанции модуля), 1 — служебное (вход, HELLO, конфиг), 2 — фон
+ * (пинги, статус интернета, телеметрия).
+ */
+type WritePriority = 0 | 1 | 2;
+
+interface QueuedWrite {
+  run: () => Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  /** Когда кадр встал в очередь: по этому времени работает защита от голодания. */
+  at: number;
+}
+
+/**
+ * Приоритет кадра по его содержимому. Кадры KMesh_v1 (SG v3) разбираем до
+ * RPC-заголовка: DATA_PAYLOAD — это и сообщения, и страницы чата через туннель.
+ * Внутри DATA_PAYLOAD конверт зашифрован, поэтому presence/typing от сообщения
+ * отличить нельзя — они идут тем же приоритетом.
+ */
+function framePriority(frame: Uint8Array): WritePriority {
+  if (frame.length >= 10 && frame[0] === 0x53 && frame[1] === 0x47 && frame[2] === 3) {
+    const type = frame[3];
+    if (type === ClientFrameType.RPC_UP) {
+      // CLIENT_HEADER_SIZE(9) + CLIENT_UP_HEADER(13) = первый байт RPC.
+      const rpc = frame.length > 22 ? frame[22] : 0;
+      if (
+        rpc === RpcOp.DATA_PAYLOAD ||
+        rpc === RpcOp.SEND_TEXT ||
+        rpc === RpcOp.SEND_ENVELOPE ||
+        rpc === RpcOp.MSG_ACK ||
+        rpc === RpcOp.MSG_READ ||
+        rpc === RpcOp.MSG_RECEIPT
+      ) {
+        return 0;
+      }
+      return 1;
+    }
+    if (
+      type === ClientFrameType.STATUS ||
+      type === ClientFrameType.SYNC_ACK ||
+      type === ClientFrameType.AUTH_BEGIN ||
+      type === ClientFrameType.AUTH ||
+      type === ClientFrameType.AUTH_RESULT
+    ) {
+      return 0;
+    }
+    if (type === ClientFrameType.PING || type === ClientFrameType.PONG || type === ClientFrameType.INET_STATUS) {
+      return 2;
+    }
+    return 1;
+  }
+  // Старый JSON-протокол: DATA_UP и ACK важнее HELLO/конфига, пинги — последними.
+  if (frame.length >= 6 && frame[0] === 0xa5 && frame[1] === 0x5a) {
+    const type = frame[3];
+    if (type === FrameType.DATA_UP || type === FrameType.ACK) return 0;
+    if (type === FrameType.PING || type === FrameType.PONG) return 2;
+    return 1;
+  }
+  return 1;
+}
+
+/**
  * BLE-подключение к модулю. Сканирует по сервису a5c0 (при неудаче — без
- * фильтра), подключается, слушает a5c2 и пишет в a5c1 чанками по 20 байт.
+ * фильтра), подключается, слушает a5c2 и пишет в a5c1 чанками по MTU-3.
  */
 export class NativeBleTransport implements ModuleConnection {
   readonly kind: ConnectionKind = 'ble';
@@ -291,7 +366,10 @@ export class NativeBleTransport implements ModuleConnection {
   };
 
   private deviceId: string | null = null;
+  /** Договорённый ATT MTU (включая 3 байта заголовка). */
   private mtu = 23;
+  /** MTU, который модуль назвал в INFO: больше него не писать, даже если телефон договорился на больше. */
+  private moduleMtu = 0;
   private decoder = new FrameDecoder();
   /** Параллельный разбор KMesh_v1: модуль отвечает INFO в новом формате. */
   private v1Decoder = new ClientFrameDecoder();
@@ -311,11 +389,12 @@ export class NativeBleTransport implements ModuleConnection {
   private readonly infoHandlers = new Set<(info: ModuleInfo) => void>();
   private readonly disconnectHandlers = new Set<() => void>();
   /**
-   * Очередь BLE-записей. Несколько API-запросов могут одновременно уйти в
-   * mesh; без сериализации их 20-байтные куски перемешиваются, и прошивка
-   * собирает битые кадры.
+   * Очередь BLE-записей по приоритетам. Несколько API-запросов могут одновременно
+   * уйти в mesh; без сериализации их куски перемешиваются, и прошивка собирает
+   * битые кадры. Приоритет не даёт сообщению стоять за фоновым опросом.
    */
-  private writeChain: Promise<void> = Promise.resolve();
+  private readonly writeQueues: QueuedWrite[][] = [[], [], []];
+  private writePumping = false;
   private infoWaiter: {
     resolve: (info: ModuleInfo) => void;
     reject: (error: Error) => void;
@@ -688,6 +767,8 @@ export class NativeBleTransport implements ModuleConnection {
     this.decoder = new FrameDecoder();
     this.v1Decoder = new ClientFrameDecoder();
     this.info = null;
+    this.mtu = 23;
+    this.moduleMtu = 0;
     this.access.reset();
     dbg(`connect ${deviceId}`);
 
@@ -699,7 +780,10 @@ export class NativeBleTransport implements ModuleConnection {
     await delay(250);
     for (let attempt = 0; attempt < 2 && !device; attempt += 1) {
       try {
-        device = await manager().connectToDevice(deviceId, { requestMTU: 185, timeout: 15_000 });
+        // Первая попытка — максимум ATT MTU; вторая — проверенный размер на случай,
+        // если конкретный телефон/прошивка отвергает большой запрос.
+        const requestMTU = attempt === 0 ? BLE_MAX_MTU : BLE_FALLBACK_MTU;
+        device = await manager().connectToDevice(deviceId, { requestMTU, timeout: 15_000 });
       } catch (error) {
         lastError = error;
         await delay(250);
@@ -722,17 +806,30 @@ export class NativeBleTransport implements ModuleConnection {
         dbg('services incomplete, reconnecting');
         await manager().cancelDeviceConnection(device.id).catch(() => undefined);
         await delay(1500);
-        device = await manager().connectToDevice(device.id, { requestMTU: 185, timeout: 15_000 });
+        device = await manager().connectToDevice(device.id, { requestMTU: BLE_MAX_MTU, timeout: 15_000 });
         await device.discoverAllServicesAndCharacteristics();
         if (!(await hasWriteChar(device.id))) throw new Error('ble_incomplete_services');
       }
-      this.mtu = Math.max(23, Number(device.mtu || 185));
-      try {
-        const withMtu = await manager().requestMTUForDevice(device.id, 185);
-        this.mtu = Math.max(23, Number(withMtu.mtu || this.mtu));
-      } catch {
-        /* iOS сам управляет MTU */
+      // iOS сам управляет MTU и не отдаёт его в device.mtu: держим проверенный 185 (payload 182).
+      this.mtu = Math.max(23, Number(device.mtu || 0) || (Platform.OS === 'ios' ? BLE_FALLBACK_MTU : 23));
+      if (Platform.OS === 'android') {
+        // Просим максимум; прошивка ответит своим пределом (NimBLE настроен на 247).
+        // Если телефон отверг 517, пробуем 247, затем оставляем договорённое при connect.
+        for (const wanted of [BLE_MAX_MTU, 247]) {
+          try {
+            const withMtu = await manager().requestMTUForDevice(device.id, wanted);
+            const got = Number(withMtu.mtu || 0);
+            if (got >= 23) {
+              // Значение стека авторитетно; если модуль поддерживает меньше, INFO это скажет.
+              this.mtu = got;
+              break;
+            }
+          } catch {
+            /* следующий размер */
+          }
+        }
       }
+      dbg(`mtu ${this.mtu} chunk ${this.chunkSize()}`);
       if (Platform.OS === 'android') {
         // Высокий приоритет: интервал соединения 7.5–15 мс вместо ~50 мс. Модуль делит радио между
         // BLE и ESP-NOW и часть событий соединения пропускает — чем их больше, тем быстрее кадры.
@@ -886,6 +983,7 @@ export class NativeBleTransport implements ModuleConnection {
       let diag = '';
       try {
         const raw = JSON.parse(new TextDecoder().decode(frame.payload)) as Record<string, unknown>;
+        this.noteModuleMtu(raw);
         const g = (key: string): string => (raw[key] == null ? '?' : String(raw[key]));
         diag = `bcn=${g('bcn')} gwAge=${g('gwAge')} mobile=${g('mobile')} ch=${g('ch')}`;
       } catch {
@@ -899,6 +997,22 @@ export class NativeBleTransport implements ModuleConnection {
         this.infoWaiter = null;
       }
     }
+  }
+
+  /** MTU из INFO модуля: больше него в одну запись не писать, даже если телефон договорился на больше. */
+  private noteModuleMtu(source: unknown): void {
+    if (!source || typeof source !== 'object') return;
+    const outer = source as Record<string, unknown>;
+    const raw =
+      outer.info && typeof outer.info === 'object' && !Array.isArray(outer.info)
+        ? (outer.info as Record<string, unknown>)
+        : outer;
+    const mtu = Number(raw.mtu);
+    if (!Number.isFinite(mtu) || mtu < 23) return;
+    const next = Math.floor(mtu);
+    if (next === this.moduleMtu) return;
+    this.moduleMtu = next;
+    dbg(`module mtu ${next} (negotiated ${this.mtu}) chunk ${this.chunkSize()}`);
   }
 
   /** Обновляет info и рассылает его подписчикам (шапка чатов, транспорт). */
@@ -938,6 +1052,11 @@ export class NativeBleTransport implements ModuleConnection {
       case FrameType.INFO: {
         const parsed = parseModuleInfo(frame.payload);
         if (parsed) {
+          try {
+            this.noteModuleMtu(JSON.parse(new TextDecoder().decode(frame.payload)));
+          } catch {
+            /* INFO без MTU или не JSON */
+          }
           const info = normalizeInfo(parsed);
           this.applyInfo(info);
           if (this.infoWaiter) {
@@ -1046,7 +1165,7 @@ export class NativeBleTransport implements ModuleConnection {
       }
       // Прошивка собирает кадр из любых кусков (кольцо приёма 4 КБ), поэтому шлём крупными
       // кусками под MTU. Без подтверждения (Android) несколько кусков уходят за одно соединение.
-      const chunkSize = this.mtu >= 103 ? Math.min(this.mtu - 3, 240) : 20;
+      const chunkSize = this.chunkSize();
       for (let offset = 0; offset < frame.length; offset += chunkSize) {
         const chunk = frame.slice(offset, offset + chunkSize);
         const payload = bytesToBase64(chunk);
@@ -1092,13 +1211,65 @@ export class NativeBleTransport implements ModuleConnection {
         if (offset + chunkSize < frame.length) await delay(withoutResponse ? 8 : 24);
       }
     };
-    const next = this.writeChain.then(run, run);
-    // Ошибку одного кадра не тащим в очередь следующих запросов.
-    this.writeChain = next.catch((error) => {
-      // Писать некуда — соединение негодно: объявляем разрыв, и модуль подключается заново.
-      if (!this.closing && /(characteristic|service) .*not found/i.test(errorMessage(error))) this.emitDisconnect();
+    return this.enqueueWrite(run, framePriority(frame), queuedAt);
+  }
+
+  /** Полезная нагрузка одной GATT-записи: MTU-3, не больше ATT-максимума и MTU модуля. */
+  private chunkSize(): number {
+    const mtu = this.moduleMtu ? Math.min(this.mtu, this.moduleMtu) : this.mtu;
+    if (mtu < 103) return 20;
+    return Math.max(20, Math.min(mtu - 3, BLE_MAX_WRITE_PAYLOAD));
+  }
+
+  private enqueueWrite(run: () => Promise<void>, priority: WritePriority, queuedAt: number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.writeQueues[priority].push({ run, resolve, reject, at: queuedAt });
+      void this.pumpWrites();
     });
-    return next;
+  }
+
+  /** Пишет очередь строго по одной записи: куски разных кадров не перемешиваются. */
+  private async pumpWrites(): Promise<void> {
+    if (this.writePumping) return;
+    this.writePumping = true;
+    try {
+      for (;;) {
+        const next = this.nextWrite();
+        if (!next) break;
+        try {
+          await next.run();
+          next.resolve();
+        } catch (error) {
+          next.reject(error);
+          // Писать некуда — соединение негодно: объявляем разрыв, и модуль подключается заново.
+          if (!this.closing && /(characteristic|service) .*not found/i.test(errorMessage(error))) {
+            this.emitDisconnect();
+          }
+        }
+      }
+    } finally {
+      this.writePumping = false;
+    }
+  }
+
+  /** Самая приоритетная запись; фон, заждавшийся дольше WRITE_AGING_MS, проходит вперёд. */
+  private nextWrite(): QueuedWrite | null {
+    const now = Date.now();
+    let pick: { priority: number; item: QueuedWrite } | null = null;
+    for (let priority = 0; priority < this.writeQueues.length; priority += 1) {
+      const head = this.writeQueues[priority][0];
+      if (!head) continue;
+      if (!pick) {
+        pick = { priority, item: head };
+        continue;
+      }
+      if (now - head.at >= WRITE_AGING_MS && head.at < pick.item.at) {
+        pick = { priority, item: head };
+      }
+    }
+    if (!pick) return null;
+    this.writeQueues[pick.priority].shift();
+    return pick.item;
   }
 
   /** KMesh_v1 с прогрессом: отправлено байт из общего размера кадра. */
@@ -1118,7 +1289,7 @@ export class NativeBleTransport implements ModuleConnection {
     }
   }
 
-  /** Чанк ровно 20 байт — как в web, чтобы не упираться в длинные write на iOS. */
+  /** Кадр режется по договорённому MTU (см. chunkSize): длинные write на iOS не упираются в лимит. */
   private writeFrame(type: number, payload: Uint8Array): Promise<void> {
     return this.writeBytes(encodeFrame(type, payload));
   }
@@ -1254,8 +1425,13 @@ export class NativeBleTransport implements ModuleConnection {
     }
     this.decoder.dispose();
     this.info = null;
-    // Зависшая запись не должна блокировать очередь нового соединения.
-    this.writeChain = Promise.resolve();
+    // Ждущие записи не должны пережить соединение: будим их ошибкой, иначе обещания висят вечно.
+    const queued: QueuedWrite[] = [];
+    for (const queue of this.writeQueues) {
+      queued.push(...queue);
+      queue.length = 0;
+    }
+    for (const item of queued) item.reject(new ModuleTransportError('Подключение закрыто.', 'closed'));
     if (this.rearmTimer) {
       clearInterval(this.rearmTimer);
       this.rearmTimer = null;

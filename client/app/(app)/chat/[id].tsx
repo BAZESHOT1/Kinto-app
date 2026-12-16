@@ -123,12 +123,14 @@ import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
 import type { PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
 import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage } from '../../../src/data/queries';
+import { flushSendQueue, hydrateQueuedSends, removeQueuedSend, retryQueuedSend } from '../../../src/state/sendQueue';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   attachManyAndSendWithProgress,
   cancelScheduledMessage,
   decryptEnvelopeAuto,
   decryptMany,
+  FIRST_PAGE_LIMIT,
   loadScheduledMessages,
   noteReceiptViewableSeq,
   resetReceiptViewableSeq,
@@ -705,6 +707,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   useEffect(() => {
     bottomHRef.current = bottomH;
     if (bottomH <= 0) return undefined;
+    // Начальное позиционирование уже завершено (settle успел раньше замера
+    // композера): показываем ленту на следующем кадре, без 60мс-паузы.
+    if (openPositionDoneRef.current) {
+      const frame = requestAnimationFrame(() => setListShown(true));
+      return () => cancelAnimationFrame(frame);
+    }
     // Высота нижней зоны изменилась (панель/черновик/поле ввода): прокрутки НЕТ.
     // Раньше 60мс-таймер дёргал ленту к концу на каждом изменении высоты ввода,
     // включая чтение середины истории, когда userScrolledRef уже сбросился
@@ -975,8 +983,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [activeTopicId, setActiveTopicId] = useState<string | null>(null);
   const [listShown, setListShown] = useState(false);
   const scrollToEndRef = useRef<(() => void) | null>(null);
+  /** Метка открытия чата для [perf]-лога показа ленты (logcat: ReactNativeJS). */
+  const openedAtRef = useRef(Date.now());
+  const revealLoggedRef = useRef(false);
   // Показываем ленту только когда известна высота поля ввода: иначе последнее сообщение оказывается под ним.
-  const revealList = useCallback(() => { requestAnimationFrame(() => { if (bottomHRef.current > 0) setListShown(true); }); }, []);
+  const revealList = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (bottomHRef.current > 0) {
+        setListShown(true);
+        if (!revealLoggedRef.current) {
+          revealLoggedRef.current = true;
+          console.log('[perf]', 'chatReveal', { chatId: chatIdRef.current, ms: Date.now() - openedAtRef.current });
+        }
+      }
+    });
+  }, []);
   /**
    * Начальное позиционирование завершено (settle встал на цель и только потом
    * зовёт revealList). Единственный легальный момент снять opacity-гейт до
@@ -1542,6 +1563,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   // Смена чата: чистим локальные сообщения, пагинацию и незавершённые загрузки.
   useEffect(() => {
+    openedAtRef.current = Date.now();
+    revealLoggedRef.current = false;
     setOptimistic({});
     setOlder(olderCache.get(chatId) ?? []);
     setHasMore(true);
@@ -1621,6 +1644,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setQuotePreviews({});
     // Лента из кэша для нового чата: память + постоянное хранилище.
     setCachedMessages((getCachedMessages(chatId) as ViewMessage[] | null) ?? []);
+    // Неотправленные намерения этого чата (очередь переживает перезапуск):
+    // пузыри встают в ленту сразу, сеть догонит в фоне.
+    hydrateQueuedSends(qc, chatId, myUsername || undefined);
     let alive = true;
     void loadCachedMessages(chatId).then((list) => {
       if (alive && Array.isArray(list) && list.length) setCachedMessages(list as ViewMessage[]);
@@ -1680,12 +1706,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     [],
   );
 
-  // Первая загрузка отдаёт 60 сообщений: если их меньше — старше уже нет.
+  // Первая страница (FIRST_PAGE_LIMIT в messaging): меньше сообщений — старше уже нет.
   useEffect(() => {
     if (initialPagedRef.current || chatQuery.isLoading || !chat) return;
     initialPagedRef.current = true;
-    hasMoreRef.current = data.length >= 60;
-    setHasMore(data.length >= 60);
+    hasMoreRef.current = data.length >= FIRST_PAGE_LIMIT;
+    setHasMore(data.length >= FIRST_PAGE_LIMIT);
   }, [chatQuery.isLoading, chat, data.length]);
 
   const scheduleOptimisticCleanup = useCallback((clientId: string, delay = 30_000) => {
@@ -1731,6 +1757,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   useEffect(() => {
     let alive = true;
+    // Чат уже из локального кэша: экран не ждёт сеть ради заголовка, а свежие
+    // поля приедет liveChat-запрос ниже. Здесь только греем серверный ключ,
+    // чтобы первая отправка не ждала сетевой key-запрос.
+    const cached = chatRef.current as ChatExt | null;
+    if (cached) {
+      if (cached.encryption !== 'e2e') void getServerChatKey(chatId).catch(() => undefined);
+      return () => {
+        alive = false;
+      };
+    }
     void api.api
       .getChat(chatId)
       .then((c) => {
@@ -2271,8 +2307,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const env = pushEvent.payload as api.Envelope;
     if (env.chatId !== chatId) return;
     void (async () => {
-      // Схему расшифровки выбирает data-слой (server/e2e) — здесь просто обновляем.
-      await chatQuery.refetch();
+      // Своё сообщение RealtimeBridge уже вставил/подтвердил по clientId в кэше
+      // ленты: полный рефетч после каждой отправки не нужен (сеть + расшифровка).
+      // Чужое — перечитываем, как раньше (страховка от потерянных WS-событий).
+      if (!(session?.userId && env.senderUserId === session.userId)) await chatQuery.refetch();
       if (env.senderUserId && env.senderUserId !== session?.userId) {
         // Звук и вибрацию входящих играет RealtimeBridge (глобально, с учётом mute).
         // Квитанцию не постим сразу: только когда сообщение реально попадёт на экран
@@ -2893,14 +2931,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
    * Пилюля seeking видна, лента скрыта opacity-гейтом. Смена чата и жест
    * пользователя останавливают цикл (его позиция главнее).
    */
-  async function pageOlderUntilUnreadCovered(unreadSnap: number, lastReadSeqSnap: number): Promise<void> {
+  async function pageOlderUntilUnreadCovered(unreadSnap: number, lastReadSeqSnap: number, maxPages = SEEK_MAX_PAGES): Promise<void> {
     if (unreadBoundaryCovered(allMessagesRef.current, unreadSnap, lastReadSeqSnap)) return;
     const token = ++seekTokenRef.current;
     seekingRef.current = true;
     setSeeking(true);
     let pages = 0;
     let stalls = 0;
-    while (pages < SEEK_MAX_PAGES) {
+    while (pages < maxPages) {
       if (chatIdRef.current !== chatId || userScrolledRef.current) break;
       if (unreadBoundaryCovered(allMessagesRef.current, unreadSnap, lastReadSeqSnap)) break;
       if (!hasMoreRef.current) break;
@@ -2965,12 +3003,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (restoreDoneRef.current) return;
     const chatSnap = chatRef.current;
     if (!chatSnap) return;
-    // Кэш мог дать лишь часть окна: ждём серверный фетч максимум ~900 мс (дальше — что есть).
-    for (let i = 0; i < 9 && !queryFetchedRef.current; i += 1) {
-      if (userScrolledRef.current) break;
-      await sleepMs(100);
+    const cachedAtSettleStart = allMessagesRef.current.length > 0;
+    // Cache-first: локальная лента уже есть — позиционируемся по ней сразу,
+    // не дожидаясь серверного фетча (ответ мержится в allMessages на месте,
+    // структурный шаринг сохраняет строки). Сеть ждём только на холодном
+    // входе, когда показывать нечего и на экране скелетон: кэш мог дать лишь
+    // часть окна, максимум ~900 мс (дальше — что есть).
+    if (!allMessagesRef.current.length) {
+      for (let i = 0; i < 9 && !queryFetchedRef.current; i += 1) {
+        if (userScrolledRef.current) break;
+        await sleepMs(100);
+      }
+      if (chatIdRef.current !== chatId) return;
     }
-    if (chatIdRef.current !== chatId) return;
     restoreDoneRef.current = true;
     clearPendingScroll();
     // Единственная легальная точка снятия opacity-гейта в settle: позиция уже на цели.
@@ -2992,7 +3037,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       ? lastReadSnapshotRef.current
       : Math.max(0, Number(chatSnap.lastReadSeq ?? 0) || 0);
     if (unreadSnap > 0 && !msgTargetRef.current && !userScrolledRef.current) {
-      await pageOlderUntilUnreadCovered(unreadSnap, lastReadSeqSnap);
+      // С локальной лентой не гоняемся за границей непрочитанного по сети дольше
+      // двух страниц: открытие важнее идеальной позиции, остальное догрузит скролл.
+      // Холодный вход (кэша не было) сохраняет прежний бюджет.
+      await pageOlderUntilUnreadCovered(unreadSnap, lastReadSeqSnap, cachedAtSettleStart ? 2 : SEEK_MAX_PAGES);
       if (chatIdRef.current !== chatId) return;
     }
     msgs = allMessagesRef.current;
@@ -3047,23 +3095,44 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       }
       progScrollToIndex(landListIndex, false, 0.85);
       const firstUnreadLandId = firstUnreadIdRef.current;
-      await waitForOpenLanding(
-        () => Boolean(
-          (landTargetId && viewableIdsRef.current.has(landTargetId)) ||
-          (firstUnreadLandId && viewableIdsRef.current.has(firstUnreadLandId)),
-        ),
-        () => {
-          const r = viewableIndicesRef.current;
-          return r !== null && landListIndex >= r.min - 2 && landListIndex <= r.max + 2;
-        },
-      );
+      // Initial-индекс уже стоит ровно на цели (native inverted, конверсия с
+      // учётом будущего разделителя): лента в первом кадре там же — landing-poll
+      // не нужен. Если индексы разошлись (web ±1, топики/альбомы) — ждём, как раньше.
+      const alreadyLanded =
+        LIST_INVERTED &&
+        initialIndexRef.current?.chatId === chatId &&
+        initialIndexRef.current.index === landListIndex;
+      if (!alreadyLanded) {
+        await waitForOpenLanding(
+          () => Boolean(
+            (landTargetId && viewableIdsRef.current.has(landTargetId)) ||
+            (firstUnreadLandId && viewableIdsRef.current.has(firstUnreadLandId)),
+          ),
+          () => {
+            const r = viewableIndicesRef.current;
+            return r !== null && landListIndex >= r.min - 2 && landListIndex <= r.max + 2;
+          },
+        );
+      } else {
+        // Лента уже стоит на цели: короткое окно, чтобы layout-кадры первого
+        // показа не были приняты за жест пользователя.
+        markProgrammaticScroll(false);
+      }
       if (chatIdRef.current !== chatId) return;
       finishOpen();
       return;
     }
     // Прочитанный чат: явно встаём у конца. Inverted лента и так стартует с
-    // индекса 0 (без вреда), web на initialScrollIndex=последний мог бы
-    // приземлиться по оценкам высот — scrollToEnd даёт точный низ.
+    // индекса 0 (initialScrollIndex) — приземление уже в первом кадре, landing-poll
+    // не нужен. Web на initialScrollIndex=последний мог бы приземлиться по
+    // оценкам высот — там scrollToEnd и ожидание остаются.
+    if (LIST_INVERTED && initialIndexRef.current?.chatId === chatId && initialIndexRef.current.index === 0) {
+      // Уже у конца в первом кадре: без landing-poll, но с коротким окном
+      // подавления layout-кадров как «пользовательского» скролла.
+      markProgrammaticScroll(false);
+      finishOpen();
+      return;
+    }
     const issueAtBottom = Date.now();
     progScrollToEnd(false);
     await waitForOpenLanding(
@@ -3606,7 +3675,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     /* --- текст: optimistic update через useMutation --- */
     const clientId = makeClientId();
     const replyId = replyTo?.id;
-    const prevReply = replyTo;
     const postAsChannel = isChannel;
     hardClearInput();
     setReplyTo(null);
@@ -3631,11 +3699,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         sendMutation.mutate(
           { body, clientId, myUsername, replyId, asChannel: postAsChannel, scheme: isE2e ? 'e2e' : 'server' },
           {
-            onError: () => {
-              // Мутация откатила оптимистичный пузырь — возвращаем текст (и черновик) в композер, а не теряем ввод.
-              setText(body);
-              setTimeout(() => setText(body), 320);
-              if (prevReply) setReplyTo(prevReply);
+            onError: (err) => {
+              // Очередь оставила failed-пузырь с ручным повтором: текст в композер
+              // не возвращаем (он висел бы дважды) — только причина и отсчёт slowmode.
+              pushToast({ kind: 'error', message: sendErrorText(err) });
               haptics.error();
               sounds.error();
             },
@@ -4525,6 +4592,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   async function retryMessage(m: ViewMessage) {
     setSheetMessage(null);
     const clientId = m.clientId ?? m.id;
+    // Персистентная очередь: намерение живо (failed) — сбрасываем backoff и шлём.
+    // Пузырь уже в ленте, повтор идёт в фоне.
+    if (retryQueuedSend(clientId)) {
+      void flushSendQueue();
+      pushToast({ kind: 'info', message: 'Повторяем отправку' });
+      return;
+    }
     // Живая загрузка в этой сессии: байты в RAM — повторяем из неё же.
     const ram = uploadsRef.current.get(clientId) ?? uploadsRef.current.get(m.id);
     if (ram) {
@@ -4598,6 +4672,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }
 
   async function cancelPendingSend(m: ViewMessage) {
+    // Сначала намерение очереди: иначе фон дослал бы «отменённое» после рестарта.
+    removeQueuedSend(m.clientId ?? m.id);
     const item = (await kmeshV1List().catch(() => [])).find(
       (row) => (m.clientId && row.clientId === m.clientId) || (!m.clientId && row.msgUuid === m.id),
     );

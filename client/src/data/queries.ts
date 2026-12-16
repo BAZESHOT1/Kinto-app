@@ -8,10 +8,19 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tansta
 import * as api from './api';
 import type { Chat, Envelope, MiniApp, MiniStore, UserProfile } from './api';
 import { syncKv } from '../storage/kv';
-import { loadChatMessages, sendMessage, type ViewMessage } from './messaging';
+import { loadChatMessages, type ViewMessage } from './messaging';
 import { kmeshV1List } from './db';
 import { storage } from '../crypto/core';
 import { useStore } from '../state/useStore';
+import {
+  enqueueQueuedSend,
+  flushSendQueue,
+  insertQueuedOptimistic,
+  mergeQueuedSends,
+  pruneQueuedSends,
+  takeQueuedSendError,
+  useSendQueuePump,
+} from '../state/sendQueue';
 import { getServerChatKey, loadChatKey, peekServerChatKey } from './chatkit';
 import {
   getCachedArchivedChats,
@@ -119,6 +128,9 @@ async function prefetchChatKeys(chats: Array<{ id: string; encryption?: string }
 export function useChats() {
   const me = useStore((s) => s.me);
   const username = me?.username;
+  // Фоновый слив очереди отправки живёт, пока смонтирован список чатов
+  // (старт приложения/возврат в сеть) — намерения из прошлой сессии уходят сами.
+  useSendQueuePump();
   const query = useQuery({
     queryKey: [CHATS_KEY, username],
     queryFn: async () => {
@@ -240,8 +252,13 @@ export function useSetChatArchived() {
 export function useChatMessages(chat: Chat | null) {
   const qc = useQueryClient();
   const chatId = chat?.id;
+  // Насос очереди отправки живёт и на экране диалога: повтор после ошибки/перезапуска.
+  useSendQueuePump();
   React.useEffect(() => {
-    if (!chatId || useStore.getState().transportOnline || qc.getQueryData<ViewMessage[]>(['messages', chatId])?.length) return;
+    // Cache-first всегда, не только офлайн: на web синхронный слой может быть
+    // холодным для этого чата, но IndexedDB-снимок ленты всё равно быстрее сети.
+    // Уже загруженную ленту не трогаем; updatedAt: 0 оставляет фоновый рефетч.
+    if (!chatId || qc.getQueryData<ViewMessage[]>(['messages', chatId])?.length) return;
     void loadCachedMessages(chatId).then((cached) => {
       if (cached?.length && !qc.getQueryData<ViewMessage[]>(['messages', chatId])?.length) {
         qc.setQueryData(['messages', chatId], cached as ViewMessage[], { updatedAt: 0 });
@@ -260,8 +277,13 @@ export function useChatMessages(chat: Chat | null) {
         // доставкой не является — так неотправленное по kMesh показывалось как дошедшее.
         const confirmed = new Set(messages.filter((m) => !m.pending && m.clientId).map((m) => m.clientId));
         const reconciled = messages.filter((m) => !(m.pending && m.clientId && confirmed.has(m.clientId)));
-        saveMessages(chat.id, reconciled);
-        return reconciled;
+        // Сервер уже знает эти сообщения: снимаем их намерения с очереди отправки.
+        pruneQueuedSends(chat.id, reconciled);
+        // Ещё не отправленные намерения возвращаем в ленту: рефетч не должен
+        // выкидывать оптимистичный пузырь, пока сеть досылает.
+        const withQueued = mergeQueuedSends(chat.id, reconciled);
+        saveMessages(chat.id, withQueued);
+        return withQueued;
       } catch (error) {
         // Без интернета показываем последние сохранённые сообщения чата.
         const cached = await loadCachedMessages(chat.id);
@@ -289,78 +311,48 @@ export function useChatMessages(chat: Chat | null) {
 }
 
 /**
- * Отправка сообщения через useMutation с настоящим optimistic update:
- * cancelQueries → setQueryData → mutation → rollback onError → replace onSuccess.
+ * Отправка сообщения через useMutation: optimistic update + персистентная очередь.
+ * onMutate синхронно вставляет пузырь в ленту и пишет намерение в syncKv; сетевой
+ * путь (шифрование → раскладка конверта → POST) ведёт flushSendQueue в фоне, она же
+ * меняет статус пузыря: sending → sent / failed (ручной повтор).
  * Транспорт выбирает sendMessage: интернет → HTTP, иначе KMT/mesh/outbox.
  */
 export function useSendChatMessage(chatId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: {
+    mutationFn: async (input: {
       body: string;
       clientId: string;
       myUsername: string;
       replyId?: string;
       asChannel?: boolean;
       scheme?: 'e2e' | 'server';
-    }) =>
-      sendMessage(chatId, { text: input.body }, 'text', input.myUsername, {
+    }) => {
+      // Слив идемпотентен и дедуплицирует по clientId; ждём именно свою запись.
+      await flushSendQueue();
+      const error = takeQueuedSendError(input.clientId);
+      if (error) throw error;
+      return qc
+        .getQueryData<ViewMessage[]>(['messages', chatId])
+        ?.find((m) => (m.clientId ?? m.id) === input.clientId) ?? null;
+    },
+    onMutate: (input) => {
+      // Синхронно: намерение на диск, пузырь в ленту. Летящий рефетч не отменяем:
+      // его ответ проходит через mergeQueuedSends и пузырь не выкидывает.
+      const queued = enqueueQueuedSend({
         clientId: input.clientId,
+        chatId,
+        text: input.body,
+        myUsername: input.myUsername,
         replyTo: input.replyId,
         asChannel: input.asChannel,
         scheme: input.scheme,
-      }),
-    onMutate: async (input) => {
-      await qc.cancelQueries({ queryKey: ['messages', chatId] });
-      const previous = qc.getQueryData<ViewMessage[]>(['messages', chatId]);
-      const optimistic: ViewMessage = {
-        id: input.clientId,
-        clientId: input.clientId,
-        seq: Number.MAX_SAFE_INTEGER,
-        senderUsername: input.myUsername,
-        mine: true,
-        createdAt: new Date().toISOString(),
-        kind: 'text',
-        text: input.body,
-        replyTo: input.replyId ?? null,
-        scheme: input.scheme ?? 'server',
-        reactions: [],
-        delivered: false,
-        pending: true,
-        failed: false,
-        asChannel: input.asChannel,
-      };
-      const base = (Array.isArray(previous) ? previous : []).filter(
-        (m) => m.clientId !== input.clientId && m.id !== input.clientId,
-      );
-      const next = [...base, optimistic].sort(
-        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
-      );
-      qc.setQueryData<ViewMessage[]>(['messages', chatId], next);
-      saveMessages(chatId, next);
-      return { previous, clientId: input.clientId };
-    },
-    onError: (_error, _input, context) => {
-      if (context?.previous) {
-        qc.setQueryData(['messages', chatId], context.previous);
-        saveMessages(chatId, context.previous);
-      } else {
-        qc.setQueryData<ViewMessage[]>(['messages', chatId], (prev) =>
-          Array.isArray(prev) ? prev.filter((m) => m.clientId !== context?.clientId) : prev,
-        );
-      }
-    },
-    onSuccess: (message, _input, context) => {
-      const key = message.clientId ?? context?.clientId ?? message.id;
-      qc.setQueryData<ViewMessage[]>(['messages', chatId], (prev) => {
-        const list = Array.isArray(prev) ? prev : [];
-        const next = list.filter((m) => m.clientId !== key && m.id !== message.id && m.id !== key);
-        next.push(message);
-        next.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-        saveMessages(chatId, next);
-        return next;
       });
-      void qc.invalidateQueries({ queryKey: ['chats'] });
+      insertQueuedOptimistic(qc, queued);
+      return { clientId: input.clientId };
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [CHATS_KEY] });
     },
   });
 }

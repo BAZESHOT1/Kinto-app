@@ -4,8 +4,9 @@
  * затрагивается: компонент монтируется исключительно в narrow-ветке.
  *
  * Устройство:
- *  - один стеклянный контейнер (Glass, радиус 26): в облегчённом режиме
- *    Glass сам даёт плотную theme.glassStrong без BlurView;
+ *  - шапка прозрачна (без Glass/заливки): это оверлей над списком, строки чатов
+ *    видны и уезжают под неё; собственные поверхности есть только у контролов
+ *    (пилюля поиска, капсула, чипсы, раскрытое меню ⋯);
  *  - верхний ряд: [⋯ доп. действия] [центр flex-1] [лупа при капсуле] [+];
  *  - центр — якорь тура 'search' (ref/nativeID/onLayout приходят из chats.tsx):
  *    капсула соединения (ConnectionCapsule), поисковая пилюля или раскрытый
@@ -33,7 +34,6 @@ import Reanimated, {
 } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { useMotionScale } from '../../theme/perf';
-import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import { HeaderCreateMenu } from '../HeaderCreateMenu';
 import { useHaptics } from '../useHaptics';
 import type { ConnectionPhase } from '../ConnectionStatus';
@@ -159,11 +159,11 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
   };
 
   return (
-    <Glass
-      radius={26}
-      fill={GLASS_FILL_BUTTON}
-      style={[styles.container, theme.shadow]}
-    >
+    // Никакой заливки/размытия под всей шапкой: это прозрачный оверлей над
+    // списком чатов (строки видны и уходят под него). Свои поверхности
+    // остаются только у самих контролов: пилюля поиска, капсула соединения,
+    // чипсы-папки и раскрытое меню ⋯.
+    <View style={styles.container}>
       <View style={styles.topRow}>
         {props.searchOpen && props.onCloseSearch ? (
           <Pressable
@@ -272,7 +272,10 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
         style={[styles.extraClip, extraCollapsible.style]}
         pointerEvents={extraOpen ? 'auto' : 'none'}
       >
-        <View onLayout={extraCollapsible.onContentLayout} style={styles.extraInner}>
+        <View
+          onLayout={extraCollapsible.onContentLayout}
+          style={[styles.extraInner, { backgroundColor: theme.surface, borderColor: theme.line }]}
+        >
           <Pressable
             onPress={() => runExtra(props.onReadAll)}
             disabled={!props.unreadCount}
@@ -374,7 +377,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
       </Reanimated.View>
 
       {props.chips}
-    </Glass>
+    </View>
   );
 }
 
@@ -437,7 +440,6 @@ function FolderToggle({
 
 const styles = StyleSheet.create({
   container: {
-    borderRadius: 26,
     paddingHorizontal: 12,
     paddingTop: 12,
     paddingBottom: 6,
@@ -483,7 +485,14 @@ const styles = StyleSheet.create({
   },
   searchPillLabel: { fontSize: 15, fontWeight: '500', flexShrink: 1, minWidth: 0 },
   extraClip: { overflow: 'hidden' },
-  extraInner: { paddingTop: 8 },
+  // Раскрытое меню ⋯ — собственная поверхность (не фон шапки): строки меню
+  // читаются поверх уезжающих под шапку чатов.
+  extraInner: {
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: 'hidden',
+  },
   extraRow: {
     flexDirection: 'row',
     alignItems: 'center',
