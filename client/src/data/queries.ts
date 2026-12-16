@@ -271,6 +271,9 @@ export function useChatMessages(chat: Chat | null) {
     queryFn: async () => {
       if (!chat) return [];
       const me = useStore.getState().me;
+      // Уступаем кадр: reveal ленты (rAF из settle) должен отработать раньше
+      // расшифровки/сохранения первой страницы, иначе открытие замечает паузу.
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       try {
         const messages = await loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
         // «Часики» снимает только подтверждение: копия того же сообщения от Hub. Отсутствие в какой-либо очереди
