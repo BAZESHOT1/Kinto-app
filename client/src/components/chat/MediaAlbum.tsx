@@ -4,7 +4,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { Image as BlurImage } from 'expo-image';
 import { useTheme } from '../../theme/useTheme';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
+import { motion } from '../../theme/motion';
 import { Avatar } from '../Avatar';
 import { type ViewMessage } from '../../data/messaging';
 import { MediaLightbox } from './MediaMessage';
@@ -66,7 +67,7 @@ function AlbumTile({
       onLoaded(key, hit);
       return undefined;
     }
-    if (!userRequested && !isAutoLoadAllowed()) return undefined;
+    if (!userRequested && (!isAutoLoadAllowed() || !visible)) return undefined;
     void (async () => {
       try {
         const next = await loadMediaUri(message);
@@ -87,7 +88,7 @@ function AlbumTile({
     };
     // onLoaded намеренно не в зависимостях: загрузка идёт один раз на сообщение.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id, message.localPreview, message.file?.id, message.file?.key, saverActive, userRequested]);
+  }, [message.id, message.localPreview, message.file?.id, message.file?.key, saverActive, userRequested, visible]);
 
   const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
   // Экономия трафика: плитка ещё не загружена и не нажата — показываем заглушку, грузим по тапу.
@@ -197,7 +198,7 @@ export function MediaAlbum({
   const gridRef = React.useRef<View>(null);
   const theme = useTheme();
   const { width: screenW } = useWindowDimensions();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const [viewer, setViewer] = React.useState<{ id: string } | null>(null);
 
@@ -235,9 +236,9 @@ export function MediaAlbum({
   // Длительность видео (если в альбоме есть видео) недоступна без загрузки — показываем только фото.
   return (
     <MotiView
-      from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: mine ? 18 : 8 }}
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: mine ? 14 : 8 }}
       animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : { type: 'spring', damping: 24, stiffness: 260 }}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.enterSpring}
       style={[styles.row, mine && !post ? styles.rowMine : null, post && { justifyContent: 'center' as const }]}
     >
       {!mine && !post ? (

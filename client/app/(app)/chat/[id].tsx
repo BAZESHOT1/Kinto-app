@@ -2,6 +2,7 @@ import { useCallStore } from '../../../src/call/callStore';
 import { DirectChatResolver, chatHref, directPeerFromParam } from '../../../src/components/chat/DirectChatResolver';
 import { safeBack } from '../../../src/navigation/safeBack';
 import { syncKv } from '../../../src/storage/kv';
+import { recordChatReveal } from '../../../src/perf/metrics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -1038,7 +1039,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         setListShown(true);
         if (!revealLoggedRef.current) {
           revealLoggedRef.current = true;
-          console.log('[perf]', 'chatReveal', { chatId: chatIdRef.current, ms: Date.now() - openedAtRef.current });
+          const ms = Date.now() - openedAtRef.current;
+          console.log('[perf]', 'chatReveal', { chatId: chatIdRef.current, ms });
+          // Кольцевой буфер для скрытой панели производительности (последние 20).
+          recordChatReveal(chatIdRef.current, ms);
         }
       }
     });

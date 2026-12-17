@@ -14,6 +14,7 @@ import { humanError } from '../../data/queries';
 import { useStore } from '../../state/useStore';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
+import { CardsSkeleton } from '../skeletons/PageSkeletons';
 import { GlassCard } from '../settings/SettingsUI';
 
 const CHIPS = ['esp32', 'esp32c3', 'esp32s3', 'esp32c6', 'esp32c5'];
@@ -162,8 +163,8 @@ export function OtaPanel() {
 
   if (overview.isLoading) {
     return (
-      <View style={{ padding: 30, alignItems: 'center' }}>
-        <ActivityIndicator color={theme.accent} />
+      <View style={{ marginBottom: 12 }}>
+        <CardsSkeleton count={2} />
       </View>
     );
   }

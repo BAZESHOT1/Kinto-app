@@ -5,7 +5,6 @@
  */
 import React from 'react';
 import {
-  Animated,
   Modal,
   Platform,
   Pressable,
@@ -17,10 +16,10 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
+import Reanimated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
-import { usePerfReduced } from '../../theme/perf';
-import { useReducedMotion } from '../useReducedMotion';
+import { motion, springConfig } from '../../theme/motion';
+import { useEffectiveReduceMotion, usePerfReduced } from '../../theme/perf';
 import { GlassCard } from './SettingsUI';
 
 export type BadgeTone = 'accent' | 'success' | 'warning' | 'danger' | 'neutral';
@@ -109,36 +108,37 @@ export function ProgressBar({
 }) {
   const theme = useTheme();
   const palette = tonePalette(theme, tone);
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
-  const progress = React.useRef(new Animated.Value(reduced ? 1 : 0)).current;
+  // Заполнение анимируем scaleX (композитор, без layout на кадр) от левого края;
+  // скругление держит track с overflow: hidden. Раньше здесь был RN Animated
+  // с useNativeDriver:false (JS-поток) из-за анимации width в процентах.
+  const target = clamped / 100;
+  const progress = useSharedValue(reduced ? target : 0);
 
   React.useEffect(() => {
     if (reduced) {
-      progress.setValue(1);
-      return undefined;
+      progress.value = target;
+      return;
     }
-    progress.setValue(0);
-    const animation = Animated.spring(progress, {
-      toValue: 1,
-      damping: motion.softSpring.damping,
-      stiffness: motion.softSpring.stiffness,
-      mass: motion.softSpring.mass,
-      useNativeDriver: false,
-    });
-    animation.start();
-    return () => animation.stop();
-  }, [clamped, progress, reduced]);
+    progress.value = withSpring(target, springConfig(motion.softSpring));
+  }, [target, progress, reduced]);
+
+  const fillStyle = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.value }] }));
 
   return (
     <View style={[styles.track, { backgroundColor: theme.surfacePressed, height }]}>
-      <Animated.View
-        style={{
-          width: progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', `${clamped}%`] }),
-          height: '100%',
-          borderRadius: 999,
-          backgroundColor: palette.fg,
-        }}
+      <Reanimated.View
+        style={[
+          {
+            width: '100%',
+            height: '100%',
+            borderRadius: 999,
+            backgroundColor: palette.fg,
+            transformOrigin: 'left center',
+          },
+          fillStyle,
+        ]}
       />
     </View>
   );
@@ -233,7 +233,7 @@ export function SettingsModal({
   maxWidth?: number;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const perfReduced = usePerfReduced();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>

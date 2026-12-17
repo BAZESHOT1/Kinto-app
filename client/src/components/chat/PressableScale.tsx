@@ -7,7 +7,7 @@
 import React from 'react';
 import { Animated, Pressable, View, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
 import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 import { useHaptics } from '../useHaptics';
 
 type Props = PressableProps & {
@@ -23,7 +23,7 @@ export const PressableScale = React.forwardRef<View, Props>(function PressableSc
   { pressedScale = 0.97, containerStyle, haptic = true, onPress, onPressIn, onPressOut, disabled, children, ...rest },
   ref,
 ) {
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const haptics = useHaptics();
   const scale = React.useRef(new Animated.Value(1)).current;
 

@@ -20,14 +20,30 @@ import { decodeEnvelope, encodeEnvelope, SCHEME_SESSION } from '../kmesh/v2/enve
 import { onKmeshDataPayload, onKmeshDataSegment } from '../kmesh/v1/events';
 import { sendKmeshDataPayloadAsync } from '../kmesh/v1/runtime';
 import { useStore } from '../state/useStore';
-import { canSendViaMesh, emitMeshEnvelope, getMeshCapabilities } from './meshLink';
+import { canSendViaMesh, emitMeshEnvelope, getMeshCapabilities, getMeshRssi } from './meshLink';
+import {
+  average,
+  backoffDelayMs,
+  MESH_ADAPT_INTERVAL_MS,
+  MESH_PRIORITY,
+  MESH_SAMPLE_WINDOW,
+  nextWindow,
+  priorityForPath,
+  shouldPauseBulk,
+  successRate,
+  type MeshPriority,
+} from './meshAdaptive';
 
 export interface MeshHttpResponse {
   status: number;
   body: unknown;
 }
 
-type Pending = { resolve: (v: MeshHttpResponse | null) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = {
+  /** Завершение с учётом метрики (окно/backoff): единая точка и для ответа, и для таймаута. */
+  finish: (v: MeshHttpResponse | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 const pending = new Map<number, Pending>();
 const assemblies = new Map<number, { total: number; parts: Map<number, Uint8Array>; at: number }>();
 /** Неполная сборка живёт 60 с с ПОСЛЕДНЕГО сегмента (не с первого): длинное голосовое идёт минутами. */
@@ -54,8 +70,7 @@ const JOIN_HEDGE_MS = 7_000;
 const JOIN_WAIT_MS = 30_000;
 /** Чтение повторяется один раз: потеря любого пакета ответа губит ответ целиком. */
 const GET_ATTEMPT_MS = 25_000;
-/** Канал узкий (несколько пакетов в секунду): одновременно в эфире не больше двух запросов. */
-const MAX_IN_FLIGHT = 2;
+/** Канал узкий (несколько пакетов в секунду): окно 1–4 подстраивается под успехи/задержки. */
 /** Сколько ответ чтения считается свежим: фоновые опросы приложения не должны забивать эфир. */
 const FRESH_MS: Array<[RegExp, number]> = [
   // Файловый transfer: статус/куски всегда свежие (resume-сверка биткарты не терпит кэша).
@@ -105,25 +120,152 @@ function dueNow(key: string, every: number): boolean {
 const cache = new Map<string, { at: number; res: MeshHttpResponse }>();
 const sharing = new Map<string, Promise<MeshHttpResponse | null>>();
 let active = 0;
-const waiting: Array<{ urgent: boolean; run: () => void }> = [];
+interface Waiter {
+  priority: MeshPriority;
+  run: () => void;
+}
+const waiting: Waiter[] = [];
 
-/** Опросы (звонки, список чатов) ждут, пока идут действия пользователя. */
-function acquire(urgent: boolean): Promise<void> {
-  if (active < MAX_IN_FLIGHT) {
-    active += 1;
-    return Promise.resolve();
+/**
+ * Адаптивное состояние канала. Обновляется НЕ на каждый кадр, а по запросам
+ * и не чаще MESH_ADAPT_INTERVAL_MS: окно 1–4 по доле успехов и среднему RTT.
+ */
+const adaptive = {
+  window: 2,
+  samples: [] as boolean[],
+  rtts: [] as number[],
+  writes: [] as number[],
+  consecutiveFailures: 0,
+  lastAdaptAt: Date.now(),
+};
+let weakRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** RSSI из INFO (capabilities) или оценка по последнему скану, если провайдер ещё не передал его. */
+function meshRssiDbm(): number {
+  const direct = getMeshRssi();
+  if (Number.isFinite(direct) && direct < 0) return direct;
+  try {
+    let best = 0;
+    for (const module of useStore.getState().nearbyModules ?? []) {
+      const value = Number(module.rssi);
+      if (Number.isFinite(value) && value < 0 && (!best || value > best)) best = value;
+    }
+    return best;
+  } catch {
+    return 0;
   }
-  return new Promise((resolve) => {
-    const item = { urgent, run: () => { active += 1; resolve(); } };
-    const at = urgent ? waiting.findIndex((w) => !w.urgent) : -1;
-    if (at >= 0) waiting.splice(at, 0, item);
-    else waiting.push(item);
-  });
+}
+
+function recordWriteLatency(ms: number): void {
+  adaptive.writes.push(ms);
+  if (adaptive.writes.length > MESH_SAMPLE_WINDOW) adaptive.writes.shift();
+}
+
+/** Исход одного запроса: окно пересчитывается максимум раз в 5 с, не на каждый пакет. */
+function recordOutcome(ok: boolean, rttMs: number): void {
+  adaptive.samples.push(ok);
+  if (adaptive.samples.length > MESH_SAMPLE_WINDOW) adaptive.samples.shift();
+  adaptive.rtts.push(rttMs);
+  if (adaptive.rtts.length > MESH_SAMPLE_WINDOW) adaptive.rtts.shift();
+  if (ok) adaptive.consecutiveFailures = 0;
+  else adaptive.consecutiveFailures += 1;
+  const now = Date.now();
+  if (now - adaptive.lastAdaptAt < MESH_ADAPT_INTERVAL_MS || adaptive.samples.length < 4) return;
+  adaptive.lastAdaptAt = now;
+  const rate = successRate(adaptive.samples);
+  const avgRtt = average(adaptive.rtts);
+  const next = nextWindow(adaptive.window, rate, avgRtt);
+  if (next !== adaptive.window) {
+    adaptive.window = next;
+    console.log('[kmesh]', 'adaptive window', {
+      window: next,
+      rate: Math.round(rate * 100),
+      rttMs: Math.round(avgRtt),
+      writeMs: Math.round(average(adaptive.writes)),
+    });
+  }
+  pumpWaiting();
+}
+
+/**
+ * Снимок адаптивного состояния для логов/диагностики на устройстве:
+ * окно, доля успехов, средний RTT запроса и средняя латентность BLE-записи.
+ */
+export function meshAdaptiveSnapshot(): {
+  window: number;
+  successRate: number;
+  avgRttMs: number;
+  avgWriteMs: number;
+  consecutiveFailures: number;
+} {
+  return {
+    window: adaptive.window,
+    successRate: successRate(adaptive.samples),
+    avgRttMs: Math.round(average(adaptive.rtts)),
+    avgWriteMs: Math.round(average(adaptive.writes)),
+    consecutiveFailures: adaptive.consecutiveFailures,
+  };
+}
+
+function insertWaiter(item: Waiter): void {  // Высокий приоритет впереди, внутри класса — FIFO.
+  let at = waiting.length;
+  for (let i = 0; i < waiting.length; i += 1) {
+    if (waiting[i]!.priority < item.priority) {
+      at = i;
+      break;
+    }
+  }
+  waiting.splice(at, 0, item);
+}
+
+/** Запустить ожидающие, пока есть слоты; bulk при слабом сигнале ждут восстановления. */
+function pumpWaiting(): void {
+  while (waiting.length && active < adaptive.window) {
+    const rssi = meshRssiDbm();
+    const at = waiting.findIndex((item) => !shouldPauseBulk(rssi, item.priority));
+    if (at < 0) {
+      scheduleWeakRetry();
+      return;
+    }
+    const [item] = waiting.splice(at, 1);
+    item!.run();
+  }
+}
+
+function scheduleWeakRetry(): void {
+  if (weakRetryTimer) return;
+  // Слабый сигнал — не крутим цикл: проверяем раз в секунду, пока не восстановится.
+  weakRetryTimer = setTimeout(() => {
+    weakRetryTimer = null;
+    pumpWaiting();
+  }, 1_000);
+}
+
+/**
+ * Занять слот туннеля. Приоритет решает порядок в очереди, серия неудач даёт
+ * короткую экспоненциальную паузу, слабый сигнал придерживает только bulk.
+ */
+function acquire(priority: MeshPriority): Promise<void> {
+  const delay = backoffDelayMs(adaptive.consecutiveFailures, priority);
+  const ready = delay > 0 ? new Promise<void>((resolve) => setTimeout(resolve, delay)) : Promise.resolve();
+  return ready.then(
+    () =>
+      new Promise<void>((resolve) => {
+        insertWaiter({
+          priority,
+          run: () => {
+            active += 1;
+            resolve();
+          },
+        });
+        pumpWaiting();
+      }),
+  );
 }
 
 function release(): void {
-  active -= 1;
-  waiting.shift()?.run();
+  active = Math.max(0, active - 1);
+  pumpWaiting();
 }
 
 /** Пришло событие (новое сообщение и т.п.): следующие чтения должны идти за свежими данными. */
@@ -215,7 +357,7 @@ function handleEnvelope(bytes: Uint8Array): void {
     if (!item) return;
     pending.delete(Number(res.i));
     clearTimeout(item.timer);
-    item.resolve({ status: Number(res.s) || 0, body: res.b });
+    item.finish({ status: Number(res.s) || 0, body: res.b });
   } catch {
     /* чужой/повреждённый ответ */
   }
@@ -286,8 +428,11 @@ export function meshHttpAvailable(): boolean {
  * Выполнить API-запрос через mesh. Возвращает null, если туннель недоступен, запрос слишком велик
  * или истёк таймаут — вызывающий покажет обычную сетевую ошибку.
  */
-export async function meshHttpFetch(path: string, init: RequestInit = {}): Promise<MeshHttpResponse | null> {
+export async function meshHttpFetch(path: string, init: RequestInit = {}, opts: { voice?: boolean } = {}): Promise<MeshHttpResponse | null> {
   const method = String(init.method || 'GET').toUpperCase();
+  // Класс срочности: сообщения/чат HIGH, файловые куски LOW, фоновые опросы LOWEST.
+  // Голосовые части не должны стоять за bulk-очередью (mesh-part иначе LOW).
+  const priority = opts.voice ? MESH_PRIORITY.high : priorityForPath(path, method);
   // Фоновые опросы ждут, действия пользователя (в том числе «можно ли позвонить») идут вперёд.
   const urgent = !/^\/v1\/(calls\/active|chats(\?|$))/.test(path);
   // Звонки не ждут очереди: за большим ответом команда звонка могла стоять десятки секунд.
@@ -303,9 +448,10 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
       return { status: 200, body: { ok: true } };
     }
     // Запись идёт один раз (без повтора, чтобы не выполнить дважды) и сбрасывает кэш чтения.
-    await acquire(!/\/(view|receipt|typing)$/.test(path));
+    await acquire(priority);
     try {
-      return await sendOnce(path, init, REQUEST_TIMEOUT_MS);
+      // Voice-части уходят с флагом KL_QOS_VOICE в прошивке (приоритет в радио-очередях).
+      return await sendOnce(path, init, REQUEST_TIMEOUT_MS, opts.voice === true);
     } finally {
       // Служебные отметки (прочитано/просмотрено/печатает) данные не меняют и кэш не сбрасывают.
       if (!/\/(read|mesh-text|mesh-envelope|mesh-part|mesh-file(-part)?)$/.test(path)) invalidateMeshCache();
@@ -321,7 +467,7 @@ export async function meshHttpFetch(path: string, init: RequestInit = {}): Promi
   // Ленте и списку чатов старый ответ не отдаём: в сохранённых на телефоне уже есть пришедшее после него.
   if (every && !dueNow(key, every)) return /^\/v1\/chats(\/[^/?]+\/messages|\?|$)/.test(path) ? null : (hit?.res ?? null);
   const job = (async () => {
-    await acquire(urgent);
+    await acquire(priority);
     try {
       let res = await sendOnce(path, init, GET_ATTEMPT_MS);
       if (!res && urgent) res = await sendOnce(path, init, GET_ATTEMPT_MS);
@@ -370,11 +516,15 @@ function hedged(send: () => Promise<MeshHttpResponse | null>, attempts: number, 
 
 /** Запрос через указанное соединение, а не через рабочий модуль: пока владелец не разрешил доступ, рабочего модуля нет. */
 export function meshFetchVia(send: (part: Uint8Array) => boolean, path: string, init: RequestInit = {}): Promise<MeshHttpResponse | null> {
-  return sendOnce(path, init, REQUEST_TIMEOUT_MS, send);
+  return sendOnce(path, init, REQUEST_TIMEOUT_MS, false, send);
 }
 
 async function sendOnce(
-  path: string, init: RequestInit, timeoutMs: number, send: (part: Uint8Array) => boolean | Promise<boolean> = (part) => sendKmeshDataPayloadAsync(part, false),
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  voice = false,
+  send: (part: Uint8Array) => boolean | Promise<boolean> = (part) => sendKmeshDataPayloadAsync(part, voice),
 ): Promise<MeshHttpResponse | null> {
   const session = getSession();
   if (!session?.meshRelayKey) return null;
@@ -411,11 +561,21 @@ async function sendOnce(
 
   return new Promise<MeshHttpResponse | null>((resolve) => {
     const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    let recorded = false;
+    // Единая точка завершения: ответ, таймаут и обрыв записи одинаково попадают в метрику окна.
+    const finish = (value: MeshHttpResponse | null): void => {
+      if (!recorded) {
+        recorded = true;
+        recordOutcome(value !== null, Date.now() - startedAt);
+      }
+      resolve(value);
+    };
     const timer = setTimeout(() => {
       pending.delete(reqId);
-      resolve(null);
+      finish(null);
     }, timeoutMs);
-    pending.set(reqId, { resolve, timer });
+    pending.set(reqId, { finish, timer });
     // Сегменты уходят по одному, с ожиданием фактической записи в BLE:
     // iOS пишет с подтверждением, и «пачка» из десятков сегментов иначе
     // переполняет очередь модуля (устаревшие кадры отбрасываются).
@@ -426,7 +586,10 @@ async function sendOnce(
           failed = true;
           break;
         }
+        const writeStartedAt = Date.now();
         const ok = await send(part);
+        // Латентность BLE-записи: по ней видно деградацию канала раньше, чем по таймаутам.
+        recordWriteLatency(Date.now() - writeStartedAt);
         if (!ok) {
           failed = true;
           break;
@@ -437,7 +600,7 @@ async function sendOnce(
       if (!failed || !pending.has(reqId)) return;
       clearTimeout(timer);
       pending.delete(reqId);
-      resolve(null);
+      finish(null);
     })();
   });
 }
@@ -449,16 +612,20 @@ export function throwIfMeshError(response: MeshHttpResponse): void {
   throw new ApiError(response.status, b.error ?? 'mesh_http_error', b.message ?? 'mesh_http_error');
 }
 
+/** Строка очереди kMesh с меткой голосового: «\u0001c2v<rate>:<сек>:<base64url>» (формат ведёт voiceMesh.ts). */
+const isVoiceMarker = (text: string): boolean => /^\u0001c2v[12345]:/.test(text);
+
 /**
  * Текст без интернета: Hub сохраняет сообщение (шифрует серверным ключом чата) и рассылает его участникам.
  * true — Hub подтвердил сохранение.
  */
 export async function sendTextViaData(chatId: string, text: string, clientId?: string): Promise<boolean> {
-  if (text.length > LONG_TEXT_CHARS) return sendLongText(chatId, text, clientId ?? `long-${Date.now().toString(36)}`);
+  const voice = isVoiceMarker(text);
+  if (text.length > LONG_TEXT_CHARS) return sendLongText(chatId, text, clientId ?? `long-${Date.now().toString(36)}`, voice);
   const res = await meshHttpFetch(`/v1/chats/${encodeURIComponent(chatId)}/mesh-text`, {
     method: 'POST',
     body: JSON.stringify({ text, clientId }),
-  }).catch(() => null);
+  }, { voice }).catch(() => null);
   if (!res) return false;
   if (res.status >= 200 && res.status < 300) return true;
   // E2E-чат: Hub не шифрует за клиента — шифротекст собирает messaging.ts и отправляет sendEnvelopeViaData.
@@ -471,7 +638,7 @@ const PART_BYTES = 900;
 /** Какие части Hub уже подтвердил: повторная попытка продолжает с места обрыва. */
 const sentParts = new Map<string, Set<number>>();
 
-async function sendLongText(chatId: string, text: string, clientId: string): Promise<boolean> {
+async function sendLongText(chatId: string, text: string, clientId: string, voice = false): Promise<boolean> {
   const packed = deflateSync(utf8Encode(text), { level: 9 });
   const total = Math.ceil(packed.length / PART_BYTES);
   if (total > 160 || text.length > 125_000) return false;
@@ -483,7 +650,7 @@ async function sendLongText(chatId: string, text: string, clientId: string): Pro
     const body = JSON.stringify({ clientId, i, total, data: toB64(packed.subarray(i * PART_BYTES, (i + 1) * PART_BYTES)) });
     let res: MeshHttpResponse | null = null;
     for (let attempt = 0; attempt < 4 && !res; attempt += 1) {
-      res = await meshHttpFetch(`/v1/chats/${encodeURIComponent(chatId)}/mesh-part`, { method: 'POST', body }).catch(() => null);
+      res = await meshHttpFetch(`/v1/chats/${encodeURIComponent(chatId)}/mesh-part`, { method: 'POST', body }, { voice }).catch(() => null);
     }
     if (!res || res.status < 200 || res.status >= 300) return false;
     if ((res.body as { done?: boolean } | null)?.done) {

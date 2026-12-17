@@ -9,7 +9,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../../src/theme/useTheme';
 import { motion } from '../../../src/theme/motion';
-import { useReducedMotion } from '../../../src/components/useReducedMotion';
+import { useEffectiveReduceMotion } from '../../../src/theme/perf';
 import {
   GlassCard,
   SettingsPage,
@@ -232,7 +232,7 @@ function ExportDataSection() {
 
 export default function PrivacyScreen() {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const blocked = useBlockedUsers();
   const setBlock = useSetBlock();
   const me = useMe();
@@ -301,7 +301,7 @@ export default function PrivacyScreen() {
                     transition={
                       reduced
                         ? { type: 'timing', duration: 0 }
-                        : { ...motion.spring, delay: Math.min(index, 10) * motion.staggerStepMs }
+                        : { ...motion.enterSpring, delay: Math.min(index, 10) * motion.staggerStepMs }
                     }
                   >
                     <Pressable
@@ -432,7 +432,7 @@ export default function PrivacyScreen() {
                   transition={
                     reduced
                       ? { type: 'timing', duration: 0 }
-                      : { ...motion.spring, delay: Math.min(index, 10) * motion.staggerStepMs }
+                      : { ...motion.enterSpring, delay: Math.min(index, 10) * motion.staggerStepMs }
                   }
                 >
                   <View style={[styles.row, { borderBottomColor: theme.line }]}>

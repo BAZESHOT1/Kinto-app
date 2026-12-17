@@ -1,5 +1,5 @@
 /**
- * Капсула соединения для мобильной стеклянной шапки списка чатов (<900px).
+ * Капсула соединения для стеклянной шапки списка чатов.
  *
  * Данные — только реальные источники клиента, без выдуманных задержек/процентов:
  *  - useStore: transportOnline / transportGateway / transportDirectPeer /
@@ -9,7 +9,14 @@
  *    уже вычисленная в chats.tsx (connecting | updating | mesh | null);
  *  - useModuleConnection() (src/modules/ModuleProvider.tsx): connected, busy и
  *    info (ModuleInfo из src/modules/types.ts: name/publicId/hardwareId,
- *    role, gateway, mobile).
+ *    role, gateway, mobile, rssi, lora, clusterId, neighbors, access, ownerPrefix);
+ *  - ownership: info.access (прошивка 1.6+) с запасным сравнением ownerPrefix
+ *    с blePrefix аккаунта из оффлайн-кэша kmesh/v1/identity;
+ *  - владелец чужого модуля по имени — GET /v1/kmesh/v1/access (outgoing), когда
+ *    есть интернет; без него показываем «чужой модуль» без имени;
+ *  - баланс и цена 1 МБ — GET /v1/koin/me. Hub пока НЕ отдаёт цену за МБ в этом
+ *    ответе (она живёт только в админском конфиге), поэтому при её отсутствии
+ *    честно пишем «тарифицируется владельцем модуля», а не выдумываем число.
  *
  * «Потеря сети» выводится честно: тот же набор офлайн-флагов, но непрерывно
  * дольше 6 с (прецедент — settling в ModuleStatusPill) и без идущего
@@ -27,14 +34,20 @@ import Reanimated, {
   interpolate,
   useAnimatedStyle,
   useSharedValue,
+  withSpring,
   withTiming,
 } from 'react-native-reanimated';
+import { useQuery } from '@tanstack/react-query';
 import { useTheme } from '../../theme/useTheme';
 import { useMotionScale } from '../../theme/perf';
+import { useIsWide } from '../../theme/useIsWide';
 import { useStore } from '../../state/useStore';
 import { useModuleConnection } from '../../modules/ModuleProvider';
+import { loadCachedIdentity } from '../../kmesh/v1/identity';
+import { api, formatKoin, koinMacParts, koinPerMbPriceMilli } from '../../data/api';
+import type { ModuleInfo } from '../../modules/types';
 import type { ConnectionPhase } from '../ConnectionStatus';
-import { Glass, GLASS_FILL_BUTTON } from '../Glass';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
 
 export type MobileCapsuleKind = 'connecting' | 'updating' | 'mesh' | 'lost';
 
@@ -44,14 +57,48 @@ export interface MobileCapsuleDetailRow {
   value: string;
 }
 
+export type ModuleOwnership = 'own' | 'foreign' | 'unknown';
+export type LoraTone = 'ok' | 'off' | 'error' | 'unknown';
+
+export interface MobileCapsuleModule {
+  key: string;
+  /** Имя или публичный id модуля. */
+  title: string;
+  /** Последние 6 hex MAC (верхний регистр), если известны. */
+  mod6: string | null;
+  publicId?: string;
+  ownership: ModuleOwnership;
+  /** Имя владельца (без @), если удалось узнать из /v1/kmesh/v1/access. */
+  ownerUsername: string | null;
+  /** RSSI в dBm; null — нет данных. */
+  rssi: number | null;
+  /** 0..4 полоски сигнала. */
+  rssiBars: number;
+  loraTone: LoraTone;
+  loraLabel: string;
+  /** Кластер/канал: «SG-MESH · ch11» или реальный clusterId. */
+  clusterLabel: string;
+  channelLabel: string;
+  roleLabel: string;
+  gateway: boolean;
+  relay: boolean;
+  /** Сколько соседей видит модуль (из INFO), не хопы. */
+  neighbors: number | null;
+  battery: number | null;
+}
+
 export interface MobileCapsuleState {
   kind: MobileCapsuleKind;
   /** Короткая подпись состояния: «подключение…», «нет сети», «kMesh»… */
   label: string;
   /** Цвет точки статуса (токены темы: success/warning/accent/danger). */
   dotColor: string;
-  /** Строки раскрытых деталей — только известные значения. */
+  /** Подключённые модули (сейчас активный; массив — на будущее несколько). */
+  modules: MobileCapsuleModule[];
+  /** Строки раскрытых деталей для нет-mesh состояний — только известные значения. */
   rows: MobileCapsuleDetailRow[];
+  /** Цена 1 МБ через чужой модуль (милии KOIN) из /v1/koin/me, если Hub её отдал. */
+  pricePerMbMilli: number | null;
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -60,17 +107,24 @@ const ROLE_LABEL: Record<string, string> = {
   repeater: 'ретранслятор',
 };
 
-/** Замер высоты + анимация раскрытия (height/opacity, Reanimated). */
+/** Канал общей сети SG-MESH (прошивка: KL_MESH_CHANNEL 11). */
+const MESH_CHANNEL = 11;
+
+/** Замер высоты + пружинная анимация раскрытия (height/opacity, Reanimated). */
 export function useCollapsibleHeight(open: boolean) {
   const motionScale = useMotionScale();
   const [contentHeight, setContentHeight] = useState(0);
   const progress = useSharedValue(open ? 1 : 0);
 
   useEffect(() => {
-    progress.value = withTiming(open ? 1 : 0, {
-      duration: motionScale === 0 ? 0 : 240,
-      easing: Easing.out(Easing.cubic),
-    });
+    if (motionScale === 0) {
+      progress.value = open ? 1 : 0;
+      return;
+    }
+    // Раскрытие — пружиной (жидкость), закрытие — коротким timing: не задерживает шапку.
+    progress.value = open
+      ? withSpring(1, { damping: 18, stiffness: 220, mass: 0.8 })
+      : withTiming(0, { duration: 180, easing: Easing.out(Easing.cubic) });
   }, [open, motionScale, progress]);
 
   const style = useAnimatedStyle(
@@ -89,6 +143,101 @@ export function useCollapsibleHeight(open: boolean) {
   return { style, onContentLayout };
 }
 
+/* --------------------------------------------------------- данные модуля -- */
+
+/** RSSI dBm → 0..4 полоски (0 и положительные значения = нет данных). */
+export function rssiBars(rssi: number | null | undefined): number {
+  const v = Number(rssi);
+  if (!Number.isFinite(v) || v >= 0) return 0;
+  if (v >= -55) return 4;
+  if (v >= -70) return 3;
+  if (v >= -85) return 2;
+  if (v >= -100) return 1;
+  return 0;
+}
+
+export function loraView(lora: [number, number] | undefined, hasLoraHw: boolean): { tone: LoraTone; label: string } {
+  if (!Array.isArray(lora) || lora.length < 1) {
+    return hasLoraHw ? { tone: 'unknown', label: 'есть (нет данных)' } : { tone: 'off', label: 'нет' };
+  }
+  const [state, code] = lora;
+  if (state === 1) return { tone: 'ok', label: 'есть' };
+  if (state === 2) return { tone: 'error', label: code ? `ошибка (${code})` : 'ошибка' };
+  return { tone: 'off', label: 'нет' };
+}
+
+/** Владение модулем: access прошивки, затем сравнение префикса владельца с моим. */
+export function moduleOwnership(
+  info: ModuleInfo | null | undefined,
+  myPrefix: string | null,
+): ModuleOwnership {
+  if (!info) return 'unknown';
+  if (info.access === 'owner') return 'own';
+  const bound = Boolean(info.ownerPrefix && info.ownerPrefix !== '00000000');
+  if (info.access === 'guest' || info.access === 'none') return bound ? 'foreign' : 'unknown';
+  if (!bound) return 'unknown';
+  if (myPrefix && info.ownerPrefix?.toLowerCase() === myPrefix.toLowerCase()) return 'own';
+  return myPrefix ? 'foreign' : 'unknown';
+}
+
+function moduleMod6(info: ModuleInfo | null): string | null {
+  if (!info) return null;
+  const ble = info.bleMod6?.replace(/[^0-9a-f]/gi, '').slice(-6);
+  if (ble && ble.length === 6) return ble.toUpperCase();
+  return koinMacParts(info.hardwareId)?.mod6 ?? null;
+}
+
+function buildModuleView(
+  info: ModuleInfo,
+  ownership: ModuleOwnership,
+  ownerUsername: string | null,
+): MobileCapsuleModule {
+  const mod6 = moduleMod6(info);
+  const rssi = Number.isFinite(Number(info.rssi)) && Number(info.rssi) !== 0 ? Number(info.rssi) : null;
+  const lora = loraView(info.lora, Boolean(info.hw?.lb));
+  const cluster = info.clusterId && info.clusterId !== '0' ? info.clusterId : 'SG-MESH';
+  const roleLabel = info.role ? (ROLE_LABEL[info.role] ?? String(info.role)) : 'модуль';
+  return {
+    key: `${info.hardwareId}:${mod6 ?? ''}`,
+    title: info.name || info.publicId || mod6 || 'модуль',
+    mod6,
+    publicId: info.publicId,
+    ownership,
+    ownerUsername,
+    rssi,
+    rssiBars: rssiBars(rssi),
+    loraTone: lora.tone,
+    loraLabel: lora.label,
+    clusterLabel: cluster,
+    channelLabel: `ch${MESH_CHANNEL}`,
+    roleLabel,
+    gateway: Boolean(info.gateway || info.mobile),
+    relay: Boolean(info.relay || info.role === 'repeater'),
+    neighbors: Number.isFinite(Number(info.neighbors)) ? Number(info.neighbors) : null,
+    battery: Number.isFinite(Number(info.battery)) ? Number(info.battery) : null,
+  };
+}
+
+/** Префикс BLE аккаунта из оффлайн-кэша: нужен только как запасной признак владения. */
+function useMyBlePrefix(): string | null {
+  const [prefix, setPrefix] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void loadCachedIdentity()
+      .then((identity) => {
+        if (alive) setPrefix(identity?.blePrefix?.toLowerCase() ?? null);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return prefix;
+}
+
+/* Уведомление о чужом модуле показываем один раз на модуль за запуск приложения. */
+const paidNoticeShown = new Set<string>();
+
 /**
  * Состояние капсулы из реальных источников. null — обычная сеть (интернет),
  * центр шапки тогда занят поисковой пилюлей.
@@ -102,11 +251,61 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
   const directPeer = useStore((s) => s.transportDirectPeer);
   const transportModule = useStore((s) => s.transportModule);
   const poolGateway = useStore((s) => s.meshGateway);
+  const userId = useStore((s) => s.session?.userId ?? '');
   const moduleConnection = useModuleConnection();
+  const myPrefix = useMyBlePrefix();
 
   const info = moduleConnection.connected ? moduleConnection.info : null;
   const modulePresent = Boolean(transportModule) || moduleConnection.connected;
   const gatewayPath = storeGateway || poolGateway || Boolean(info?.gateway) || Boolean(info?.mobile);
+  const ownership = moduleOwnership(info, myPrefix);
+  const mod6 = moduleMod6(info);
+
+  // Имя владельца чужого модуля: только когда есть интернет и мы действительно гость.
+  const accessQuery = useQuery({
+    queryKey: ['kmesh-access', userId],
+    queryFn: () => api.kmeshAccess(),
+    enabled: Boolean(userId) && ownership === 'foreign' && online,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const ownerUsername =
+    (ownership === 'foreign'
+      ? accessQuery.data?.outgoing?.find((item) => {
+          const itemMod6 = item.mod6?.replace(/[^0-9a-f]/gi, '').slice(-6).toUpperCase();
+          const macMod6 = item.moduleMac?.replace(/[^0-9a-f]/gi, '').slice(-6).toUpperCase();
+          return Boolean(mod6) && (itemMod6 === mod6 || macMod6 === mod6);
+        })?.username
+      : null) ?? null;
+
+  // Цена за МБ/баланс нужны для честного уведомления и панели. Hub пока не
+  // отдаёт цену в /v1/koin/me — тогда число не показываем (см. шапку файла).
+  const koinQuery = useQuery({
+    queryKey: ['koin', 'me', userId],
+    queryFn: () => api.koinMe(),
+    enabled: Boolean(userId) && ownership === 'foreign',
+    staleTime: 60_000,
+    retry: false,
+  });
+  const pricePerMbMilli = koinPerMbPriceMilli(koinQuery.data);
+
+  const ownerSettled = !online || !userId || accessQuery.isFetched;
+  const priceSettled = !online || !userId || koinQuery.isFetched;
+  useEffect(() => {
+    if (ownership !== 'foreign' || !ownerSettled || !priceSettled) return;
+    const key = `${info?.ownerPrefix ?? ''}:${mod6 ?? ''}`;
+    if (!key || paidNoticeShown.has(key)) return;
+    paidNoticeShown.add(key);
+    const owner = ownerUsername ? ` @${ownerUsername}` : '';
+    const price = pricePerMbMilli;
+    useStore.getState().pushToast({
+      kind: 'info',
+      message:
+        price != null
+          ? `Вы подключены к модулю${owner}: ${formatKoin(price)} за 1 МБ трафика`
+          : `Вы подключены к модулю${owner}. Трафик тарифицируется владельцем модуля.`,
+    });
+  }, [ownership, ownerSettled, priceSettled, ownerUsername, pricePerMbMilli, info?.ownerPrefix, mod6]);
 
   // Кандидат в «потерю сети»: офлайн без модуля/шлюза/пира и без идущего
   // подключения модуля. transportKnown для этого непригоден (никогда не выставляется).
@@ -158,13 +357,8 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
           ? theme.accent
           : theme.warning;
 
-  const roleLabel = info?.role ? (ROLE_LABEL[info.role] ?? (typeof info.role === 'string' && info.role ? info.role : '')) : '';
-  const modulePart = info?.name || info?.publicId || (info?.hardwareId ? info.hardwareId.slice(-6).toUpperCase() : '');
-  const moduleValue = info ? (roleLabel && modulePart ? `${modulePart} · ${roleLabel}` : modulePart || roleLabel) : 'не подключён';
-
   const rows: MobileCapsuleDetailRow[] = [
     { key: 'server', label: 'Сервер', value: online ? 'в сети' : 'не в сети' },
-    ...(moduleValue ? [{ key: 'module', label: 'kMesh-модуль', value: moduleValue }] : []),
     {
       key: 'transport',
       label: 'Транспорт',
@@ -172,8 +366,12 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
     },
   ];
 
-  return { kind, label, dotColor, rows };
+  const modules = info ? [buildModuleView(info, ownership, ownerUsername)] : [];
+
+  return { kind, label, dotColor, modules, rows, pricePerMbMilli };
 }
+
+/* ------------------------------------------------------------- компоненты -- */
 
 /** Центральная пилюля «Kinto · состояние»: тап раскрывает детали под шапкой. */
 export function ConnectionCapsule({
@@ -215,38 +413,185 @@ export function ConnectionCapsule({
   );
 }
 
-/** Раскрываемые строки деталей соединения (реальные значения, высота анимируется). */
+/** Полоски сигнала 0..4 + подпись dBm. */
+function SignalMeter({ bars, dbm, color }: { bars: number; dbm: number | null; color: string }) {
+  const theme = useTheme();
+  return (
+    <View style={styles.signal} accessibilityLabel={dbm == null ? 'Сигнал: нет данных' : `Сигнал ${dbm} dBm, ${bars} из 4`}>
+      <View style={styles.signalBars}>
+        {[0, 1, 2, 3].map((i) => (
+          <View
+            key={i}
+            style={[
+              styles.signalBar,
+              { height: 4 + i * 3, backgroundColor: i < bars ? color : theme.line },
+            ]}
+          />
+        ))}
+      </View>
+      <Text style={[styles.metricValue, { color: theme.textPrimary }]}>
+        {dbm == null ? 'нет данных' : `${Math.round(dbm)} dBm`}
+      </Text>
+    </View>
+  );
+}
+
+function toneColor(tone: LoraTone, theme: ReturnType<typeof useTheme>): string {
+  return tone === 'ok' ? theme.success : tone === 'error' ? theme.danger : tone === 'off' ? theme.textSecondary : theme.textDisabled;
+}
+
+/** Цвет полосок по силе сигнала: сильный — success, средний — warning, слабый — danger. */
+function rssiColor(bars: number, theme: ReturnType<typeof useTheme>): string {
+  if (bars >= 3) return theme.success;
+  if (bars === 2) return theme.warning;
+  if (bars === 1) return theme.danger;
+  return theme.textDisabled;
+}
+
+/** Одна строка модуля в раскрытой панели: имя, метрики, владение. */
+function ModuleDetailsRow({ module: m }: { module: MobileCapsuleModule }) {
+  const theme = useTheme();
+  const own = m.ownership === 'own';
+  const foreign = m.ownership === 'foreign';
+  const ownerText = foreign
+    ? m.ownerUsername
+      ? `Чужой модуль · @${m.ownerUsername}`
+      : 'Чужой модуль'
+    : own
+      ? 'Ваш модуль'
+      : 'Владение не определено';
+
+  const metric = (label: string, value: React.ReactNode) => (
+    <View style={styles.metric} key={label}>
+      <Text style={[styles.metricLabel, { color: theme.textSecondary }]}>{label}</Text>
+      {typeof value === 'string' || typeof value === 'number' ? (
+        <Text style={[styles.metricValue, { color: theme.textPrimary }]}>{value}</Text>
+      ) : (
+        value
+      )}
+    </View>
+  );
+
+  return (
+    <View style={styles.moduleRow}>
+      <View style={styles.moduleHead}>
+        <Ionicons name="hardware-chip-outline" size={16} color={theme.accent} />
+        <Text numberOfLines={1} style={[styles.moduleTitle, { color: theme.textPrimary }]}>
+          {m.title}
+        </Text>
+        {m.mod6 ? (
+          <View style={[styles.mod6Chip, { borderColor: theme.line }]}>
+            <Text style={[styles.mod6Text, { color: theme.textSecondary }]}>{m.mod6}</Text>
+          </View>
+        ) : null}
+        <View style={[styles.roleBadge, { backgroundColor: theme.accentSoft }]}>
+          <Text style={[styles.roleBadgeText, { color: theme.accent }]}>{m.roleLabel}</Text>
+        </View>
+      </View>
+
+      <View style={styles.metricsGrid}>
+        {metric('Сигнал', <SignalMeter bars={m.rssiBars} dbm={m.rssi} color={rssiColor(m.rssiBars, theme)} />)}
+        {metric('LoRa', <Text style={[styles.metricValue, { color: toneColor(m.loraTone, theme) }]}>{m.loraLabel}</Text>)}
+        {metric('Кластер', `${m.clusterLabel} · ${m.channelLabel}`)}
+        {metric('Роль', m.gateway ? 'шлюз' : m.relay ? 'ретранслятор' : m.roleLabel)}
+        {m.neighbors != null ? metric('Соседи', String(m.neighbors)) : null}
+        {m.battery != null && m.battery > 0 ? metric('Батарея', `${Math.round(m.battery)}%`) : null}
+      </View>
+
+      <Text style={[styles.ownerLine, { color: foreign ? theme.warning : own ? theme.success : theme.textSecondary }]}>
+        {ownerText}
+      </Text>
+    </View>
+  );
+}
+
+/**
+ * Раскрываемая панель под шапкой: Glass-карточка на всю ширину шапки,
+ * высота анимируется, содержимое обновляется живьём вместе с INFO модуля.
+ */
 export function ConnectionDetails({
-  rows,
+  state,
   expanded,
 }: {
-  rows: MobileCapsuleDetailRow[];
+  state: MobileCapsuleState;
   expanded: boolean;
 }) {
   const theme = useTheme();
+  const wide = useIsWide();
   const collapsible = useCollapsibleHeight(expanded);
-  if (!rows.length) return null;
+  const userId = useStore((s) => s.session?.userId ?? '');
+  const koinQuery = useQuery({
+    queryKey: ['koin', 'me', userId],
+    queryFn: () => api.koinMe(),
+    enabled: expanded && Boolean(userId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const price = koinPerMbPriceMilli(koinQuery.data) ?? state.pricePerMbMilli;
+  const foreign = state.modules.some((m) => m.ownership === 'foreign');
+  const own = state.modules.length > 0 && state.modules.every((m) => m.ownership === 'own');
+  const balanceMilli = koinQuery.data?.balanceMilli;
+  const balanceText =
+    balanceMilli != null
+      ? formatKoin(balanceMilli)
+      : koinQuery.isError
+        ? 'нет связи'
+        : koinQuery.isFetching
+          ? '…'
+          : '—';
+
+  const tariffText = own
+    ? 'бесплатно · ваш модуль'
+    : foreign
+      ? price != null
+        ? `${formatKoin(price)} за 1 МБ`
+        : 'тарифицируется владельцем модуля'
+      : 'не определена';
+
   return (
     <Reanimated.View
       style={[styles.detailsClip, collapsible.style]}
       pointerEvents={expanded ? 'auto' : 'none'}
+      accessibilityElementsHidden={!expanded}
+      importantForAccessibility={expanded ? 'auto' : 'no-hide-descendants'}
     >
-      <View
-        onLayout={collapsible.onContentLayout}
-        style={[styles.detailsInner, { borderColor: theme.line }]}
-      >
-        {rows.map((row) => (
-          <View key={row.key} style={styles.detailRow}>
-            <Text numberOfLines={1} style={[styles.detailLabel, { color: theme.textSecondary }]}>
-              {row.label}
-            </Text>
-            <View style={styles.detailValueWrap}>
-              <Text numberOfLines={1} style={[styles.detailValue, { color: theme.textPrimary }]}>
-                {row.value}
-              </Text>
+      <View onLayout={collapsible.onContentLayout} style={styles.detailsMeasure}>
+        <Glass radius={18} fill={GLASS_FILL_DOCK} style={styles.detailsCard}>
+          <View style={[styles.detailsBody, wide && styles.detailsBodyWide]}>
+            <View style={styles.detailsMain}>
+              {state.modules.map((m) => (
+                <ModuleDetailsRow key={m.key} module={m} />
+              ))}
+              {state.modules.length === 0
+                ? state.rows.map((row) => (
+                    <View key={row.key} style={styles.detailRow}>
+                      <Text numberOfLines={1} style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                        {row.label}
+                      </Text>
+                      <View style={styles.detailValueWrap}>
+                        <Text numberOfLines={1} style={[styles.detailValue, { color: theme.textPrimary }]}>
+                          {row.value}
+                        </Text>
+                      </View>
+                    </View>
+                  ))
+                : null}
             </View>
+
+            {state.modules.length > 0 ? (
+              <View style={[styles.tariffBlock, { borderColor: theme.line }, wide && styles.tariffBlockWide]}>
+                <Text style={[styles.tariffLabel, { color: theme.textSecondary }]}>ТАРИФИКАЦИЯ</Text>
+                <Text style={[styles.tariffValue, { color: foreign ? theme.warning : theme.textPrimary }]}>{tariffText}</Text>
+                <View style={styles.balanceRow}>
+                  <Ionicons name="wallet-outline" size={14} color={theme.textSecondary} />
+                  <Text style={[styles.balanceLabel, { color: theme.textSecondary }]}>Баланс</Text>
+                  <Text style={[styles.balanceValue, { color: theme.textPrimary }]}>{balanceText}</Text>
+                </View>
+                <Text style={[styles.freeHint, { color: theme.textSecondary }]}>Ваши модули бесплатны.</Text>
+              </View>
+            ) : null}
           </View>
-        ))}
+        </Glass>
       </View>
     </Reanimated.View>
   );
@@ -267,7 +612,34 @@ const styles = StyleSheet.create({
   brand: { fontSize: 13.5, fontWeight: '800', flexShrink: 0 },
   stateLabel: { fontSize: 12.5, fontWeight: '600', flexShrink: 1, minWidth: 0 },
   detailsClip: { overflow: 'hidden' },
-  detailsInner: { borderTopWidth: StyleSheet.hairlineWidth, marginTop: 10, paddingTop: 8 },
+  detailsMeasure: { paddingTop: 8 },
+  detailsCard: { width: '100%', paddingHorizontal: 12, paddingVertical: 10 },
+  detailsBody: { gap: 10 },
+  detailsBodyWide: { flexDirection: 'row', alignItems: 'flex-start', gap: 16 },
+  detailsMain: { flex: 1, minWidth: 0 },
+  moduleRow: { gap: 7 },
+  moduleHead: { flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 },
+  moduleTitle: { fontSize: 14, fontWeight: '700', flexShrink: 1, minWidth: 0 },
+  mod6Chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 6, paddingHorizontal: 5, paddingVertical: 1 },
+  mod6Text: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.4 },
+  roleBadge: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  roleBadgeText: { fontSize: 10.5, fontWeight: '700' },
+  metricsGrid: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, rowGap: 7 },
+  metric: { minWidth: 92, gap: 2 },
+  metricLabel: { fontSize: 10.5, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.3 },
+  metricValue: { fontSize: 12.5, fontWeight: '600' },
+  signal: { flexDirection: 'row', alignItems: 'flex-end', gap: 6 },
+  signalBars: { flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 14 },
+  signalBar: { width: 3, borderRadius: 1.5 },
+  ownerLine: { fontSize: 11.5, fontWeight: '600' },
+  tariffBlock: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 9, gap: 5 },
+  tariffBlockWide: { width: 230, borderTopWidth: 0, borderLeftWidth: StyleSheet.hairlineWidth, paddingTop: 0, paddingLeft: 16 },
+  tariffLabel: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.5 },
+  tariffValue: { fontSize: 13.5, fontWeight: '700' },
+  balanceRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  balanceLabel: { fontSize: 12, fontWeight: '600' },
+  balanceValue: { fontSize: 12.5, fontWeight: '700', marginLeft: 'auto' },
+  freeHint: { fontSize: 11.5, lineHeight: 15 },
   detailRow: {
     flexDirection: 'row',
     alignItems: 'center',

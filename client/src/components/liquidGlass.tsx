@@ -5,6 +5,28 @@ import type { StyleProp, ViewStyle } from 'react-native';
 export const LIQUID_GLASS_SUPPORTED = false;
 /** Нативной вью стекла вне iOS нет. */
 export const NATIVE_GLASS_VIEW = false;
+/** Рендер нативной вью: только iOS (здесь — нет). */
+export const LIQUID_GLASS_RENDER = false;
+
+export interface LiquidGlassDiagnostics {
+  platform: string;
+  iosMajor: number;
+  nativeModule: boolean;
+  nativeIsAvailable: boolean | undefined;
+  supported: boolean;
+  renderNative: boolean;
+}
+
+export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
+  return {
+    platform: 'other',
+    iosMajor: 0,
+    nativeModule: false,
+    nativeIsAvailable: undefined,
+    supported: false,
+    renderNative: false,
+  };
+}
 
 export interface LiquidGlassProps {
   children?: React.ReactNode;

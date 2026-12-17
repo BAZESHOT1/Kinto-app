@@ -57,6 +57,7 @@ import { Avatar } from '../../src/components/Avatar';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
+import { createSpringCell } from '../../src/components/lists/SpringCell';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
 import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
@@ -81,7 +82,7 @@ import { useVoiceCapsuleVisible } from '../../src/components/chat/voicePlayback'
 import { syncKv } from '../../src/storage/kv';
 import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
 import { beginChatOpenTransition, clearChatOpenTransition, useChatOpenTransition } from '../../src/components/chat/chatOpenTransition';
-import { getMotionScale, useMotionScale } from '../../src/theme/perf';
+import { getMotionScale, useEffectiveReduceMotion, useMotionScale } from '../../src/theme/perf';
 import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
 import type { OverlayFrame } from '../../src/components/chat/FloatingActionOverlay';
@@ -99,7 +100,6 @@ import Reanimated, {
 import { prefetchTopChats } from '../../src/storage/messages';
 import { motion } from '../../src/theme/motion';
 import { useHaptics } from '../../src/components/useHaptics';
-import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { useStore } from '../../src/state/useStore';
 import { invalidateMeshCache } from '../../src/modules/meshHttp';
 import { onKmeshFeed, onKmeshHistory } from '../../src/kmesh/v1/events';
@@ -482,6 +482,32 @@ const SWIPE_RIGHT_PAD = 10;
 const swipeActionsWidth = (count: number) =>
   SWIPE_RIGHT_PAD + count * SWIPE_BUTTON_W + Math.max(0, count - 1) * SWIPE_BUTTON_GAP;
 
+/* Действия свайпа настраиваются порядком в этом массиве (слева направо).
+ * Значение по умолчанию можно переопределить в syncKv `sg:swipe-actions`
+ * (JSON-массив ключей) — UI настроек не требуется, порядок читается при
+ * монтировании строки. Недоступные действия отфильтровываются: «прочитать»
+ * только при непрочитанных, «архив»/«удалить» — по наличию колбэка/права. */
+type SwipeActionKey = 'pin' | 'mute' | 'read' | 'archive' | 'delete';
+const SWIPE_ACTIONS_KEY = 'sg:swipe-actions';
+const SWIPE_ACTION_ORDER_DEFAULT: SwipeActionKey[] = ['pin', 'mute', 'read', 'delete'];
+const SWIPE_ACTION_KEYS: SwipeActionKey[] = ['pin', 'mute', 'read', 'archive', 'delete'];
+
+function loadSwipeActionOrder(): SwipeActionKey[] {
+  try {
+    const raw = syncKv.getJSON<unknown>(SWIPE_ACTIONS_KEY);
+    if (Array.isArray(raw)) {
+      const order = raw.filter((key): key is SwipeActionKey => SWIPE_ACTION_KEYS.includes(key as SwipeActionKey));
+      // pin и delete обязательны: без них ломается full-swipe и удаление.
+      if (order.includes('pin') && order.includes('delete')) return order;
+    }
+  } catch {
+    /* хранилище недоступно — порядок по умолчанию */
+  }
+  return SWIPE_ACTION_ORDER_DEFAULT;
+}
+/** Читается один раз на модуль: смена порядка применяется после перезапуска. */
+const SWIPE_ACTION_ORDER = loadSwipeActionOrder();
+
 /* Нелинейный rubber-band: дисплейная дистанция — НЕ 1:1 за пальцем, а кривая
  * от СЫРОЙ (raw) дистанции пальца u=|raw|/W ∈ [0, 1.3]:
  *   u ≤ 0.6:  d = u                       (1:1, пороги 40%/60% не меняются)
@@ -494,10 +520,12 @@ const swipeActionsWidth = (count: number) =>
  * по СЫРОЙ дистанции (75% full-swipe, 40%/60% окна), не по дисплейной.
  * Числа кривой продублированы инлайн в ворклетах жеста (Reanimated). */
 
+// Снап свайпа: чуть жёстче softSpring + velocity жеста (см. onEnd) и
+// overshootClamping, чтобы ряд не выезжал за границу зоны действий.
 const SWIPE_SPRING = {
-  damping: motion.softSpring.damping,
-  stiffness: motion.softSpring.stiffness,
-  mass: motion.softSpring.mass,
+  damping: motion.snapSpring.damping,
+  stiffness: motion.snapSpring.stiffness,
+  mass: motion.snapSpring.mass,
 };
 
 /** Ряд чата со свайпом влево: закрепить, без звука, удалить. Только смартфон.
@@ -525,6 +553,10 @@ function SwipeChatRow(props: {
   onOpenChange: (id: string | null) => void;
   onTogglePin: () => void;
   onToggleMute: () => void;
+  /** Отметить чат прочитанным (кнопка «Прочитать»). */
+  onMarkRead: () => void;
+  /** Убрать чат в архив (кнопка «Архив», если включена в порядке). */
+  onArchive?: () => void;
   onDelete: () => void;
   onOpen: () => void;
   onMenu: (frame?: OverlayFrame) => void;
@@ -533,10 +565,10 @@ function SwipeChatRow(props: {
   /** Свайп завершён (release/terminate). */
   onSwipeEnd?: () => void;
 }) {
-  const { chat, title, myUsername, unread, pinned, muted, open, onOpenChange, onTogglePin, onToggleMute, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
+  const { chat, title, myUsername, unread, pinned, muted, open, onOpenChange, onTogglePin, onToggleMute, onMarkRead, onArchive, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
   const theme = useTheme();
   const haptics = useHaptics();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const motionScale = useMotionScale();
   // Reduced motion / облегчённый режим: без пружин, снап мгновенно.
   const instant = reduced || motionScale === 0;
@@ -546,15 +578,28 @@ function SwipeChatRow(props: {
   const canRemove = chat.type !== 'support' && chat.type !== 'saved';
   const dangerLabel = leave ? 'Выйти' : 'Удалить';
   const dangerA11y = leave ? `Выйти из чата ${title}` : `Удалить чат ${title}`;
-  const actionCount = canRemove ? 3 : 2;
+  // Состав и порядок кнопок: конфиг + фильтр доступности (см. SWIPE_ACTION_ORDER).
+  const actions = SWIPE_ACTION_ORDER.filter((key) => {
+    if (key === 'delete') return canRemove;
+    if (key === 'read') return unread > 0;
+    if (key === 'archive') return Boolean(onArchive) && chat.type !== 'saved';
+    return true;
+  });
+  const actionCount = actions.length;
   const actionWidth = swipeActionsWidth(actionCount);
   /* Старт reveal-окна каждой кнопки: дистанция от правого края зоны до
    * ПРАВОГО края кнопки (центр кнопки − ширина/2). Кнопка проявляется, пока
    * правый край ряда проходит её ширину: segLocal=(display−start)/BUTTON_W.
-   * Delete (idx справа) — первой, Pin (слева) — последней. */
-  const pinRevealStart = SWIPE_RIGHT_PAD + (actionCount - 1) * (SWIPE_BUTTON_W + SWIPE_BUTTON_GAP);
-  const muteRevealStart = SWIPE_RIGHT_PAD + Math.max(0, actionCount - 2) * (SWIPE_BUTTON_W + SWIPE_BUTTON_GAP);
-  const deleteRevealStart = SWIPE_RIGHT_PAD;
+   * Правая кнопка (индекс n−1) проявляется первой. */
+  const revealStartOf = (key: SwipeActionKey) => {
+    const index = actions.indexOf(key);
+    return index < 0 ? Number.POSITIVE_INFINITY : SWIPE_RIGHT_PAD + (actionCount - 1 - index) * (SWIPE_BUTTON_W + SWIPE_BUTTON_GAP);
+  };
+  const pinRevealStart = revealStartOf('pin');
+  const muteRevealStart = revealStartOf('mute');
+  const readRevealStart = revealStartOf('read');
+  const archiveRevealStart = revealStartOf('archive');
+  const deleteRevealStart = revealStartOf('delete');
   // Локальный примитив для ворклетов reveal-стилей (захват по значению).
   const btnW = SWIPE_BUTTON_W;
 
@@ -603,7 +648,7 @@ function SwipeChatRow(props: {
     (shouldOpen: boolean) => {
       const target = shouldOpen ? -actionWidth : 0;
       targetPxRef.current = target;
-      tx.value = instant ? target : withSpring(target, SWIPE_SPRING);
+      tx.value = instant ? target : withSpring(target, { ...SWIPE_SPRING, overshootClamping: true });
     },
     [actionWidth, instant, tx],
   );
@@ -677,7 +722,7 @@ function SwipeChatRow(props: {
     targetPxRef.current = desired;
     // Активный драг не перехватываем: исход определит onEnd/onFinalize.
     if (gestureActive.value) return;
-    tx.value = instant ? desired : withSpring(desired, SWIPE_SPRING);
+    tx.value = instant ? desired : withSpring(desired, { ...SWIPE_SPRING, overshootClamping: true });
   }, [open, actionWidth, instant, tx, gestureActive]);
 
   // Смена закрепления переносит ряд в другую секцию: закрываем свайп,
@@ -763,6 +808,22 @@ function SwipeChatRow(props: {
   const muteActionStyle = useAnimatedStyle(() => {
     const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
     const segLocal = Math.min(1, Math.max(0, (displayMag - muteRevealStart) / btnW));
+    return {
+      opacity: segLocal,
+      transform: [{ scale: 0.7 + 0.3 * segLocal }],
+    };
+  });
+  const readActionStyle = useAnimatedStyle(() => {
+    const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
+    const segLocal = Math.min(1, Math.max(0, (displayMag - readRevealStart) / btnW));
+    return {
+      opacity: segLocal,
+      transform: [{ scale: 0.7 + 0.3 * segLocal }],
+    };
+  });
+  const archiveActionStyle = useAnimatedStyle(() => {
+    const displayMag = Math.min(actionWidth, Math.max(0, -tx.value));
+    const segLocal = Math.min(1, Math.max(0, (displayMag - archiveRevealStart) / btnW));
     return {
       opacity: segLocal,
       transform: [{ scale: 0.7 + 0.3 * segLocal }],
@@ -867,7 +928,17 @@ function SwipeChatRow(props: {
       else if (startedOpen) shouldOpen = rawMag > actionWidth * 0.6;
       else shouldOpen = rawMag > actionWidth * 0.4;
       const target = shouldOpen ? -actionWidth : 0;
-      tx.value = instant ? target : withSpring(target, { damping: springDamping, stiffness: springStiffness, mass: springMass });
+      // Скорость пальца подхватывает пружина: снап догоняет жест, а не стартует с нуля.
+      const snapVelocity = Math.max(-2500, Math.min(2500, vel));
+      tx.value = instant
+        ? target
+        : withSpring(target, {
+            damping: springDamping,
+            stiffness: springStiffness,
+            mass: springMass,
+            velocity: snapVelocity,
+            overshootClamping: true,
+          });
       runOnJS(notifySettled)(shouldOpen);
     })
     .onFinalize(() => {
@@ -876,7 +947,14 @@ function SwipeChatRow(props: {
       if (gestureActive.value && !settled.value) {
         const startedOpen = startTx.value <= -actionWidth * 0.4;
         const target = startedOpen ? -actionWidth : 0;
-        tx.value = instant ? target : withSpring(target, { damping: springDamping, stiffness: springStiffness, mass: springMass });
+        tx.value = instant
+          ? target
+          : withSpring(target, {
+              damping: springDamping,
+              stiffness: springStiffness,
+              mass: springMass,
+              overshootClamping: true,
+            });
         runOnJS(notifySettled)(startedOpen);
       }
       pinArm.value = 0;
@@ -920,72 +998,129 @@ function SwipeChatRow(props: {
           ]}
         >
           {/* Сквирклы плавают в прозрачной зоне (виден фон списка): двухтоновые —
-              мягкий тинт фона + насыщенная иконка/подпись, тач-цель ≥44 (64×52). */}
-          <Reanimated.View style={[pinActionStyle, styles.swipeActionSlot]}>
-            <Pressable
-              onPress={() => runAction(onTogglePin)}
-              accessibilityRole="button"
-              accessibilityLabel={pinned ? 'Открепить чат' : 'Закрепить чат'}
-              style={({ pressed }) => [
-                styles.swipeAction,
-                { backgroundColor: theme.accentSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
-              ]}
-            >
-              <Reanimated.View
-                pointerEvents="none"
-                style={[pinGlowStyle, styles.swipePinGlow, { backgroundColor: theme.accent }]}
-              />
-              <Reanimated.View style={pinIconStyle}>
-                <Ionicons name={pinned ? 'pin-outline' : 'pin'} size={18} color={theme.accent} />
-              </Reanimated.View>
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.accent, fontSize: 10, fontWeight: '600', marginTop: 3 }}
-              >
-                {pinned ? 'Открепить' : 'Закрепить'}
-              </Text>
-            </Pressable>
-          </Reanimated.View>
-          <Reanimated.View style={[muteActionStyle, styles.swipeActionSlot]}>
-            <Pressable
-              onPress={() => runAction(onToggleMute)}
-              accessibilityRole="button"
-              accessibilityLabel={muted ? 'Включить звук' : 'Без звука'}
-              style={({ pressed }) => [
-                styles.swipeAction,
-                { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
-              ]}
-            >
-              <Ionicons name={muted ? 'volume-high-outline' : 'notifications-off-outline'} size={18} color={theme.textPrimary} />
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.textPrimary, fontSize: 10, fontWeight: '600', marginTop: 3 }}
-              >
-                {muted ? 'Со звуком' : 'Без звука'}
-              </Text>
-            </Pressable>
-          </Reanimated.View>
-          {canRemove ? (
-            <Reanimated.View style={[deleteActionStyle, styles.swipeActionSlot]}>
-              <Pressable
-                onPress={() => runAction(onDelete)}
-                accessibilityRole="button"
-                accessibilityLabel={dangerA11y}
-                style={({ pressed }) => [
-                  styles.swipeAction,
-                  { backgroundColor: theme.dangerSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
-                ]}
-              >
-                <Ionicons name={leave ? 'exit-outline' : 'trash-outline'} size={18} color={theme.danger} />
-                <Text
-                  numberOfLines={1}
-                  style={{ color: theme.danger, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+              мягкий тинт фона + насыщенная иконка/подпись, тач-цель ≥44 (64×52).
+              Порядок и состав — из SWIPE_ACTION_ORDER (см. конфиг выше). */}
+          {actions.map((key) => {
+            if (key === 'pin') {
+              return (
+                <Reanimated.View key="pin" style={[pinActionStyle, styles.swipeActionSlot]}>
+                  <Pressable
+                    onPress={() => runAction(onTogglePin)}
+                    accessibilityRole="button"
+                    accessibilityLabel={pinned ? 'Открепить чат' : 'Закрепить чат'}
+                    style={({ pressed }) => [
+                      styles.swipeAction,
+                      { backgroundColor: theme.accentSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                    ]}
+                  >
+                    <Reanimated.View
+                      pointerEvents="none"
+                      style={[pinGlowStyle, styles.swipePinGlow, { backgroundColor: theme.accent }]}
+                    />
+                    <Reanimated.View style={pinIconStyle}>
+                      <Ionicons name={pinned ? 'pin-outline' : 'pin'} size={18} color={theme.accent} />
+                    </Reanimated.View>
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.accent, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                    >
+                      {pinned ? 'Открепить' : 'Закрепить'}
+                    </Text>
+                  </Pressable>
+                </Reanimated.View>
+              );
+            }
+            if (key === 'mute') {
+              return (
+                <Reanimated.View key="mute" style={[muteActionStyle, styles.swipeActionSlot]}>
+                  <Pressable
+                    onPress={() => runAction(onToggleMute)}
+                    accessibilityRole="button"
+                    accessibilityLabel={muted ? 'Включить звук' : 'Без звука'}
+                    style={({ pressed }) => [
+                      styles.swipeAction,
+                      { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                    ]}
+                  >
+                    <Ionicons name={muted ? 'volume-high-outline' : 'notifications-off-outline'} size={18} color={theme.textPrimary} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.textPrimary, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                    >
+                      {muted ? 'Со звуком' : 'Без звука'}
+                    </Text>
+                  </Pressable>
+                </Reanimated.View>
+              );
+            }
+            if (key === 'read') {
+              return (
+                <Reanimated.View key="read" style={[readActionStyle, styles.swipeActionSlot]}>
+                  <Pressable
+                    onPress={() => runAction(onMarkRead)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Отметить чат прочитанным"
+                    style={({ pressed }) => [
+                      styles.swipeAction,
+                      { backgroundColor: theme.successSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="checkmark-done-outline" size={18} color={theme.success} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.success, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                    >
+                      Прочитать
+                    </Text>
+                  </Pressable>
+                </Reanimated.View>
+              );
+            }
+            if (key === 'archive') {
+              return (
+                <Reanimated.View key="archive" style={[archiveActionStyle, styles.swipeActionSlot]}>
+                  <Pressable
+                    onPress={() => runAction(() => onArchive?.())}
+                    accessibilityRole="button"
+                    accessibilityLabel="Убрать чат в архив"
+                    style={({ pressed }) => [
+                      styles.swipeAction,
+                      { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="archive-outline" size={18} color={theme.textPrimary} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.textPrimary, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                    >
+                      Архив
+                    </Text>
+                  </Pressable>
+                </Reanimated.View>
+              );
+            }
+            return (
+              <Reanimated.View key="delete" style={[deleteActionStyle, styles.swipeActionSlot]}>
+                <Pressable
+                  onPress={() => runAction(onDelete)}
+                  accessibilityRole="button"
+                  accessibilityLabel={dangerA11y}
+                  style={({ pressed }) => [
+                    styles.swipeAction,
+                    { backgroundColor: theme.dangerSoft, borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+                  ]}
                 >
-                  {dangerLabel}
-                </Text>
-              </Pressable>
-            </Reanimated.View>
-          ) : null}
+                  <Ionicons name={leave ? 'exit-outline' : 'trash-outline'} size={18} color={theme.danger} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.danger, fontSize: 10, fontWeight: '600', marginTop: 3 }}
+                  >
+                    {dangerLabel}
+                  </Text>
+                </Pressable>
+              </Reanimated.View>
+            );
+          })}
         </View>
         <Reanimated.View style={rowAnimatedStyle}>
           <ChatRow
@@ -1019,7 +1154,7 @@ export function ChatsList() {
   const stats = useStats();
   const qc = useQueryClient();
   const haptics = useHaptics();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const insets = useLayoutInsets();
   // Нужен и прогреву ключей выше, и черновикам/поиску ниже — держим подписку
   // в одном месте в начале экрана.
@@ -2405,6 +2540,22 @@ export function ChatsList() {
     return rows;
   }, [allChats, isPinned, chatPage, activeFolder, folderContextOf]);
 
+  // Ячейка списка чатов с пружинным layout-переходом: вставка/удаление/закрепление
+  // сдвигает строки, и они переезжают, а не прыгают. CellRendererComponent не
+  // получает item, поэтому id берём из ref на актуальные строки (см. SpringCell).
+  const chatRowsRef = useRef(chatRows);
+  chatRowsRef.current = chatRows;
+  const chatCellKey = useCallback((index: number) => {
+    const row = chatRowsRef.current[index];
+    return row ? (row.kind === 'section' ? `s:${row.title}` : `c:${row.chat.id}`) : `i:${index}`;
+  }, []);
+  const SpringChatCell = useMemo(
+    // web: позиционирование ячеек там на CSS-transform, layout-переходы Reanimated
+    // на web нестабильны — оставляем только натив.
+    () => createSpringCell({ enabled: !reduced && Platform.OS !== 'web', keyOf: chatCellKey }),
+    [reduced, chatCellKey],
+  );
+
   // Ремонт превью: прежняя версия перетирала текст последнего сообщения пустым превью из ленты
   // kMesh («Сообщение»). Восстанавливаем текст из кэша сообщений чата.
   useEffect(() => {
@@ -2594,23 +2745,30 @@ export function ChatsList() {
   }, [allChats]);
 
   const renderChatRowRef = useRef<(info: { item: ChatListRow; index: number }) => React.ReactElement | null>(() => null);
-  renderChatRowRef.current = ({ item, index }) => {
+  // Один въезд на строку за жизнь экрана: FlashList рециклит ячейки и монтирует
+  // их заново при скролле — без этого каждая строка переигрывала бы анимацию.
+  // Stagger убран: задержка по index на скролле ощущалась как лаг, а не эффект.
+  const enteredRowsRef = useRef(new Set<string>());
+  renderChatRowRef.current = ({ item }) => {
               if (item.kind === 'section') {
+                const sectionKey = `s:${item.title}`;
+                const firstAppear = !enteredRowsRef.current.has(sectionKey);
+                if (firstAppear) enteredRowsRef.current.add(sectionKey);
                 return (
                   <MotiView
-                    from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 6 }}
+                    from={reduced || !firstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 6 }}
                     animate={{ opacity: 1, translateY: 0 }}
-                    transition={
-                      reduced
-                        ? { type: 'timing', duration: 0 }
-                        : { ...motion.softSpring, delay: Math.min(index, 8) * motion.staggerStepMs }
-                    }
+                    transition={reduced || !firstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
                   >
                     <Text style={[styles.sectionTitle, { color: theme.textSecondary }, wide ? null : { marginTop: 8 }]}>{item.title}</Text>
                   </MotiView>
                 );
               }
               const chat = item.chat;
+              // Тот же id-гард, что и у секций: рециклинг не переигрывает въезд.
+              const chatRowKey = `c:${chat.id}`;
+              const chatFirstAppear = !enteredRowsRef.current.has(chatRowKey);
+              if (chatFirstAppear) enteredRowsRef.current.add(chatRowKey);
               const content = wide || selecting ? (
                 <View style={styles.staticRow}>
                   <ChatRow
@@ -2642,6 +2800,8 @@ export function ChatsList() {
                   onOpenChange={setOpenRowId}
                   onTogglePin={() => togglePin(chat.id)}
                   onToggleMute={() => toggleMuted(chat.id)}
+                  onMarkRead={() => void markRead(chat)}
+                  onArchive={() => void setArchived(chat, true)}
                   onDelete={() => requestDelete([chat], titleOf(chat, myUsername))}
                   onOpen={() => void onPressChatRow(item)}
                   onMenu={(frame) => openChatMenu(chat, frame)}
@@ -2652,13 +2812,9 @@ export function ChatsList() {
 
               return (
                 <MotiView
-                  from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 10 }}
+                  from={reduced || !chatFirstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 8 }}
                   animate={{ opacity: 1, translateY: 0 }}
-                  transition={
-                    reduced
-                      ? { type: 'timing', duration: 0 }
-                      : { ...motion.softSpring, delay: Math.min(index, 12) * motion.staggerStepMs }
-                  }
+                  transition={reduced || !chatFirstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
                 >
                   {chat.type === 'saved' ? (
                     <View ref={tourAnchorRef('saved')} onLayout={tourAnchorLayout('saved')}>
@@ -2937,6 +3093,7 @@ export function ChatsList() {
             ref={chatsListRef}
             data={chatRows}
             keyExtractor={chatListKey}
+            CellRendererComponent={SpringChatCell}
             showsVerticalScrollIndicator={false}
             onEndReached={() => setChatPage((n) => n + 30)}
             onEndReachedThreshold={0.6}
@@ -3235,7 +3392,7 @@ function SearchHistoryPanel({
   onRemove: (entry: SearchHistoryEntry) => void;
   onClear: () => void;
 }) {
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   return (
     <MotiView
       from={reduced ? { opacity: 0 } : { opacity: 0, translateY: -6, scale: 0.99 }}
@@ -3427,7 +3584,7 @@ function FilterTabs({
   total: number;
   onFilter: (f: SearchFilter) => void;
 }) {
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   return (
     <ScrollView
       horizontal
@@ -3546,6 +3703,9 @@ function SearchResults({
   onTogglePin: (id: string) => void;
   onToggleMute: (id: string) => void;
 }) {
+  // Как и в списке чатов: один въезд на строку результата за жизнь экрана,
+  // рециклинг FlashList не переигрывает анимацию.
+  const enteredRowsRef = React.useRef(new Set<string>());
   if (queryTooShort) {
     return (
       <View style={{ flex: 1 }}>
@@ -3634,7 +3794,7 @@ function SearchResults({
         showsVerticalScrollIndicator={false}
         estimatedItemSize={72}
         contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD }}
-        renderItem={({ item, index }) => {
+        renderItem={({ item }) => {
           if (item.kind === 'section') {
             return (
               <View>
@@ -3698,16 +3858,15 @@ function SearchResults({
             );
           }
 
-          const selected = selectedKey === rowKey(item);
+          const key = rowKey(item);
+          const selected = selectedKey === key;
+          const firstAppear = !enteredRowsRef.current.has(key);
+          if (firstAppear) enteredRowsRef.current.add(key);
           return (
             <MotiView
-              from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 8 }}
+              from={reduced || !firstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 8 }}
               animate={{ opacity: 1, translateY: 0 }}
-              transition={
-                reduced
-                  ? { type: 'timing', duration: 0 }
-                  : { ...motion.softSpring, delay: Math.min(index, 10) * motion.staggerStepMs }
-              }
+              transition={reduced || !firstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
               style={[
                 styles.searchRowWrap,
                 selected
@@ -4481,7 +4640,7 @@ function ArchiveSection({
 
 function OnboardingCard() {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const allItems = [
     { key: 'chat', icon: 'chatbubbles-outline' as const, title: 'Чат', text: 'Начните переписку', href: '/compose?mode=direct' },
     { key: 'module', icon: 'hardware-chip-outline' as const, title: 'Модуль', text: 'ESP32 по BLE', href: '/modules' },

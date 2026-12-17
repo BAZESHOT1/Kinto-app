@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 import { useIsWide } from '../../theme/useIsWide';
 import { type ViewMessage } from '../../data/messaging';
 import { getCachedMediaUri, loadMediaUri, mediaCacheKey } from './mediaCache';
@@ -30,6 +31,7 @@ export function AttachmentsGallery({
 }) {
   const theme = useTheme();
   const wide = useIsWide();
+  const reduced = useEffectiveReduceMotion();
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const [failed, setFailed] = React.useState<Record<string, true>>({});
   const [loading, setLoading] = React.useState(false);
@@ -38,6 +40,13 @@ export function AttachmentsGallery({
   const saverActive = useDataSaverActive();
   const [requested, setRequested] = React.useState<Record<string, true>>({});
   const requestedKey = Object.keys(requested).sort().join('|');
+  // Окно автозагрузки: открытая галерея не качает все 48 превью разом.
+  // Первые две строки грузятся сразу, остальные — по мере прокрутки.
+  const GALLERY_BATCH = 12;
+  const [windowCount, setWindowCount] = React.useState(GALLERY_BATCH);
+  React.useEffect(() => {
+    if (!visible) setWindowCount(GALLERY_BATCH);
+  }, [visible]);
 
   const media = React.useMemo<MediaThumb[]>(
     () =>
@@ -60,7 +69,8 @@ export function AttachmentsGallery({
     }
     if (Object.keys(hits).length) setUris((prev) => ({ ...prev, ...hits }));
     const autoAllowed = isAutoLoadAllowed();
-    const missing = media.filter((m) => {
+    const windowed = media.slice(0, windowCount);
+    const missing = windowed.filter((m) => {
       const k = galKey(m.message);
       return !hits[k] && !failed[k] && (autoAllowed || requested[k]);
     });
@@ -89,7 +99,7 @@ export function AttachmentsGallery({
     };
     // uris/failed намеренно не в зависимостях — догрузка идёт одним проходом
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, mediaKey, saverActive, requestedKey]);
+  }, [visible, mediaKey, saverActive, requestedKey, windowCount]);
 
   React.useEffect(() => {
     if (!visible) {
@@ -116,7 +126,15 @@ export function AttachmentsGallery({
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={styles.grid}>
+        <ScrollView
+          contentContainerStyle={styles.grid}
+          scrollEventThrottle={120}
+          onScroll={(e) => {
+            const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+            if (contentOffset.y + layoutMeasurement.height < contentSize.height - 240) return;
+            setWindowCount((count) => (count >= media.length ? count : Math.min(media.length, count + GALLERY_BATCH)));
+          }}
+        >
           {media.length === 0 ? (
             <View style={styles.empty}>
               <Ionicons name="images-outline" size={42} color={theme.textDisabled} />
@@ -127,12 +145,17 @@ export function AttachmentsGallery({
               const key = galKey(m.message);
               const uri = uris[key] ?? getCachedMediaUri(m.message);
               const gatedThumb = !uri && saverActive && !requested[key] && !failed[key];
+              const inWindow = index < windowCount;
               return (
                 <MotiView
                   key={m.id}
-                  from={{ opacity: 0, scale: 0.94 }}
+                  from={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  transition={{ type: 'timing', duration: 180, delay: Math.min(index, 12) * 18 }}
+                  transition={
+                    reduced
+                      ? { type: 'timing', duration: 0 }
+                      : { type: 'timing', duration: 180, delay: Math.min(index, 12) * 18 }
+                  }
                   style={[styles.tileWrap, { width: wide ? '24%' : '31.5%' }]}
                 >
                   <Pressable
@@ -165,8 +188,16 @@ export function AttachmentsGallery({
                         ) : null}
                         <Ionicons name="image-outline" size={24} color={theme.textSecondary} />
                       </>
-                    ) : (
+                    ) : inWindow ? (
                       <ActivityIndicator color={theme.accent} />
+                    ) : (
+                      <>
+                        {m.message.file?.blur ? (
+                          <ExpoImage source={null} placeholder={{ blurhash: m.message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFill as never} />
+                        ) : (
+                          <Ionicons name="image-outline" size={24} color={theme.textSecondary} />
+                        )}
+                      </>
                     )}
                   </Pressable>
                 </MotiView>

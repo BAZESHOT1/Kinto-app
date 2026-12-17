@@ -1,6 +1,7 @@
 /** Журнал приложения: просмотр, фильтры ([ble], [kmesh]…), сбои и отправка отчёта в поддержку. */
 import React from 'react';
-import { Alert, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
+import { Alert, Platform, Pressable, Share, StyleSheet, Text, View } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTheme } from '../../../src/theme/useTheme';
 import { GlassCard, SettingsPage, SettingsSection } from '../../../src/components/settings/SettingsUI';
@@ -53,6 +54,15 @@ function supportChatId(chats: Chat[] | undefined): string | undefined {
   return chats?.find((c) => c.type === 'support')?.id;
 }
 
+/** Memo-строка журнала: FlashList рециклит ячейки, фильтр не перерисовывает всё. */
+const LogLine = React.memo(function LogLine({ entry, color }: { entry: LogEntry; color: string }) {
+  return (
+    <Text selectable style={[styles.line, { color }]}>
+      {formatLogLine(entry)}
+    </Text>
+  );
+});
+
 export default function LogsScreen() {
   const theme = useTheme();
   const [, bump] = React.useReducer((n: number) => n + 1, 0);
@@ -74,8 +84,17 @@ export default function LogsScreen() {
   const rows = all.filter((e) => matches(e, filter)).slice(-400);
   const crashes = getCrashLog();
   const recentCrashes = [...crashes].reverse().slice(0, 10);
-  const color = (level: LogEntry['level']) =>
-    level === 'error' ? '#e5484d' : level === 'warn' ? '#e0a100' : theme.textSecondary;
+  const color = React.useCallback(
+    (level: LogEntry['level']) =>
+      level === 'error' ? '#e5484d' : level === 'warn' ? '#e0a100' : theme.textSecondary,
+    [theme.textSecondary],
+  );
+  const renderLog = React.useCallback(
+    ({ item }: { item: LogEntry }) => <LogLine entry={item} color={color(item.level)} />,
+    [color],
+  );
+  const keyLog = React.useCallback((entry: LogEntry, index: number) => `${entry.at}-${index}`, []);
+  const typeLog = React.useCallback((entry: LogEntry) => entry.level, []);
 
   const share = () => {
     const text = all.filter((e) => matches(e, filter)).map(formatLogLine).join('\n');
@@ -220,19 +239,21 @@ export default function LogsScreen() {
 
       <SettingsSection title={`Записи (${rows.length})`} delay={40}>
         <GlassCard>
-          <ScrollView style={{ maxHeight: 520 }} nestedScrollEnabled>
-            <View style={{ padding: 10 }}>
-              {rows.length === 0 ? (
+          <View style={{ height: 520 }}>
+            <FlashList
+              data={rows}
+              renderItem={renderLog}
+              keyExtractor={keyLog}
+              getItemType={typeLog}
+              estimatedItemSize={17}
+              contentContainerStyle={{ padding: 10 }}
+              nestedScrollEnabled
+              showsVerticalScrollIndicator={false}
+              ListEmptyComponent={
                 <Text style={{ color: theme.textDisabled, fontSize: 12.5 }}>Записей нет.</Text>
-              ) : (
-                rows.map((entry, index) => (
-                  <Text key={`${entry.at}-${index}`} selectable style={[styles.line, { color: color(entry.level) }]}>
-                    {formatLogLine(entry)}
-                  </Text>
-                ))
-              )}
-            </View>
-          </ScrollView>
+              }
+            />
+          </View>
         </GlassCard>
       </SettingsSection>
     </SettingsPage>

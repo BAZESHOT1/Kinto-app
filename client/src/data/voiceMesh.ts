@@ -1,39 +1,60 @@
 /**
- * Голосовые сообщения для kMesh, до 60 секунд, кодек по пути связи: Opus 12 (минута ≈ 90 КБ), Codec2 3200 (≈ 24 КБ) или 1300 (≈ 10 КБ).
- * Звук лежит прямо в сообщении (file.data), без загрузки на узлы хранения.
+ * Голосовые сообщения для kMesh, до 60 секунд, Codec2 1300 (8 кГц, кадр 40 мс, 7 байт = 175 Б/с):
+ * минута ≈ 10,5 КБ вместо ≈ 90 КБ у Opus 12. Opus остаётся звонкам. Звук лежит прямо в сообщении
+ * (file.data), без загрузки на узлы хранения.
  */
 import { createMeshCodec, MESH_RATE, type MeshCodec } from '../call/meshCodecs';
 import { createVoiceLeveler } from '../call/voiceDsp';
-import { voiceBitrate } from '../call/meshCodec';
+import { getMeshLinkState } from '../call/meshLinkState';
 import { createMeshAudioIO } from '../call/meshAudioIO';
 import type { PickedFile } from '../components/file';
 import { fromB64u } from '../crypto/core';
 
 export const MESH_VOICE_SECONDS = 60;
+/** По LoRa-пути запись короче: минута речи там занимает минуты эфира. */
+export const MESH_VOICE_LORA_SECONDS = 30;
 export const MESH_VOICE_MIME = 'audio/codec2';
+/** Единственный кодек mesh-голосовых: Codec2 1300 (7 байт на кадр 40 мс). */
+export const MESH_VOICE_RATE = 1300;
 
 /**
  * Бюджет сегментов KS для прямой (peer) доставки: поле total — u8 (потолок 255, см. meshHttp),
  * для peer-пути держим запас — не больше 240 сегментов (240 × 192 = 46 080 байт deflate-конверта).
  *
- * Математика по константам кодеков (кадр 40 мс, CBR):
- *   Opus 12000: 60 Б/кадр → 1500 Б/с; 60 с = 90 000 Б → base64url 120 000 симв. →
- *     deflate строки ≈ raw-байты (алфавит 64 символа ≈ 6 бит/символ) ≈ 90 КБ → ~471 сегмент > 255: ПЕРЕПОЛНЕНИЕ.
- *   Opus 6000: 30 Б/кадр → 750 Б/с; 60 с = 45 000 Б → base64url 60 000 симв. →
- *     deflate ≈ 45 КБ → ~236 сегментов ≤ 240: влезает с запасом ~4 сегмента.
- *   Opus 12000 peer-безопасен только до ~30 с (те же ~45 КБ).
- * Шлюз (mesh-part) оба режима тянет: 160 частей × 900 Б = 144 КБ deflate (Opus12/60с ≈ 100 частей).
+ * Математика Codec2 1300 (кадр 40 мс, 7 байт):
+ *   175 Б/с; 60 с = 10 500 Б → base64url 14 000 симв. →
+ *   deflate строки ≈ raw-байты (алфавит 64 символа ≈ 6 бит/символ) ≈ 10,5 КБ → ~58 сегментов ≤ 240.
+ * Шлюз (mesh-part) тоже тянет с запасом: 160 частей × 900 Б = 144 КБ deflate (60 с ≈ 12 частей).
+ * Старые записи Opus 6/12 и Codec2 3200 по-прежнему декодируются по имени файла, но новые
+ * mesh-голосовые пишутся только в Codec2 1300: при той же разборчивости это в 4–8 раз меньше эфира.
  *
- * Рекордер выбирает кодек в начале записи (meshCodec.voiceBitrate): шлюз виден только по ESP-NOW
- * (gwIface 0 без LoRa или 254 — модуль сам шлюз) → Opus12; шлюза нет/неизвестно (255/null) или есть
- * LoRa → Opus6 — он и укладывается в peer-бюджет на полной минуте. Итоговый страж на прямой
- * доставке — meshPeer (оценка до отправки + проверка по факту упаковки): >240 сегментов без
- * доступного шлюза означает честную ошибку пузыря, а не молчаливую порчу кадра.
+ * Итоговый страж на прямой доставке — meshPeer (оценка до отправки + проверка по факту упаковки):
+ * >240 сегментов без доступного шлюза означает честную ошибку пузыря, а не молчаливую порчу кадра.
  */
 export const MESH_VOICE_PEER_MAX_SEGMENTS = 240;
 export const MESH_VOICE_SEGMENT_BYTES = 192;
-/** Кадровый размер кодека, Б/с: Opus12 — 60 Б/40мс, Opus6 — 30 Б/40мс. */
-export const MESH_VOICE_BYTES_PER_SECOND: Record<number, number> = { 12000: 1500, 6000: 750 };
+/** Кадровый размер кодека, Б/с (кадр 40 мс): Codec2 1300/1400 — 7 Б, 3200 — 16 Б, 700C — 4 Б; Opus12/6 — 60/30 Б. */
+export const MESH_VOICE_BYTES_PER_SECOND: Record<number, number> = { 1300: 175, 1400: 175, 3200: 400, 700: 100, 12000: 1500, 6000: 750 };
+
+export type MeshVoicePath = 'espnow' | 'lora' | 'unknown';
+
+/**
+ * Транспорт текущего маршрута до шлюза — тот же разбор gi/lp из служебного INFO модуля,
+ * что у выбора канала звонка (meshLinkState): 0 без LoRa или 254 (модуль сам шлюз) — ESP-NOW;
+ * первый хоп LoRa (1) или LoRa где-то на пути (lp) — LoRa. Нет свежих данных — unknown.
+ */
+export function meshVoicePath(): MeshVoicePath {
+  const s = getMeshLinkState();
+  if (!s) return 'unknown';
+  if ((s.gwIface === 0 && !s.loraPath) || s.gwIface === 254) return 'espnow';
+  if (s.gwIface === 1 || s.loraPath) return 'lora';
+  return 'unknown';
+}
+
+/** Предел записи mesh-голосового: по LoRa-пути 30 с, по ESP-NOW 60 с. */
+export function meshVoiceMaxSeconds(max = MESH_VOICE_SECONDS): number {
+  return meshVoicePath() === 'lora' ? Math.min(max, MESH_VOICE_LORA_SECONDS) : max;
+}
 
 /**
  * Оценка числа сегментов peer-кадра голосового по длине base64url-данных:
@@ -45,7 +66,7 @@ export function meshVoicePeerSegments(dataChars: number): number {
 }
 export const meshVoicePeerFits = (dataChars: number): boolean =>
   meshVoicePeerSegments(dataChars) <= MESH_VOICE_PEER_MAX_SEGMENTS;
-/** Метка в очереди kMesh («\u0001c2v1:» — 700C, «\u0001c2v2:» — 1300, «\u0001c2v3:» — 3200, «\u0001c2v4:» — Opus 12): Hub делает из строки голосовое. */
+/** Метка в очереди kMesh («\u0001c2v1:» — 700C, «\u0001c2v2:» — 1300, «\u0001c2v3:» — 3200, «\u0001c2v4:» — Opus 12, «\u0001c2v5:» — Opus 6): Hub делает из строки голосовое. */
 export const MESH_VOICE_MARK = '\u0001c2v';
 
 /** Режим кодека записан в имени вложения; без пометки — старые записи 700C. */
@@ -84,7 +105,7 @@ function finalizePeaks(raw: number[]): number[] | undefined {
 }
 
 /** Движок записи с тем же интерфейсом, что у обычного: звук с микрофона сразу кодируется. */
-export function meshVoiceEngine(onInterrupted?: () => void): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
+export function meshVoiceEngine(onInterrupted?: () => void, maxSeconds = MESH_VOICE_SECONDS): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
   const io = createMeshAudioIO();
   const frames: Uint8Array[] = [];
   const peaksRaw: number[] = [];
@@ -94,18 +115,18 @@ export function meshVoiceEngine(onInterrupted?: () => void): { start(): Promise<
   let tail = new Int16Array(0);
   let samples = 0;
   const level = createVoiceLeveler();
-  const rate = voiceBitrate();
+  const rate = MESH_VOICE_RATE;
   return {
     async start() {
       codec = await createMeshCodec(rate);
       await io.start((chunk) => {
         const c = codec;
-        if (!c || samples >= MESH_VOICE_SECONDS * MESH_RATE) return;
+        if (!c || samples >= maxSeconds * MESH_RATE) return;
         const merged = new Int16Array(tail.length + chunk.length);
         merged.set(tail, 0);
         merged.set(chunk, tail.length);
         let off = 0;
-        while (merged.length - off >= c.samplesPerFrame && samples < MESH_VOICE_SECONDS * MESH_RATE) {
+        while (merged.length - off >= c.samplesPerFrame && samples < maxSeconds * MESH_RATE) {
           const frame = merged.slice(off, off + c.samplesPerFrame);
           level(frame);
           for (let i = 0; i < frame.length; i += 1) bucketSq += frame[i]! * frame[i]!;

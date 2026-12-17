@@ -4,7 +4,7 @@
  * его имя от пользователя. Шифрование — серверный ключ чата (см. services/hub/src/support.ts).
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, Text, View, useWindowDimensions } from 'react-native';
+import { Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
@@ -18,6 +18,7 @@ import { decryptEnvelopeAuto } from '../../data/messaging';
 import { fromB64 } from '../../crypto/core';
 import { getComposerHandlers } from '../../state/composerBus';
 import { EmptyState } from '../EmptyState';
+import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { ShellMetricsContext, type ShellMetrics } from '../AppShell';
 import { EmojiPanel } from '../stickers/EmojiPanel';
 import { ChatRow } from '../../../app/(app)/chats';
@@ -183,7 +184,9 @@ export function SupportPanel() {
         })}
       </View>
       {tickets.isLoading ? (
-        <ActivityIndicator style={{ marginTop: 24 }} color={theme.accent} />
+        <View style={{ marginTop: 12 }}>
+          <SettingsRowsSkeleton rows={5} />
+        </View>
       ) : tickets.isError ? (
         <Text style={{ color: theme.danger, padding: 16 }}>{humanError(tickets.error)}</Text>
       ) : list.length === 0 ? (

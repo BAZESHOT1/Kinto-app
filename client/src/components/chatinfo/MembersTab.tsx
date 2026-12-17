@@ -1,10 +1,8 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
 import { Avatar } from '../Avatar';
 import { PressableScale } from '../profile/PressableScale';
 import { GlassCard } from '../profile/Glass';
@@ -39,6 +37,76 @@ const ROLE_OPTIONS: { role: MemberRole; label: string; hint: string; icon: keyof
   { role: 'member', label: 'Сделать участником', hint: 'Обычное участие без прав', icon: 'person-outline' },
 ];
 
+const isMuted = (m: ChatMemberRow) => Boolean(m.mutedUntil && Date.parse(m.mutedUntil) > Date.now());
+
+/** Высота встроенной таблицы: короткий список занимает ровно свои строки,
+ *  длинный ограничивается фиксированной областью и скроллится внутри страницы. */
+const MEMBERS_MAX_H = 420;
+const MEMBER_ROW_H = 52;
+
+/** Строка участника: memo-ячейка FlashList (рециклинг не перерисовывает соседей). */
+const MemberRow = React.memo(function MemberRow({
+  member,
+  myUsername,
+  canEdit,
+  onOpen,
+  onMore,
+}: {
+  member: ChatMemberRow;
+  myUsername: string;
+  canEdit: boolean;
+  onOpen: (username: string) => void;
+  onMore: (member: ChatMemberRow) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <PressableScale
+      onPress={() => onOpen(member.username)}
+      accessibilityRole="button"
+      accessibilityLabel={`Профиль @${member.username}`}
+      style={styles.row}
+    >
+      <Avatar name={member.displayName || member.username} size={38} moduleOnline={member.moduleOnline} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }} numberOfLines={1}>
+            {member.displayName || member.username}
+          </Text>
+          {member.username === myUsername ? (
+            <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>вы</Text>
+          ) : null}
+          {member.role === 'owner' ? <Ionicons name="ribbon" size={12} color={theme.accent} /> : null}
+        </View>
+        <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
+          @{member.username}
+          {isMuted(member)
+            ? ` · заглушен до ${new Date(member.mutedUntil as string).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+            : ''}
+        </Text>
+      </View>
+      <View style={[styles.role, { backgroundColor: member.role === 'owner' ? theme.accentSoft : theme.surfacePressed }]}>
+        <Text style={{ color: member.role === 'owner' ? theme.accent : theme.textSecondary, fontSize: 10.5, fontWeight: '600' }}>
+          {ROLE_LABEL[member.role as keyof typeof ROLE_LABEL] ?? member.role}
+        </Text>
+      </View>
+      {canEdit ? (
+        <Pressable
+          onPress={(event) => {
+            event.stopPropagation?.();
+            onMore(member);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`Действия для @${member.username}`}
+          hitSlop={8}
+          style={({ pressed }) => [styles.more, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Ionicons name="ellipsis-horizontal" size={17} color={theme.textDisabled} />
+        </Pressable>
+      ) : null}
+    </PressableScale>
+  );
+});
+
 /** Вкладка участников/подписчиков. Для direct показывает карточку собеседника. */
 export function MembersTab({
   members,
@@ -52,6 +120,7 @@ export function MembersTab({
   onInviteOverride,
   onMute,
   onUnmute,
+  onRefresh,
 }: {
   members: ChatMemberRow[];
   myUsername: string;
@@ -69,25 +138,64 @@ export function MembersTab({
   onMute?: (member: ChatMemberRow, minutes: number) => Promise<void>;
   /** Снять заглушение досрочно. */
   onUnmute?: (member: ChatMemberRow) => Promise<void>;
+  /** Обновить список жестом pull-to-refresh (перезагрузка данных чата). */
+  onRefresh?: () => Promise<void> | void;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
   const [actionMember, setActionMember] = React.useState<ChatMemberRow | null>(null);
   const [removeMember, setRemoveMember] = React.useState<ChatMemberRow | null>(null);
   const [busyUser, setBusyUser] = React.useState('');
   const [error, setError] = React.useState('');
+  const [refreshing, setRefreshing] = React.useState(false);
 
-  const sorted = [...members].sort((a, b) => {
-    const rank = (r: string) => (r === 'owner' ? 0 : r === 'admin' ? 1 : r === 'moderator' ? 2 : 3);
-    return rank(a.role) - rank(b.role) || (a.username || '').localeCompare(b.username || '');
-  });
+  const sorted = React.useMemo(
+    () =>
+      [...members].sort((a, b) => {
+        const rank = (r: string) => (r === 'owner' ? 0 : r === 'admin' ? 1 : r === 'moderator' ? 2 : 3);
+        return rank(a.role) - rank(b.role) || (a.username || '').localeCompare(b.username || '');
+      }),
+    [members],
+  );
 
-  const canEditMember = (m: ChatMemberRow) =>
-    Boolean((canManage && (onChangeRole || onInviteOverride)) || onMute) &&
-    m.role !== 'owner' &&
-    m.username !== myUsername;
+  const canEditMember = React.useCallback(
+    (m: ChatMemberRow) =>
+      Boolean((canManage && (onChangeRole || onInviteOverride)) || onMute) &&
+      m.role !== 'owner' &&
+      m.username !== myUsername,
+    [canManage, onChangeRole, onInviteOverride, onMute, myUsername],
+  );
 
-  const isMuted = (m: ChatMemberRow) => Boolean(m.mutedUntil && Date.parse(m.mutedUntil) > Date.now());
+  // Стабильные колбэки для memo-строк: FlashList переиспользует ячейки.
+  const openUserRef = React.useRef(onOpenUser);
+  openUserRef.current = onOpenUser;
+  const handleOpenUser = React.useCallback((username: string) => openUserRef.current(username), []);
+  const handleMore = React.useCallback((member: ChatMemberRow) => {
+    setError('');
+    setActionMember(member);
+  }, []);
+  const renderMember = React.useCallback(
+    ({ item }: { item: ChatMemberRow }) => (
+      <MemberRow
+        member={item}
+        myUsername={myUsername}
+        canEdit={canEditMember(item)}
+        onOpen={handleOpenUser}
+        onMore={handleMore}
+      />
+    ),
+    [myUsername, canEditMember, handleOpenUser, handleMore],
+  );
+  const getMemberType = React.useCallback((m: ChatMemberRow) => m.role, []);
+  const keyMember = React.useCallback((m: ChatMemberRow) => m.userId || m.username, []);
+  const handleRefresh = React.useCallback(async () => {
+    if (!onRefresh || refreshing) return;
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [onRefresh, refreshing]);
 
   async function changeRole(role: MemberRole) {
     if (!actionMember || !onChangeRole || busyUser) return;
@@ -164,69 +272,18 @@ export function MembersTab({
       {sorted.length === 0 ? (
         <Text style={{ color: theme.textSecondary, fontSize: 13, paddingVertical: 6 }}>Список пока пуст.</Text>
       ) : (
-        <View style={{ gap: 2 }}>
-          {sorted.map((m, index) => (
-            <MotiView
-              key={m.userId || m.username}
-              from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 6 }}
-              animate={{ opacity: 1, translateY: 0 }}
-              transition={
-                reduced
-                  ? { type: 'timing', duration: 0 }
-                  : { ...motion.spring, delay: Math.min(index, 12) * motion.staggerStepMs }
-              }
-            >
-              <PressableScale
-                onPress={() => onOpenUser(m.username)}
-                accessibilityRole="button"
-                accessibilityLabel={`Профиль @${m.username}`}
-                style={styles.row}
-              >
-                <Avatar
-                  name={m.displayName || m.username}
-                  size={38}
-                  moduleOnline={m.moduleOnline}
-                />
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }} numberOfLines={1}>
-                      {m.displayName || m.username}
-                    </Text>
-                    {m.username === myUsername ? (
-                      <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>вы</Text>
-                    ) : null}
-                    {m.role === 'owner' ? <Ionicons name="ribbon" size={12} color={theme.accent} /> : null}
-                  </View>
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
-                    @{m.username}
-                    {isMuted(m)
-                      ? ` · заглушен до ${new Date(m.mutedUntil as string).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
-                      : ''}
-                  </Text>
-                </View>
-                <View style={[styles.role, { backgroundColor: m.role === 'owner' ? theme.accentSoft : theme.surfacePressed }]}>
-                  <Text style={{ color: m.role === 'owner' ? theme.accent : theme.textSecondary, fontSize: 10.5, fontWeight: '600' }}>
-                    {ROLE_LABEL[m.role as keyof typeof ROLE_LABEL] ?? m.role}
-                  </Text>
-                </View>
-                {canEditMember(m) ? (
-                  <Pressable
-                    onPress={(event) => {
-                      event.stopPropagation?.();
-                      setError('');
-                      setActionMember(m);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Действия для @${m.username}`}
-                    hitSlop={8}
-                    style={({ pressed }) => [styles.more, { opacity: pressed ? 0.6 : 1 }]}
-                  >
-                    <Ionicons name="ellipsis-horizontal" size={17} color={theme.textDisabled} />
-                  </Pressable>
-                ) : null}
-              </PressableScale>
-            </MotiView>
-          ))}
+        <View style={{ height: Math.min(sorted.length * MEMBER_ROW_H + 4, MEMBERS_MAX_H) }}>
+          <FlashList
+            data={sorted}
+            renderItem={renderMember}
+            keyExtractor={keyMember}
+            getItemType={getMemberType}
+            estimatedItemSize={MEMBER_ROW_H}
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+            onRefresh={onRefresh ? handleRefresh : undefined}
+            refreshing={onRefresh ? refreshing : undefined}
+          />
         </View>
       )}
 

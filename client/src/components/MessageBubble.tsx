@@ -9,7 +9,7 @@ import * as Haptics from 'expo-haptics';
 import { MotiView } from 'moti';
 import { useTheme } from '../theme/useTheme';
 import { Avatar } from './Avatar';
-import { useReducedMotion } from './useReducedMotion';
+import { useEffectiveReduceMotion } from '../theme/perf';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -723,7 +723,9 @@ function MessageBubbleBase({
   animateEnter?: boolean;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  // Effective: системный reduced-motion ИЛИ облегчённый режим (perf). Один
+  // zustand-селектор вместо AccessibilityInfo-подписки на каждый пузырь списка.
+  const reduced = useEffectiveReduceMotion();
   const ext = item as ViewMessageExt;
   // Локальное превью запоминаем: после подтверждения сервером проп localPreview
   // исчезает, но картинка не должна мигать/пропадать до расшифровки файла.
@@ -808,16 +810,17 @@ function MessageBubbleBase({
 
   // Новое входящее — короткая вспышка акцентным фоном.
   React.useEffect(() => {
-    if (!flash) return;
+    if (!flash || reduced) return;
     flashAnim.setValue(1);
-    Animated.timing(flashAnim, { toValue: 0, duration: 1300, useNativeDriver: false }).start();
-  }, [flash, flashAnim]);
+    // opacity поддерживается native driver: анимация целиком на UI-потоке.
+    Animated.timing(flashAnim, { toValue: 0, duration: 1300, useNativeDriver: true }).start();
+  }, [flash, flashAnim, reduced]);
 
   // Своё сообщение подтвердилось сервером — мягкий зелёный pulse.
   React.useEffect(() => {
     if (item.mine && item.delivered && !prevDelivered.current && !reduced) {
       confirmAnim.setValue(0.55);
-      Animated.timing(confirmAnim, { toValue: 0, duration: 900, useNativeDriver: false }).start();
+      Animated.timing(confirmAnim, { toValue: 0, duration: 900, useNativeDriver: true }).start();
     }
     prevDelivered.current = item.delivered;
   }, [item.mine, item.delivered, reduced, confirmAnim]);
@@ -976,9 +979,11 @@ function MessageBubbleBase({
         </Reanimated.View>
         <Reanimated.View style={swipeStyle}>
     <MotiView
-      from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
-      animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.spring}
+      // Въезд считает чат-экран (animateEnterFor + шабринг Row): рециклинг
+      // FlashList не наследует true, поэтому старые строки не переигрывают вход.
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: item.mine ? 14 : 8 }}
+      animate={{ opacity: 1, translateY: 0 }}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.enterSpring}
       style={[
         styles.row,
         item.mine && !post && styles.rowMine,
@@ -1461,7 +1466,7 @@ function MetaPill({ item, viewsCount, style }: { item: ViewMessage; viewsCount?:
 function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }) {
   const { item, stickerId, emoji, onOpenMenu, overlay, viewsCount, animateEnter = false } = props;
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const forwardShown = item.forward && !item.forward.hidden ? item.forward : null;
   // Стикер помечен своим id (как фото в Avatar): если пузырь переиспользовали под другой
   // стикер — прежняя картинка не мелькает, пока грузится новая, сразу видна эмодзи-заглушка.
@@ -1487,9 +1492,9 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
   }, [onOpenMenu]);
   return (
     <MotiView
-      from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
-      animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.spring}
+      from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: item.mine ? 14 : 8 }}
+      animate={{ opacity: 1, translateY: 0 }}
+      transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.enterSpring}
       style={{ paddingHorizontal: 12, marginTop: BUBBLE_STICKER_MARGIN_TOP, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
     >
       {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}

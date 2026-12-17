@@ -108,6 +108,17 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
     // остаются только у самих контролов: пилюля поиска, капсула соединения,
     // чипсы-папки и раскрытое меню ⋯.
     <View style={styles.container}>
+      {/* Тап мимо раскрытой панели сворачивает её. Бэкдроп лежит ПОД контролами
+          шапки (позже в дереве), поэтому пилюля, меню и панель получают касания
+          первыми, а пустая область шапки закрывает детали. */}
+      {detailsOpen ? (
+        <Pressable
+          onPress={() => setDetailsOpen(false)}
+          accessibilityRole="button"
+          accessibilityLabel="Свернуть сведения о соединении"
+          style={StyleSheet.absoluteFill}
+        />
+      ) : null}
       {/* Полупрозрачная стеклянная полоса на весь ряд управления: ⋯, поиск и «+»
           сгруппированы, а строки чатов видны под ней при скролле. Это не
           сплошная подложка шапки: чипсы и капсула соединения остаются снаружи. */}
@@ -203,7 +214,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
       </Glass>
 
       {capsule && !props.searchOpen ? (
-        <ConnectionDetails rows={capsule.rows} expanded={detailsOpen} />
+        <ConnectionDetails state={capsule} expanded={detailsOpen} />
       ) : null}
 
       {props.chips}

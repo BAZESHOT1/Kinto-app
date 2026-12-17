@@ -1,30 +1,37 @@
 import React from 'react';
-import { ActivityIndicator, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
+import { Image as ExpoImage } from 'expo-image';
 import { useTheme } from '../../theme/useTheme';
 import { useIsWide } from '../../theme/useIsWide';
 import { useReducedMotion } from '../useReducedMotion';
-import { openMessageFile, type ViewMessage } from '../../data/messaging';
+import { type ViewMessage } from '../../data/messaging';
+import { getCachedMediaUri, loadMediaUri } from '../chat/mediaCache';
+import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
+import { SkeletonBlock } from '../skeletons/Skeleton';
 import { GlassCard } from '../profile/Glass';
 
-function bytesToDataUri(bytes: Uint8Array, mime: string): string {
-  const view = bytes.subarray(0, Math.min(bytes.length, 400_000));
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < view.length; i += chunk) {
-    bin += String.fromCharCode(...Array.from(view.subarray(i, i + chunk)));
-  }
-  return `data:${mime};base64,${btoa(bin)}`;
-}
+/** Сколько миниатюр грузим сразу: 3 ряда телефона / 2 ряда широкого экрана. */
+const MEDIA_BATCH = 9;
 
-/** Вкладка «Медиа»: сетка изображений из сообщений и полноэкранный просмотр. */
+/**
+ * Вкладка «Медиа»: сетка изображений из сообщений и полноэкранный просмотр.
+ *
+ * Полный размер берём из общего LRU-кэша медиа и только для окна первых
+ * MEDIA_BATCH плиток; остальные показывают blurhash, пока пользователь не
+ * пролистает/нажмёт «Показать ещё». В режиме экономии трафика не грузим
+ * ничего без тапа по плитке.
+ */
 export function MediaTab({ messages }: { messages: ViewMessage[] }) {
   const theme = useTheme();
   const wide = useIsWide();
   const reduced = useReducedMotion();
+  const saverActive = useDataSaverActive();
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const [failed, setFailed] = React.useState<Record<string, true>>({});
+  const [requested, setRequested] = React.useState<Record<string, true>>({});
+  const [windowCount, setWindowCount] = React.useState(MEDIA_BATCH);
   const [viewer, setViewer] = React.useState<{ uri: string; name: string } | null>(null);
 
   const media = React.useMemo(
@@ -32,21 +39,31 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
     [messages],
   );
   const mediaKey = media.map((m) => `${m.id}:${m.file?.mime ?? ''}`).join('|');
+  const requestedKey = Object.keys(requested).sort().join('|');
 
   React.useEffect(() => {
     let cancelled = false;
+    const auto = isAutoLoadAllowed();
+    const windowed = media.slice(0, windowCount);
+    // Синхронные хиты LRU: уже расшифрованное показываем без загрузки.
+    const hits: Record<string, string> = {};
+    for (const m of windowed) {
+      const hit = getCachedMediaUri(m);
+      if (hit) hits[m.id] = hit;
+    }
+    if (Object.keys(hits).length) setUris((prev) => ({ ...prev, ...hits }));
     void (async () => {
-      for (const message of media) {
+      for (const message of windowed) {
         if (cancelled) return;
-        if (uris[message.id] || failed[message.id]) continue;
+        if (hits[message.id] || failed[message.id]) continue;
+        if (!auto && !requested[message.id]) continue;
         try {
-          const opened = await openMessageFile(message);
+          const uri = await loadMediaUri(message);
           if (cancelled) return;
-          if (!opened) {
+          if (!uri) {
             setFailed((prev) => ({ ...prev, [message.id]: true }));
             continue;
           }
-          const uri = bytesToDataUri(opened.bytes, opened.mime);
           setUris((prev) => ({ ...prev, [message.id]: uri }));
         } catch {
           if (!cancelled) setFailed((prev) => ({ ...prev, [message.id]: true }));
@@ -56,9 +73,9 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
     return () => {
       cancelled = true;
     };
-    // uris/failed намеренно не в зависимостях — догружаем одним проходом
+    // uris/failed намеренно не в зависимостях — догружаем одним проходом на окно.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mediaKey]);
+  }, [mediaKey, windowCount, saverActive, requestedKey]);
 
   if (!media.length) {
     return (
@@ -78,6 +95,7 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
           {media.map((m, index) => {
             const uri = uris[m.id];
             const width = wide ? '16%' : '24%';
+            const inWindow = index < windowCount || Boolean(requested[m.id]);
             return (
               <MotiView
                 key={m.id}
@@ -87,29 +105,68 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
                 style={{ width: width as `${number}%`, aspectRatio: 1, padding: 3 }}
               >
                 <Pressable
-                  onPress={() => uri && setViewer({ uri, name: m.file?.name ?? 'Изображение' })}
+                  onPress={() => {
+                    if (uri) setViewer({ uri, name: m.file?.name ?? 'Изображение' });
+                    else if (saverActive) setRequested((prev) => (prev[m.id] ? prev : { ...prev, [m.id]: true }));
+                  }}
                   accessibilityRole="button"
-                  accessibilityLabel={`Открыть ${m.file?.name ?? 'изображение'}`}
+                  accessibilityLabel={
+                    uri ? `Открыть ${m.file?.name ?? 'изображение'}` : `Загрузить ${m.file?.name ?? 'изображение'}`
+                  }
                   style={({ pressed }) => [styles.tile, { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.82 : 1 }]}
                 >
                   {uri ? (
-                    <Image source={{ uri }} style={StyleSheet.absoluteFill as never} resizeMode="cover" />
+                    <ExpoImage
+                      source={{ uri }}
+                      style={StyleSheet.absoluteFill as never}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                      recyclingKey={m.id}
+                      transition={0}
+                    />
                   ) : failed[m.id] ? (
                     <Ionicons name="alert-circle-outline" size={22} color={theme.warning} />
                   ) : (
-                    <ActivityIndicator size="small" color={theme.accent} />
+                    <>
+                      {m.file?.blur ? (
+                        <ExpoImage
+                          source={null}
+                          placeholder={{ blurhash: m.file.blur, width: 24, height: 24 }}
+                          placeholderContentFit="cover"
+                          style={StyleSheet.absoluteFill as never}
+                        />
+                      ) : null}
+                      {inWindow ? (
+                        <SkeletonBlock fill radius={9} />
+                      ) : (
+                        <Ionicons name="image-outline" size={20} color={theme.textSecondary} />
+                      )}
+                    </>
                   )}
                 </Pressable>
               </MotiView>
             );
           })}
         </View>
+        {windowCount < media.length ? (
+          <Pressable
+            onPress={() => setWindowCount((count) => Math.min(media.length, count + MEDIA_BATCH))}
+            accessibilityRole="button"
+            accessibilityLabel="Показать ещё изображения"
+            style={({ pressed }) => [styles.moreBtn, { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.75 : 1 }]}
+          >
+            <Ionicons name="chevron-down" size={15} color={theme.textSecondary} />
+            <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>
+              Показать ещё {Math.min(MEDIA_BATCH, media.length - windowCount)}
+            </Text>
+          </Pressable>
+        ) : null}
       </GlassCard>
 
       <Modal visible={Boolean(viewer)} transparent animationType="fade" onRequestClose={() => setViewer(null)}>
         <View style={styles.viewer}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setViewer(null)} accessibilityRole="button" accessibilityLabel="Закрыть просмотр" />
-          {viewer ? <Image source={{ uri: viewer.uri }} style={styles.viewerImage} resizeMode="contain" /> : null}
+          {viewer ? <ExpoImage source={{ uri: viewer.uri }} style={styles.viewerImage} contentFit="contain" cachePolicy="memory-disk" transition={0} /> : null}
           <Pressable
             onPress={() => setViewer(null)}
             accessibilityRole="button"
@@ -132,6 +189,16 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
 const styles = StyleSheet.create({
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   tile: { flex: 1, borderRadius: 9, borderWidth: 1, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+  moreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 8,
+    borderWidth: 1,
+    borderRadius: 11,
+    paddingVertical: 9,
+  },
   viewer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.94)', alignItems: 'center', justifyContent: 'center' },
   viewerImage: { width: '100%', height: '100%' },
   viewerClose: { position: 'absolute', top: 44, right: 16, width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },

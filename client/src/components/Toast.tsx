@@ -1,11 +1,18 @@
 import React from 'react';
 import { Animated, PanResponder, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
+import Reanimated, {
+  LinearTransition,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { useStore, type Toast } from '../state/useStore';
 import { useTheme } from '../theme/useTheme';
-import { useReducedMotion } from './useReducedMotion';
+import { useEffectiveReduceMotion } from '../theme/perf';
+import { motion, springConfig } from '../theme/motion';
 
 /** Длительности по умолчанию: ошибки читаются дольше. */
 const DURATION_INFO = 1400;
@@ -56,6 +63,24 @@ function ToastCard({ toast, reduced }: CardProps) {
   const [closing, setClosing] = React.useState(false);
   const closingRef = React.useRef(false);
   const dragY = React.useRef(new Animated.Value(0)).current;
+  // Вход/выход карточки: пружина на UI-потоке (Reanimated). Выход — только fade,
+  // движение наружу делает layout-переход стека (см. Reanimated.View ниже).
+  const enter = useSharedValue(reduced ? 1 : 0);
+  React.useEffect(() => {
+    if (reduced) {
+      enter.value = 1;
+      return;
+    }
+    enter.value = withSpring(1, springConfig(motion.toastSpring));
+  }, [enter, reduced]);
+  React.useEffect(() => {
+    if (!closing || reduced) return;
+    enter.value = withTiming(0, { duration: motion.fadeOut.duration });
+  }, [closing, enter, reduced]);
+  const cardAnimStyle = useAnimatedStyle(() => ({
+    opacity: enter.value,
+    transform: [{ translateY: (1 - enter.value) * -14 }, { scale: 0.98 + 0.02 * enter.value }],
+  }));
 
   // ---- таймер с паузой (hover / удержание) ----
   const total = toast.durationMs !== undefined && toast.durationMs > 0
@@ -139,10 +164,22 @@ function ToastCard({ toast, reduced }: CardProps) {
             close();
             return;
           }
-          Animated.spring(dragY, { toValue: 0, useNativeDriver: true, damping: 20, stiffness: 260 }).start();
+          Animated.spring(dragY, {
+            toValue: 0,
+            useNativeDriver: true,
+            damping: motion.snapSpring.damping,
+            stiffness: motion.snapSpring.stiffness,
+            mass: motion.snapSpring.mass,
+          }).start();
         },
         onPanResponderTerminate: () => {
-          Animated.spring(dragY, { toValue: 0, useNativeDriver: true, damping: 20, stiffness: 260 }).start();
+          Animated.spring(dragY, {
+            toValue: 0,
+            useNativeDriver: true,
+            damping: motion.snapSpring.damping,
+            stiffness: motion.snapSpring.stiffness,
+            mass: motion.snapSpring.mass,
+          }).start();
         },
       }),
     [close, dragY],
@@ -154,30 +191,26 @@ function ToastCard({ toast, reduced }: CardProps) {
     : null;
 
   return (
-    <Animated.View
-      {...pan.panHandlers}
-      {...(hoverProps ?? {})}
-      onTouchStart={pause}
-      onTouchEnd={resume}
-      onTouchCancel={resume}
-      style={[styles.cardWrap, { transform: [{ translateY: dragY }] }]}
+    // layout-переход: при закрытии соседа стек схлопывается пружиной, а не прыжком.
+    <Reanimated.View
+      layout={
+        reduced
+          ? undefined
+          : LinearTransition.springify()
+              .damping(motion.snapSpring.damping)
+              .stiffness(motion.snapSpring.stiffness)
+      }
+      style={styles.cardWrap}
     >
-      <MotiView
-        from={reduced ? { opacity: 0 } : { opacity: 0, translateY: -14, scale: 0.98 }}
-        animate={
-          closing
-            ? reduced
-              ? { opacity: 0 }
-              : { opacity: 0, translateY: -10, scale: 0.98 }
-            : { opacity: 1, translateY: 0, scale: 1 }
-        }
-        transition={
-          reduced
-            ? { type: 'timing', duration: 0 }
-            : { type: 'timing', duration: 180 }
-        }
-        style={{ width: '100%' }}
+      <Animated.View
+        {...pan.panHandlers}
+        {...(hoverProps ?? {})}
+        onTouchStart={pause}
+        onTouchEnd={resume}
+        onTouchCancel={resume}
+        style={{ transform: [{ translateY: dragY }] }}
       >
+        <Reanimated.View style={[{ width: '100%' }, cardAnimStyle]}>
         <Pressable
           accessibilityLiveRegion="polite"
           accessibilityRole={isError ? 'alert' : 'text'}
@@ -230,8 +263,9 @@ function ToastCard({ toast, reduced }: CardProps) {
             </Pressable>
           ) : null}
         </Pressable>
-      </MotiView>
-    </Animated.View>
+        </Reanimated.View>
+      </Animated.View>
+    </Reanimated.View>
   );
 }
 
@@ -242,7 +276,7 @@ function ToastCard({ toast, reduced }: CardProps) {
  */
 export function ToastHost() {
   const toasts = useStore((s) => s.toasts);
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const insets = useLayoutInsets();
 
   return (

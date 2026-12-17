@@ -1003,6 +1003,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         gateway: Boolean(nextInfo.gateway),
         queue: Number(nextInfo.queue ?? 0),
         neighbors: Number((nextInfo as { neighbors?: number }).neighbors ?? 0),
+        // Живой RSSI из INFO: адаптивная очередь kMesh паузит объёмные передачи на слабом сигнале.
+        rssi: Number(nextInfo.rssi ?? 0),
       });
 
       // Носимый модуль физически подключён к этому клиенту.

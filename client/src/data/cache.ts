@@ -19,6 +19,7 @@ import {
   prefetchTopChats,
   saveMessagesToStore,
 } from '../storage/messages';
+import { clearMessageSearchIndex, indexMessages } from './messageSearchIndex';
 import type { Chat, User, UserProfile } from './api';
 
 /** Версия формата записей: при несовпадении запись игнорируется. */
@@ -490,6 +491,7 @@ export function clearCaches(username?: string | null): void {
     if (name) void kv.remove(previewsKey(name)).catch(() => undefined);
     messageIndex.forEach((id) => void kv.remove(messageKey(id)).catch(() => undefined));
     messageIndex = [];
+    void clearMessageSearchIndex().catch(() => undefined);
     void kv.remove(MESSAGE_INDEX_KEY).catch(() => undefined);
     profileIndex.forEach((u) => void kv.remove(profileKey(u)).catch(() => undefined));
     avatarIds.forEach((id) => void kv.remove(AVATAR_PREFIX + id).catch(() => undefined));
@@ -544,6 +546,9 @@ export function saveMessages(chatId: string | null | undefined, messages: unknow
   const limited = messages.slice(-MAX_CACHED_MESSAGES);
   memory.set(`messages:${chatId}`, limited);
   saveMessagesToStore(chatId, limited);
+  // Поисковый индекс обновляется здесь же: это единственная точка, через
+  // которую проходит каждая сохранённая расшифрованная лента.
+  indexMessages(chatId, limited);
   writeEntry(messageKey(chatId), limited);
   if (messageIndex[0] !== chatId) {
     messageIndex = [chatId, ...messageIndex.filter((id) => id !== chatId)].slice(0, MAX_PRELOADED_MESSAGES);

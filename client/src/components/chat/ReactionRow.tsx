@@ -8,14 +8,27 @@
  * переключает реакцию: свою реакцию ставят/снимают пиккером по долгому
  * нажатию и двойным тапом (❤️) — так тап больше не снимает случайно свою
  * отметку при попытке посмотреть, кто ещё отреагировал.
+ *
+ * Все анимации плашки (цвет «моей» реакции, мерцание, пружина) — Reanimated
+ * на UI-потоке: раньше интерполяция цвета шла через RN Animated с
+ * useNativeDriver:false, то есть на JS-потоке на каждую смену реакции.
  */
 import React from 'react';
-import { Animated, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import Reanimated, {
+  interpolateColor,
+  LinearTransition,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { REACTION_STICKER_PREFIX, type StickerInfo } from '../../data/api';
 import { loadStickerInfo, useStickerEpoch } from '../../data/stickers';
 import { useTheme } from '../../theme/useTheme';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
+import { motion } from '../../theme/motion';
 import { StickerView } from '../stickers/StickerView';
 
 export interface ReactionItem { emoji: string; count: number; mine: boolean }
@@ -41,32 +54,44 @@ export function ReactionGlyph({ emoji, playOnce }: { emoji: string; playOnce: bo
 
 function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: number; onPress?: () => void; style?: StyleProp<ViewStyle> }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
-  const scale = React.useRef(new Animated.Value(1)).current;
-  const flash = React.useRef(new Animated.Value(0)).current;
-  const mineAnim = React.useRef(new Animated.Value(r.mine ? 1 : 0)).current;
-  const first = React.useRef(true);
+  const reduced = useEffectiveReduceMotion();
+  const scale = useSharedValue(1);
+  const flash = useSharedValue(0);
+  const mine = useSharedValue(r.mine ? 1 : 0);
 
   React.useEffect(() => {
-    Animated.timing(mineAnim, { toValue: r.mine ? 1 : 0, duration: reduced ? 0 : 220, useNativeDriver: false }).start();
-  }, [r.mine, mineAnim, reduced]);
+    // Цвет фона интерполируется в ворклете: смена «моя/чужая» не трогает JS-поток.
+    mine.value = reduced ? (r.mine ? 1 : 0) : withTiming(r.mine ? 1 : 0, { duration: 220 });
+  }, [r.mine, mine, reduced]);
 
   React.useEffect(() => {
+    if (reduced) {
+      // Настройка могла включиться посреди пульса: гасим остатки без анимации.
+      scale.value = 1;
+      flash.value = 0;
+      return;
+    }
     if (!pulse) return;
-    if (reduced) return;
-    scale.setValue(0.6);
-    flash.setValue(0.7);
-    Animated.parallel([
-      Animated.spring(scale, { toValue: 1, damping: 9, stiffness: 320, mass: 0.7, useNativeDriver: true }),
-      Animated.timing(flash, { toValue: 0, duration: 750, useNativeDriver: true }),
-    ]).start();
-    first.current = false;
+    scale.value = 0.6;
+    flash.value = 0.7;
+    scale.value = withSpring(1, { damping: 9, stiffness: 320, mass: 0.7 });
+    flash.value = withTiming(0, { duration: 750 });
   }, [pulse, reduced, scale, flash]);
 
-  const bg = mineAnim.interpolate({ inputRange: [0, 1], outputRange: [theme.surface, theme.accentSoft] });
+  const wrapStyle = useAnimatedStyle(() => ({ transform: [{ scale: scale.value }] }));
+  const chipStyle = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(mine.value, [0, 1], [theme.surface, theme.accentSoft]),
+  }));
+  const flashStyle = useAnimatedStyle(() => ({ opacity: flash.value }));
+
   const lighter = r.mine && r.count > 1;
   return (
-    <Animated.View style={{ transform: [{ scale }] }}>
+    // layout: соседние плашки переезжают пружиной, когда реакций становится больше/меньше.
+    // Трансформа пульса на вложенном view: layout и transform на одном узле конфликтуют.
+    <Reanimated.View
+      layout={reduced ? undefined : LinearTransition.springify().damping(motion.enterSpring.damping).stiffness(motion.enterSpring.stiffness)}
+    >
+      <Reanimated.View style={wrapStyle}>
       <Pressable
         onPress={onPress}
         disabled={!onPress}
@@ -74,14 +99,15 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
         accessibilityLabel={`Реакция ${r.emoji.startsWith(REACTION_STICKER_PREFIX) ? 'стикер' : r.emoji}, ${r.count}`}
         accessibilityHint="Показать, кто отреагировал"
       >
-        <Animated.View style={[styles.reaction, style, { backgroundColor: bg, borderColor: r.mine ? theme.accent : theme.line }]}>
+        <Reanimated.View style={[styles.reaction, style, chipStyle, { borderColor: r.mine ? theme.accent : theme.line }]}>
           {lighter ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: 9, backgroundColor: theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(255,255,255,0.55)' }]} /> : null}
-          <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: 9, backgroundColor: FLASH, opacity: flash }]} />
+          <Reanimated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: 9, backgroundColor: FLASH }, flashStyle]} />
           <ReactionGlyph emoji={r.emoji} playOnce={pulse > 0} />
           <Text style={{ fontSize: 11.5, fontWeight: '700', color: r.mine ? theme.accent : theme.textSecondary }}>{r.count}</Text>
-        </Animated.View>
+        </Reanimated.View>
       </Pressable>
-    </Animated.View>
+      </Reanimated.View>
+    </Reanimated.View>
   );
 }
 

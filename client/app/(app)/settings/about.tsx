@@ -13,6 +13,8 @@ import {
   SettingsSection,
 } from '../../../src/components/settings/SettingsUI';
 import { ProfileModal } from '../../../src/components/profile/ProfileModal';
+import { PerfPanel } from '../../../src/components/dev/PerfPanel';
+import { isPerfPanelUnlocked, unlockPerfPanel } from '../../../src/perf/metrics';
 import { useMe } from '../../../src/data/queries';
 
 import { APP_VERSION_LABEL } from '../../../src/version';
@@ -45,6 +47,21 @@ export default function AboutScreen() {
   const me = useMe();
   const [info, setInfo] = React.useState<InfoKind>(null);
   const isAdmin = me.data?.role === 'admin';
+  // Скрытая dev-панель: 7 тапов по версии (окно между тапами 1.2 с).
+  const [perfOpen, setPerfOpen] = React.useState(false);
+  const [perfUnlocked, setPerfUnlocked] = React.useState(() => isPerfPanelUnlocked());
+  const versionTapsRef = React.useRef({ count: 0, last: 0 });
+  const onVersionTap = React.useCallback(() => {
+    const now = Date.now();
+    const taps = versionTapsRef.current;
+    taps.count = now - taps.last > 1200 ? 1 : taps.count + 1;
+    taps.last = now;
+    if (taps.count < 7) return;
+    taps.count = 0;
+    unlockPerfPanel();
+    setPerfUnlocked(true);
+    setPerfOpen(true);
+  }, []);
 
   const infoData = info ? INFO[info] : null;
 
@@ -52,7 +69,15 @@ export default function AboutScreen() {
     <SettingsPage title="О приложении" subtitle="Версия, правовая информация и журнал">
       <SettingsSection title="Kinto" delay={0}>
         <GlassCard>
-          <SettingsRow icon="layers-outline" title="Версия" subtitle="Актуальная сборка" right={<Text style={[styles.mono, { color: theme.textSecondary }]}>{VERSION}</Text>} />
+          <SettingsRow icon="layers-outline" title="Версия" subtitle="Актуальная сборка" onPress={onVersionTap} right={<Text style={[styles.mono, { color: theme.textSecondary }]}>{VERSION}</Text>} />
+          {perfUnlocked ? (
+            <SettingsRow
+              icon="speedometer-outline"
+              title="Производительность"
+              subtitle="FPS, кадры, память, WS/BLE, открытие чата"
+              onPress={() => setPerfOpen(true)}
+            />
+          ) : null}
           <SettingsRow
             icon="document-text-outline"
             title="Лицензии"
@@ -95,6 +120,8 @@ export default function AboutScreen() {
       <ProfileModal visible={info !== null} title={infoData?.title ?? ''} onClose={() => setInfo(null)}>
         <Text style={{ color: theme.textSecondary, fontSize: 14, lineHeight: 21 }}>{infoData?.body ?? ''}</Text>
       </ProfileModal>
+
+      <PerfPanel visible={perfOpen} onClose={() => setPerfOpen(false)} />
     </SettingsPage>
   );
 }

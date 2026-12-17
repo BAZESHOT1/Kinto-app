@@ -9,11 +9,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { MotiView } from 'moti';
 import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
+import { ScreenTransition } from '../transitions/ScreenTransition';
 import { useTheme } from '../../theme/useTheme';
 import { CONTENT_BOTTOM_PAD, contentWidth, spacing } from '../../theme/layout';
 import { motion } from '../../theme/motion';
-import { usePerfReduced } from '../../theme/perf';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion, usePerfReduced } from '../../theme/perf';
 import { PressableScale } from '../profile/PressableScale';
 import type { Theme } from '../../theme/theme';
 
@@ -55,12 +55,12 @@ export function SettingsSection({
   delay?: number;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   return (
     <MotiView
       from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 10, scale: 0.995 }}
       animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.spring, delay }}
+      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.enterSpring, delay }}
     >
       <View style={{ marginBottom: 18 }}>
         <View style={styles.sectionHead}>
@@ -100,7 +100,7 @@ export function SettingsRow({
   delay?: number;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const color = danger ? theme.danger : theme.textPrimary;
   const content = (
     <>
@@ -127,7 +127,7 @@ export function SettingsRow({
     <MotiView
       from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 6 }}
       animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.spring, delay }}
+      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.enterSpring, delay }}
     >
       {onPress ? (
         <PressableScale
@@ -205,6 +205,9 @@ export function SettingsPage({
     </View>
   );
   return (
+    // Единый переход подэкранов настроек/профиля: на нативе push/pop рисует стек,
+    // на web — пружинный кроссфейд со сдвигом (ScreenTransition webOnly).
+    <ScreenTransition kind="fade" webOnly>
     <View style={{ flex: 1 }}>
       <View style={[styles.pageHead, { borderBottomColor: theme.line }]}>
         <Pressable
@@ -238,6 +241,7 @@ export function SettingsPage({
         body
       )}
     </View>
+    </ScreenTransition>
   );
 }
 

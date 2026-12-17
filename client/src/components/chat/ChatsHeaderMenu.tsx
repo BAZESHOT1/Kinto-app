@@ -14,7 +14,7 @@ import { router } from 'expo-router';
 import { useTheme } from '../../theme/useTheme';
 import { useHaptics } from '../useHaptics';
 import { FloatingActionOverlay, OVERLAY_CARD, type OverlayFrame } from './FloatingActionOverlay';
-import { Glass, GLASS_FILL_BUTTON } from '../Glass';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
 
 export function ChatsHeaderMenu({
   onOpenFolders,
@@ -127,18 +127,16 @@ export function ChatsHeaderMenu({
         backdropLabel="Закрыть дополнительные действия"
         maxWidth={260}
       >
-        <View
-          style={[
-            styles.panel,
-            {
-              backgroundColor: theme.dark ? 'rgba(20,28,42,0.90)' : 'rgba(255,255,255,0.92)',
-              borderColor: theme.glassBorder,
-              borderRadius: OVERLAY_CARD.radius,
-              borderWidth: OVERLAY_CARD.borderWidth,
-              padding: OVERLAY_CARD.padding,
-              ...(theme.shadow as object),
-            },
-          ]}
+        {/* Карточка меню — та же стеклянная поверхность, что у дока: на iOS 26
+            это нативный UIGlassEffect (KlintoGlass), ниже — обычное размытие.
+            Появление анимирует FloatingActionOverlay пружиной. */}
+        {/* Тень снаружи Glass: у стеклянной поверхности overflow hidden,
+            и собственная тень на ней не рисовалась бы на iOS. */}
+        <View style={[styles.panelShadow, theme.shadow]}>
+        <Glass
+          radius={OVERLAY_CARD.radius}
+          fill={GLASS_FILL_DOCK}
+          style={[styles.panel, { padding: OVERLAY_CARD.padding }]}
         >
           <Pressable
             ref={foldersRef}
@@ -163,6 +161,7 @@ export function ChatsHeaderMenu({
             <Ionicons name="hardware-chip-outline" size={18} color={theme.accent} />
             <Text style={[styles.label, { color: theme.textPrimary }]}>Модули</Text>
           </Pressable>
+        </Glass>
         </View>
       </FloatingActionOverlay>
     </View>
@@ -172,9 +171,8 @@ export function ChatsHeaderMenu({
 const styles = StyleSheet.create({
   wrap: { flexShrink: 0, zIndex: 90 },
   trigger: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  panelShadow: { borderRadius: OVERLAY_CARD.radius },
   panel: {
-    borderWidth: 1,
-    borderRadius: OVERLAY_CARD.radius,
     paddingVertical: 4,
     paddingHorizontal: 4,
   },

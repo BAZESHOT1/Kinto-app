@@ -5,7 +5,7 @@
 import React from 'react';
 import { Animated, Pressable, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
 import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 
 type Props = Omit<PressableProps, 'style'> & {
   style?: StyleProp<ViewStyle>;
@@ -15,7 +15,7 @@ type Props = Omit<PressableProps, 'style'> & {
 };
 
 export function PressableScale({ style, scaleTo = 0.97, disabled, onPressIn, onPressOut, children, ...rest }: Props) {
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const scale = React.useRef(new Animated.Value(1)).current;
 
   const animateTo = React.useCallback(

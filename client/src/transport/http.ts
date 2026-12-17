@@ -6,6 +6,7 @@ import * as api from '../data/api';
 import { wsUrl } from '../data/api';
 import type { Envelope } from '../data/api';
 import { useStore } from '../state/useStore';
+import { noteWsEvent } from '../perf/metrics';
 import {
   RealtimeBatcher,
   RealtimeSender,
@@ -104,6 +105,7 @@ export class HttpTransport {
         this.retryTimer = setTimeout(() => this.reconnect(), 4000);
       };
       ws.onmessage = (raw) => {
+        noteWsEvent();
         try {
           // Разбор отложен до кадра: statuses/typing/presence схлопнутся в один проход.
           this.batcher.push(JSON.parse(String(raw.data)));

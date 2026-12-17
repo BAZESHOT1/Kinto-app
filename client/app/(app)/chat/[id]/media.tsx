@@ -4,7 +4,7 @@
  * Для E2E-чатов Hub список не отдаёт (note='e2e_unavailable') — показываем пояснение.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { ScreenTransition } from '../../../../src/components/transitions/ScreenTransition';
@@ -16,6 +16,7 @@ import { PressableScale } from '../../../../src/components/profile/PressableScal
 import { EmptyState } from '../../../../src/components/EmptyState';
 import { InfoTabs, type InfoTabItem } from '../../../../src/components/chatinfo/InfoTabs';
 import { ChatMediaList, mediaItemToViewMessage } from '../../../../src/components/chatinfo/SharedMedia';
+import { MediaGridSkeleton } from '../../../../src/components/skeletons/PageSkeletons';
 import { setVoiceQueue } from '../../../../src/components/chat/voicePlayback';
 import * as api from '../../../../src/data/api';
 import type { ChatMediaItem, ChatMediaKind } from '../../../../src/data/api';
@@ -200,8 +201,8 @@ function ChatMediaScreen({ forcedId }: { forcedId?: string } = {}) {
       </View>
 
       {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={theme.accent} />
+        <View style={{ padding: 12 }}>
+          <MediaGridSkeleton count={9} columns={3} tileHeight={96} />
         </View>
       ) : error && !items.length ? (
         <EmptyState

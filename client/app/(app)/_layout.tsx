@@ -35,6 +35,17 @@ const backGesture = {
   gestureResponseDistance: { start: 0, end: 44 },
 } as const;
 
+/**
+ * Единый push/pop подэкранов настроек и профиля: нативная iOS-пружина стека
+ * (simple_push, как у info/профиля) + интерактивный жест. На web анимации стека
+ * нет — там кроссфейд со сдвигом рисует ScreenTransition внутри SettingsPage.
+ */
+const pushTransition = {
+  ...backGesture,
+  animation: 'simple_push',
+  customAnimationOnGesture: true,
+} as const;
+
 /** Каркас приложения: маршрут без сессии всегда уводит на /login. */
 export default function AppLayout() {
   const pathname = usePathname();
@@ -179,14 +190,15 @@ const AppStack = React.memo(function AppStack() {
         <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Все экраны, кроме корневых «Чаты»/«Настройки», поддерживают
             нативный жест назад: edge swipe плюс pan в зоне 44pt от левого края (iOS). */}
-        <Stack.Screen name="settings/params" options={backGesture} />
-        <Stack.Screen name="settings/notifications" options={backGesture} />
-        <Stack.Screen name="settings/appearance" options={backGesture} />
-        <Stack.Screen name="settings/security" options={backGesture} />
-        <Stack.Screen name="settings/api-keys" options={backGesture} />
-        <Stack.Screen name="settings/privacy" options={backGesture} />
-        <Stack.Screen name="settings/about" options={backGesture} />
-        <Stack.Screen name="settings/logs" options={backGesture} />
+        <Stack.Screen name="settings/params" options={pushTransition} />
+        <Stack.Screen name="settings/notifications" options={pushTransition} />
+        <Stack.Screen name="settings/appearance" options={pushTransition} />
+        <Stack.Screen name="settings/security" options={pushTransition} />
+        <Stack.Screen name="settings/api-keys" options={pushTransition} />
+        <Stack.Screen name="settings/privacy" options={pushTransition} />
+        <Stack.Screen name="settings/about" options={pushTransition} />
+        <Stack.Screen name="settings/logs" options={pushTransition} />
+        <Stack.Screen name="settings/storage" options={pushTransition} />
         <Stack.Screen name="modules" options={backGesture} />
         <Stack.Screen name="module-manage" options={backGesture} />
         <Stack.Screen name="modules-add" options={backGesture} />
@@ -200,7 +212,7 @@ const AppStack = React.memo(function AppStack() {
             origin-переход этих экранов остаётся только на web (ScreenTransition webOnly). */}
         <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
         <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
-        <Stack.Screen name="user/[username]/edit" options={backGesture} />
+        <Stack.Screen name="user/[username]/edit" options={pushTransition} />
         <Stack.Screen name="compose" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
       </Stack>
   );

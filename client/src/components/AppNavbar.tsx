@@ -6,7 +6,14 @@ import { Animated, Keyboard, Modal, Pressable, View, Text, StyleSheet, Platform,
 import { Ionicons } from '@expo/vector-icons';
 import { usePathname, router } from 'expo-router';
 import { MotiView } from 'moti';
-import Reanimated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Reanimated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { useTheme } from '../theme/useTheme';
 import { useHaptics } from './useHaptics';
 import { useReducedMotion } from './useReducedMotion';
@@ -216,8 +223,9 @@ export function AppNavbar() {
               from={{ opacity: 0, translateY: reduced ? 0 : 8, scale: reduced ? 1 : 0.97 }}
               animate={{ opacity: 1, translateY: 0, scale: 1 }}
               transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-              style={[styles.chatsMenu, { backgroundColor: theme.glass, borderColor: theme.glassBorder }, theme.shadow]}
+              style={[styles.chatsMenu, theme.shadow]}
             >
+              <Glass radius={16} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
               <Pressable
                 onPress={() => {
                   if (!unread) return;
@@ -343,23 +351,54 @@ function MobileDock({
       ? (capsuleWidth - MOBILE_CAPSULE_PADDING * 2 - MOBILE_TAB_GAP * (tiles.length - 1)) / tiles.length
       : 0;
 
-  // Индикатор активной вкладки: Reanimated-трансформ ~220ms, без анимации при reduced-motion/perf.
+  /*
+   * Индикатор активной вкладки — «жидкая капля»: позиция едет пружиной с лёгким
+   * перелётом, а на время перелёта капля вытягивается по направлению движения
+   * (scaleX вверх / scaleY вниз) и округляется. Всё на UI-потоке Reanimated:
+   * transform + borderRadius, без пересчёта layout. При reduced motion или
+   * режиме «Скорость» значения ставятся сразу, без анимации.
+   */
   const indicatorX = useSharedValue(0);
+  const indicatorStretch = useSharedValue(0);
+  const indicatorDir = useSharedValue(0);
   const indicatorReadyRef = React.useRef(false);
   const prevActiveIndexRef = React.useRef(-1);
   React.useEffect(() => {
     if (tileWidth <= 0 || activeIndex < 0) return;
     const to = activeIndex * (tileWidth + MOBILE_TAB_GAP);
     const indexChanged = prevActiveIndexRef.current !== activeIndex;
+    const from = indicatorX.value;
     prevActiveIndexRef.current = activeIndex;
-    if (!indicatorReadyRef.current || !indexChanged || motionScale === 0) {
+    if (!indicatorReadyRef.current || !indexChanged || animReduced) {
       indicatorX.value = to;
+      indicatorStretch.value = 0;
+      indicatorDir.value = 0;
       indicatorReadyRef.current = true;
-    } else {
-      indicatorX.value = withTiming(to, { duration: 220 });
+      return;
     }
-  }, [activeIndex, tileWidth, motionScale, indicatorX]);
-  const indicatorStyle = useAnimatedStyle(() => ({ transform: [{ translateX: indicatorX.value }] }));
+    indicatorDir.value = to >= from ? 1 : -1;
+    // Пружина с перелётом: капля догоняет палец и чуть проскакивает.
+    indicatorX.value = withSpring(to, { damping: 17, stiffness: 230, mass: 0.8 });
+    indicatorStretch.value = withSequence(
+      withTiming(1, { duration: 110, easing: Easing.out(Easing.quad) }),
+      withSpring(0, { damping: 12, stiffness: 180, mass: 0.7 }),
+    );
+  }, [activeIndex, tileWidth, animReduced, indicatorX, indicatorStretch, indicatorDir]);
+  const indicatorStyle = useAnimatedStyle(() => {
+    const stretch = indicatorStretch.value;
+    const dir = indicatorDir.value;
+    const width = tileWidth || 0;
+    return {
+      // Центр капли смещается в сторону движения, чтобы вытягивание читалось
+      // как «капля тянется вперёд», а не растёт симметрично.
+      transform: [
+        { translateX: indicatorX.value + dir * stretch * width * 0.09 },
+        { scaleX: 1 + stretch * 0.18 },
+        { scaleY: 1 - stretch * 0.08 },
+      ],
+      borderRadius: 20 + stretch * 5,
+    };
+  });
 
   if (hidden && !mounted) return null;
 
@@ -416,7 +455,11 @@ function MobileDock({
           {tileWidth > 0 && activeIndex >= 0 ? (
             <Reanimated.View
               pointerEvents="none"
-              style={[styles.mobileIndicator, { width: tileWidth, backgroundColor: theme.accentSoft }, indicatorStyle]}
+              style={[
+                styles.mobileIndicator,
+                { width: tileWidth, backgroundColor: theme.accentSoft, borderColor: theme.glassBorder },
+                indicatorStyle,
+              ]}
             />
           ) : null}
           {tiles.map((tile) => {
@@ -425,7 +468,9 @@ function MobileDock({
             return (
               <PressableScale
                 key={tile.id}
-                pressedScale={0.96}
+                // Лёгкий «отклик» нажатия: тайл чуть сжимается (PressableScale),
+                // а под пальцем проявляется мягкая подсветка поверхности.
+                pressedScale={0.92}
                 onPress={() => {
                   haptics.tap();
                   navigateTo(tile.href);
@@ -440,7 +485,10 @@ function MobileDock({
                 accessibilityHint={tile.id === 'chats' ? 'Долгое нажатие — прочитать все сообщения' : undefined}
                 accessibilityState={{ selected: active }}
                 containerStyle={{ flex: 1 }}
-                style={styles.mobileTile}
+                style={({ pressed }) => [
+                  styles.mobileTile,
+                  pressed ? { backgroundColor: theme.surfacePressed } : null,
+                ]}
               >
                 <View style={styles.mobileTileInner}>
                   <View>
@@ -552,6 +600,7 @@ const styles = StyleSheet.create({
     top: MOBILE_CAPSULE_PADDING,
     height: MOBILE_TAB_HEIGHT,
     borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   mobileTile: {
     height: MOBILE_TAB_HEIGHT,
@@ -579,7 +628,7 @@ const styles = StyleSheet.create({
   mobileBadgeText: { color: '#FFFFFF', fontSize: 9, fontWeight: '700' },
   mobileMenuBackdrop: { flex: 1 },
   mobileMenuHost: { position: 'absolute', left: 16, right: 16, alignItems: 'center' },
-  mobileMenuCard: { width: '100%', maxWidth: 380, borderRadius: 18, borderWidth: 1, borderColor: 'rgba(255,255,255,0.10)', padding: 6, overflow: 'hidden' },
+  mobileMenuCard: { width: '100%', maxWidth: 380, borderRadius: 18, padding: 6, overflow: 'hidden' },
   mobileMenuItem: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 12 },
   mobileMenuIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
 });

@@ -327,6 +327,12 @@ export interface KoinMe {
   balance?: number;
   /** Лимит трафик-кредита в милии KOIN (Hub getKoinMe, creditLimitMilli): баланс может уходить ниже нуля только на трафик, до −creditLimitMilli. */
   creditLimitMilli?: number;
+  /**
+   * Цена 1 МБ трафика через чужой модуль, милии KOIN. Hub пока НЕ кладёт это
+   * поле в GET /v1/koin/me (цена есть только в админском конфиге) — читаем
+   * опционально и честно скрываем число, если его нет. См. koinPerMbPriceMilli.
+   */
+  pricePerMbMilli?: number;
   /** Деньги, замороженные в активных эскроу покупателя (Hub getKoinMe). */
   pendingEscrowMilli?: number;
   pendingMilli?: number;
@@ -522,6 +528,15 @@ export function koinMacParts(raw: string | null | undefined): { mac: string; mod
     mac: hex.replace(/(..)(..)(..)(..)(..)(..)/, '$1:$2:$3:$4:$5:$6'),
     mod6: hex.slice(-6).toUpperCase(),
   };
+}
+
+/**
+ * Цена 1 МБ трафика из ответа /v1/koin/me (милии KOIN) или null.
+ * Hub пока не отдаёт её клиенту: null означает «число не показываем».
+ */
+export function koinPerMbPriceMilli(me: KoinMe | null | undefined): number | null {
+  const value = Number(me?.pricePerMbMilli);
+  return me?.pricePerMbMilli != null && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 /** Формат милии KOIN для UI: «1 234,5 KOIN». */

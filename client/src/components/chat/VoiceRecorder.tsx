@@ -21,7 +21,7 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
-import { meshVoiceEngine, meshVoiceToWav, MESH_VOICE_MIME } from '../../data/voiceMesh';
+import { meshVoiceEngine, meshVoiceMaxSeconds, meshVoicePath, meshVoiceToWav, MESH_VOICE_MIME } from '../../data/voiceMesh';
 import { createVoiceLeveler } from '../../call/voiceDsp';
 import { useCallStore } from '../../call/callStore';
 import { useStore } from '../../state/useStore';
@@ -41,8 +41,8 @@ const LOCK_DY = -60;
 const CANCEL_DX = -110;
 /** Короче — не запись, а случайное касание: выбрасываем с подсказкой. */
 const MIN_SECONDS = 0.8;
-/** Предупреждение по kMesh за 10 с до капа. */
-const MESH_WARN_AT = 50;
+/** Предупреждение по kMesh за 10 с до капа: кап зависит от транспорта (60 с ESP-NOW, 30 с LoRa). */
+const meshWarnAt = (cap: number) => Math.max(10, cap - 10);
 /** Web-интернет: 32 кбит/с, как на native (24 кбит/с AAC там) — файл в разы меньше лимита Hub. */
 const WEB_BITRATE_BPS = 32000;
 /** Оценка размера web-записи для предупреждения: elapsed × bitrate (с запасом на контейнер). */
@@ -331,7 +331,7 @@ export function VoiceRecorder({
   onDraft?: (file: PickedFile) => void;
   onError?: (message: string) => void;
   disabled?: boolean;
-  /** Интернет: 60 минут; E-kMesh: 30 секунд. */
+  /** Интернет: 60 минут; kMesh: 60 секунд (по LoRa-пути — 30). */
   maxSeconds?: number;
   /** Без интернета: запись в Codec2 для kMesh, не длиннее минуты. */
   mesh?: boolean;
@@ -350,7 +350,9 @@ export function VoiceRecorder({
   const timerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const startedAtRef = React.useRef(0);
   const finishingRef = React.useRef(false);
-  const warnedRef = React.useRef({ mesh50: false, size: false });
+  /** Действующий кап текущей записи: 60 с ESP-NOW / 30 с LoRa (ставится в begin). */
+  const capRef = React.useRef(maxSeconds);
+  const warnedRef = React.useRef({ meshCap: false, size: false });
   const finishRef = React.useRef<(mode: FinishMode) => Promise<void>>(async () => undefined);
   const onDraftRef = React.useRef(onDraft);
   onDraftRef.current = onDraft;
@@ -421,7 +423,10 @@ export function VoiceRecorder({
         // интернета) и когда расшифровка готова: там выбор «голос или текст»
         // реально экономит передачу. С интернетом голосовое уходит сразу.
         const meshOnly = !useStore.getState().transportOnline && mesh;
-        const wantsDraft = mode === 'draft' || ((mode === 'send' || mode === 'preview') && meshOnly && (await transcriptionReady()));
+        // По LoRa голосовое идёт минуты: не отправляем молча, а показываем черновик
+        // с выбором «текстом» (быстро) или «голосовым» (явное согласие).
+        const loraDraft = mesh && (mode === 'send' || mode === 'preview') && Boolean(onDraftRef.current) && meshVoicePath() === 'lora';
+        const wantsDraft = mode === 'draft' || loraDraft || ((mode === 'send' || mode === 'preview') && meshOnly && (await transcriptionReady()));
         if (!wantsDraft) {
           onSend(file);
         } else {
@@ -430,7 +435,12 @@ export function VoiceRecorder({
             draft(file);
             useStore.getState().pushToast({
               kind: 'info',
-              message: mode === 'draft' ? 'Запись прервана — сохранена черновиком над полем ввода' : 'Голосовое готово — прослушайте и отправьте черновик',
+              message:
+                mode === 'draft'
+                  ? 'Запись прервана — сохранена черновиком над полем ввода'
+                  : loraDraft
+                    ? 'По LoRa голосовое идёт минуты: отправьте текстом или голосовым из черновика'
+                    : 'Голосовое готово — прослушайте и отправьте черновик',
             });
           } else {
             // Черновик показать некуда — лучше отправить, чем потерять запись.
@@ -474,10 +484,18 @@ export function VoiceRecorder({
     if (disabled || phaseRef.current !== 'idle') return;
     stopVoice();
     const onInt = () => interruptRef.current();
-    const engine = mesh ? meshVoiceEngine(onInt) : Platform.OS === 'web' ? webEngine(onInt) : nativeEngine(onInt);
+    const meshCap = mesh ? meshVoiceMaxSeconds(maxSeconds) : maxSeconds;
+    capRef.current = meshCap;
+    if (mesh && meshVoicePath() === 'lora') {
+      useStore.getState().pushToast({
+        kind: 'info',
+        message: `По LoRa голосовое идёт минуты: запись до ${meshCap} с. После записи можно отправить текстом`,
+      });
+    }
+    const engine = mesh ? meshVoiceEngine(onInt, meshCap) : Platform.OS === 'web' ? webEngine(onInt) : nativeEngine(onInt);
     engineRef.current = engine;
     finishingRef.current = false;
-    warnedRef.current = { mesh50: false, size: false };
+    warnedRef.current = { meshCap: false, size: false };
     setPhase('holding');
     setSeconds(0);
     setCancelHint(false);
@@ -496,18 +514,19 @@ export function VoiceRecorder({
         timerRef.current = setInterval(() => {
           const el = elapsedSec();
           const whole = Math.floor(el);
-          setSeconds(Math.min(whole, maxSeconds));
-          if (mesh && whole >= MESH_WARN_AT && !warnedRef.current.mesh50) {
-            warnedRef.current.mesh50 = true;
-            useStore.getState().pushToast({ kind: 'info', message: 'По kMesh запись скоро остановится: лимит 60 секунд' });
+          const cap = capRef.current;
+          setSeconds(Math.min(whole, cap));
+          if (mesh && whole >= meshWarnAt(cap) && !warnedRef.current.meshCap) {
+            warnedRef.current.meshCap = true;
+            useStore.getState().pushToast({ kind: 'info', message: `По kMesh запись скоро остановится: лимит ${cap} секунд` });
           }
           if (!mesh && !warnedRef.current.size && el * (WEB_BITRATE_BPS / 8) * 1.1 >= WEB_SIZE_WARN_BYTES) {
             warnedRef.current.size = true;
             useStore.getState().pushToast({ kind: 'info', message: 'Голосовое уже больше 20 МБ — лучше остановиться и отправить' });
           }
-          if (el >= maxSeconds) {
+          if (el >= cap) {
             // Достигли лимита — реально останавливаем запись, а не только счётчик.
-            if (mesh) useStore.getState().pushToast({ kind: 'info', message: 'По kMesh голосовое не длиннее 60 секунд: запись остановлена' });
+            if (mesh) useStore.getState().pushToast({ kind: 'info', message: `По kMesh голосовое не длиннее ${cap} секунд: запись остановлена` });
             void finishRef.current('send');
           }
         }, 250);
@@ -577,7 +596,9 @@ export function VoiceRecorder({
 
   if (!supported()) return null;
   const recording = phase !== 'idle';
-  const nearMeshCap = mesh && seconds >= MESH_WARN_AT;
+  // Во время записи действует кап, выбранный в begin; в покое показываем текущий по транспорту.
+  const meshCap = recording ? capRef.current : mesh ? meshVoiceMaxSeconds(maxSeconds) : maxSeconds;
+  const nearMeshCap = mesh && seconds >= meshWarnAt(meshCap);
   // Плашка записи — оверлей слева от кнопки микрофона (поверх поля ввода): футпринт кнопки
   // в композере не меняется, список/композер не прыгают. На телефоне — почти вся ширина
   // композера (правый отступ композера 12 + зазор у микрофона), на широком экране ограничена.
@@ -600,10 +621,10 @@ export function VoiceRecorder({
           {fmtSec(seconds)}
         </Text>
       </View>
-      {/* Кап канала — только внутри записи и только для mesh (60 с): у микрофона в покое подсказок нет. */}
+      {/* Кап канала — только внутри записи и только для mesh (60 с ESP-NOW / 30 с LoRa): у микрофона в покое подсказок нет. */}
       {mesh ? (
         <Text style={{ color: nearMeshCap ? theme.danger : theme.textSecondary, fontSize: 10, lineHeight: 12, marginTop: 1 }} numberOfLines={1}>
-          до 60 с по kMesh
+          до {meshCap} с по kMesh
         </Text>
       ) : null}
     </View>
@@ -673,7 +694,7 @@ export function VoiceRecorder({
       <View
         {...responder.panHandlers}
         accessibilityRole="button"
-        accessibilityLabel={phase === 'locked' ? 'Прослушать голосовое сообщение перед отправкой' : `Удерживайте для записи голосового сообщения, ${mesh ? 'по kMesh до 60 секунд' : 'до 60 минут'}`}
+        accessibilityLabel={phase === 'locked' ? 'Прослушать голосовое сообщение перед отправкой' : `Удерживайте для записи голосового сообщения, ${mesh ? `по kMesh до ${meshCap} секунд` : 'до 60 минут'}`}
         accessibilityHint={phase === 'locked' ? 'Нажмите, чтобы прослушать запись перед отправкой' : 'Удерживайте, чтобы записать; отпустите — отправить, проведите вверх — зафиксировать, влево — отменить'}
         accessibilityState={{ disabled: Boolean(disabled) }}
         style={{ opacity: disabled ? 0.45 : 1 }}

@@ -16,7 +16,7 @@ import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
 import { BlurView } from './AppBlur';
 import { useTheme } from '../theme/useTheme';
 import { NATIVE_BLUR_OK } from './blurSupport';
-import { LiquidGlass, useLiquidGlass } from './liquidGlass';
+import { LiquidGlass, NATIVE_GLASS_VIEW, useLiquidGlass } from './liquidGlass';
 import { usePerfReduced } from '../theme/perf';
 
 export const GLASS_BORDER = 'rgba(255, 255, 255, 0.10)';
@@ -86,7 +86,7 @@ export function Glass({
   const effFill = light ? lightFill(fill) : fill;
   const effBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.06)' : borderColor;
   const effTint = tint ?? (light ? 'light' : 'dark');
-  if (liquid && !perfReduced) {
+  if (liquid && NATIVE_GLASS_VIEW && !perfReduced) {
     // Паритет с фирменной веткой: та же разрешённая заливка и обводка поверх нативного
     // стекла, иначе док/шапка в жидком варианте теряли fill/border и без тонировки подложки
     // материалу не за что было зацепиться темой (белое стекло поверх светлой подложки).

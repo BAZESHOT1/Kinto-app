@@ -6,6 +6,7 @@
  * через UnsupportedError, интерфейс остаётся тем же.
  */
 import { MODULE_UUIDS, type MeshNeighbor, type ModuleLink, type ModulePacket, UnsupportedError } from './transport';
+import { noteBleWrite } from '../perf/metrics';
 
 interface WebBleCharacteristic {
   value: DataView | null;
@@ -103,18 +104,21 @@ export class WebBleModule implements ModuleLink {
   async writeToken(token: string): Promise<void> {
     if (!this.writeChar) throw new UnsupportedError('BLE не подключён');
     const data = new TextEncoder().encode(`${JSON.stringify({ v: 1, type: 'token', token })}\n`);
+    noteBleWrite(data.length);
     await this.writeChar.writeValue(data);
   }
 
   async sendEnvelope(envelope: string): Promise<void> {
     if (!this.writeChar) throw new UnsupportedError('BLE не подключён');
     const data = new TextEncoder().encode(`${JSON.stringify({ v: 1, type: 'envelope', payload: envelope })}\n`);
+    noteBleWrite(data.length);
     await this.writeChar.writeValue(data);
   }
 
   async requestScan(): Promise<void> {
     if (!this.writeChar) throw new UnsupportedError('BLE не подключён');
     const data = new TextEncoder().encode(`${JSON.stringify({ v: 1, type: 'scan' })}\n`);
+    noteBleWrite(data.length);
     await this.writeChar.writeValue(data);
   }
 

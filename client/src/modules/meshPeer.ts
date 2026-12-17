@@ -182,8 +182,9 @@ export async function sendPeerMessage(chatId: string, text: string, clientId: st
   if (!parts) {
     const ts = Date.now();
     const voice = parseMeshVoiceText(text);
-    // Оценка ДО сборки кадра: минутное Opus12-голосовое — ~471 сегмент при потолке total=255.
-    // Кадр не собираем и в радио не отдаём: вызывающий решает (шлюз), а без него — честный отказ.
+    // Оценка ДО сборки кадра: минутное голосовое Codec2 1300 — ~58 сегментов (влезает), старые
+    // Opus12-записи — ~471 при потолке total=255. Кадр не собираем и в радио не отдаём:
+    // вызывающий решает (шлюз), а без него — честный отказ.
     if (voice && !meshVoicePeerFits(voice.data.length)) {
       failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
     }

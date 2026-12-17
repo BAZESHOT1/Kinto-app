@@ -27,6 +27,8 @@
  * идемпотентного ключа в протоколе Hub нет, окно узкое).
  */
 
+import { noteBleWrite } from '../perf/metrics';
+
 export interface TrafficBucket {
   up: number;
   down: number;
@@ -494,6 +496,8 @@ export function recordTrafficBytes(
   bytes: number,
   hint: TrafficMacHint = {},
 ): void {
+  // Счётчик для dev-панели: каждая фактическая GATT-запись вверх.
+  if (dir === 'up') noteBleWrite(bytes);
   try {
     getTrafficReporter().record(dir, bytes, hint);
   } catch {

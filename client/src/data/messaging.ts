@@ -45,7 +45,8 @@ import {
 } from './db';
 import { compressImage, uploadBytesWithProgress, type UploadStage } from './uploader';
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
-import { loadCachedMessages } from './cache';
+import { getCachedMessages, loadCachedMessages } from './cache';
+import { indexMessages, searchIndexHasChat, searchIndexedMessages } from './messageSearchIndex';
 import { markNonce } from './seenNonces';
 import { MESH_VOICE_MIME, meshVoiceText, meshVoiceToWav } from './voiceMesh';
 import { ensureLong, LONG_PLACEHOLDER, readLong, type LongRef } from './longText';
@@ -1573,9 +1574,13 @@ export interface MessageSearchHit {
 
 /**
  * Клиентский поиск по сообщениям без серверной индексации.
- * Просматривает последние `limitPerChat` сообщений каждого чата (по умолчанию 40),
- * расшифровывая их на устройстве. Квитанции не отправляются, ключи не
- * доливаются, в БД ничего не пишется. Ошибка одного чата не мешает остальным.
+ *
+ * Сначала — локальный индекс (`messageSearchIndex`): если чат уже проиндексирован
+ * при сохранении ленты, поиск по нему не ходит в сеть и ничего не расшифровывает.
+ * Только для чатов без индекса выполняется прежний путь: последние
+ * `limitPerChat` сообщений расшифровываются на устройстве и складываются в индекс,
+ * чтобы следующий запрос был локальным. Квитанции не отправляются, ключи не
+ * доливаются. Ошибка одного чата не мешает остальным.
  */
 export async function searchMessagesAcrossChats(
   chats: { id: string; title: string }[],
@@ -1592,15 +1597,44 @@ export async function searchMessagesAcrossChats(
 
   for (const chat of chats) {
     if (hits.length >= maxResults) break;
+    // 1) Индекс: быстрый локальный запрос без сети и без повторной расшифровки.
+    try {
+      if (await searchIndexHasChat(chat.id)) {
+        const indexed = await searchIndexedMessages([chat.id], needle, maxResults - hits.length);
+        if (indexed.length) {
+          const cached = ((await loadCachedMessages(chat.id).catch(() => null)) ??
+            getCachedMessages(chat.id) ??
+            []) as ViewMessage[];
+          const byId = new Map<string, ViewMessage>();
+          for (const message of cached) {
+            if (message?.id) byId.set(message.id, message);
+            if (message?.clientId) byId.set(message.clientId, message);
+          }
+          for (const row of indexed) {
+            const message = byId.get(row.msgId);
+            if (!message) continue;
+            hits.push({ chatId: chat.id, chatTitle: chat.title, message });
+            if (hits.length >= maxResults) break;
+          }
+        }
+        // Чат покрыт индексом: сетевой путь не нужен даже при нуле совпадений.
+        continue;
+      }
+    } catch {
+      /* индекс недоступен — обычный путь ниже */
+    }
+    // 2) Чат ещё не индексирован: прежний путь по сети + пополнение индекса.
     try {
       const envs = await api.api.listMessages(chat.id, { limit });
       // decryptEnvelopeAuto использует только id чата (для ключей),
       // поэтому достаточно минимального объекта Chat.
       const chatStub = { id: chat.id, encryption: 'server' } as Chat;
+      const decrypted: ViewMessage[] = [];
       for (const env of envs) {
         if (hits.length >= maxResults) break;
         try {
           const message = await decryptEnvelopeAuto(env, chatStub, myUsername);
+          decrypted.push(message);
           const textMatch = (message.text ?? '').toLowerCase().includes(needle);
           const fileMatch = (message.file?.name ?? '').toLowerCase().includes(needle);
           // Серверная расшифровка голосового заходит в тот же поиск (конверт её несёт).
@@ -1612,6 +1646,8 @@ export async function searchMessagesAcrossChats(
           // отдельное сообщение не расшифровалось — пропускаем
         }
       }
+      // Следующий поиск по этому чату будет локальным.
+      indexMessages(chat.id, decrypted);
     } catch {
       // чат недоступен/не расшифровался — продолжаем поиск по остальным
     }

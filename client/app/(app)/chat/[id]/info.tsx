@@ -503,7 +503,8 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }
 
-  const canInvite = !isDirect && chat?.canInvite !== false;
+  // Chat.canInvite приносит data-слой не всегда (поле опционально): читаем безопасно.
+  const canInvite = !isDirect && (chat as (Chat & { canInvite?: boolean }) | null)?.canInvite !== false;
   // Без связи с Hub ответ /calls/can-start не приходит: решаем по локальным данным, как сервер (личный чат — всегда, группа — владелец/админ).
   const callAllowed =
     canStartCall || (!transportOnline && !isChannel && (isDirect || myRole === 'owner' || myRole === 'admin'));
@@ -957,6 +958,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
                 onInviteOverride={canManagePeople ? changeInviteOverride : undefined}
                 onMute={canMutePeople ? muteChatMember : undefined}
                 onUnmute={canMutePeople ? unmuteChatMember : undefined}
+                onRefresh={loadChat}
                 onOpenUser={(u) => router.push(`/user/${u}` as never)}
               />
             </>

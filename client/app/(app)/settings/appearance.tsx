@@ -18,7 +18,7 @@ import {
   SettingsSection,
 } from '../../../src/components/settings/SettingsUI';
 import { PressableScale } from '../../../src/components/profile/PressableScale';
-import { useReducedMotion } from '../../../src/components/useReducedMotion';
+import { useEffectiveReduceMotion } from '../../../src/theme/perf';
 import { LIQUID_GLASS_SUPPORTED } from '../../../src/components/liquidGlass';
 import { useStore, type ThemeName } from '../../../src/state/useStore';
 import { useOsReduceMotion, useQualityMode, usePerfStore, type QualityMode } from '../../../src/theme/perf';
@@ -49,7 +49,7 @@ const QUALITY_OPTIONS: Array<{
 export default function AppearanceScreen() {
   const theme = useTheme();
   const router = useRouter();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const themeName = useStore((s) => s.themeName);
   const setThemeName = useStore((s) => s.setThemeName);
   const accentName = useStore((s) => s.accentName);

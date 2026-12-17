@@ -1,52 +1,71 @@
 /**
  * Базовые скелетоны: крупные полупрозрачные блоки с мягкой пульсацией.
- * Уважают reduced motion (пульсация отключается).
+ * Пульс — Reanimated-ворклет на UI-потоке (на web тоже, в отличие от
+ * RN Animated, который там уходит на JS). Уважает reduced motion и
+ * облегчённый режим: пульсация отключается, блок остаётся статичным.
  */
 import React from 'react';
-import { Animated, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import Reanimated, {
+  cancelAnimation,
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
+
+/** Пульс скелетона: те же 750 мс и диапазон 0.32–0.72, что были у RN Animated-цикла. */
+const PULSE_MS = 750;
+const PULSE_MIN = 0.32;
+const PULSE_MAX = 0.72;
 
 export function SkeletonBlock({
   width,
   height,
   radius = 14,
+  fill = false,
   style,
 }: {
   width?: number | `${number}%` | 'auto';
-  height: number;
+  height?: number;
   radius?: number;
+  /** Занять всю доступную площадь родителя (плитки медиа-сеток, обложки). */
+  fill?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
-  const opacity = React.useRef(new Animated.Value(0.35)).current;
+  const reduced = useEffectiveReduceMotion();
+  const opacity = useSharedValue(reduced ? 0.5 : PULSE_MIN);
 
   React.useEffect(() => {
     if (reduced) {
-      opacity.setValue(0.5);
-      return undefined;
+      cancelAnimation(opacity);
+      opacity.value = 0.5;
+      return;
     }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.72, duration: 750, useNativeDriver: true }),
-        Animated.timing(opacity, { toValue: 0.32, duration: 750, useNativeDriver: true }),
-      ]),
+    opacity.value = PULSE_MIN;
+    opacity.value = withRepeat(
+      withTiming(PULSE_MAX, { duration: PULSE_MS, easing: Easing.inOut(Easing.quad) }),
+      -1,
+      true,
     );
-    loop.start();
-    return () => loop.stop();
+    return () => cancelAnimation(opacity);
   }, [opacity, reduced]);
 
+  const pulseStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
+
   return (
-    <Animated.View
+    <Reanimated.View
       style={[
         {
-          width,
-          height,
+          ...(fill ? { width: '100%', height: '100%' } : { width, height }),
           borderRadius: radius,
           backgroundColor: theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(16,24,40,0.08)',
-          opacity,
         },
+        pulseStyle,
         style,
       ]}
     />

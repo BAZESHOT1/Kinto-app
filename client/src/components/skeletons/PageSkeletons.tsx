@@ -268,6 +268,30 @@ export function SettingsDashboardSkeleton() {
   );
 }
 
+/** Скелетон сетки медиа: плитки под фото/видео (вкладки «Медиа», галереи, общие медиа). */
+export function MediaGridSkeleton({
+  count = 9,
+  columns = 3,
+  tileHeight = 84,
+}: {
+  count?: number;
+  columns?: number;
+  tileHeight?: number;
+}) {
+  return (
+    <View style={styles.mediaGrid}>
+      {Array.from({ length: count }).map((_, index) => (
+        <SkeletonBlock
+          key={index}
+          width={`${Math.floor(100 / columns) - 2}%`}
+          height={tileHeight}
+          radius={10}
+        />
+      ))}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   center: { width: '100%', maxWidth: 720, alignSelf: 'center' },
   body: { paddingHorizontal: 12 },

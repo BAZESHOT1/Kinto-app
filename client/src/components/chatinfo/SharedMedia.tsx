@@ -25,7 +25,9 @@ import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { saveToDevice } from '../../data/files';
 import { useStore } from '../../state/useStore';
 import type { ChatMediaItem, ChatMediaKind } from '../../data/api';
-import { bytesToDataUri, formatDuration, formatSize, MediaLightbox } from '../chat/MediaMessage';
+import { formatDuration, formatSize, MediaLightbox } from '../chat/MediaMessage';
+import { getCachedMediaUri, loadMediaUri } from '../chat/mediaCache';
+import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { toggleVoice, useVoiceState } from '../chat/voicePlayback';
 
 /** Псевдо-ViewMessage из элемента «Общих медиа»: хватает полям openMessageFile/voicePlayback. */
@@ -95,20 +97,28 @@ function MediaTile({
   const pushToast = useStore((s) => s.pushToast);
   const [failed, setFailed] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const [uri, setUri] = React.useState<string | null>(null);
+  const [uri, setUri] = React.useState<string | null>(() => getCachedMediaUri(mediaItemToViewMessage(item)));
   const mime = (item.file?.mime ?? '').toLowerCase();
   const isVideo = mime.startsWith('video/');
   const vm = React.useMemo(() => mediaItemToViewMessage(item), [item]);
+  // Экономия трафика: миниатюру без нажатия не качаем (кэш LRU показываем сразу).
+  const saverActive = useDataSaverActive();
+  const [userRequested, setUserRequested] = React.useState(false);
 
   React.useEffect(() => {
     if (isVideo || !item.file?.id) return undefined;
     let cancelled = false;
+    const hit = getCachedMediaUri(vm);
+    if (hit) {
+      setUri(hit);
+      onLoaded(item.messageId, hit);
+      return undefined;
+    }
+    if (!userRequested && !isAutoLoadAllowed()) return undefined;
     void (async () => {
       try {
-        const opened = await openMessageFile(vm);
-        if (cancelled || !opened) return;
-        if (!opened.mime.toLowerCase().startsWith('image/')) return;
-        const next = bytesToDataUri(opened.bytes, opened.mime);
+        const next = await loadMediaUri(vm);
+        if (cancelled || !next) return;
         setUri(next);
         onLoaded(item.messageId, next);
       } catch {
@@ -120,7 +130,7 @@ function MediaTile({
     };
     // onLoaded намеренно вне зависимостей: загрузка один раз на элемент (как в MediaTab).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.messageId, item.file?.id, isVideo]);
+  }, [item.messageId, item.file?.id, isVideo, saverActive, userRequested]);
 
   async function tapVideo() {
     if (busy) return;
@@ -137,12 +147,18 @@ function MediaTile({
 
   return (
     <Pressable
-      onPress={() => (isVideo ? void tapVideo() : uri ? onOpen(item.messageId) : undefined)}
+      onPress={() => {
+        if (isVideo) return void tapVideo();
+        if (uri) return onOpen(item.messageId);
+        if (saverActive) setUserRequested(true);
+      }}
       accessibilityRole="button"
       accessibilityLabel={
         isVideo
           ? `Видео ${item.file?.name ?? ''}: скачать`
-          : `Открыть ${item.file?.name ?? 'изображение'}`
+          : uri
+            ? `Открыть ${item.file?.name ?? 'изображение'}`
+            : `Загрузить ${item.file?.name ?? 'изображение'}`
       }
       style={({ pressed }) => [
         styles.tile,
@@ -155,6 +171,8 @@ function MediaTile({
         <Ionicons name="videocam-outline" size={26} color={theme.textSecondary} />
       ) : failed ? (
         <Ionicons name="alert-circle-outline" size={22} color={theme.warning} />
+      ) : saverActive && !userRequested ? (
+        <Ionicons name="image-outline" size={22} color={theme.textSecondary} />
       ) : (
         <ActivityIndicator size="small" color={theme.accent} />
       )}

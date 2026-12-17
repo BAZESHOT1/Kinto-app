@@ -1,13 +1,48 @@
 /**
  * Подраздел «Журнал»: последние действия в чате — кто, что, над кем и когда.
+ * Длинный список виртуализирован (FlashList) и ограничен по высоте: страница
+ * «Управление» остаётся одним скроллом, а журнал не рендерит 50 строк разом.
  */
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
+import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { ManageBadge, ManageEmpty, ManageSection } from './ManageUI';
-import { useChatAuditSafe } from './ManageData';
+import { useChatAuditSafe, type AuditItem } from './ManageData';
 import { auditActionLabel, formatWhen, type ManageChat } from './ManageTypes';
+
+const AUDIT_LIST_MAX_H = 360;
+const AUDIT_ROW_H = 52;
+
+const AuditRow = React.memo(function AuditRow({
+  item,
+  targetName,
+}: {
+  item: AuditItem;
+  targetName: string;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.row, { borderTopColor: theme.line }]}>
+      <View style={[styles.dot, { backgroundColor: theme.accentSoft }]}>
+        <Ionicons name="pulse-outline" size={12} color={theme.accent} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={{ color: theme.textPrimary, fontSize: 12.5, lineHeight: 17 }} numberOfLines={2}>
+          <Text style={{ fontWeight: '700' }}>{item.actorUsername ? `@${item.actorUsername}` : 'Система'}</Text>{' '}
+          {auditActionLabel(item.action)}
+          {targetName ? <Text style={{ color: theme.textSecondary }}> · @{targetName}</Text> : null}
+        </Text>
+        <Text style={{ color: theme.textDisabled, fontSize: 10.5, marginTop: 1 }}>
+          {formatWhen(item.createdAt)}
+        </Text>
+      </View>
+      {item.action.includes('ban') ? <ManageBadge text="бан" tone="danger" /> : null}
+    </View>
+  );
+});
 
 export function ManageAudit({ chat }: { chat: ManageChat }) {
   const theme = useTheme();
@@ -19,6 +54,18 @@ export function ManageAudit({ chat }: { chat: ManageChat }) {
     await audit.refetch();
     setRefreshing(false);
   }
+
+  const items = React.useMemo(() => audit.data.slice(0, 50), [audit.data]);
+  const membersRef = React.useRef(chat.members ?? []);
+  membersRef.current = chat.members ?? [];
+  const renderAudit = React.useCallback(({ item }: { item: AuditItem }) => {
+    const member = item.target
+      ? membersRef.current.find((m) => m.userId === item.target || m.username === item.target)
+      : undefined;
+    return <AuditRow item={item} targetName={item.target ? member?.username ?? '' : ''} />;
+  }, []);
+  const keyAudit = React.useCallback((item: AuditItem, index: number) => `${item.id}-${index}`, []);
+  const typeAudit = React.useCallback((item: AuditItem) => (item.action.includes('ban') ? 'ban' : 'event'), []);
 
   return (
     <ManageSection
@@ -39,40 +86,25 @@ export function ManageAudit({ chat }: { chat: ManageChat }) {
       }
     >
       {audit.error ? <Text style={{ color: theme.danger, fontSize: 12, marginBottom: 8 }}>{audit.error}</Text> : null}
-      {audit.data.length === 0 ? (
-        <ManageEmpty icon="receipt-outline" text={audit.loading ? 'Загружаем журнал…' : 'Пока нет записей.'} />
+      {items.length === 0 ? (
+        audit.loading ? (
+          <SettingsRowsSkeleton rows={4} />
+        ) : (
+          <ManageEmpty icon="receipt-outline" text="Пока нет записей." />
+        )
       ) : (
-        <View style={{ gap: 2 }}>
-          {audit.data.slice(0, 50).map((item, index) => {
-            const member = item.target
-              ? (chat.members ?? []).find((m) => m.userId === item.target || m.username === item.target)
-              : undefined;
-            const targetName = item.target ? member?.username ?? '' : '';
-            return (
-              <View
-                key={`${item.id}-${index}`}
-                style={[
-                  styles.row,
-                  index > 0 ? { borderTopWidth: 1, borderTopColor: theme.line } : null,
-                ]}
-              >
-                <View style={[styles.dot, { backgroundColor: theme.accentSoft }]}>
-                  <Ionicons name="pulse-outline" size={12} color={theme.accent} />
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={{ color: theme.textPrimary, fontSize: 12.5, lineHeight: 17 }} numberOfLines={2}>
-                    <Text style={{ fontWeight: '700' }}>{item.actorUsername ? `@${item.actorUsername}` : 'Система'}</Text>{' '}
-                    {auditActionLabel(item.action)}
-                    {targetName ? <Text style={{ color: theme.textSecondary }}> · @{targetName}</Text> : null}
-                  </Text>
-                  <Text style={{ color: theme.textDisabled, fontSize: 10.5, marginTop: 1 }}>
-                    {formatWhen(item.createdAt)}
-                  </Text>
-                </View>
-                {item.action.includes('ban') ? <ManageBadge text="бан" tone="danger" /> : null}
-              </View>
-            );
-          })}
+        <View style={{ height: Math.min(items.length * AUDIT_ROW_H + 4, AUDIT_LIST_MAX_H) }}>
+          <FlashList
+            data={items}
+            renderItem={renderAudit}
+            keyExtractor={keyAudit}
+            getItemType={typeAudit}
+            estimatedItemSize={AUDIT_ROW_H}
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+            onRefresh={() => void refresh()}
+            refreshing={refreshing || audit.loading}
+          />
         </View>
       )}
     </ManageSection>
@@ -80,6 +112,13 @@ export function ManageAudit({ chat }: { chat: ManageChat }) {
 }
 
 const styles = {
-  row: { flexDirection: 'row' as const, alignItems: 'flex-start' as const, gap: 9, paddingVertical: 8, paddingHorizontal: 4 },
+  row: {
+    flexDirection: 'row' as const,
+    alignItems: 'flex-start' as const,
+    gap: 9,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderTopWidth: 1,
+  },
   dot: { width: 24, height: 24, borderRadius: 8, alignItems: 'center' as const, justifyContent: 'center' as const },
 };

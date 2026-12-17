@@ -201,7 +201,9 @@ function MediaImageInner({
       if (getCachedMediaEntry(item)?.animated) setAnimated(true);
       return undefined;
     }
-    if (!userRequested && !isAutoLoadAllowed()) return undefined;
+    // Полный размер качаем только когда пузырь реально виден в ленте: FlashList
+    // монтирует строки с запасом, и раньше фото грузилось за экраном (трафик+память).
+    if (!userRequested && (!isAutoLoadAllowed() || !visible)) return undefined;
     void (async () => {
       try {
         const uri = await loadMediaUri(item);
@@ -219,7 +221,7 @@ function MediaImageInner({
     return () => {
       cancelled = true;
     };
-  }, [item.id, item.file?.id, item.file?.key, previewUri, saverActive, userRequested]);
+  }, [item.id, item.file?.id, item.file?.key, previewUri, saverActive, userRequested, visible]);
 
   // Прогрев соседних сообщений/альбома мог положить картинку в LRU уже после
   // монтирования (например, prefetch открытого чата): при появлении на экране

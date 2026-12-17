@@ -3,17 +3,48 @@
  *
  * При старте топ-5 чатов прогреваются последними 40 сообщениями, поэтому
  * открытие переписки не показывает пустой экран и скелетоны.
+ *
+ * Запись ленты асинхронная и склеенная: страница до 200 сообщений больше не
+ * выполняет 200 синхронных INSERT'ов на JS-потоке сразу после загрузки.
+ * На чат держится последняя версия ленты (debounce 150 мс), записи одного чата
+ * идут строго по очереди, пачками по 40 строк через async executeBatch.
+ * Чтение остаётся синхронным: оно нужно первому кадру при открытии чата.
+ * При уходе приложения в фон очередь сбрасывается на диск; при убийстве
+ * процесса теряется максимум последнее окно debounce (WAL при этом не рушится).
  */
-import { open } from '@op-engineering/op-sqlite';
+import { AppState } from 'react-native';
+import { open, type SQLBatchTuple } from '@op-engineering/op-sqlite';
 
 interface Row {
   payload: string;
+}
+
+export interface MessageSearchRow {
+  chatId: string;
+  msgId: string;
+  createdAt: string;
+  text: string;
 }
 
 let db: ReturnType<typeof open> | null = null;
 const memory = new Map<string, unknown[]>();
 
 let initialized = false;
+
+/** Окно склейки записей: повторное сохранение чата внутри окна заменяет предыдущее. */
+const WRITE_DEBOUNCE_MS = 150;
+/** Размер пачки INSERT'ов: короткая транзакция не держит JS-поток и очередь SQLite. */
+const WRITE_CHUNK = 40;
+/** Сколько строк поискового индекса держим на чат (хвост по времени). */
+const MAX_SEARCH_ROWS_PER_CHAT = 1000;
+
+const pendingSaves = new Map<string, unknown[]>();
+const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Цепочка записей на чат: вторая пачка никогда не обгоняет первую. */
+const writeChains = new Map<string, Promise<void>>();
+/** FTS5 реально скомпилирован в этой сборке SQLite. */
+let searchFts = false;
+let appStateBound = false;
 
 export function initMessageStore(): void {
   if (initialized) return;
@@ -35,9 +66,70 @@ export function initMessageStore(): void {
       `CREATE INDEX IF NOT EXISTS messages_cache_chat_time
          ON messages_cache (chat_id, created_at DESC, msg_id);`,
     );
+    // Поисковый индекс: открытый текст расшифрованных сообщений. Это тот же
+    // класс данных, что и payload в messages_cache (там уже лежит открытый JSON),
+    // поэтому отдельного шифрования индексу не нужно.
+    db.executeSync(
+      `CREATE TABLE IF NOT EXISTS message_search (
+         chat_id TEXT NOT NULL,
+         msg_id TEXT NOT NULL,
+         created_at TEXT NOT NULL DEFAULT '',
+         text TEXT NOT NULL,
+         PRIMARY KEY (chat_id, msg_id)
+       );`,
+    );
+    db.executeSync(
+      `CREATE INDEX IF NOT EXISTS message_search_chat_time
+         ON message_search (chat_id, created_at DESC, msg_id);`,
+    );
+    try {
+      // Проверяем фактическую сборку, а не надеемся: в части op-sqlite FTS5 нет.
+      const options = db.executeSync('PRAGMA compile_options');
+      const flags = ((options.rows ?? []) as unknown as Array<Record<string, unknown>>)
+        .map((row) => String(row.compile_options ?? Object.values(row)[0] ?? ''))
+        .join(' ');
+      if (/ENABLE_FTS5/i.test(flags)) {
+        db.executeSync(`CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(text, tokenize = 'unicode61')`);
+        searchFts = true;
+        // FTS-зеркало могло отстать (первый запуск после обновления, prune прошлой
+        // сессии): выравниваем по обычной таблице один раз при старте.
+        try {
+          const plain = db.executeSync('SELECT COUNT(*) AS n FROM message_search');
+          const mirrored = db.executeSync('SELECT COUNT(*) AS n FROM message_search_fts');
+          const count = (result: typeof plain): number =>
+            Number(((result.rows ?? []) as unknown as Array<Record<string, unknown>>)[0]?.n ?? 0);
+          if (count(plain) !== count(mirrored)) {
+            db.executeSync('DELETE FROM message_search_fts WHERE rowid NOT IN (SELECT rowid FROM message_search)');
+            db.executeSync(
+              `INSERT INTO message_search_fts(rowid, text)
+               SELECT rowid, text FROM message_search WHERE rowid NOT IN (SELECT rowid FROM message_search_fts)`,
+            );
+          }
+        } catch {
+          /* обслуживание индекса не критично */
+        }
+      }
+    } catch {
+      searchFts = false;
+    }
   } catch {
     /* БД недоступна — работаем через память */
     db = null;
+  }
+  bindAppStateFlush();
+}
+
+/** В фоне не держим недописанную ленту в памяти: успеть дописать до заморозки JS. */
+function bindAppStateFlush(): void {
+  if (appStateBound) return;
+  appStateBound = true;
+  try {
+    AppState.addEventListener('change', (state) => {
+      if (state === 'active') return;
+      void flushPendingMessageWrites();
+    });
+  } catch {
+    /* не RN-окружение (тесты) */
   }
 }
 
@@ -78,32 +170,85 @@ export function getCachedMessagesSync(chatId: string): unknown[] | null {
   }
 }
 
+/**
+ * Записать ленту чата: память обновляется сразу, диск — асинхронно.
+ * Повторный вызов для того же чата в течение 150 мс заменяет предыдущий
+ * (в памяти и на диске всегда самая свежая версия ленты).
+ */
 export function saveMessagesToStore(chatId: string, messages: unknown[]): void {
   if (!chatId || !messages.length) return;
   const limited = messages.slice(-200);
   memory.set(chatId, limited);
-  try {
-    initMessageStore();
-    const database = db;
-    if (!database) return;
-    database.executeSync('BEGIN');
-    database.executeSync('DELETE FROM messages_cache WHERE chat_id = ?', [chatId]);
-    for (const item of limited) {
-      const id = messageId(item);
-      if (!id) continue;
-      database.executeSync(
+  pendingSaves.set(chatId, limited);
+  const previous = saveTimers.get(chatId);
+  if (previous) clearTimeout(previous);
+  saveTimers.set(
+    chatId,
+    setTimeout(() => {
+      saveTimers.delete(chatId);
+      void flushChatWrites(chatId);
+    }, WRITE_DEBOUNCE_MS),
+  );
+}
+
+function flushChatWrites(chatId: string): Promise<void> {
+  const timer = saveTimers.get(chatId);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(chatId);
+  }
+  const data = pendingSaves.get(chatId);
+  if (!data) return writeChains.get(chatId) ?? Promise.resolve();
+  pendingSaves.delete(chatId);
+  const previous = writeChains.get(chatId) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => writeChat(chatId, data))
+    .catch(() => undefined);
+  writeChains.set(chatId, next);
+  void next.finally(() => {
+    if (writeChains.get(chatId) === next) writeChains.delete(chatId);
+  });
+  return next;
+}
+
+/** Дописывает все отложенные ленты (фон приложения, выход, тесты). */
+export async function flushPendingMessageWrites(): Promise<void> {
+  await Promise.all([...pendingSaves.keys()].map((chatId) => flushChatWrites(chatId)));
+  await Promise.all([...writeChains.values()]);
+}
+
+async function writeChat(chatId: string, messages: unknown[]): Promise<void> {
+  const database = db;
+  if (!database) return;
+  const rows: Array<{ id: string; at: string; payload: string }> = [];
+  for (const item of messages) {
+    const id = messageId(item);
+    if (!id) continue;
+    try {
+      rows.push({ id, at: createdAt(item), payload: JSON.stringify(item) });
+    } catch {
+      /* circular — пропускаем одно сообщение, лента не должна пропасть целиком */
+    }
+  }
+  if (!rows.length) {
+    await database.execute('DELETE FROM messages_cache WHERE chat_id = ?', [chatId]);
+    return;
+  }
+  for (let i = 0; i < rows.length; i += WRITE_CHUNK) {
+    const chunk = rows.slice(i, i + WRITE_CHUNK);
+    const commands: SQLBatchTuple[] = [];
+    // DELETE только в первой пачке: чат не должен на миг остаться пустым,
+    // если приложение убьют между пачками (старые строки переживут сбой).
+    if (i === 0) commands.push(['DELETE FROM messages_cache WHERE chat_id = ?', [chatId]]);
+    for (const row of chunk) {
+      commands.push([
         `INSERT OR REPLACE INTO messages_cache (chat_id, msg_id, created_at, payload)
          VALUES (?,?,?,?)`,
-        [chatId, id, createdAt(item), JSON.stringify(item)],
-      );
+        [chatId, row.id, row.at, row.payload],
+      ]);
     }
-    database.executeSync('COMMIT');
-  } catch {
-    try {
-      db?.executeSync('ROLLBACK');
-    } catch {
-      /* ignore */
-    }
+    await database.executeBatch(commands);
   }
 }
 
@@ -138,4 +283,152 @@ export async function loadOlderMessages(chatId: string, before: string, limit = 
   } catch {
     return [];
   }
+}
+
+/* -------------------------------------------------- поисковый индекс (SQLite) --
+ * Хранение инкрементального индекса поиска: message_search всегда, FTS5-зеркало
+ * только если он скомпилирован. Запросы: FTS5 (быстро) с пост-проверкой
+ * подстроки, иначе LIKE по обычной таблице.
+ */
+
+function escapeLike(token: string): string {
+  return token.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export async function searchIndexUpsertRows(rows: MessageSearchRow[]): Promise<void> {
+  if (!rows.length) return;
+  initMessageStore();
+  const database = db;
+  if (!database) return;
+  for (let i = 0; i < rows.length; i += WRITE_CHUNK) {
+    const chunk = rows.slice(i, i + WRITE_CHUNK);
+    const commands: SQLBatchTuple[] = [];
+    for (const row of chunk) {
+      commands.push([
+        `INSERT INTO message_search (chat_id, msg_id, created_at, text) VALUES (?,?,?,?)
+         ON CONFLICT(chat_id, msg_id) DO UPDATE SET created_at = excluded.created_at, text = excluded.text`,
+        [row.chatId, row.msgId, row.createdAt, row.text],
+      ]);
+      if (searchFts) {
+        commands.push([
+          `DELETE FROM message_search_fts
+            WHERE rowid = (SELECT rowid FROM message_search WHERE chat_id = ? AND msg_id = ?)`,
+          [row.chatId, row.msgId],
+        ]);
+        commands.push([
+          `INSERT INTO message_search_fts(rowid, text)
+           SELECT rowid, text FROM message_search WHERE chat_id = ? AND msg_id = ?`,
+          [row.chatId, row.msgId],
+        ]);
+      }
+    }
+    await database.executeBatch(commands);
+  }
+  const chats = [...new Set(rows.map((row) => row.chatId))];
+  for (const chatId of chats) {
+    await database.execute(
+      `DELETE FROM message_search
+        WHERE chat_id = ? AND rowid NOT IN (
+          SELECT rowid FROM message_search WHERE chat_id = ?
+          ORDER BY created_at DESC, msg_id DESC LIMIT ?
+        )`,
+      [chatId, chatId, MAX_SEARCH_ROWS_PER_CHAT],
+    );
+  }
+}
+
+export async function searchIndexQueryRows(
+  tokens: string[],
+  chatIds: string[],
+  limit: number,
+): Promise<MessageSearchRow[]> {
+  if (!tokens.length || !chatIds.length) return [];
+  initMessageStore();
+  const database = db;
+  if (!database) return [];
+  const max = Math.max(1, Math.floor(limit));
+  const placeholders = chatIds.map(() => '?').join(',');
+  const mapRows = (rows: Array<Record<string, unknown>>): MessageSearchRow[] =>
+    rows
+      .map((row) => ({
+        chatId: String(row.chatId ?? ''),
+        msgId: String(row.msgId ?? ''),
+        createdAt: String(row.createdAt ?? ''),
+        text: String(row.text ?? ''),
+      }))
+      .filter((row) => row.chatId && row.msgId);
+
+  if (searchFts) {
+    try {
+      const match = tokens
+        .map((token) => token.replace(/[^\p{L}\p{N}_]/gu, ''))
+        .filter(Boolean)
+        .map((token) => `${token}*`)
+        .join(' AND ');
+      if (match) {
+        const result = await database.execute(
+          `SELECT m.chat_id AS chatId, m.msg_id AS msgId, m.created_at AS createdAt, m.text AS text
+             FROM message_search_fts f JOIN message_search m ON m.rowid = f.rowid
+            WHERE message_search_fts MATCH ? AND m.chat_id IN (${placeholders})
+            ORDER BY m.created_at DESC LIMIT ?`,
+          [match, ...chatIds, max],
+        );
+        const rows = mapRows((result.rows ?? []) as unknown as Array<Record<string, unknown>>);
+        // FTS матчит префиксы токенов, а поиск в UI исторически подстрочный:
+        // отбираем точные подстроки, а недостающее добираем LIKE-сканом ниже.
+        const strict = rows.filter((row) => tokens.every((token) => row.text.includes(token)));
+        if (strict.length >= max) return strict.slice(0, max);
+        // FTS матчит префиксы токенов, а поиск в UI подстрочный: если быстрых
+        // совпадений меньше лимита, полный LIKE-скан даст остальные.
+      }
+    } catch {
+      /* FTS-запрос не удался — обычный LIKE ниже */
+    }
+  }
+
+  const like = tokens.map(() => `text LIKE ? ESCAPE '\\'`).join(' AND ');
+  const result = await database.execute(
+    `SELECT chat_id AS chatId, msg_id AS msgId, created_at AS createdAt, text
+       FROM message_search
+      WHERE chat_id IN (${placeholders}) AND ${like}
+      ORDER BY created_at DESC LIMIT ?`,
+    [...chatIds, ...tokens.map((token) => `%${escapeLike(token)}%`), max],
+  );
+  return mapRows((result.rows ?? []) as unknown as Array<Record<string, unknown>>);
+}
+
+export async function searchIndexChats(): Promise<string[]> {
+  initMessageStore();
+  const database = db;
+  if (!database) return [];
+  const result = await database.execute('SELECT DISTINCT chat_id FROM message_search');
+  return ((result.rows ?? []) as unknown as Array<Record<string, unknown>>)
+    .map((row) => String(row.chat_id ?? ''))
+    .filter(Boolean);
+}
+
+export async function searchIndexClear(chatId?: string): Promise<void> {
+  initMessageStore();
+  const database = db;
+  if (!database) return;
+  if (chatId) {
+    await database.execute('DELETE FROM message_search WHERE chat_id = ?', [chatId]);
+    if (searchFts) {
+      await database.execute(
+        'DELETE FROM message_search_fts WHERE rowid NOT IN (SELECT rowid FROM message_search)',
+      );
+    }
+  } else {
+    await database.execute('DELETE FROM message_search');
+    if (searchFts) await database.execute('DELETE FROM message_search_fts');
+  }
+}
+
+export async function searchIndexStats(): Promise<{ fts: boolean; rows: number }> {
+  initMessageStore();
+  const database = db;
+  if (!database) return { fts: false, rows: 0 };
+  const result = await database.execute('SELECT COUNT(*) AS n FROM message_search');
+  const row = ((result.rows ?? []) as unknown as Array<Record<string, unknown>>)[0];
+  return { fts: searchFts, rows: Number(row?.n ?? 0) };
 }

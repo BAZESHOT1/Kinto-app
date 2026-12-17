@@ -12,9 +12,10 @@
  * Очистка — только для кэшей (медиа/голос/аватарки/стикеры): сообщения и данные аккаунта не трогаем.
  */
 import React from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../../src/theme/useTheme';
+import { SkeletonBlock } from '../../../src/components/skeletons/Skeleton';
 import {
   GlassCard,
   SettingsPage,
@@ -326,7 +327,7 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
   }
 
   function clearButton(kind: ClearKind, label: string, state: CatState): React.ReactNode {
-    if (state.loading) return <ActivityIndicator size="small" color={theme.textDisabled} />;
+    if (state.loading) return <SkeletonBlock width={56} height={14} radius={7} />;
     if (state.error || !state.bytes) return undefined;
     return (
       <Pressable

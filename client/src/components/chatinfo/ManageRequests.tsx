@@ -4,14 +4,86 @@
  */
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
 import { EmptyState } from '../EmptyState';
+import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { useStore } from '../../state/useStore';
-import { ManageBadge, ManageEmpty, ManageSection } from './ManageUI';
-import { manageActions, manageError, useJoinRequestsSafe } from './ManageData';
+import { ManageBadge, ManageSection } from './ManageUI';
+import { manageActions, manageError, useJoinRequestsSafe, type JoinRequestItem } from './ManageData';
 import { ROLE_LABEL, formatWhen } from './ManageTypes';
+
+/** Высота встроенной таблицы заявок: длинный список скроллится внутри страницы. */
+const REQUESTS_LIST_MAX_H = 420;
+
+const RequestRow = React.memo(function RequestRow({
+  item,
+  busy,
+  onDecide,
+}: {
+  item: JoinRequestItem;
+  busy: boolean;
+  onDecide: (item: JoinRequestItem, approve: boolean) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}>
+      <Pressable
+        accessibilityRole="text"
+        accessibilityLabel={`Заявка от ${item.displayName || item.username}`}
+        style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}
+      >
+        <Avatar name={item.displayName || item.username || '?'} size={36} hasModule={false} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
+            {item.displayName || item.username || 'Пользователь'}
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
+            @{item.username} · {formatWhen(item.createdAt)}
+          </Text>
+        </View>
+        <ManageBadge text={ROLE_LABEL[item.role]} tone="accent" />
+      </Pressable>
+
+      {item.note ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 7, lineHeight: 16 }}>{item.note}</Text>
+      ) : null}
+
+      <View style={{ flexDirection: 'row', gap: 7, marginTop: 9 }}>
+        <Pressable
+          onPress={() => onDecide(item, true)}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityLabel={`Принять заявку @${item.username}`}
+          style={({ pressed }) => [
+            styles.btn,
+            { backgroundColor: theme.successSoft, borderColor: theme.success, opacity: pressed || busy ? 0.7 : 1 },
+          ]}
+        >
+          <Ionicons name="checkmark" size={14} color={theme.success} />
+          <Text style={{ color: theme.success, fontSize: 12, fontWeight: '700' }}>
+            {busy ? 'Обрабатываем…' : 'Принять'}
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => onDecide(item, false)}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityLabel={`Отклонить заявку @${item.username}`}
+          style={({ pressed }) => [
+            styles.btn,
+            { backgroundColor: theme.dangerSoft, borderColor: theme.danger, opacity: pressed || busy ? 0.7 : 1 },
+          ]}
+        >
+          <Ionicons name="close" size={14} color={theme.danger} />
+          <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>Отклонить</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+});
 
 export function ManageRequests({
   chatId,
@@ -44,6 +116,21 @@ export function ManageRequests({
     }
   }
 
+  // Стабильный колбэк для memo-ячеек: FlashList рециклит строки.
+  const decideRef = React.useRef(decide);
+  decideRef.current = decide;
+  const handleDecide = React.useCallback((item: JoinRequestItem, approve: boolean) => {
+    void decideRef.current(item, approve);
+  }, []);
+  const renderRequest = React.useCallback(
+    ({ item }: { item: JoinRequestItem }) => (
+      <RequestRow item={item} busy={busy === item.userId} onDecide={handleDecide} />
+    ),
+    [busy, handleDecide],
+  );
+  const keyRequest = React.useCallback((item: JoinRequestItem) => item.id, []);
+  const typeRequest = React.useCallback((item: JoinRequestItem) => item.role || 'member', []);
+
   if (!requests.loading && requests.data.length === 0) {
     return (
       <View style={{ minHeight: 240, marginBottom: 10 }}>
@@ -69,68 +156,22 @@ export function ManageRequests({
     >
       {requests.error ? <Text style={{ color: theme.danger, fontSize: 12, marginBottom: 8 }}>{requests.error}</Text> : null}
       {requests.loading && requests.data.length === 0 ? (
-        <ManageEmpty icon="mail-unread-outline" text="Загружаем заявки…" />
-      ) : null}
-      <View style={{ gap: 8 }}>
-        {requests.data.map((item) => (
-          <View
-            key={item.id}
-            style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
-          >
-            <Pressable
-              accessibilityRole="text"
-              accessibilityLabel={`Заявка от ${item.displayName || item.username}`}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}
-            >
-              <Avatar name={item.displayName || item.username || '?'} size={36} hasModule={false} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
-                  {item.displayName || item.username || 'Пользователь'}
-                </Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
-                  @{item.username} · {formatWhen(item.createdAt)}
-                </Text>
-              </View>
-              <ManageBadge text={ROLE_LABEL[item.role]} tone="accent" />
-            </Pressable>
-
-            {item.note ? (
-              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 7, lineHeight: 16 }}>{item.note}</Text>
-            ) : null}
-
-            <View style={{ flexDirection: 'row', gap: 7, marginTop: 9 }}>
-              <Pressable
-                onPress={() => void decide(item, true)}
-                disabled={Boolean(busy)}
-                accessibilityRole="button"
-                accessibilityLabel={`Принять заявку @${item.username}`}
-                style={({ pressed }) => [
-                  styles.btn,
-                  { backgroundColor: theme.successSoft, borderColor: theme.success, opacity: pressed || busy ? 0.7 : 1 },
-                ]}
-              >
-                <Ionicons name="checkmark" size={14} color={theme.success} />
-                <Text style={{ color: theme.success, fontSize: 12, fontWeight: '700' }}>
-                  {busy === item.userId ? 'Обрабатываем…' : 'Принять'}
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => void decide(item, false)}
-                disabled={Boolean(busy)}
-                accessibilityRole="button"
-                accessibilityLabel={`Отклонить заявку @${item.username}`}
-                style={({ pressed }) => [
-                  styles.btn,
-                  { backgroundColor: theme.dangerSoft, borderColor: theme.danger, opacity: pressed || busy ? 0.7 : 1 },
-                ]}
-              >
-                <Ionicons name="close" size={14} color={theme.danger} />
-                <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>Отклонить</Text>
-              </Pressable>
-            </View>
-          </View>
-        ))}
-      </View>
+        <SettingsRowsSkeleton rows={3} />
+      ) : (
+        <View style={{ height: Math.min(requests.data.length * 112 + 4, REQUESTS_LIST_MAX_H) }}>
+          <FlashList
+            data={requests.data}
+            renderItem={renderRequest}
+            keyExtractor={keyRequest}
+            getItemType={typeRequest}
+            estimatedItemSize={112}
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+            onRefresh={() => void requests.refetch()}
+            refreshing={requests.loading}
+          />
+        </View>
+      )}
     </ManageSection>
   );
 }

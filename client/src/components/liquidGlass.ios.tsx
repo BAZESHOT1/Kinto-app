@@ -5,27 +5,57 @@ import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modu
 import { useStore } from '../state/useStore';
 
 const native = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlass');
-/**
- * Нативный эффект iOS 26 доступен.
- *
- * Основной источник — константа isAvailable из Swift (там же проверка SDK
- * сборки). Но JS может обновиться по OTA поверх старого нативного бинарника,
- * где константы ещё нет: тогда решаем по версии ОС и наличию самой вью, иначе
- * «Жидкое стекло» навсегда оставалось бы выключенным без повторной проверки.
- */
 const iosMajor = (() => {
   const raw = String(Platform.Version ?? '');
   const major = Number.parseInt(raw.split('.')[0] ?? '', 10);
   return Number.isFinite(major) ? major : 0;
 })();
-export const LIQUID_GLASS_SUPPORTED = Boolean(
-  native && (native.isAvailable ?? (Platform.OS === 'ios' && iosMajor >= 26)),
-);
+const ios26 = Platform.OS === 'ios' && iosMajor >= 26;
+
 /**
- * Нативная вью модуля есть на любой iOS: на старых ОС она рисует обычный
- * материал с маской (прогрессивное размытие работает и там).
+ * Нативная вью модуля есть в этом бинарнике. Если модуль не попал в сборку
+ * (старый бинарник + новый JS по OTA), рисовать стекло нечем: остаётся BlurView.
  */
 export const NATIVE_GLASS_VIEW = Boolean(native);
+/**
+ * UIGlassEffect реально доступен (iOS 26+ и SDK сборки умеет его вызвать).
+ * Это гейт для ПУНКТА НАСТРОЕК «Жидкое стекло»: true только когда эффект есть.
+ *
+ * isAvailable приходит константой из Swift. Если её нет в старом бинарнике,
+ * решаем по версии ОС; если она есть, но false (сборка старым SDK) — не врём.
+ */
+export const LIQUID_GLASS_SUPPORTED = Boolean(
+  NATIVE_GLASS_VIEW && (native?.isAvailable === true || (native?.isAvailable === undefined && ios26)),
+);
+/**
+ * Рендерить ли нативную вью. Отличается от LIQUID_GLASS_SUPPORTED: сама вью
+ * умеет деградировать до обычного материала (UIBlurEffect), поэтому при
+ * наличии модуля она рисуется и тогда, когда UIGlassEffect недоступен, —
+ * лучше нативное размытие, чем пустая/плоская заливка. Настройка варианта
+ * при этом остаётся под LIQUID_GLASS_SUPPORTED.
+ */
+export const LIQUID_GLASS_RENDER = Boolean(NATIVE_GLASS_VIEW && ios26);
+
+/** Диагностика гейта (для отчёта/логов, не влияет на рендер). */
+export interface LiquidGlassDiagnostics {
+  platform: string;
+  iosMajor: number;
+  nativeModule: boolean;
+  nativeIsAvailable: boolean | undefined;
+  supported: boolean;
+  renderNative: boolean;
+}
+
+export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
+  return {
+    platform: Platform.OS,
+    iosMajor,
+    nativeModule: NATIVE_GLASS_VIEW,
+    nativeIsAvailable: native?.isAvailable,
+    supported: LIQUID_GLASS_SUPPORTED,
+    renderNative: LIQUID_GLASS_RENDER,
+  };
+}
 
 export interface LiquidGlassProps {
   children?: React.ReactNode;
@@ -48,7 +78,7 @@ const NativeGlass: React.ComponentType<LiquidGlassProps> | null = NATIVE_GLASS_V
 /** Включено ли стекло сейчас: устройство умеет и пользователь не выбрал фирменный вид. */
 export function useLiquidGlass(): boolean {
   const variant = useStore((s) => s.uiVariant);
-  return LIQUID_GLASS_SUPPORTED && variant === 'liquid';
+  return LIQUID_GLASS_RENDER && variant === 'liquid';
 }
 
 /** Стекло — фон контейнера: размеры, отступы и касания остаются у обычного View. */

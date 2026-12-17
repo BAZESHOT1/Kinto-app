@@ -4,14 +4,16 @@
  */
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
 import { Btn } from '../Btn';
 import { SettingsInput } from '../settings/SettingsWidgets';
+import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { useStore } from '../../state/useStore';
 import { ManageBadge, ManageChoice, ManageEmpty, ManageSection } from './ManageUI';
-import { manageActions, manageError, useChatBansSafe } from './ManageData';
+import { manageActions, manageError, useChatBansSafe, type ChatBanItem } from './ManageData';
 import { formatWhen, type ManageChat } from './ManageTypes';
 
 const DURATION_OPTIONS = [
@@ -20,6 +22,84 @@ const DURATION_OPTIONS = [
   { value: '168', label: '7 дней', hint: 'Бан снимется автоматически' },
   { value: '720', label: '30 дней', hint: 'Бан снимется автоматически' },
 ];
+
+/** Высота встроенной таблицы блокировок: длинный список скроллится внутри. */
+const BANS_LIST_MAX_H = 360;
+
+type BannedItem = ChatBanItem;
+
+type MutedItem = ManageChat['members'][number];
+
+const BanRow = React.memo(function BanRow({ item, busy, onUnban }: { item: BannedItem; busy: boolean; onUnban: (userId: string, username: string) => void }) {
+  const theme = useTheme();
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
+        <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
+            {item.displayName || item.username}
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
+            @{item.username} · {item.until ? `до ${formatWhen(item.until)}` : 'навсегда'}
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => onUnban(item.userId, item.username)}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityLabel={`Разблокировать @${item.username}`}
+          style={({ pressed }) => [
+            styles.unban,
+            { borderColor: theme.success, backgroundColor: theme.successSoft, opacity: pressed ? 0.7 : 1 },
+          ]}
+        >
+          <Ionicons name="lock-open-outline" size={13} color={theme.success} />
+          <Text style={{ color: theme.success, fontSize: 11.5, fontWeight: '700' }}>
+            {busy ? '…' : 'Разблокировать'}
+          </Text>
+        </Pressable>
+      </View>
+      {item.reason ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 6, lineHeight: 15 }}>
+          Причина: {item.reason}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
+
+const MutedRow = React.memo(function MutedRow({ item, busy, onUnmute }: { item: MutedItem; busy: boolean; onUnmute: (userId: string, username: string) => void }) {
+  const theme = useTheme();
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
+        <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
+            {item.displayName || item.username}
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
+            @{item.username} · до {formatWhen(item.mutedUntil)}
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => onUnmute(item.userId, item.username)}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityLabel={`Снять заглушение с @${item.username}`}
+          style={({ pressed }) => [
+            styles.unban,
+            { borderColor: theme.success, backgroundColor: theme.successSoft, opacity: pressed ? 0.7 : 1 },
+          ]}
+        >
+          <Ionicons name="volume-high-outline" size={13} color={theme.success} />
+          <Text style={{ color: theme.success, fontSize: 11.5, fontWeight: '700' }}>{busy ? '…' : 'Снять'}</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+});
 
 export function ManageBans({
   chat,
@@ -103,6 +183,33 @@ export function ManageBans({
     }
   }
 
+  // Стабильные колбэки для memo-ячеек FlashList: всегда зовут свежую версию.
+  const unbanRef = React.useRef(unban);
+  unbanRef.current = unban;
+  const handleUnban = React.useCallback((userId: string, name: string) => {
+    void unbanRef.current(userId, name);
+  }, []);
+  const unmuteRef = React.useRef(unmute);
+  unmuteRef.current = unmute;
+  const handleUnmute = React.useCallback((userId: string, name: string) => {
+    void unmuteRef.current(userId, name);
+  }, []);
+
+  const renderBan = React.useCallback(
+    ({ item }: { item: BannedItem }) => (
+      <BanRow item={item} busy={unbanBusy === item.userId} onUnban={handleUnban} />
+    ),
+    [unbanBusy, handleUnban],
+  );
+  const keyBan = React.useCallback((item: BannedItem) => item.userId || item.username, []);
+  const renderMuted = React.useCallback(
+    ({ item }: { item: MutedItem }) => (
+      <MutedRow item={item} busy={unmuteBusy === item.userId} onUnmute={handleUnmute} />
+    ),
+    [unmuteBusy, handleUnmute],
+  );
+  const keyMuted = React.useCallback((item: MutedItem) => item.userId, []);
+
   return (
     <>
       <ManageSection
@@ -143,47 +250,24 @@ export function ManageBans({
       >
         {bans.error ? <Text style={{ color: theme.danger, fontSize: 12, marginBottom: 8 }}>{bans.error}</Text> : null}
         {bans.data.length === 0 ? (
-          <ManageEmpty icon="checkmark-circle-outline" text={bans.loading ? 'Загружаем блокировки…' : 'Активных блокировок нет.'} />
+          bans.loading ? (
+            <SettingsRowsSkeleton rows={3} />
+          ) : (
+            <ManageEmpty icon="checkmark-circle-outline" text="Активных блокировок нет." />
+          )
         ) : (
-          <View style={{ gap: 8 }}>
-            {bans.data.map((item) => (
-              <View
-                key={item.userId || item.username}
-                style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
-              >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
-                      {item.displayName || item.username}
-                    </Text>
-                    <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
-                      @{item.username} · {item.until ? `до ${formatWhen(item.until)}` : 'навсегда'}
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={() => void unban(item.userId, item.username)}
-                    disabled={unbanBusy === item.userId}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Разблокировать @${item.username}`}
-                    style={({ pressed }) => [
-                      styles.unban,
-                      { borderColor: theme.success, backgroundColor: theme.successSoft, opacity: pressed ? 0.7 : 1 },
-                    ]}
-                  >
-                    <Ionicons name="lock-open-outline" size={13} color={theme.success} />
-                    <Text style={{ color: theme.success, fontSize: 11.5, fontWeight: '700' }}>
-                      {unbanBusy === item.userId ? '…' : 'Разблокировать'}
-                    </Text>
-                  </Pressable>
-                </View>
-                {item.reason ? (
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 6, lineHeight: 15 }}>
-                    Причина: {item.reason}
-                  </Text>
-                ) : null}
-              </View>
-            ))}
+          <View style={{ height: Math.min(bans.data.length * 72 + 4, BANS_LIST_MAX_H) }}>
+            <FlashList
+              data={bans.data}
+              renderItem={renderBan}
+              keyExtractor={keyBan}
+              getItemType={() => 'ban'}
+              estimatedItemSize={72}
+              nestedScrollEnabled
+              showsVerticalScrollIndicator={false}
+              onRefresh={() => void bans.refetch()}
+              refreshing={bans.loading}
+            />
           </View>
         )}
       </ManageSection>
@@ -197,40 +281,16 @@ export function ManageBans({
         {mutedMembers.length === 0 ? (
           <ManageEmpty icon="checkmark-circle-outline" text="Активных заглушений нет." />
         ) : (
-          <View style={{ gap: 8 }}>
-            {mutedMembers.map((item) => (
-              <View
-                key={item.userId}
-                style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
-              >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
-                      {item.displayName || item.username}
-                    </Text>
-                    <Text style={{ color: theme.textSecondary, fontSize: 11 }} numberOfLines={1}>
-                      @{item.username} · до {formatWhen(item.mutedUntil)}
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={() => void unmute(item.userId, item.username)}
-                    disabled={unmuteBusy === item.userId}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Снять заглушение с @${item.username}`}
-                    style={({ pressed }) => [
-                      styles.unban,
-                      { borderColor: theme.success, backgroundColor: theme.successSoft, opacity: pressed ? 0.7 : 1 },
-                    ]}
-                  >
-                    <Ionicons name="volume-high-outline" size={13} color={theme.success} />
-                    <Text style={{ color: theme.success, fontSize: 11.5, fontWeight: '700' }}>
-                      {unmuteBusy === item.userId ? '…' : 'Снять'}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ))}
+          <View style={{ height: Math.min(mutedMembers.length * 56 + 4, BANS_LIST_MAX_H) }}>
+            <FlashList
+              data={mutedMembers}
+              renderItem={renderMuted}
+              keyExtractor={keyMuted}
+              getItemType={() => 'muted'}
+              estimatedItemSize={56}
+              nestedScrollEnabled
+              showsVerticalScrollIndicator={false}
+            />
           </View>
         )}
       </ManageSection>

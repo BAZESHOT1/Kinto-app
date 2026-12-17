@@ -1,6 +1,10 @@
 /**
  * Быстрый кэш сообщений (Web): IndexedDB + in-memory слой активных чатов.
  * Чтение для первого кадра синхронное, запись — в фоне.
+ *
+ * Запись склеивается по чату (debounce 150 мс, побеждает последняя версия ленты),
+ * чтобы прокрутка/рефетч не открывали по транзакции на каждую страницу.
+ * При скрытии вкладки (visibilitychange / pagehide) очередь дописывается.
  */
 interface StoredRow {
   chat_id: string;
@@ -9,8 +13,26 @@ interface StoredRow {
   payload: string;
 }
 
+export interface MessageSearchRow {
+  chatId: string;
+  msgId: string;
+  createdAt: string;
+  text: string;
+}
+
+interface SearchStoredRow {
+  chat_id: string;
+  msg_id: string;
+  created_at: string;
+  text: string;
+}
+
 const DB_NAME = 'klinto-messages';
 const STORE = 'messages_cache';
+const SEARCH_STORE = 'message_search';
+const DB_VERSION = 2;
+const WRITE_DEBOUNCE_MS = 150;
+
 const memory = new Map<string, unknown[]>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -18,16 +40,21 @@ function openDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve) => {
     try {
-      const request = indexedDB.open(DB_NAME, 1);
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE)) {
           const store = db.createObjectStore(STORE, { keyPath: ['chat_id', 'msg_id'] });
           store.createIndex('chat_time', ['chat_id', 'created_at']);
         }
+        if (!db.objectStoreNames.contains(SEARCH_STORE)) {
+          db.createObjectStore(SEARCH_STORE, { keyPath: ['chat_id', 'msg_id'] });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
+      // Другая вкладка держит старую версию БД: не подвешиваем запись навсегда.
+      request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -53,30 +80,85 @@ export function getCachedMessagesSync(chatId: string): unknown[] | null {
   return memory.get(chatId) ?? null;
 }
 
+const pendingWrites = new Map<string, unknown[]>();
+const writeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Общая цепочка записей: порядок между чатами сохраняется, внутри чата — тем более. */
+let writeChain: Promise<void> = Promise.resolve();
+let visibilityBound = false;
+
+function bindVisibilityFlush(): void {
+  if (visibilityBound) return;
+  visibilityBound = true;
+  try {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') void flushPendingMessageWrites();
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => void flushPendingMessageWrites());
+    }
+  } catch {
+    /* не браузерное окружение */
+  }
+}
+
 export function saveMessagesToStore(chatId: string, messages: unknown[]): void {
   if (!chatId || !messages.length) return;
   const limited = messages.slice(-200);
   memory.set(chatId, limited);
-  void (async () => {
-    const db = await openDb();
-    if (!db) return;
-    try {
-      const tx = db.transaction(STORE, 'readwrite');
-      const store = tx.objectStore(STORE);
-      for (const item of limited) {
-        const id = messageId(item);
-        if (!id) continue;
-        store.put({
-          chat_id: chatId,
-          msg_id: id,
-          created_at: createdAt(item),
-          payload: JSON.stringify(item),
-        } satisfies StoredRow);
+  pendingWrites.set(chatId, limited);
+  const previous = writeTimers.get(chatId);
+  if (previous) clearTimeout(previous);
+  writeTimers.set(
+    chatId,
+    setTimeout(() => {
+      writeTimers.delete(chatId);
+      void flushChatWrites(chatId);
+    }, WRITE_DEBOUNCE_MS),
+  );
+  bindVisibilityFlush();
+}
+
+function flushChatWrites(chatId: string): Promise<void> {
+  const timer = writeTimers.get(chatId);
+  if (timer) {
+    clearTimeout(timer);
+    writeTimers.delete(chatId);
+  }
+  const data = pendingWrites.get(chatId);
+  if (!data) return writeChain;
+  pendingWrites.delete(chatId);
+  writeChain = writeChain
+    .catch(() => undefined)
+    .then(async () => {
+      const db = await openDb();
+      if (!db) return;
+      try {
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        for (const item of data) {
+          const id = messageId(item);
+          if (!id) continue;
+          store.put({
+            chat_id: chatId,
+            msg_id: id,
+            created_at: createdAt(item),
+            payload: JSON.stringify(item),
+          } satisfies StoredRow);
+        }
+      } catch {
+        /* quota */
       }
-    } catch {
-      /* quota */
-    }
-  })();
+    })
+    .catch(() => undefined);
+  return writeChain;
+}
+
+/** Дописать все отложенные ленты (скрытие вкладки, выход, тесты). */
+export async function flushPendingMessageWrites(): Promise<void> {
+  await Promise.all([...pendingWrites.keys()].map((chatId) => flushChatWrites(chatId)));
+  await writeChain;
 }
 
 export async function prefetchTopChats(chatIds: string[]): Promise<void> {
@@ -142,4 +224,117 @@ export async function loadOlderMessages(chatId: string, before: string, limit = 
       resolve([]);
     }
   });
+}
+
+/* -------------------------------------------------- поисковый индекс (IndexedDB) --
+ * На web FTS5 нет: храним строки индекса в отдельном object store и фильтруем
+ * подстроки в JS. Тот же класс данных, что и payload в messages_cache.
+ */
+
+export async function searchIndexUpsertRows(rows: MessageSearchRow[]): Promise<void> {
+  if (!rows.length) return;
+  const db = await openDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(SEARCH_STORE, 'readwrite');
+    const store = tx.objectStore(SEARCH_STORE);
+    for (const row of rows) {
+      store.put({
+        chat_id: row.chatId,
+        msg_id: row.msgId,
+        created_at: row.createdAt,
+        text: row.text,
+      } satisfies SearchStoredRow);
+    }
+  } catch {
+    /* quota */
+  }
+}
+
+export async function searchIndexQueryRows(
+  tokens: string[],
+  chatIds: string[],
+  limit: number,
+): Promise<MessageSearchRow[]> {
+  if (!tokens.length || !chatIds.length) return [];
+  const db = await openDb();
+  if (!db) return [];
+  const wanted = new Set(chatIds);
+  const max = Math.max(1, Math.floor(limit));
+  const rows = await new Promise<SearchStoredRow[]>((resolve) => {
+    try {
+      const tx = db.transaction(SEARCH_STORE, 'readonly');
+      const request = tx.objectStore(SEARCH_STORE).getAll();
+      request.onsuccess = () => resolve((request.result ?? []) as SearchStoredRow[]);
+      request.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+  return rows
+    .filter(
+      (row) =>
+        wanted.has(row.chat_id) &&
+        tokens.every((token) => row.text.includes(token)),
+    )
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+    .slice(0, max)
+    .map((row) => ({ chatId: row.chat_id, msgId: row.msg_id, createdAt: row.created_at, text: row.text }));
+}
+
+export async function searchIndexChats(): Promise<string[]> {
+  const db = await openDb();
+  if (!db) return [];
+  const rows = await new Promise<SearchStoredRow[]>((resolve) => {
+    try {
+      const request = db.transaction(SEARCH_STORE, 'readonly').objectStore(SEARCH_STORE).getAll();
+      request.onsuccess = () => resolve((request.result ?? []) as SearchStoredRow[]);
+      request.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+  return [...new Set(rows.map((row) => row.chat_id))];
+}
+
+export async function searchIndexClear(chatId?: string): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  try {
+    if (!chatId) {
+      db.transaction(SEARCH_STORE, 'readwrite').objectStore(SEARCH_STORE).clear();
+      return;
+    }
+    const keys = await new Promise<IDBValidKey[]>((resolve) => {
+      try {
+        const request = db.transaction(SEARCH_STORE, 'readonly').objectStore(SEARCH_STORE).getAllKeys();
+        request.onsuccess = () => resolve(request.result ?? []);
+        request.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    const mine = keys.filter((key) => Array.isArray(key) && key[0] === chatId);
+    if (!mine.length) return;
+    const tx = db.transaction(SEARCH_STORE, 'readwrite');
+    const store = tx.objectStore(SEARCH_STORE);
+    for (const key of mine) store.delete(key);
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function searchIndexStats(): Promise<{ fts: boolean; rows: number }> {
+  const db = await openDb();
+  if (!db) return { fts: false, rows: 0 };
+  const count = await new Promise<number>((resolve) => {
+    try {
+      const request = db.transaction(SEARCH_STORE, 'readonly').objectStore(SEARCH_STORE).count();
+      request.onsuccess = () => resolve(Number(request.result) || 0);
+      request.onerror = () => resolve(0);
+    } catch {
+      resolve(0);
+    }
+  });
+  return { fts: false, rows: count };
 }

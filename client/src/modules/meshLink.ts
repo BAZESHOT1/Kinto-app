@@ -279,7 +279,7 @@ function ensureFlushTimer(): void {
 }
 
 /** Возможности mesh на текущем подключении (для политики трафика). */
-let capabilities = { connected: false, gateway: false, queue: 0, neighbors: 0 };
+let capabilities = { connected: false, gateway: false, queue: 0, neighbors: 0, rssi: 0 };
 
 export function setMeshCapabilities(next: Partial<typeof capabilities>): void {
   capabilities = { ...capabilities, ...next };
@@ -287,6 +287,15 @@ export function setMeshCapabilities(next: Partial<typeof capabilities>): void {
 
 export function getMeshCapabilities(): typeof capabilities {
   return capabilities;
+}
+
+/**
+ * Текущий RSSI прямого канала (dBm). 0 — неизвестен.
+ * ModuleProvider передаёт его в setMeshCapabilities({ rssi }) из INFO-кадров;
+ * до этого meshHttp оценивает сигнал по последнему скану nearbyModules.
+ */
+export function getMeshRssi(): number {
+  return capabilities.connected ? Number(capabilities.rssi ?? 0) : 0;
 }
 
 /** Перегружена ли сеть модулей: медиа в таком состоянии не отправляем. */

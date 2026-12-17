@@ -12,6 +12,7 @@ import { useRouter } from 'expo-router';
 import { useTheme } from '../theme/useTheme';
 import { logout } from '../data/auth';
 import { useStore } from '../state/useStore';
+import { Glass, GLASS_FILL_DOCK } from './Glass';
 
 const HOLD_MS = 1000;
 
@@ -71,14 +72,10 @@ export function PCMenuDropdown({ onHide }: { onHide: () => void }) {
       from={{ opacity: 0, translateY: -8, scale: 0.97 }}
       animate={{ opacity: 1, translateY: 0, scale: 1 }}
       transition={{ type: 'spring', damping: 24, stiffness: 300 }}
-      style={[
-        styles.menu,
-        {
-          backgroundColor: theme.dark ? 'rgba(20,28,40,0.97)' : 'rgba(255,255,255,0.98)',
-          borderColor: theme.dark ? 'rgba(255,255,255,0.09)' : 'rgba(16,24,40,0.08)',
-        },
-      ]}
+      style={styles.menu}
     >
+      {/* Стеклянная поверхность дропдауна: на iOS 26 нативная (UIGlassEffect). */}
+      <Glass radius={12} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
       <Item icon="person-outline" label="Профиль" onPress={() => go('/settings')} theme={theme} />
       <Sep theme={theme} />
       <Item icon="chatbubbles-outline" label="Чаты" onPress={() => go('/chats')} theme={theme} />
@@ -142,7 +139,6 @@ const styles = StyleSheet.create({
   menu: {
     width: 220,
     borderRadius: 12,
-    borderWidth: 1,
     padding: 6,
     zIndex: 80,
     shadowColor: '#000',
