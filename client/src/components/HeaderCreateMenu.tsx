@@ -4,7 +4,7 @@
  * Работает одинаково на ПК и смартфонах, не перекрывает контент снизу.
  */
 import React from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { router } from 'expo-router';
@@ -13,8 +13,7 @@ import { useHaptics } from './useHaptics';
 import { useReducedMotion } from './useReducedMotion';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
-import { usePerfReduced } from '../theme/perf';
-import { Glass, GLASS_FILL_BUTTON } from './Glass';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from './Glass';
 import { useIsWide } from '../theme/useIsWide';
 
 const ACTIONS = [
@@ -27,7 +26,6 @@ export function HeaderCreateMenu() {
   const theme = useTheme();
   const haptics = useHaptics();
   const reduced = useReducedMotion();
-  const perfReduced = usePerfReduced();
   const [open, setOpen] = React.useState(false);
   const wide = useIsWide();
   const size = wide ? 48 : 38;
@@ -86,14 +84,13 @@ export function HeaderCreateMenu() {
             style={[
               styles.menu,
               {
-                backgroundColor: theme.dark ? 'rgba(20,28,42,0.94)' : 'rgba(255,255,255,0.96)',
                 borderColor: theme.glassBorder,
                 top: menuTop ?? undefined,
               },
               theme.shadow,
-              Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.4)' } as object) : null,
             ]}
           >
+            <Glass radius={18} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
             {ACTIONS.map((action, index) => (
               <MotiView
                 key={action.key}

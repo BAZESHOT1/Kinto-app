@@ -652,7 +652,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           </PressableScale>
 
           <GlassCard glow padding={20} style={{ alignItems: 'center' }}>
-            <Avatar name={fallbackTitle} size={78} hasModule={false} hasNode={false} />
+            <Avatar name={fallbackTitle} size={78} hasModule={false} />
             <Text
               style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '700', marginTop: 12, textAlign: 'center' }}
             >
@@ -812,7 +812,6 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           subtitle={subtitle}
           subtitleAccent={Boolean(isDirect && profile?.online)}
           avatar={isDirect ? (profile?.avatar ?? peer?.avatar ?? null) : (chat.avatar ?? null)}
-          nodeOnline={isDirect ? (profile?.nodeOnline ?? peer?.nodeOnline) : undefined}
           moduleOnline={isDirect ? (profile?.moduleOnline ?? peer?.moduleOnline) : undefined}
           locked={encryption === 'e2e'}
           tag={
@@ -844,7 +843,6 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
                 ? {
                     createdAt: profile.createdAt,
                     sharedChats: profile.sharedChats.length,
-                    nodeOnline: profile.nodeOnline,
                     moduleOnline: profile.moduleOnline,
                   }
                 : undefined

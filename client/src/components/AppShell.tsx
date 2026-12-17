@@ -3,7 +3,6 @@ import { View, StyleSheet, Text } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme, useNativeBarStyle } from '../theme/useTheme';
 import { useSecretPrivacyBlurVisible } from '../security/secretGuard';
-import { usePerfMonitor } from '../theme/perf';
 import { useIsWide } from '../theme/useIsWide';
 import { useLayoutInsets, type LayoutInsets } from '../theme/useLayoutInsets';
 import { SCREEN_X, WIDE_RIGHT_X, spacing } from '../theme/layout';
@@ -47,8 +46,7 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
   const insets = useLayoutInsets();
   const wide = useIsWide();
   const theme = useTheme();
-  // Единственный монтаж FPS-монитора автобаланса и стиля статус-бара.
-  usePerfMonitor();
+  // Стиль статус-бара (автобаланса качества больше нет: режим выбирается в настройках).
   useNativeBarStyle();
 
   // Открытое мини-приложение занимает весь экран: без навбара, списка чатов и боковой панели.

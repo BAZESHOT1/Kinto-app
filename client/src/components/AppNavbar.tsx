@@ -32,7 +32,8 @@ export const SIDEBAR_WIDTH = 250;
 export const MOBILE_CAPSULE_HEIGHT = 64;
 export const MOBILE_CAPSULE_RADIUS = 27;
 const MOBILE_CAPSULE_MARGIN = 16;
-const MOBILE_CAPSULE_BOTTOM_GAP = 12;
+/** Зазор над нижним краем (сверх safe-area): капсула ближе к краю экрана. */
+const MOBILE_CAPSULE_BOTTOM_GAP = 6;
 const MOBILE_CAPSULE_PADDING = 6;
 const MOBILE_TAB_GAP = 4;
 const MOBILE_TAB_HEIGHT = MOBILE_CAPSULE_HEIGHT - MOBILE_CAPSULE_PADDING * 2;
@@ -110,7 +111,6 @@ export function AppNavbar() {
 
   const activeKey =
     pathname.startsWith('/settings') ||
-    pathname.startsWith('/nodes') ||
     pathname.startsWith('/modules') ||
     pathname.startsWith('/language')
       ? 'settings'
@@ -250,7 +250,7 @@ export function AppNavbar() {
 
 /**
  * Мобильная нижняя навигация: парящая стеклянная капсула во всю ширину
- * (поля 16px, низ = safe-area + 12px). Рендерится только при !wide.
+ * (поля 16px, низ = safe-area + 6px). Рендерится только при !wide.
  * Скрытие: экран чата/композита, полноэкранный поиск чатов и открытая
  * клавиатура — капсула никогда не перекрывает композер.
  */
@@ -333,7 +333,6 @@ function MobileDock({
       ? 'chats'
       : pathname.startsWith('/settings') ||
           pathname.startsWith('/admin') ||
-          pathname.startsWith('/nodes') ||
           pathname.startsWith('/modules') ||
           pathname.startsWith('/language')
         ? 'settings'
@@ -376,7 +375,7 @@ function MobileDock({
   const tabIndexOf = (path: string): number => {
     if (path.startsWith('/mini')) return 0;
     if (path.startsWith('/chats') || path.startsWith('/chat/')) return 1;
-    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/nodes') || path.startsWith('/modules') || path.startsWith('/language')) return 2;
+    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/modules') || path.startsWith('/language')) return 2;
     return -1;
   };
   const navigateTo = (href: string) => {
@@ -393,7 +392,7 @@ function MobileDock({
 
   const enterTranslateY = enter.interpolate({ inputRange: [0, 1], outputRange: [16, 0] });
   // Низ — над safe-area; в ландшафте (низкая высота) зазор меньше.
-  const bottomGap = windowHeight < 500 ? 8 : MOBILE_CAPSULE_BOTTOM_GAP;
+  const bottomGap = windowHeight < 500 ? MOBILE_CAPSULE_BOTTOM_GAP / 2 : MOBILE_CAPSULE_BOTTOM_GAP;
   const dockBottom = insets.bottom + bottomGap;
   const marginLeft = Math.max(MOBILE_CAPSULE_MARGIN, insets.left || 0);
   const marginRight = Math.max(MOBILE_CAPSULE_MARGIN, insets.right || 0);
@@ -475,8 +474,9 @@ function MobileDock({
               from={{ opacity: 0, translateY: animReduced ? 0 : 10, scale: animReduced ? 1 : 0.96 }}
               animate={{ opacity: 1, translateY: 0, scale: 1 }}
               transition={animReduced ? { type: 'timing', duration: 0 } : motion.spring}
-              style={[styles.mobileMenuCard, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }, theme.shadow]}
+              style={[styles.mobileMenuCard, theme.shadow]}
             >
+              <Glass radius={18} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
               <Pressable
                 onPress={() => {
                   if (!unread) return;
@@ -579,7 +579,7 @@ const styles = StyleSheet.create({
   mobileBadgeText: { color: '#FFFFFF', fontSize: 9, fontWeight: '700' },
   mobileMenuBackdrop: { flex: 1 },
   mobileMenuHost: { position: 'absolute', left: 16, right: 16, alignItems: 'center' },
-  mobileMenuCard: { width: '100%', maxWidth: 380, borderRadius: 18, borderWidth: 1, padding: 6 },
+  mobileMenuCard: { width: '100%', maxWidth: 380, borderRadius: 18, borderWidth: 1, borderColor: 'rgba(255,255,255,0.10)', padding: 6, overflow: 'hidden' },
   mobileMenuItem: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 12 },
   mobileMenuIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
 });

@@ -577,7 +577,6 @@ export default function UserEditScreen() {
                   name={form.displayName || form.username || '?'}
                   size={96}
                   avatar={me.avatar}
-                  nodeOnline={me.nodeOnline}
                   moduleOnline={me.moduleOnline}
                 />
               )}

@@ -6,6 +6,16 @@ export type ThemeName = 'dark' | 'light';
 
 /** Акцентная палитра: название → метка, основной цвет, мягкий фон, цвет текста поверх акцента. */
 export type AccentName = 'orange' | 'blue' | 'green' | 'purple' | 'pink';
+/**
+ * Порядок акцентов в палитре внешнего вида. Это же «список тем» для фонового
+ * свечения: сосед определяется по нему (см. neighborAccent).
+ */
+export const ACCENT_ORDER: readonly AccentName[] = ['orange', 'blue', 'green', 'purple', 'pink'];
+/** Соседняя запись в палитре: следующая по списку, после последней — первая. */
+export function neighborAccent(name: AccentName): AccentName {
+  const index = ACCENT_ORDER.indexOf(name);
+  return ACCENT_ORDER[(index + 1) % ACCENT_ORDER.length] ?? ACCENT_ORDER[0];
+}
 export const ACCENTS: Record<AccentName, { label: string; color: string; soft: string; on: string }> = {
   orange: { label: 'Оранжевый', color: '#F5A623', soft: 'rgba(245,166,35,0.16)', on: '#1A1206' },
   blue: { label: 'Синий', color: '#4C8DFF', soft: 'rgba(76,141,255,0.16)', on: '#06101F' },
@@ -51,7 +61,9 @@ export interface Tokens {
 // чтобы контраст пар text*/background|surface не ухудшался (textDisabled поднят до AA ≥4.5:1).
 const dark: Tokens = {
   dark: true,
-  background: '#08080E',
+  // Чистый чёрный: глубина тёмной темы рисуется мягкими свечениями в
+  // NeonBackground (часть того же фонового слоя), а не тонированной подложкой.
+  background: '#000000',
   surface: '#12111B',
   surfaceElevated: '#1A1926',
   surfacePressed: '#262534',

@@ -118,11 +118,8 @@ export interface AvatarProps {
   size?: number;
   /** Зашифрованный аватар с узлов. Нет/ошибка — инициалы и градиент. */
   avatar?: AvatarInfo | null;
-  /** Устаревшие флаги «есть модуль/узел» — оставлены для совместимости. */
+  /** Устаревший флаг «есть модуль» — оставлен для совместимости. */
   hasModule?: boolean;
-  hasNode?: boolean;
-  /** Онлайн-узел: оранжевая обводка (theme.accent / ringNode). */
-  nodeOnline?: boolean;
   /** Онлайн-модуль: зелёная обводка (theme.success / ringModule). */
   moduleOnline?: boolean;
   /** Толщина обводки в px (по умолчанию 2.5). */
@@ -138,11 +135,9 @@ export interface AvatarProps {
 }
 
 /**
- * Аватар: зашифрованная картинка с узлов или градиент по имени (два полукруга),
- * инициалы и обводка статуса.
- *  - узел онлайн   → оранжевая;
+ * Аватар: зашифрованная картинка с узлов хранения или градиент по имени
+ * (два полукруга), инициалы и обводка статуса.
  *  - модуль онлайн → зелёная;
- *  - оба онлайн    → градиентное кольцо (две пары цветов по сторонам, без SVG).
  * Пока обводка активна — мягкая пульсация-свечение (уважает reduced motion).
  */
 export function Avatar({
@@ -150,8 +145,6 @@ export function Avatar({
   size = 44,
   avatar,
   hasModule,
-  hasNode,
-  nodeOnline,
   moduleOnline,
   ringSize,
   radius,
@@ -241,26 +234,13 @@ export function Avatar({
     if (!avatarBlur && photo && photo.id === avatarObjectId) void reportAvatarBlur(photo.id, photo.uri).catch(() => undefined);
   }, [avatarBlur, avatarObjectId, photo]);
 
-  // Новый контракт: nodeOnline/moduleOnline; старые hasNode/hasModule — запасной вариант.
-  const node = nodeOnline ?? hasNode ?? false;
+  // Обводка только для онлайн-модуля; узел хранения больше не привязан к пользователю.
   const moduleOn = moduleOnline ?? hasModule ?? false;
-  const hasRing = node || moduleOn;
+  const hasRing = moduleOn;
   const thickness = Math.max(2, ringSize ?? 2.5);
   const gap = 2;
 
   const ring = (() => {
-    if (node && moduleOn) {
-      // Визуальный градиент: верх/лево — оранжевый, низ/право — зелёный.
-      return {
-        borderWidth: thickness,
-        borderColor: 'transparent',
-        borderTopColor: theme.ringNode,
-        borderLeftColor: theme.ringNode,
-        borderBottomColor: theme.ringModule,
-        borderRightColor: theme.ringModule,
-      };
-    }
-    if (node) return { borderWidth: thickness, borderColor: theme.ringNode };
     if (moduleOn) return { borderWidth: thickness, borderColor: theme.ringModule };
     return { borderWidth: 0 };
   })();
@@ -269,7 +249,7 @@ export function Avatar({
   const inner = hasRing ? Math.max(12, size - 2 * (thickness + gap)) : size - 7;
   const outerRadius = radius ?? Math.max(8, Math.round(size * (squircle ? 0.33 : 0.28)));
   const innerRadius = Math.max(2, outerRadius - (hasRing ? thickness + gap : 3.5));
-  const glowColor = node && moduleOn ? theme.ringNode : node ? theme.ringNode : theme.ringModule;
+  const glowColor = theme.ringModule;
   const showPhoto = Boolean(photo) && !photoFailed && photo?.id === avatarObjectId;
 
   return (

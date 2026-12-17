@@ -33,9 +33,26 @@ import { useLayoutInsets } from '../../theme/useLayoutInsets';
 import { usePerfReduced } from '../../theme/perf';
 import { useReducedMotion } from '../useReducedMotion';
 import { NATIVE_BLUR_OK } from '../blurSupport';
-import { motion } from '../../theme/motion';
 
 export type OverlayFrame = { x: number; y: number; width: number; height: number };
+
+/**
+ * Единый пресет карточки для всех hold-меню (сообщение, чат, папки):
+ * радиус, обводка, интенсивность размытия и пружина появления. Держим в одном
+ * месте, чтобы меню не расходились по стилю при правках каждого по отдельности.
+ */
+export const OVERLAY_CARD = {
+  radius: 26,
+  borderWidth: StyleSheet.hairlineWidth,
+  /** Размытие самой карточки (AppBlur/BlurView под содержимым). */
+  blurIntensity: 80,
+  /** Размытие полноэкранного фона за карточкой. */
+  backdropIntensity: 45,
+  /** Внутренний отступ карточки до строк. */
+  padding: 6,
+  /** Пружина появления карточки: та же, что у меню удержания сообщения. */
+  spring: { type: 'spring' as const, damping: 22, stiffness: 320 },
+} as const;
 
 const MARGIN = 12;
 /** Минимум места под якорем, ради которого ещё согласны раскрываться вниз. */
@@ -94,7 +111,7 @@ export function OverlayBackdrop({
         />
       ) : (
         <BlurView
-          intensity={45}
+          intensity={OVERLAY_CARD.backdropIntensity}
           tint={theme.dark ? 'dark' : 'light'}
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
@@ -108,6 +125,7 @@ export function FloatingActionOverlay({
   visible,
   anchor,
   onClose,
+  onDismiss,
   children,
   label,
   maxWidth = 420,
@@ -119,6 +137,9 @@ export function FloatingActionOverlay({
   /** Прямоугольник вызвавшего контрола в координатах окна. */
   anchor?: OverlayFrame | null;
   onClose: () => void;
+  /** iOS: Modal полностью снят с экрана. Нужен, чтобы открыть следующее меню БЕЗ наложения двух Modal
+   *  (iOS не умеет презентовать второй, пока первый уезжает, и подвисает). */
+  onDismiss?: () => void;
   children: React.ReactNode;
   /** Подпись закрытия для доступности. */
   label: string;
@@ -165,7 +186,14 @@ export function FloatingActionOverlay({
     : { top: Math.max(insets.top + MARGIN, (H - Math.min(maxHeight, 460)) / 2) };
 
   return (
-    <Modal visible={visible} transparent animationType="none" onRequestClose={onClose} statusBarTranslucent>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="none"
+      onRequestClose={onClose}
+      onDismiss={onDismiss}
+      statusBarTranslucent
+    >
       <View style={styles.root}>
         <OverlayBackdrop onClose={onClose} label={backdropLabel ?? label} />
         <MotiView
@@ -175,7 +203,7 @@ export function FloatingActionOverlay({
               : { opacity: 0, scale: 0.94, translateY: 6 }
           }
           animate={{ opacity: 1, scale: 1, translateY: 0 }}
-          transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
+          transition={reduced ? { type: 'timing', duration: 0 } : OVERLAY_CARD.spring}
           style={[
             styles.cardPosition,
             { left, width: cardW, maxHeight },

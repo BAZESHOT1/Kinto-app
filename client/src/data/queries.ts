@@ -41,7 +41,6 @@ import {
 
 export const CHATS_KEY = 'chats';
 export const CHANNELS_KEY = 'channels';
-export const NODES_KEY = 'nodes';
 export const MODULES_KEY = 'modules';
 export const MODULE_TRANSFERS_KEY = 'module-transfers';
 export const STATS_KEY = 'stats';
@@ -407,24 +406,6 @@ export function useMySubscriptions() {
   return query;
 }
 
-export function useNodes() {
-  const me = useStore((s) => s.me);
-  return useQuery({
-    queryKey: [NODES_KEY, me?.username],
-    queryFn: () => api.api.myNodes(),
-    enabled: Boolean(me),
-    staleTime: STALE.directory,
-    placeholderData: (prev) => prev,
-  });
-}
-
-export function useNetwork() {
-  return useQuery({
-    queryKey: ['network'],
-    queryFn: () => api.api.networkNodes(),
-  });
-}
-
 export function useModules() {
   const me = useStore((s) => s.me);
   return useQuery({
@@ -479,33 +460,6 @@ export function useCreateChannel() {
   });
 }
 
-export function useCreateClaim() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (nodeName: string) => api.api.createClaim(nodeName),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: [NODES_KEY] }),
-  });
-}
-
-export function useNodeStatus() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { id: string; status: string }) => api.api.setNodeStatus(input.id, input.status),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: [NODES_KEY] }),
-  });
-}
-
-/** Плавный вывод узла: drain → миграция реплик → удаление данных → стоп. */
-export function useDrainNode() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => api.api.drainNode(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: [NODES_KEY] });
-      void qc.invalidateQueries({ queryKey: ['network'] });
-    },
-  });
-}
 
 export function useUnbindModule() {
   const qc = useQueryClient();
@@ -679,7 +633,6 @@ export function useUserProfile(username: string | null) {
             birthday: me.birthday ?? null,
             createdAt: me.createdAt ?? new Date().toISOString(),
             online: true,
-            nodeOnline: false,
             moduleOnline: false,
             lastSeenAt: new Date().toISOString(),
             isSelf: true,
@@ -689,10 +642,6 @@ export function useUserProfile(username: string | null) {
             role: me.role,
             modulesTotal: 0,
             modulesOnline: 0,
-            nodesTotal: me.nodes?.length ?? 0,
-            nodesOnline: me.nodes?.filter((node) => node.status === 'online').length ?? 0,
-            nodeCapacityBytes: me.nodes?.reduce((sum, node) => sum + Number(node.capacity_bytes ?? 0), 0) ?? 0,
-            nodeUsedBytes: me.usedBytes ?? 0,
           } as UserProfile;
         }
         throw error;
@@ -1399,7 +1348,7 @@ export function saveMiniSearchApps(key: string, apps: MiniApp[] | null | undefin
 export function humanError(err: unknown): string {
   if (err instanceof api.ApiError) {
     switch (err.code) {
-      case 'quota_exceeded': return 'Закончилось место. Освободите файлы или подключите свой узел.';
+      case 'quota_exceeded': return 'Закончилось место. Освободите файлы или обратитесь в поддержку.';
       case 'username_taken': return 'Этот username уже занят другим пользователем.';
       case 'username_reserved': return 'Имя зарезервировано системой. Попробуйте другое.';
       case 'username_cooldown': return 'Сменить имя можно не чаще, чем раз в 90 дней.';

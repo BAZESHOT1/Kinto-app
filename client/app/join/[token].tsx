@@ -233,9 +233,9 @@ export default function JoinByInviteScreen() {
                         : { opacity: 0.2, transform: [{ scale: 1.35 }] },
                     ]}
                   >
-                    <Avatar name={roomTitle} size={82} hasModule={false} hasNode={false} />
+                    <Avatar name={roomTitle} size={82} hasModule={false} />
                   </View>
-                  <Avatar name={roomTitle} size={76} hasModule={false} hasNode={false} />
+                  <Avatar name={roomTitle} size={76} hasModule={false} />
                 </View>
 
                 <Text style={{ color: theme.textPrimary, fontSize: 21, fontWeight: '800', marginTop: 12, textAlign: 'center' }}>

@@ -167,7 +167,6 @@ export function MediaAlbum({
   onOpenComments,
   commentsCount,
   avatar,
-  nodeOnline,
   moduleOnline,
   post = false,
   onOpenMenu,
@@ -183,7 +182,6 @@ export function MediaAlbum({
   onOpenComments?: () => void;
   commentsCount?: number;
   avatar?: { objectId: string; key: string; mime: string } | null;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   /** Канал: пост по центру экрана, скругление со всех сторон. */
   post?: boolean;
@@ -247,7 +245,6 @@ export function MediaAlbum({
           <Avatar
             name={(asChannel ? channelTitle : sender) || '?'}
             size={28}
-            nodeOnline={nodeOnline}
             moduleOnline={moduleOnline}
             avatar={asChannel ? null : avatar}
           />

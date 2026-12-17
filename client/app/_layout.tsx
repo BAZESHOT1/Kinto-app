@@ -329,7 +329,7 @@ function RealtimeBridge() {
       }
     };
 
-    /** module_status: обновляем индикатор транспорта и, при необходимости, узлы. */
+    /** module_status: обновляем индикатор транспорта и карточки модулей. */
     const applyModuleStatus = (event: any) => {
       const src = event.module && typeof event.module === 'object' ? event.module : event;
       const current = useStore.getState().transportModule;
@@ -338,8 +338,7 @@ function RealtimeBridge() {
       if (typeof gateway === 'boolean') {
         useStore.getState().setTransportModule({ gateway, model });
       }
-      // Узлы/модули обновляем точечно и только если они уже загружены.
-      void qc.invalidateQueries({ queryKey: ['nodes'], type: 'active' });
+      // Модули обновляем точечно и только если они уже загружены.
       void qc.invalidateQueries({ queryKey: ['modules'], type: 'active' });
     };
 
@@ -601,6 +600,18 @@ function RealtimeBridge() {
           } else if (event.type === 'message_poll') {
             // Голос/закрытие опроса: результаты персональны (myChoices), перечитываем ленту.
             if (typeof event.chatId === 'string' && event.chatId) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'message_check') {
+            // Koin-чек: Hub прислал новое состояние карточки (активация/истечение) —
+            // патчим сообщение точечно, как реакции; нет в кэше — перечитываем ленту.
+            const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+            const check = event.check;
+            const patched = messageId && check
+              ? patchMessage(event.chatId, messageId, (m: any) => ({ ...m, check }))
+              : false;
+            if (!patched && event.chatId) void qc.invalidateQueries({ queryKey: ['messages', event.chatId] });
+          } else if (event.type === 'koin_balance') {
+            // Баланс изменился (чек активирован/возвращён): кошелёк перечитает снимок.
+            void qc.invalidateQueries({ queryKey: ['koin'] });
           } else if (event.type === 'message_reaction' || event.type === 'message_edited') {
             const messageId = typeof event.messageId === 'string' ? event.messageId : '';
             const patch = (m: any) => ({

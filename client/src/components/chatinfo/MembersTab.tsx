@@ -19,8 +19,6 @@ export interface ChatMemberRow {
   role: string;
   /** Персональное разрешение/запрет приглашать (null — по политике чата). */
   inviteOverride?: 'allow' | 'deny' | null;
-  /** Онлайн-узел участника (оранжевая обводка). */
-  nodeOnline?: boolean;
   /** Онлайн-модуль участника (зелёная обводка). */
   moduleOnline?: boolean;
   /** Активное заглушение (ISO until); сервер отдаёт модераторам и самому участнику. */
@@ -187,7 +185,6 @@ export function MembersTab({
                 <Avatar
                   name={m.displayName || m.username}
                   size={38}
-                  nodeOnline={m.nodeOnline}
                   moduleOnline={m.moduleOnline}
                 />
                 <View style={{ flex: 1, minWidth: 0 }}>

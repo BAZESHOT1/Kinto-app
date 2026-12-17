@@ -155,13 +155,17 @@ export function mimeLooksAnimated(item: ViewMessage): boolean {
  * Загрузка картинки через openMessageFile с кэшем: хит = мгновенный URI,
  * промах = одна загрузка на ключ (повторы ждут inflight), результат кладётся в LRU.
  * null — файл не открылся или оказался не картинкой; ошибка сети/расшифровки пробрасывается.
+ * opts.onProgress получает прогресс скачивания (когда загрузчик его умеет).
  */
-export function loadMediaUri(item: ViewMessage): Promise<string | null> {
+export function loadMediaUri(
+  item: ViewMessage,
+  opts: { onProgress?: (progress: number) => void } = {},
+): Promise<string | null> {
   const key = mediaCacheKey(item);
   if (!key) {
     // Некэшируемый файл без id объекта: грузим напрямую, в кэш не кладём.
     return (async () => {
-      const opened = await openMessageFile(item);
+      const opened = await openMessageFile(item, opts);
       if (!opened || !opened.mime.toLowerCase().startsWith('image/')) return null;
       return buildDataUri(opened.bytes, opened.mime);
     })();
@@ -169,7 +173,7 @@ export function loadMediaUri(item: ViewMessage): Promise<string | null> {
   const hit = cache.get(key);
   if (hit) return Promise.resolve(hit.uri);
   return dedupe(inflight, key, async (): Promise<string | null> => {
-    const opened = await openMessageFile(item);
+    const opened = await openMessageFile(item, opts);
     if (!opened) return null;
     const mime = opened.mime.toLowerCase();
     if (!mime.startsWith('image/')) return null;

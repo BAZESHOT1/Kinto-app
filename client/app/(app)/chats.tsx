@@ -303,7 +303,6 @@ interface SearchUser {
   username: string;
   displayName: string;
   avatar?: api.AvatarInfo | null;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
 }
 
@@ -1156,7 +1155,20 @@ export function ChatsList() {
       openFoldersSheet(id);
       return;
     }
-    node.measureInWindow((x, y, width, height) => openFoldersSheet(id, { x, y, width, height }));
+    // measureInWindow может не вызвать колбэк (вью вне окна/в скрываемом
+    // Modal) — тогда через короткую паузу открываем без якоря, а не молчим.
+    let opened = false;
+    const go = (anchor: OverlayFrame | null) => {
+      if (opened) return;
+      opened = true;
+      openFoldersSheet(id, anchor);
+    };
+    try {
+      node.measureInWindow((x, y, width, height) => go({ x, y, width, height }));
+    } catch {
+      go(null);
+    }
+    setTimeout(() => go(null), 250);
   }, [openFoldersSheet]);
   // Активная папка скрылась/удалилась или мастер выключен — возвращаемся к «Все».
   useEffect(() => {
@@ -1715,7 +1727,6 @@ export function ChatsList() {
           id: `mesh-u-${hit.entityId}`,
           username: hit.name.toLowerCase().replace(/[^a-z0-9_]+/g, '_'),
           displayName: hit.name,
-          nodeOnline: true,
         }))
         .filter((user) => !people.some((p) => p.displayName === user.displayName));
       if (meshPeople.length) {
@@ -3208,7 +3219,7 @@ function SearchHistoryPanel({
                 { backgroundColor: pressed ? theme.surfacePressed : 'transparent' },
               ]}
             >
-              <Avatar name={entry.title} size={34} avatar={entry.avatar ?? null} hasModule={false} hasNode={false} />
+              <Avatar name={entry.title} size={34} avatar={entry.avatar ?? null} hasModule={false} />
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
                   {entry.title}
@@ -3812,7 +3823,7 @@ export function ChatRow({
   const pendingRequests = chat.pendingRequests ?? 0;
   const showRequests = pendingRequests > 0 && hasRight(chat, myUsername, 'manageRequests');
   const peerIsBot = chat.type === 'direct' && api.isBotFlag(peer);
-  const online = !peerIsBot && Boolean(peer?.nodeOnline || peer?.moduleOnline);
+  const online = !peerIsBot && Boolean(peer?.moduleOnline);
   const showChecks =
     Boolean(last && last.senderUsername === myUsername) &&
     (typeof last?.delivered === 'boolean' || typeof last?.read === 'boolean');
@@ -3906,9 +3917,11 @@ export function ChatRow({
   }, []);
   const pressSV = useSharedValue(0);
   // Переиспользование ячейки FlashList: подсветка чужой строки не наследуется.
+  // pathname — смена маршрута (открылся/закрылся диалог): гасим подсветку сразу,
+  // не дожидаясь, пока размонтированный/отложенный onFinalize её догонит.
   useEffect(() => {
     pressSV.value = 0;
-  }, [chat.id, pressSV]);
+  }, [chat.id, pathname, pressSV]);
   const rowGesture = useMemo(() => {
     const tap = Gesture.Tap()
       .maxDistance(10)
@@ -3917,10 +3930,18 @@ export function ChatRow({
         pressSV.value = withTiming(1, { duration: 90 });
       })
       .onEnd((_event, success) => {
-        if (success) runOnJS(runRowTap)();
+        if (!success) return;
+        // Сброс ДО навигации: onEnd выполняется на UI-потоке в тот же кадр,
+        // а runOnJS(runRowTap) запускает measureInWindow/router.push, после
+        // которых JS-поток занят монтированием диалога. Раньше затухание
+        // 130мс стартовало из onFinalize уже после этой занятости, и при
+        // возврате строка ещё ~0.5с выглядела нажатой.
+        pressSV.value = 0;
+        runOnJS(runRowTap)();
       })
       .onFinalize(() => {
-        pressSV.value = withTiming(0, { duration: 130 });
+        // Плавное затухание — только для отменённого/незавершённого жеста.
+        if (pressSV.value > 0) pressSV.value = withTiming(0, { duration: 130 });
       });
     const longPress = Gesture.LongPress()
       .minDuration(320)
@@ -4027,8 +4048,6 @@ export function ChatRow({
               radius={mobileCompact ? undefined : 14}
               squircle={mobileCompact}
               hasModule={false}
-              hasNode={false}
-              nodeOnline={peerIsBot ? undefined : peer?.nodeOnline}
               moduleOnline={peerIsBot ? undefined : peer?.moduleOnline}
               avatar={peer?.avatar ?? chat.avatar ?? null}
             />
@@ -4180,7 +4199,7 @@ function GroupRow({ group, onPress }: { group: GroupSearchItem; onPress: () => v
         { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
       ]}
     >
-      <Avatar name={group.title} size={48} hasModule={false} hasNode={false} />
+      <Avatar name={group.title} size={48} hasModule={false} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 15 }} numberOfLines={1}>
           {group.title}
@@ -4226,7 +4245,7 @@ function UserRow({
 }) {
   const theme = useTheme();
   const userIsBot = api.isBotFlag(user);
-  const online = !userIsBot && Boolean(user.nodeOnline || user.moduleOnline);
+  const online = !userIsBot && Boolean(user.moduleOnline);
   return (
     <PressableScale
       pressedScale={0.985}
@@ -4243,8 +4262,6 @@ function UserRow({
           name={user.displayName || user.username}
           size={48}
           hasModule={false}
-          hasNode={false}
-          nodeOnline={userIsBot ? undefined : user.nodeOnline}
           moduleOnline={userIsBot ? undefined : user.moduleOnline}
           avatar={user.avatar}
         />
@@ -4312,7 +4329,7 @@ function MessageRow({
         { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
       ]}
     >
-      <Avatar name={hit.chatTitle} size={48} hasModule={false} hasNode={false} />
+      <Avatar name={hit.chatTitle} size={48} hasModule={false} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 14 }} numberOfLines={1}>

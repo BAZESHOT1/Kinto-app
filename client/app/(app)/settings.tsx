@@ -22,7 +22,7 @@ import { HoldToConfirm } from '../../src/components/settings/HoldToConfirm';
 import { SettingsDashboardSkeleton } from '../../src/components/skeletons/PageSkeletons';
 import { PressableScale } from '../../src/components/profile/PressableScale';
 import { useReducedMotion } from '../../src/components/useReducedMotion';
-import { useMe, useModules, useNodes } from '../../src/data/queries';
+import { useMe, useModules } from '../../src/data/queries';
 import { hasNetworkAccess } from '../../src/data/access';
 import { logout } from '../../src/data/auth';
 import { useStore } from '../../src/state/useStore';
@@ -122,7 +122,6 @@ function SettingsScreen() {
   const router = useRouter();
   const reduced = useReducedMotion();
   const me = useMe();
-  const nodes = useNodes();
   const modules = useModules();
   const session = useStore((s) => s.session);
   const moduleLink = useStore((s) => s.transportModule);
@@ -135,7 +134,6 @@ function SettingsScreen() {
   const username = me.data?.username ?? session?.username ?? '';
   const displayName = me.data?.displayName || username || '—';
   const isAdmin = me.data?.role === 'admin';
-  const nodeList = (nodes.data ?? []).filter(Boolean);
 
   const q = query.trim().toLowerCase();
   /** Совпадение строки с поисковым запросом (пустой запрос — показываем всё). */
@@ -228,7 +226,7 @@ function SettingsScreen() {
                   <Ionicons name="search-outline" size={26} color={theme.textDisabled} />
                   <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '600' }}>Ничего не найдено</Text>
                   <Text style={{ color: theme.textSecondary, fontSize: 12.5, textAlign: 'center' }}>
-                    Попробуйте другой запрос, например «пароль», «тема» или «узлы».
+                    Попробуйте другой запрос, например «пароль», «тема» или «кошелёк».
                   </Text>
                 </View>
               </GlassCard>
@@ -252,7 +250,6 @@ function SettingsScreen() {
                       name={displayName}
                       avatar={me.data?.avatar}
                       hasModule={moduleLink !== null}
-                      hasNode={nodeList.some((n) => n.status !== 'banned')}
                       size={52}
                     />
                     <View style={{ flex: 1, minWidth: 0 }}>

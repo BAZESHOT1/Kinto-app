@@ -89,6 +89,8 @@ export interface ViewMessage {
   reactions?: MessageReaction[];
   /** Опрос (kind='poll'): метаданные из header.poll + результаты с Hub. */
   poll?: PollHeader;
+  /** Koin-чек (kind='koin_check'): состояние из header.check (accepted/status ведёт Hub). */
+  check?: api.KoinCheckInfo;
   /** Инлайн-кнопки сообщения бота: строки из header.inlineButtons (нормализует Hub). */
   inlineButtons?: InlineButton[][];
   scheme?: 'server' | 'e2e';
@@ -1151,6 +1153,9 @@ function pollValueEqual(a: PollHeader | undefined, b: PollHeader | undefined): b
 
 function decryptCacheKey(env: Envelope, myUsername: string): string | null {
   if (env.long) return null;
+  // Koin-чек меняет header.accepted/status на месте: кэш расшифровки отдал бы
+  // устаревшую карточку после активаций — не кэшируем.
+  if (env.kind === 'koin_check') return null;
   const meta = envelopeMeta(env);
   const h = parseHeader(env.header);
   const clientId = env.clientId ?? (typeof h.clientId === 'string' ? h.clientId : undefined);
@@ -1283,6 +1288,7 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
     edited: meta.edited,
     reactions: meta.reactions,
     ...(env.kind === 'poll' ? { poll: parsePollHeader(envHeader, (env as Envelope).poll) } : {}),
+    ...(env.kind === 'koin_check' ? { check: api.parseKoinCheckHeader(envHeader, (env as Envelope).check) } : {}),
     ...(env.transcript?.text ? { transcript: env.transcript } : {}),
     ...((() => { const ib = parseInlineButtons(envHeader, (env as Envelope).inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     scheme: meta.scheme,
@@ -1295,6 +1301,13 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
   // header. Но KMesh-сообщения тоже приходят без objectId — у них шифртекст
   // лежит в header.ciphertextB64. Их обязательно расшифровываем, иначе в
   // ленте появляется «Зашифрованное сообщение» вместо текста.
+  if (env.kind === 'koin_check') {
+    // Koin-чек: карточка целиком из header.check (Hub ведёт accepted/status),
+    // объекта на узлах нет и расшифровывать нечего. text оставляем для превью
+    // списка чатов и цитат: сама карточка рисует подпись из check.text.
+    const check = api.parseKoinCheckHeader(envHeader, (env as Envelope).check);
+    return { ...common, text: check?.text ? `🎟 ${check.text}` : '🎟 Koin-чек', delivered: true, failed: false, pending: false };
+  }
   if (env.kind === 'system' || (!env.objectId && !env.envelopeB64 && !env.long)) {
     const systemText = typeof envHeader.systemText === 'string' ? envHeader.systemText : '';
     return {
@@ -1624,6 +1637,7 @@ export function envelopeToView(
     kind: env.kind,
     text: payload?.text ?? '',
     ...(env.kind === 'poll' ? { poll: parsePollHeader(env.header, env.poll) } : {}),
+    ...(env.kind === 'koin_check' ? { check: api.parseKoinCheckHeader(env.header, env.check) } : {}),
     ...(env.transcript?.text ? { transcript: env.transcript } : {}),
     ...((() => { const ib = parseInlineButtons(env.header, env.inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     file: payload?.file,
@@ -1951,24 +1965,34 @@ export async function attachAndSend(
   return message;
 }
 
-export async function openMessageFile(vm: ViewMessage): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
+export async function openMessageFile(
+  vm: ViewMessage,
+  opts: { onProgress?: (progress: number) => void } = {},
+): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
   if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
-    return { bytes: await meshVoiceToWav(vm.file.data, vm.file.name), mime: 'audio/wav', name: vm.file.name };
+    const bytes = await meshVoiceToWav(vm.file.data, vm.file.name);
+    opts.onProgress?.(1);
+    return { bytes, mime: 'audio/wav', name: vm.file.name };
   }
-  let bytes = await downloadObject(vm.file.id);
+  const report = opts.onProgress;
+  // Сетевой путь даёт 0…0.9, расшифровка и mesh-докачка добирают остаток.
+  let bytes = await downloadObject(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined });
   if (!bytes) {
     // Офлайн-получатель: объект на Hub, телефон дотягивается только по kMesh —
     // тянем кусками mesh-part (resume по кускам в kv, сверка sha256 в конце).
     try {
       const { downloadObjectViaMesh } = await import('../modules/meshFile');
-      bytes = await downloadObjectViaMesh(vm.file.id);
+      bytes = await downloadObjectViaMesh(vm.file.id, {
+        onProgress: report ? (p) => report(0.9 + Math.max(0, Math.min(1, p.fraction)) * 0.1) : undefined,
+      });
     } catch {
       bytes = null;
     }
   }
   if (!bytes) return null;
   const plain = decryptFileBytes(fromB64u(vm.file.key), bytes);
+  report?.(1);
   return { bytes: plain, mime: vm.file.mime, name: vm.file.name };
 }
 

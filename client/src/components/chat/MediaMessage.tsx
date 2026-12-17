@@ -4,9 +4,7 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
-  FlatList,
 
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -30,9 +28,10 @@ import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoice
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
 import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
-import { preloadUris } from '../../utils/imagePreload';
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
+import { openMediaViewer } from '../media/mediaViewerBus';
+import { MediaViewer, viewerItemIdForMessage, type MediaViewerItem } from '../media/MediaViewer';
 import {
   cacheServerTranscript,
   getCachedTranscript,
@@ -104,7 +103,14 @@ export function isImageMessage(m: ViewMessage): boolean {
   return Boolean(m.localPreview) || mime.startsWith('image/');
 }
 
-/** Полноэкранный просмотр изображений (одно или альбом). */
+/**
+ * Полноэкранный просмотр изображений (одно или альбом).
+ *
+ * Если на экране чата смонтирован хост нового просмотрщика (MediaViewerHost),
+ * элемент открывается через шину по id: листание идёт по ВСЕМ медиа чата,
+ * а не только по этому альбому. Без хоста (инфо-экран, SharedMedia, вложения)
+ * рисуем локальный MediaViewer с уже готовыми URI.
+ */
 export function MediaLightbox({
   items,
   index,
@@ -115,63 +121,28 @@ export function MediaLightbox({
   index: number | null;
   onClose: () => void;
 }) {
-  const theme = useTheme();
-  const { width } = useWindowDimensions();
-  const [current, setCurrent] = React.useState(index ?? 0);
-
-  React.useEffect(() => {
-    if (index != null) setCurrent(index);
-  }, [index]);
-
-  // Соседние кадры греем заранее: свайп в lightbox без мигания. items
-  // пересоздаётся на каждый рендер, поэтому читаем его через ref, а эффект
-  // зависит только от индекса.
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+  const forwardedRef = React.useRef<number | null>(null);
+
   React.useEffect(() => {
-    if (index == null) return;
-    const list = itemsRef.current;
-    preloadUris([list[index - 1]?.uri, list[index + 1]?.uri]);
+    if (index == null) {
+      forwardedRef.current = null;
+      return;
+    }
+    if (forwardedRef.current === index) return;
+    const it = itemsRef.current[index];
+    if (it && openMediaViewer({ id: it.id, uri: it.uri })) {
+      forwardedRef.current = index;
+      onCloseRef.current();
+    }
   }, [index]);
 
   if (index == null || !items.length) return null;
-
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.lightboxRoot}>
-        <FlatList
-          key={`lb-${index}-${items.length}`}
-          data={items}
-          horizontal
-          pagingEnabled
-          initialScrollIndex={Math.min(index, items.length - 1)}
-          getItemLayout={(_d, i) => ({ length: width, offset: width * i, index: i })}
-          keyExtractor={(it) => it.id}
-          showsHorizontalScrollIndicator={false}
-          onMomentumScrollEnd={(e) => setCurrent(Math.round(e.nativeEvent.contentOffset.x / width))}
-          renderItem={({ item }) => (
-            <View style={{ width, height: '100%', alignItems: 'center', justifyContent: 'center' }}>
-              <Image source={{ uri: item.uri }} style={{ width, height: '100%' }} contentFit="contain" cachePolicy="memory-disk" recyclingKey={item.id} transition={0} />
-            </View>
-          )}
-        />
-        <View style={styles.lightboxTop}>
-          <Text style={{ color: '#fff', fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
-            {items.length > 1 ? `${current + 1} / ${items.length}` : ''}
-          </Text>
-          <Pressable
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Закрыть просмотр"
-            hitSlop={8}
-            style={[styles.lightboxClose, { backgroundColor: theme.overlay }]}
-          >
-            <Ionicons name="close" size={24} color="#fff" />
-          </Pressable>
-        </View>
-      </View>
-    </Modal>
-  );
+  const viewerItems: MediaViewerItem[] = items.map((it) => ({ id: it.id, kind: 'image', uri: it.uri }));
+  return <MediaViewer items={viewerItems} index={Math.min(index, items.length - 1)} onClose={onClose} />;
 }
 
 type MediaImageProps = {
@@ -467,7 +438,12 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   const shownPoster = poster;
   return (
     <Pressable
-      onPress={() => void prepare()}
+      onPress={() => {
+        // В чате с просмотрщиком видео открывается в общей ленте медиа;
+        // без хоста остаётся прежний путь (web — inline-плеер, native — сохранение).
+        if (openMediaViewer({ id: viewerItemIdForMessage(item) })) return;
+        void prepare();
+      }}
       accessibilityRole="button"
       accessibilityLabel="Воспроизвести видео"
       style={({ pressed }) => [
@@ -1147,7 +1123,10 @@ export function MediaMessage({
             if (isGifFile(item.file)) {
               const f = item.file as { id?: string; key?: string } | undefined;
               openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
-            } else setViewerUri(uri);
+            } else if (!openMediaViewer({ id: viewerItemIdForMessage(item), uri })) {
+              // Нет хоста просмотрщика (например, вложения в другом контексте) — локальный просмотр.
+              setViewerUri(uri);
+            }
           }}
           width={mediaW}
         />
@@ -1220,15 +1199,4 @@ const styles = StyleSheet.create({
   docCard: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 9, borderRadius: 14, borderWidth: 1 },
   docIcon: { width: 38, height: 38, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   docDownload: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
-  lightboxRoot: { flex: 1, backgroundColor: 'rgba(0,0,0,0.96)' },
-  lightboxTop: {
-    position: 'absolute',
-    top: 44,
-    left: 16,
-    right: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  lightboxClose: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
 });

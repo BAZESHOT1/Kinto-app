@@ -1,12 +1,26 @@
 /** Нативное «жидкое стекло» iOS 26 (modules/klinto-glass). */
 import React from 'react';
-import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 import { useStore } from '../state/useStore';
 
-const native = requireOptionalNativeModule<{ isAvailable: boolean }>('KlintoGlass');
-/** Нативный эффект iOS 26 доступен (ОС + SDK сборки). */
-export const LIQUID_GLASS_SUPPORTED = Boolean(native?.isAvailable);
+const native = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlass');
+/**
+ * Нативный эффект iOS 26 доступен.
+ *
+ * Основной источник — константа isAvailable из Swift (там же проверка SDK
+ * сборки). Но JS может обновиться по OTA поверх старого нативного бинарника,
+ * где константы ещё нет: тогда решаем по версии ОС и наличию самой вью, иначе
+ * «Жидкое стекло» навсегда оставалось бы выключенным без повторной проверки.
+ */
+const iosMajor = (() => {
+  const raw = String(Platform.Version ?? '');
+  const major = Number.parseInt(raw.split('.')[0] ?? '', 10);
+  return Number.isFinite(major) ? major : 0;
+})();
+export const LIQUID_GLASS_SUPPORTED = Boolean(
+  native && (native.isAvailable ?? (Platform.OS === 'ios' && iosMajor >= 26)),
+);
 /**
  * Нативная вью модуля есть на любой iOS: на старых ОС она рисует обычный
  * материал с маской (прогрессивное размытие работает и там).

@@ -120,7 +120,7 @@
 
 - `client/` - приложение Expo/React Native (web, iOS, Android, Windows), в том числе `client/src/docs/kb/` (эта база знаний) и `client/app/(app)/admin.tsx` (админ-панель).
 - `services/hub/` - Hub: `src/` (Fastify-приложение), `sql/` (миграции), `docs/` (серверная документация).
-- `services/node/` - пользовательский узел хранения фрагментов.
+- `services/node/` - узел хранения фрагментов (системный, разворачивается администрацией на сервере).
 - `services/firmware-builder/` - сборщик прошивок для модулей.
 - `services/kmesh-audio/` - мост голоса kMesh ↔ LiveKit.
 - `services/patroni/`, `services/haproxy/` - кластер PostgreSQL и маршрутизация SQL.
@@ -221,7 +221,7 @@ WebSocket `/ws?token=<access>` (см. `admin-hub-auth-realtime`).
 
 Фоновые модули Hub (`services/hub/src`):
 
-- `monitor.ts` - heartbeat узлов (degraded/offline), публичный ping, суточные кредиты, планировщик отложенных сообщений.
+- `monitor.ts` - heartbeat узлов (degraded/offline), публичный ping, планировщик отложенных сообщений.
 - `replicator.ts` - восстановление недостающих копий фрагментов и проверка SHA-256; порченая реплика вычёркивается.
 - `push.ts` - воркер push-уведомлений (FCM).
 - `drain.ts` - вывод узлов из эксплуатации.
@@ -377,9 +377,9 @@ docker exec klinto-patroni psql -U klinto -d klinto -c   'select pid, state, wai
 
 ## Хранение (узлы)
 
-- `nodes`, `node_claims`, `node_events`, `blocked_nodes` - узлы, привязка, события, блокировки по IP/HW.
+- `nodes`, `node_claims`, `node_events`, `blocked_nodes` - системные узлы хранения, claim-токены развёртывания, события, блокировки по IP/HW. С миграции 115 `nodes.owner_id` всегда `NULL`: узлы не принадлежат пользователям.
 - `objects`, `fragments`, `object_grants` - зашифрованные объекты и реплики (3 копии в разных подсетях).
-- `node_contributions`, `ledger` - вклад узлов и кредиты.
+- `node_contributions` - вклад узлов (байты и аптайм); кредиты владельцам больше не начисляются.
 
 ## Модули (устаревшая серверная модель)
 
@@ -1466,7 +1466,7 @@ node scripts/publish-public.mjs   # guard-проверка встроена
 
 **Узлы**
 
-- `GET /v1/admin/nodes`, `POST /v1/admin/nodes/:id/block`, `POST /v1/admin/nodes/:id/unblock` (причина текстом).
+- `GET /v1/admin/nodes`, `POST /v1/admin/nodes/:id/block`, `POST /v1/admin/nodes/:id/unblock` (причина текстом), `POST /v1/admin/nodes/:id/drain` (плавный вывод), `POST /v1/admin/nodes/:id/status`.
 - `GET /v1/admin/blocked`, `DELETE /v1/admin/blocked/:id` - активные блокировки IP+HW.
 - `POST /v1/admin/kinto-nodes`, `DELETE /v1/admin/kinto-nodes/:nodeId` - официальные узлы.
 

@@ -128,7 +128,14 @@ final class KlintoGlassView: ExpoView {
    * layoutSubviews и несколько раз с нарастающей паузой после смены props/окна.
    */
   private func scheduleRetry() {
-    guard !installed, !retryScheduled, retryAttempt < 6, window != nil else { return }
+    guard !installed, !retryScheduled, window != nil else { return }
+    // Бюджет повторов кончился, а стекло так и не встало (например, долгая
+    // анимация презентации Modal): не оставляем поверхность пустой —
+    // показываем обычный материал, как на старой iOS.
+    if retryAttempt >= 6 {
+      installFallbackBlur()
+      return
+    }
     retryScheduled = true
     let delay = min(0.35 * pow(2, Double(retryAttempt)), 4)
     retryAttempt += 1
@@ -139,6 +146,14 @@ final class KlintoGlassView: ExpoView {
       self.setNeedsLayout()
       self.scheduleRetry()
     }
+  }
+
+  /** Последний шанс: обычный UIBlurEffect, если нативное стекло не установилось. */
+  private func installFallbackBlur() {
+    guard !installed else { return }
+    applyMaskAndCorners()
+    installed = true
+    effectView.effect = UIBlurEffect(style: .systemMaterial)
   }
 
   /** Суммарная прозрачность предков (учитывая идущую анимацию) — так же решает UIKit. */

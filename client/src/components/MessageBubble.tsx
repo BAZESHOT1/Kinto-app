@@ -13,6 +13,7 @@ import { useReducedMotion } from './useReducedMotion';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { useQueryClient } from '@tanstack/react-query';
 import Reanimated, {
   runOnJS,
   useAnimatedStyle,
@@ -71,6 +72,8 @@ type ViewMessageExt = ViewMessage & {
   asChannel?: boolean;
   /** Инлайн-кнопки бота (header.inlineButtons, парсит messaging). */
   inlineButtons?: InlineButton[][];
+  /** Koin-чек (kind='koin_check'): состояние из header.check. */
+  check?: api.KoinCheckInfo;
 };
 
 /** Компактная цитата сообщения, на которое отвечают. */
@@ -305,6 +308,152 @@ const inlineStyles = StyleSheet.create({
   text: { fontSize: 13.5, fontWeight: '700' },
 });
 
+/**
+ * Koin-чек в пузыре (kind='koin_check'): сумма одной активации, остаток,
+ * подпись, принявшие и кнопка «Принять». Header ведёт Hub (accepted/status),
+ * поэтому после активации карточка оптимистично патчится и сверяется с
+ * ответом API; realtime-событие message_check обновляет её у всех участников.
+ */
+function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; chatId?: string; overlay?: boolean }) {
+  const theme = useTheme();
+  const qc = useQueryClient();
+  const myUsername = useStore((s) => s.me?.username ?? '');
+  const myUserId = useStore((s) => s.me?.id ?? '');
+  const extCheck = (item as ViewMessageExt).check;
+  const [check, setCheck] = React.useState<api.KoinCheckInfo | undefined>(extCheck);
+  const [busy, setBusy] = React.useState(false);
+  // Realtime/история приносят новый header — он важнее локального оптимизма.
+  React.useEffect(() => setCheck(extCheck), [extCheck]);
+
+  const accept = React.useCallback(async () => {
+    if (!check || busy) return;
+    const prev = check;
+    const optimistic: api.KoinCheckInfo = {
+      ...check,
+      accepted: [
+        ...check.accepted,
+        { userId: 'me', username: myUsername || 'вы', amountMilli: check.amountMilli, at: new Date().toISOString() },
+      ],
+      acceptedCount: (check.acceptedCount ?? check.accepted.length) + 1,
+    };
+    setCheck(optimistic);
+    setBusy(true);
+    try {
+      const res = await api.api.koinAcceptCheck(check.checkId);
+      const next: api.KoinCheckInfo = res.check ?? {
+        ...optimistic,
+        status: res.burned ? 'burned' : optimistic.status,
+        acceptedCount: res.accepted,
+      };
+      setCheck(next);
+      if (chatId) {
+        qc.setQueriesData<any[]>({ queryKey: ['messages', chatId] }, (prevList) =>
+          Array.isArray(prevList) ? prevList.map((m) => (m?.id === item.id ? { ...m, check: next } : m)) : prevList,
+        );
+      }
+    } catch (e) {
+      setCheck(prev); // откат оптимистичного патча
+      useStore.getState().pushToast({ kind: 'error', message: api.koinErrorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, check, chatId, item.id, myUsername, qc]);
+
+  if (!check) {
+    return (
+      <Text style={[styles.text, { color: item.mine ? theme.onAccent : theme.textSecondary, fontStyle: 'italic' }]}>
+        KOIN-чек
+      </Text>
+    );
+  }
+
+  const acceptedCount = check.acceptedCount ?? check.accepted.length;
+  const remaining = Math.max(0, check.activations - acceptedCount);
+  const burned = check.status === 'burned' || remaining === 0;
+  const expired = check.status === 'expired';
+  const alreadyAccepted = Boolean(myUserId) && check.accepted.some((a) => a.userId === myUserId);
+  const canAccept = Boolean(chatId) && !overlay && !item.mine && !burned && !expired && !alreadyAccepted && !busy && !item.pending;
+  const primary = item.mine ? theme.onAccent : theme.textPrimary;
+  const secondary = item.mine ? (theme.dark ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)') : theme.textSecondary;
+  const accent = item.mine ? theme.onAccent : theme.accent;
+
+  return (
+    <View style={[checkStyles.card, { borderColor: item.mine ? 'rgba(255,255,255,0.25)' : theme.line }]}>
+      <View style={checkStyles.head}>
+        <View style={[checkStyles.iconWrap, { backgroundColor: item.mine ? 'rgba(255,255,255,0.20)' : theme.accentSoft }]}>
+          <Ionicons name="ticket-outline" size={15} color={accent} />
+        </View>
+        <Text style={[checkStyles.kicker, { color: accent }]}>KOIN-ЧЕК</Text>
+        <Text style={[checkStyles.status, { color: secondary }]}>
+          · {expired ? 'истёк' : burned ? 'сгорел' : `${remaining} из ${check.activations}`}
+        </Text>
+      </View>
+
+      <View style={checkStyles.amountRow}>
+        <Text style={[checkStyles.amount, { color: primary }]} numberOfLines={1} adjustsFontSizeToFit>
+          {api.formatKoin(check.amountMilli)}
+        </Text>
+        {check.activations > 1 ? (
+          <Text style={[checkStyles.mult, { color: secondary }]}>× {check.activations}</Text>
+        ) : null}
+      </View>
+
+      {check.text ? (
+        <Text style={[checkStyles.note, { color: primary }]} numberOfLines={4}>
+          {check.text}
+        </Text>
+      ) : null}
+
+      {check.accepted.length ? (
+        <View style={checkStyles.acceptors}>
+          {check.accepted.map((a) => (
+            <View
+              key={a.userId}
+              style={[checkStyles.chip, { backgroundColor: item.mine ? 'rgba(255,255,255,0.18)' : theme.accentSoft }]}
+            >
+              <Ionicons name="checkmark-circle" size={12} color={accent} />
+              <Text style={[checkStyles.chipText, { color: primary }]} numberOfLines={1}>
+                @{a.username || '…'}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {canAccept ? (
+        <Pressable
+          onPress={() => void accept()}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityLabel={`Принять ${api.formatKoin(check.amountMilli)}`}
+          accessibilityState={{ disabled: busy, busy }}
+          style={({ pressed }) => [
+            checkStyles.acceptBtn,
+            { backgroundColor: item.mine ? theme.onAccent : theme.accent, opacity: busy ? 0.6 : pressed ? 0.85 : 1 },
+          ]}
+        >
+          {busy ? (
+            <ActivityIndicator size="small" color={item.mine ? theme.accent : theme.onAccent} />
+          ) : (
+            <Ionicons name="wallet-outline" size={15} color={item.mine ? theme.accent : theme.onAccent} />
+          )}
+          <Text style={[checkStyles.acceptText, { color: item.mine ? theme.accent : theme.onAccent }]}>
+            {busy ? 'Активируем…' : `Принять ${api.formatKoin(check.amountMilli)}`}
+          </Text>
+        </Pressable>
+      ) : alreadyAccepted && !burned && !expired ? (
+        <Text style={[checkStyles.foot, { color: secondary }]}>Вы активировали чек</Text>
+      ) : item.mine && !burned && !expired ? (
+        <Text style={[checkStyles.foot, { color: secondary }]}>Ждёт активации участников</Text>
+      ) : null}
+
+      {expired ? (
+        <Text style={[checkStyles.foot, { color: secondary }]}>Неактивированный остаток вернулся создателю</Text>
+      ) : null}
+    </View>
+  );
+}
+
 function MessageBubbleBase({
   item,
   group = 'single',
@@ -322,7 +471,6 @@ function MessageBubbleBase({
   onAvatarPress,
   onOpenComments,
   commentsCount,
-  nodeOnline,
   moduleOnline,
   avatar,
   uploadProgress,
@@ -369,7 +517,6 @@ function MessageBubbleBase({
   /** Число комментариев под постом канала. */
   commentsCount?: number;
   /** Онлайн-узел отправителя (оранжевое кольцо на аватаре). */
-  nodeOnline?: boolean;
   /** Онлайн-модуль отправителя (зелёное кольцо на аватаре). */
   moduleOnline?: boolean;
   avatar?: { objectId: string; key: string; mime: string } | null;
@@ -686,7 +833,6 @@ function MessageBubbleBase({
             <Avatar
               name={senderName || '?'}
               size={28}
-              nodeOnline={nodeOnline}
               moduleOnline={moduleOnline}
               avatar={asChannel ? null : avatar}
             />
@@ -804,6 +950,8 @@ function MessageBubbleBase({
 
           {item.kind === 'poll' ? (
             <PollMessage item={item} chatId={chatId} overlay={overlay} />
+          ) : item.kind === 'koin_check' ? (
+            <KoinCheckCard item={item} chatId={chatId} overlay={overlay} />
           ) : item.kind === 'media' ? (
             item.text && !(item.longRef && !item.file) ? richText(
               item.text,
@@ -1223,8 +1371,29 @@ function EmojiBubble(props: BubbleProps) {
 export const MessageBubble = React.memo(function MessageBubble(props: BubbleProps) {
   // Опрос с вопросом-эмодзи не должен уезжать в EmojiBubble/StickerBubble.
   if (props.item.kind === 'poll') return <MessageBubbleBase {...props} />;
+  // Koin-чек рисует карточку, а не текст: эмодзи-подпись не должна подменять пузырь.
+  if (props.item.kind === 'koin_check') return <MessageBubbleBase {...props} />;
   const st = props.item.kind !== 'media' ? parseStickerText(props.item.text) : null;
   if (st) return <StickerBubble {...props} stickerId={st.id} emoji={st.emoji} />;
   if (props.item.kind !== 'media' && !(props.item.forward && !props.item.forward.hidden) && isEmojiOnly(props.item.text)) return <EmojiBubble {...props} />;
   return <MessageBubbleBase {...props} />;
+});
+
+/** Карточка Koin-чека внутри пузыря: компактная, тянется по ширине на узком экране. */
+const checkStyles = StyleSheet.create({
+  card: { width: 252, maxWidth: '100%', paddingVertical: 4, gap: 7 },
+  head: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  iconWrap: { width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+  kicker: { fontSize: 11.5, fontWeight: '800', letterSpacing: 0.4, textTransform: 'uppercase' },
+  status: { fontSize: 11.5, fontWeight: '600', flexShrink: 1 },
+  amountRow: { flexDirection: 'row', alignItems: 'baseline', gap: 6 },
+  amount: { fontSize: 21, fontWeight: '800', letterSpacing: -0.3, flexShrink: 1 },
+  mult: { fontSize: 13, fontWeight: '700' },
+  note: { fontSize: 13.5, lineHeight: 18 },
+  acceptors: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
+  chip: { flexDirection: 'row', alignItems: 'center', gap: 3, borderRadius: 9, paddingHorizontal: 7, paddingVertical: 3, maxWidth: '100%' },
+  chipText: { fontSize: 11.5, fontWeight: '700', flexShrink: 1 },
+  acceptBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderRadius: 11, paddingVertical: 9, paddingHorizontal: 10, marginTop: 1 },
+  acceptText: { fontSize: 13.5, fontWeight: '800' },
+  foot: { fontSize: 11.5, fontWeight: '600' },
 });

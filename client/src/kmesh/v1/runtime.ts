@@ -59,16 +59,37 @@ export async function requestKmeshFeed(lastSyncTs: number): Promise<boolean> {
  * voice — приоритет голоса: прошивка вытесняет им остальные очереди, содержимое она не читает.
  */
 export function sendKmeshDataPayload(envelope: Uint8Array, voice = false, iface: 'lora' | 'espnow' | null = null): boolean {
-  if (!active) return false;
-  void active.sendDataPayload(envelope, ANY_GATEWAY_ID, { voice, toInternet: true, iface }).catch(() => false);
+  const client = active;
+  if (!client) return false;
+  void client.sendDataPayload(envelope, ANY_GATEWAY_ID, { voice, toInternet: true, iface }).catch(() => false);
   return true;
+}
+
+/**
+ * То же, но с ожиданием фактической записи в модуль: длинный ответ режется на
+ * десятки сегментов, и отправлять их «пачкой» нельзя — очередь BLE на iOS
+ * (запись с ответом) не успевает, а кадры, простоявшие 20 с, отбрасываются.
+ * Возвращает false, если кадр не ушёл.
+ */
+export function sendKmeshDataPayloadAsync(envelope: Uint8Array, voice = false, iface: 'lora' | 'espnow' | null = null): Promise<boolean> {
+  const client = active;
+  if (!client) return Promise.resolve(false);
+  return client.sendDataPayload(envelope, ANY_GATEWAY_ID, { voice, toInternet: true, iface }).catch(() => false);
 }
 
 /** Кадр переписки без Hub: всем телефонам кластера. */
 export function sendKmeshPeerPayload(envelope: Uint8Array): boolean {
-  if (!active) return false;
-  void active.sendDataPayload(envelope, 0xffffffff, { peer: true }).catch(() => false);
+  const client = active;
+  if (!client) return false;
+  void client.sendDataPayload(envelope, 0xffffffff, { peer: true }).catch(() => false);
   return true;
+}
+
+/** То же с ожиданием записи в модуль (см. sendKmeshDataPayloadAsync). */
+export function sendKmeshPeerPayloadAsync(envelope: Uint8Array): Promise<boolean> {
+  const client = active;
+  if (!client) return Promise.resolve(false);
+  return client.sendDataPayload(envelope, 0xffffffff, { peer: true }).catch(() => false);
 }
 
 /** Opus-кадр звонка по E-kMesh (только при отсутствии интернета). */

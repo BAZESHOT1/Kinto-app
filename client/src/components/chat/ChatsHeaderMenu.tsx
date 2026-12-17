@@ -8,12 +8,13 @@
  * массовые операции, настройки есть в доке.
  */
 import React, { useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useTheme } from '../../theme/useTheme';
 import { useHaptics } from '../useHaptics';
-import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
+import { FloatingActionOverlay, OVERLAY_CARD, type OverlayFrame } from './FloatingActionOverlay';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 
 export function ChatsHeaderMenu({
   onOpenFolders,
@@ -28,6 +29,27 @@ export function ChatsHeaderMenu({
   const triggerRef = useRef<View>(null);
   const foldersRef = useRef<View>(null);
 
+  // Отложенное открытие папок: на iOS нельзя показывать второй Modal, пока
+  // первый ещё уезжает (два UIKit-презента подряд → зависание). Копим якорь в
+  // pendingRef и открываем после onDismiss меню; таймер страхует, если
+  // onDismiss/measureInWindow не придут (Platform без onDismiss — Android/web).
+  const pendingRef = useRef<OverlayFrame | null | undefined>(undefined);
+  const dismissedRef = useRef(true);
+  const openedRef = useRef(false);
+  const fallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPending = () => {
+    const pending = pendingRef.current;
+    if (pending === undefined || openedRef.current) return;
+    openedRef.current = true;
+    pendingRef.current = undefined;
+    if (fallbackTimer.current) {
+      clearTimeout(fallbackTimer.current);
+      fallbackTimer.current = null;
+    }
+    onOpenFolders(pending ?? undefined);
+  };
+
   const toggle = () => {
     haptics.tap();
     if (!open) {
@@ -37,20 +59,51 @@ export function ChatsHeaderMenu({
     }
     setOpen((v) => !v);
   };
+
   const openFolders = () => {
     haptics.tap();
-    const go = (frame?: OverlayFrame) => {
-      setOpen(false);
-      onOpenFolders(frame);
+    // Клавиатура поиска под меню не должна висеть над новой Modal: на iOS
+    // смена первого респондера во время презентации даёт зависание.
+    Keyboard.dismiss();
+    dismissedRef.current = false;
+    openedRef.current = false;
+    const request = (frame?: OverlayFrame) => {
+      if (pendingRef.current !== undefined || openedRef.current) return;
+      pendingRef.current = frame ?? null;
+      // iOS ждёт onDismiss; если меню уже снято (или платформа без onDismiss),
+      // открываем сразу.
+      if (dismissedRef.current || Platform.OS !== 'ios') flushPending();
     };
     if (foldersRef.current) {
       foldersRef.current.measureInWindow((x, y, width, height) =>
-        go({ x, y, width, height }),
+        request({ x, y, width, height }),
       );
     } else {
-      go();
+      request();
     }
+    setOpen(false);
+    // measureInWindow мог не вызвать колбэк (вью внутри скрываемого Modal):
+    // тогда через короткую паузу открываем без якоря, а не молчим навсегда.
+    if (fallbackTimer.current) clearTimeout(fallbackTimer.current);
+    fallbackTimer.current = setTimeout(() => {
+      fallbackTimer.current = null;
+      if (pendingRef.current === undefined) request();
+      if (dismissedRef.current || Platform.OS !== 'ios') flushPending();
+    }, 450);
+    // iOS: onDismiss не пришёл (сломанный презентационный цикл) — не держим
+    // пользователя в неведении, открываем к этому времени в любом случае.
+    setTimeout(() => {
+      if (Platform.OS !== 'ios') return;
+      request();
+      flushPending();
+    }, 1200);
   };
+
+  const handleDismiss = () => {
+    dismissedRef.current = true;
+    flushPending();
+  };
+
   return (
     <View style={styles.wrap}>
       <Pressable
@@ -62,12 +115,14 @@ export function ChatsHeaderMenu({
         hitSlop={4}
         style={({ pressed }) => [styles.trigger, { opacity: pressed ? 0.6 : 1 }]}
       >
+        <Glass radius={20} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
         <Ionicons name="ellipsis-horizontal" size={22} color={theme.textPrimary} />
       </Pressable>
       <FloatingActionOverlay
         visible={open}
         anchor={anchor}
         onClose={() => setOpen(false)}
+        onDismiss={handleDismiss}
         label="Дополнительные действия"
         backdropLabel="Закрыть дополнительные действия"
         maxWidth={260}
@@ -75,7 +130,14 @@ export function ChatsHeaderMenu({
         <View
           style={[
             styles.panel,
-            { backgroundColor: theme.surface, borderColor: theme.line, ...(theme.shadow as object) },
+            {
+              backgroundColor: theme.dark ? 'rgba(20,28,42,0.90)' : 'rgba(255,255,255,0.92)',
+              borderColor: theme.glassBorder,
+              borderRadius: OVERLAY_CARD.radius,
+              borderWidth: OVERLAY_CARD.borderWidth,
+              padding: OVERLAY_CARD.padding,
+              ...(theme.shadow as object),
+            },
           ]}
         >
           <Pressable
@@ -112,7 +174,7 @@ const styles = StyleSheet.create({
   trigger: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
   panel: {
     borderWidth: 1,
-    borderRadius: 18,
+    borderRadius: OVERLAY_CARD.radius,
     paddingVertical: 4,
     paddingHorizontal: 4,
   },

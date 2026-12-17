@@ -9,8 +9,7 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { usePerfReduced } from '../../theme/perf';
-import { motion } from '../../theme/motion';
-import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
+import { FloatingActionOverlay, OVERLAY_CARD, type OverlayFrame } from './FloatingActionOverlay';
 
 interface MenuAction {
   key: string;
@@ -124,7 +123,7 @@ export function ChatContextMenu({
           styles.menu,
           theme.shadow,
           {
-            backgroundColor: theme.dark ? 'rgba(20,28,42,0.95)' : 'rgba(255,255,255,0.97)',
+            backgroundColor: theme.dark ? 'rgba(20,28,42,0.72)' : 'rgba(255,255,255,0.82)',
             borderColor: theme.glassBorder,
           },
         ]}
@@ -150,7 +149,7 @@ export function ChatContextMenu({
                 transition={
                   reduced
                     ? { type: 'timing', duration: 0 }
-                    : { ...motion.softSpring, delay: 20 + index * 18 }
+                    : { ...OVERLAY_CARD.spring, delay: 20 + index * 18 }
                 }
               >
                 <Pressable
@@ -188,10 +187,11 @@ const styles = StyleSheet.create({
   menu: {
     width: '100%',
     flexShrink: 1,
-    borderRadius: 20,
-    borderWidth: 1,
-    paddingVertical: 8,
-    paddingHorizontal: 6,
+    // Пресет карточки меню удержания (OVERLAY_CARD): один радиус/обводка/отступ на все hold-меню.
+    borderRadius: OVERLAY_CARD.radius,
+    borderWidth: OVERLAY_CARD.borderWidth,
+    paddingVertical: OVERLAY_CARD.padding,
+    paddingHorizontal: OVERLAY_CARD.padding,
     overflow: 'hidden',
   },
   head: {

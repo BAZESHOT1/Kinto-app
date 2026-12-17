@@ -427,6 +427,74 @@ export interface KoinTrafficReport {
   day: string;
 }
 
+/** Участник, активировавший Koin-чек (header.accepted[]). */
+export interface KoinCheckAcceptInfo {
+  userId: string;
+  username: string;
+  /** Сколько получил этот участник (сумма одной активации на момент принятия). */
+  amountMilli: number;
+  /** ISO-время активации. */
+  at: string;
+}
+
+/** Состояние Koin-чека из header сообщения kind='koin_check' (и из ответов API). */
+export interface KoinCheckInfo {
+  checkId: string;
+  /** Сумма ОДНОЙ активации в милии KOIN. */
+  amountMilli: number;
+  /** Всего активаций (N). */
+  activations: number;
+  accepted: KoinCheckAcceptInfo[];
+  /** Сколько активаций уже принято (может быть больше accepted.length, если аккаунт удалён). */
+  acceptedCount?: number;
+  text?: string;
+  creatorId?: string;
+  status?: 'active' | 'burned' | 'expired' | (string & {});
+  expiresAt?: string;
+}
+
+/**
+ * Koin-чек из header (или топ-левел check конверта). Hub хранит header чека
+ * открытым (в E2E-чатах чеки не создаются), битые варианты отбрасываем.
+ */
+export function parseKoinCheckHeader(header: unknown, topLevel?: unknown): KoinCheckInfo | undefined {
+  const h = header && typeof header === 'object' && !Array.isArray(header) ? (header as Record<string, unknown>) : {};
+  const src = topLevel && typeof topLevel === 'object' ? topLevel : h.check;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const raw = src as Record<string, unknown>;
+  const checkId = typeof raw.checkId === 'string' ? raw.checkId : '';
+  const amountMilli = Number(raw.amountMilli);
+  const activations = Number(raw.activations);
+  if (!checkId || !Number.isFinite(amountMilli) || amountMilli <= 0) return undefined;
+  if (!Number.isInteger(activations) || activations < 1) return undefined;
+  const accepted: KoinCheckAcceptInfo[] = Array.isArray(raw.accepted)
+    ? (raw.accepted as unknown[]).flatMap((a) => {
+        if (!a || typeof a !== 'object') return [];
+        const r = a as Record<string, unknown>;
+        if (typeof r.userId !== 'string' || !r.userId) return [];
+        const amt = Number(r.amountMilli);
+        return [{
+          userId: r.userId,
+          username: typeof r.username === 'string' ? r.username : '',
+          amountMilli: Number.isFinite(amt) ? amt : amountMilli,
+          at: typeof r.at === 'string' ? r.at : '',
+        }];
+      })
+    : [];
+  const acceptedCount = Number(raw.acceptedCount);
+  return {
+    checkId,
+    amountMilli,
+    activations,
+    accepted,
+    ...(Number.isFinite(acceptedCount) ? { acceptedCount } : {}),
+    ...(typeof raw.text === 'string' && raw.text ? { text: raw.text } : {}),
+    ...(typeof raw.creatorId === 'string' ? { creatorId: raw.creatorId } : {}),
+    ...(typeof raw.status === 'string' ? { status: raw.status } : {}),
+    ...(typeof raw.expiresAt === 'string' ? { expiresAt: raw.expiresAt } : {}),
+  };
+}
+
 /** Идемпотентный clientId для денежных операций Hub (transfer/buyModule). */
 function koinClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -510,6 +578,20 @@ export function koinErrorText(err: unknown): string {
       case 'wallet_app_only': case 'father_app_only': return 'Доступ только из приложения «Koin-кошелёк».';
       case 'offline': case 'timeout': return 'Нет связи с сервером. Попробуйте позже.';
       case 'response_too_large': return 'Ответ слишком большой для kMesh. Откройте кошелёк при интернет-соединении.';
+      /* ---- Koin-чеки ---- */
+      case 'chat_id_required': return 'Откройте чат, чтобы отправить чек.';
+      case 'invalid_activations': return 'Активаций должно быть от 1 до 10.';
+      case 'check_e2e_unsupported': return 'Чеки не поддерживаются в E2E-чатах.';
+      case 'check_not_in_saved': return 'В «Избранном» чек отправить нельзя.';
+      case 'invalid_check_id': return 'Некорректный чек.';
+      case 'check_not_active': return 'Чек уже не активен.';
+      case 'check_expired': return 'Срок чека истёк.';
+      case 'check_chat_gone': return 'Чат чека больше недоступен.';
+      case 'already_accepted': return 'Вы уже активировали этот чек.';
+      case 'own_check': return 'Свой чек активировать нельзя.';
+      case 'check_active': return 'Чек ещё активен: дождитесь активации или возврата.';
+      case 'check_immutable': return 'Чек нельзя редактировать.';
+      case 'not_a_member': return 'Вы не участник чата.';
       default: return err.message || 'Что-то пошло не так.';
     }
   }
@@ -795,8 +877,6 @@ export interface User {
   searchHistory?: SearchHistoryEntry[];
   /** Папки чатов (стандартные + свои), синхронизируются между устройствами. */
   chatFolders?: ChatFoldersConfig;
-  /** Обводка: у пользователя есть узел в статусе online. */
-  nodeOnline?: boolean;
   /** Обводка: у пользователя есть ESP32-модуль в статусе online. */
   moduleOnline?: boolean;
   /** Бот: служебный аккаунт без человеческого присутствия (Hub: isBot/is_bot). */
@@ -806,7 +886,6 @@ export interface User {
   miniAppId?: string | null;
   mini_app_id?: string | null;
   usernamePolicy: { value: string; canChangeAt: string; canChange: boolean; cooldownDays: number };
-  nodes: { id: string; name: string; status: string; free_bytes: number; capacity_bytes: number; reputation: number }[];
 }
 
 /** 'support' — служебный чат поддержки Kinto (один на пользователя, нельзя удалить/покинуть).
@@ -987,7 +1066,6 @@ export interface UserProfile {
   lastSeenVisibility?: LastSeenVisibility;
   createdAt: string;
   online: boolean;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   /** Бот: в профиле нет location/last-seen, есть bio и команды. */
   isBot?: boolean;
@@ -999,11 +1077,6 @@ export interface UserProfile {
   role?: string;
   modulesTotal?: number;
   modulesOnline?: number;
-  nodesTotal?: number;
-  nodesOnline?: number;
-  /** Вклад в общее хранилище: суммарная ёмкость узлов пользователя. */
-  nodeCapacityBytes?: number;
-  nodeUsedBytes?: number;
   /** null, если пользователь скрыл время последней активности. */
   lastSeenAt: string | null;
   isSelf: boolean;
@@ -1157,7 +1230,6 @@ export interface ChatMember {
   displayName: string;
   avatar?: AvatarInfo | null;
   role: string;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   /** Участник — бот (Hub может отдавать isBot или is_bot). */
   isBot?: boolean;
@@ -1175,7 +1247,6 @@ export interface SearchUser {
   username: string;
   displayName: string;
   avatar?: AvatarInfo | null;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   isBot?: boolean;
   is_bot?: boolean;
@@ -1255,6 +1326,8 @@ export interface Envelope {
   reactions?: MessageReaction[];
   /** Опрос (kind='poll'): метаданные из header.poll (+ результаты с Hub). */
   poll?: PollHeader;
+  /** Koin-чек (kind='koin_check'): состояние из header.check (Hub ведёт accepted/status). */
+  check?: KoinCheckInfo;
   /** Расшифровка голосового с Hub (серверные чаты; пустое/отсутствует — нет). */
   transcript?: MessageTranscript;
   /** Инлайн-кнопки бота (kind любого): нормализованные Hub строки кнопок; основной источник — header.inlineButtons. */
@@ -2406,18 +2479,6 @@ export const api = {
   deleteChannelComment: (chatId: string, messageId: string, commentId: string) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}`, { method: 'DELETE' }),
 
-  /* ---- узлы ---- */
-  myNodes: () => req<any[]>('/v1/nodes/mine'),
-  networkNodes: () => req<any[]>('/v1/nodes'),
-  createClaim: (nodeName?: string) =>
-    req<{ claimToken: string; expiresAt: string }>('/v1/nodes/claim', {
-      method: 'POST',
-      body: JSON.stringify({ nodeName }),
-    }),
-  setNodeStatus: (id: string, status: string) =>
-    req(`/v1/nodes/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
-  drainNode: (id: string) => req<{ ok: true; status: string }>(`/v1/nodes/${id}/drain`, { method: 'POST' }),
-
   /* ---- esp32 модули ---- */
   pairModule: (input: {
     hardwareId?: string;
@@ -2616,8 +2677,8 @@ export const api = {
       {
         id: string;
         name: string;
-        owner_id: string;
-        owner_username: string;
+        owner_id: string | null;
+        owner_username: string | null;
         status: string;
         blocked_reason: string | null;
         public_url: string;
@@ -2633,6 +2694,9 @@ export const api = {
         registered_at: string;
       }[]
     >('/v1/admin/nodes'),
+  /** Плавный вывод системного узла: реплики переносятся, узел гасится. */
+  adminDrainNode: (id: string) =>
+    req<{ ok: true; status: string }>(`/v1/admin/nodes/${id}/drain`, { method: 'POST' }),
   adminModules: () =>
     req<
       {
@@ -3289,6 +3353,25 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ priceMilli, price_milli: priceMilli, salePriceMilli: priceMilli, sale_price_milli: priceMilli }),
     }),
+  /**
+   * Отправить Koin-чек в чат: amountMilli — сумма ОДНОЙ активации, activations
+   * (1..10), text. chatId необязателен: по умолчанию открытый чат (activeChat).
+   * Hub дебетует создателя на amountMilli×activations и вставляет карточку.
+   */
+  koinCreateCheck: (opts: { amountMilli: number; text?: string; activations?: number; chatId?: string; clientId?: string }) => {
+    const chatId = opts.chatId ?? (opts as { chat_id?: string }).chat_id ?? useStore.getState().activeChat?.id ?? '';
+    if (!chatId) return Promise.reject(new Error('Откройте чат, чтобы отправить чек.'));
+    return req<{ ok: true; checkId: string; messageId: string; chatId: string; remaining?: number; status?: string; check?: KoinCheckInfo }>('/v1/koin/checks', {
+      method: 'POST',
+      body: JSON.stringify({ ...opts, chatId }),
+    });
+  },
+  /** Активировать чек (один раз на пользователя; последняя активация сжигает чек). */
+  koinAcceptCheck: (checkId: string) =>
+    req<{ ok: true; checkId: string; accepted: number; acceptorUsername?: string; remaining: number; burned: boolean; check?: KoinCheckInfo }>(
+      `/v1/koin/checks/${encodeURIComponent(checkId)}/accept`,
+      { method: 'POST' },
+    ),
   kmeshBuildConfig: () => req<{ ok: true; hubUrl: string; bootKey: string }>('/v1/kmesh/v1/build-config'),
 
   kmeshV1Modules: () =>

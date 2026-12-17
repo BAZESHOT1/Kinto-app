@@ -82,7 +82,7 @@ export function ManageRequests({
               accessibilityLabel={`Заявка от ${item.displayName || item.username}`}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}
             >
-              <Avatar name={item.displayName || item.username || '?'} size={36} hasModule={false} hasNode={false} />
+              <Avatar name={item.displayName || item.username || '?'} size={36} hasModule={false} />
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
                   {item.displayName || item.username || 'Пользователь'}

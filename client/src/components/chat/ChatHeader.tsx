@@ -361,7 +361,6 @@ export function ChatHeader({
   avatarRef,
   titleRef,
   hideAvatar,
-  nodeOnline,
   moduleOnline,
   avatar,
   chatType,
@@ -395,8 +394,6 @@ export function ChatHeader({
   /** Рамка капсулы с названием: из неё «вырастает» экран информации. */
   titleRef?: React.RefObject<View | null>;
   hideAvatar?: boolean;
-  /** Direct-чат: онлайн-статус собеседника для обводки аватара. */
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   avatar?: { objectId: string; key: string; mime: string } | null;
   /** Тип чата — определяет подпись «участники/подписчики». */
@@ -735,7 +732,6 @@ export function ChatHeader({
                 radius={wide ? 14 : undefined}
                 squircle={!wide}
                 ringSize={3}
-                nodeOnline={nodeOnline}
                 moduleOnline={moduleOnline}
                 avatar={avatar}
               />

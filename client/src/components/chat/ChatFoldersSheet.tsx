@@ -21,7 +21,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
-import { FloatingActionOverlay, type OverlayFrame } from './FloatingActionOverlay';
+import { FloatingActionOverlay, OVERLAY_CARD, type OverlayFrame } from './FloatingActionOverlay';
 import { useHaptics } from '../useHaptics';
 import { useReducedMotion } from '../useReducedMotion';
 import {
@@ -628,11 +628,12 @@ function SwitchRow({
 
 const styles = StyleSheet.create({
   sheet: {
-    borderRadius: 24,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 12,
+    // Тот же пресет карточки, что у меню удержания сообщения/чата (OVERLAY_CARD).
+    borderRadius: OVERLAY_CARD.radius,
+    borderWidth: OVERLAY_CARD.borderWidth,
+    paddingHorizontal: OVERLAY_CARD.padding + 4,
+    paddingTop: OVERLAY_CARD.padding + 2,
+    paddingBottom: OVERLAY_CARD.padding + 4,
     flexShrink: 1,
     minHeight: 0,
     overflow: 'hidden',

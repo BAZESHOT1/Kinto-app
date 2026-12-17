@@ -18,7 +18,7 @@ import { fromB64, toB64, utf8Decode, utf8Encode } from '../crypto/core';
 import { randomBytes } from '../crypto/random';
 import { decodeEnvelope, encodeEnvelope, SCHEME_SESSION } from '../kmesh/v2/envelope';
 import { onKmeshDataPayload, onKmeshDataSegment } from '../kmesh/v1/events';
-import { sendKmeshDataPayload } from '../kmesh/v1/runtime';
+import { sendKmeshDataPayloadAsync } from '../kmesh/v1/runtime';
 import { useStore } from '../state/useStore';
 import { canSendViaMesh, emitMeshEnvelope, getMeshCapabilities } from './meshLink';
 
@@ -274,10 +274,11 @@ function wire(): void {
 
 /** Доступен ли туннель: есть ключ и подключённый модуль, у которого (или у соседа в пуле) есть шлюз. */
 export function meshHttpAvailable(): boolean {
+  const st = useStore.getState();
   return Boolean(
     getSession()?.meshRelayKey &&
       canSendViaMesh() &&
-      (getMeshCapabilities().gateway || useStore.getState().meshGateway),
+      (getMeshCapabilities().gateway || st.transportGateway || st.meshGateway),
   );
 }
 
@@ -373,7 +374,7 @@ export function meshFetchVia(send: (part: Uint8Array) => boolean, path: string, 
 }
 
 async function sendOnce(
-  path: string, init: RequestInit, timeoutMs: number, send: (part: Uint8Array) => boolean = (part) => sendKmeshDataPayload(part, false),
+  path: string, init: RequestInit, timeoutMs: number, send: (part: Uint8Array) => boolean | Promise<boolean> = (part) => sendKmeshDataPayloadAsync(part, false),
 ): Promise<MeshHttpResponse | null> {
   const session = getSession();
   if (!session?.meshRelayKey) return null;
@@ -409,19 +410,35 @@ async function sendOnce(
   const parts = splitSegments(envelope, msgId);
 
   return new Promise<MeshHttpResponse | null>((resolve) => {
+    const deadline = Date.now() + timeoutMs;
     const timer = setTimeout(() => {
       pending.delete(reqId);
       resolve(null);
     }, timeoutMs);
     pending.set(reqId, { resolve, timer });
-    // Сегменты уходят подряд; BLE-канал модуля сам ставит их в очередь.
-    let ok = true;
-    for (const part of parts) ok = send(part) && ok;
-    if (!ok) {
+    // Сегменты уходят по одному, с ожиданием фактической записи в BLE:
+    // iOS пишет с подтверждением, и «пачка» из десятков сегментов иначе
+    // переполняет очередь модуля (устаревшие кадры отбрасываются).
+    void (async () => {
+      let failed = false;
+      for (const part of parts) {
+        if (!pending.has(reqId) || Date.now() > deadline) {
+          failed = true;
+          break;
+        }
+        const ok = await send(part);
+        if (!ok) {
+          failed = true;
+          break;
+        }
+      }
+      // Всё ушло — ждём ответ до таймера. Что-то не ушло — снимаем ожидание
+      // сразу, не занимая слот туннеля до конца таймаута.
+      if (!failed || !pending.has(reqId)) return;
       clearTimeout(timer);
       pending.delete(reqId);
       resolve(null);
-    }
+    })();
   });
 }
 

@@ -44,10 +44,15 @@ function changed(): void {
   snapshot = { settings, links, nearby };
   // Хотя бы один подключённый модуль видит шлюз (сам шлюз или маршрут к нему):
   // по этому признаку чат подписывается «kMesh», а не «kMesh offline».
-  const anyGateway = links.some((l) => l.transport.isOpen && (l.info.gateway || l.info.role === 'gateway'));
+  const anyGateway = links.some((l) => l.transport.isOpen && linkSeesGateway(l.info));
   const st = useStore.getState();
   if (st.meshGateway !== anyGateway) st.setMeshGateway(anyGateway);
   listeners.forEach((l) => l());
+}
+
+/** Модуль даёт путь к Hub: роль шлюза или маршрут до него в INFO. */
+function linkSeesGateway(info: ModuleInfo): boolean {
+  return Boolean(info.gateway || info.role === 'gateway');
 }
 
 export const getPool = () => snapshot;
@@ -245,8 +250,8 @@ function drop(id: string): PoolLink | null {
 /** Забрать лучший запасной модуль в работу. needGateway — только тот, что видит шлюз. */
 export function takeBest(needGateway: boolean): PoolLink | null {
   const best = links
-    .filter((l) => l.transport.isOpen && (!needGateway || l.info.gateway))
-    .sort((a, b) => Number(b.info.gateway) - Number(a.info.gateway) || WEIGHT[b.kind] - WEIGHT[a.kind])[0];
+    .filter((l) => l.transport.isOpen && (!needGateway || linkSeesGateway(l.info)))
+    .sort((a, b) => Number(linkSeesGateway(b.info)) - Number(linkSeesGateway(a.info)) || WEIGHT[b.kind] - WEIGHT[a.kind])[0];
   return best ? drop(best.id) : null;
 }
 

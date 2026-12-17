@@ -357,13 +357,19 @@ export async function uploadEnvelope(
   });
 }
 
-export async function downloadObject(objectId: string): Promise<Uint8Array | null> {
+export async function downloadObject(
+  objectId: string,
+  opts: { onProgress?: (progress: number) => void } = {},
+): Promise<Uint8Array | null> {
+  const report = opts.onProgress;
   const routes = await api.api.objectRoutes(objectId).catch(() => null);
   if (routes && routes.fragments.length) {
     for (const frag of routes.fragments) {
       if (!frag.nodeOnline) continue;
       try {
-        return await api.api.fetchFragment(frag);
+        const bytes = await api.api.fetchFragment(frag);
+        report?.(1);
+        return bytes;
       } catch {
         continue;
       }
@@ -375,7 +381,33 @@ export async function downloadObject(objectId: string): Promise<Uint8Array | nul
       headers: { authorization: `Bearer ${api.getSession()?.accessToken ?? ''}` },
     });
     if (!res.ok) return null;
+    const total = Number(res.headers.get('content-length')) || 0;
+    const body = res.body as { getReader?: () => { read: () => Promise<{ done: boolean; value?: Uint8Array }> } } | null;
+    // Стриминговый прогресс только на web: на native res.body не гарантирует Uint8Array-чанки.
+    const canStream = typeof document !== 'undefined' && Boolean(report) && total > 0 && body && typeof body.getReader === 'function';
+    if (canStream && body?.getReader) {
+      const reader = body.getReader();
+      const chunks: Uint8Array[] = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(value);
+        got += value.length;
+        report?.(Math.min(1, got / total));
+      }
+      const out = new Uint8Array(got);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      report?.(1);
+      return out;
+    }
     const buf = await res.arrayBuffer();
+    report?.(1);
     return new Uint8Array(buf);
   } catch {
     return null;

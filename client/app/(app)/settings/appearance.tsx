@@ -1,6 +1,6 @@
 /**
  * «Внешний вид»: тема (системная/тёмная/светлая), качество графики
- * (автобаланс/красота/скорость), акцентный цвет и язык.
+ * (красота/скорость — сегментами), акцентный цвет и язык.
  * Акцент меняется мгновенно через store; выбор анимируется spring-эффектом.
  */
 import React from 'react';
@@ -10,7 +10,7 @@ import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
 import { useTheme } from '../../../src/theme/useTheme';
 import { motion } from '../../../src/theme/motion';
-import { ACCENTS, type AccentName } from '../../../src/theme/theme';
+import { ACCENTS, ACCENT_ORDER } from '../../../src/theme/theme';
 import {
   GlassCard,
   SettingsPage,
@@ -21,7 +21,7 @@ import { PressableScale } from '../../../src/components/profile/PressableScale';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
 import { LIQUID_GLASS_SUPPORTED } from '../../../src/components/liquidGlass';
 import { useStore, type ThemeName } from '../../../src/state/useStore';
-import { useOsReduceMotion, usePerfReduced, useQualityMode, usePerfStore, type QualityMode } from '../../../src/theme/perf';
+import { useOsReduceMotion, useQualityMode, usePerfStore, type QualityMode } from '../../../src/theme/perf';
 
 /** Варианты темы в порядке отображения. */
 const THEME_OPTIONS: Array<{
@@ -35,20 +35,16 @@ const THEME_OPTIONS: Array<{
   { value: 'light', label: 'Светлая', hint: 'Светлый фон для дневного света', icon: 'sunny-outline' },
 ];
 
-/** Варианты качества графики: автобаланс следит за FPS, остальные — жёсткие режимы. */
+/** Варианты качества графики: ровно два жёстких режима, без автобаланса. */
 const QUALITY_OPTIONS: Array<{
   value: QualityMode;
   label: string;
   hint: string;
   icon: keyof typeof Ionicons.glyphMap;
 }> = [
-  { value: 'auto', label: 'Автобаланс', hint: 'Снижает эффекты при низком FPS', icon: 'scale-outline' },
   { value: 'beauty', label: 'Красота', hint: 'Все эффекты всегда включены', icon: 'sparkles-outline' },
   { value: 'speed', label: 'Скорость', hint: 'Без размытия и тяжёлых анимаций', icon: 'flash-outline' },
 ];
-
-/** Порядок акцентов в палитре. */
-const ACCENT_ORDER: AccentName[] = ['orange', 'blue', 'green', 'purple', 'pink'];
 
 export default function AppearanceScreen() {
   const theme = useTheme();
@@ -62,7 +58,6 @@ export default function AppearanceScreen() {
   const setUiVariant = useStore((s) => s.setUiVariant);
   const qualityMode = useQualityMode();
   const setQualityMode = usePerfStore((s) => s.setQualityMode);
-  const perfReduced = usePerfReduced();
   const osReduceMotion = useOsReduceMotion();
 
   return (
@@ -103,35 +98,49 @@ export default function AppearanceScreen() {
       {/* -------------------------------------------------------- качество ---- */}
       <SettingsSection title="Качество графики" delay={15}>
         <GlassCard>
-          {QUALITY_OPTIONS.map((option, index) => {
-            const selected = qualityMode === option.value;
-            return (
-              <SettingsRow
-                key={option.value}
-                icon={option.icon}
-                title={option.label}
-                subtitle={
-                  option.value === 'auto' && perfReduced
-                    ? 'Сейчас включён облегчённый режим'
-                    : option.hint
-                }
-                delay={index * motion.staggerStepMs}
-                onPress={() => setQualityMode(option.value)}
-                right={
-                  selected ? (
-                    <Ionicons name="checkmark-circle" size={21} color={theme.accent} />
-                  ) : (
-                    <View style={[styles.radio, { borderColor: theme.line }]} />
-                  )
-                }
-              />
-            );
-          })}
+          <View style={styles.qualityWrap}>
+            <View style={[styles.segment, { borderColor: theme.line, backgroundColor: theme.dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)' }]}>
+              {QUALITY_OPTIONS.map((option) => {
+                const selected = qualityMode === option.value;
+                return (
+                  <View key={option.value} style={{ flex: 1 }}>
+                    <PressableScale
+                      onPress={() => setQualityMode(option.value)}
+                      scaleTo={0.97}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={`Качество графики: ${option.label}`}
+                      style={[
+                        styles.segmentItem,
+                        selected
+                          ? { backgroundColor: theme.accentSoft, borderColor: theme.accent }
+                          : { borderColor: 'transparent' },
+                      ]}
+                    >
+                      <Ionicons name={option.icon} size={16} color={selected ? theme.accent : theme.textSecondary} />
+                      <Text
+                        style={{
+                          color: selected ? theme.accent : theme.textSecondary,
+                          fontSize: 13.5,
+                          fontWeight: selected ? '700' : '500',
+                        }}
+                      >
+                        {option.label}
+                      </Text>
+                    </PressableScale>
+                  </View>
+                );
+              })}
+            </View>
+            <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 10, paddingHorizontal: 4 }}>
+              {QUALITY_OPTIONS.find((o) => o.value === qualityMode)?.hint ?? ''}
+            </Text>
+          </View>
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
           {osReduceMotion
             ? 'Анимации сокращены из-за системной настройки «Уменьшить движение».'
-            : 'Автобаланс следит за FPS: ниже 50 кадров — эффекты упрощаются, стабильно выше 58 — возвращаются.'}
+            : '«Скорость» отключает размытие и тяжёлые анимации; «Красота» включает все эффекты. Автобаланса по FPS больше нет.'}
         </Text>
       </SettingsSection>
 
@@ -228,6 +237,24 @@ export default function AppearanceScreen() {
 
 const styles = StyleSheet.create({
   radio: { width: 19, height: 19, borderRadius: 10, borderWidth: 1.5 },
+  qualityWrap: { paddingHorizontal: 12, paddingVertical: 12 },
+  // Сегмент-контрол: два равных варианта, выбранный подсвечен акцентом.
+  segment: {
+    flexDirection: 'row',
+    gap: 6,
+    padding: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  segmentItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
   accentGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',

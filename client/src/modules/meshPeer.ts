@@ -24,7 +24,7 @@ import {
 } from '../data/voiceMesh';
 import { queueRelay, signRelay } from '../kmesh/v1/relay';
 import { encodeEnvelope, type DataEnvelope } from '../kmesh/v2/envelope';
-import { sendKmeshPeerPayload } from '../kmesh/v1/runtime';
+import { sendKmeshPeerPayloadAsync } from '../kmesh/v1/runtime';
 import { ensureMeshEvents, meshHttpAvailable, sendTextViaData, splitSegments } from './meshHttp';
 
 export const SCHEME_PEER = 4;
@@ -128,7 +128,9 @@ function pack(frame: Frame, scheme: number, keyId: number, key: Uint8Array | nul
 
 async function transmit(parts: Uint8Array[]): Promise<boolean> {
   for (let i = 0; i < parts.length; i += 1) {
-    if (!sendKmeshPeerPayload(parts[i])) return false;
+    // Ждём фактической записи кадра в модуль: иначе десятки сегментов
+    // копятся в очереди BLE и часть кадров отбрасывается по старости.
+    if (!(await sendKmeshPeerPayloadAsync(parts[i]))) return false;
     if (i + 1 < parts.length) await wait(SEGMENT_PAUSE_MS);
   }
   return true;

@@ -436,7 +436,7 @@ export default function PrivacyScreen() {
                   }
                 >
                   <View style={[styles.row, { borderBottomColor: theme.line }]}>
-                    <Avatar name={u.displayName || u.username} size={42} hasModule={false} hasNode={false} />
+                    <Avatar name={u.displayName || u.username} size={42} hasModule={false} />
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }} numberOfLines={1}>
                         {u.displayName || u.username}

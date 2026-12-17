@@ -152,9 +152,40 @@ const V1_TEXT_ATTEMPT_LIMIT_MS = 45_000;
 let flushingV1 = false;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 
+/**
+ * Живые попытки: пока промис не завершился, тот же элемент второй раз не отправляем.
+ * На iOS запись идёт с подтверждением и медленнее, поэтому гонка 45 с срабатывает
+ * раньше, чем попытка реально закончилась; повтор поверх незавершённой плодил
+ * дубли в эфире и оставлял пузырь в «Отправляется в kMesh…» навсегда.
+ */
+const liveAttempts = new Set<(typeof pendingV1)[number]>();
+
 /** Постоянная ошибка отправителя (например, голосовое не влезает в сегменты): повторять тем же путём бессмысленно. */
 const isPermanentFailure = (error: unknown): boolean =>
   Boolean(error && typeof error === 'object' && (error as { permanent?: unknown }).permanent === true);
+
+type AttemptOutcome = { kind: 'done'; ok: boolean; error?: unknown } | { kind: 'timeout' };
+
+/** Поздний результат попытки, чья гонка уже истекла: снимаем элемент или считаем попытку. */
+function finishLateAttempt(item: (typeof pendingV1)[number], ok: boolean, error?: unknown): void {
+  liveAttempts.delete(item);
+  item.paused = false;
+  const index = pendingV1.indexOf(item);
+  if (ok || isPermanentFailure(error)) {
+    if (index >= 0) {
+      pendingV1.splice(index, 1);
+      removePersistedMeshText(item.persistId);
+    }
+  } else if (index >= 0) {
+    item.attempts += 1;
+    if (item.attempts >= MAX_V1_ATTEMPTS) {
+      item.paused = true;
+      giveUp(item);
+    }
+  }
+  emitQueue();
+  void flushV1Queue();
+}
 
 async function flushV1Queue(): Promise<void> {
   if (!v1Sender || flushingV1) return;
@@ -166,7 +197,7 @@ async function flushV1Queue(): Promise<void> {
     while (pendingV1.length) {
       // Транспорт лёг посреди очереди: пауза без сжигания попыток, продолжим при новом модуле.
       if (!v1Sender) break;
-      const item = pendingV1.find((entry) => !entry.paused && !tried.has(entry));
+      const item = pendingV1.find((entry) => !entry.paused && !tried.has(entry) && !liveAttempts.has(entry));
       if (!item) break;
       console.log('[kmesh]', 'queue pick', { waitMs: Date.now() - (item.queuedAt ?? Date.now()), left: pendingV1.length, attempt: item.attempts });
       activeClientId = item.clientId;
@@ -185,26 +216,32 @@ async function flushV1Queue(): Promise<void> {
         emitQueue();
         return false;
       };
-      try {
-        const ok = await Promise.race([
-          v1Sender(item.chatId, item.text, item.clientId),
-          // Длинный текст идёт частями несколько минут.
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), item.text.length > 500 ? 15 * 60_000 : V1_TEXT_ATTEMPT_LIMIT_MS)),
-        ]);
-        if (!ok) {
-          if (!v1Sender) break;
-          failTransient();
-          continue;
-        }
-        pendingV1.splice(pendingV1.indexOf(item), 1);
-        removePersistedMeshText(item.persistId);
-        activeClientId = undefined;
+      liveAttempts.add(item);
+      const attempt = v1Sender(item.chatId, item.text, item.clientId);
+      const outcome = await Promise.race<AttemptOutcome>([
+        attempt.then(
+          (ok): AttemptOutcome => ({ kind: 'done', ok }),
+          (error): AttemptOutcome => ({ kind: 'done', ok: false, error }),
+        ),
+        // Длинный текст идёт частями несколько минут.
+        new Promise<AttemptOutcome>((resolve) =>
+          setTimeout(() => resolve({ kind: 'timeout' }), item.text.length > 500 ? 15 * 60_000 : V1_TEXT_ATTEMPT_LIMIT_MS),
+        ),
+      ]);
+      if (outcome.kind === 'timeout') {
+        // Гонка истекла, а запись ещё идёт: не запускаем вторую. Элемент временно
+        // в паузе; результат разберём, когда попытка завершится.
+        item.paused = true;
         emitQueue();
-        // Доставлено по mesh — запомним для досылки в Hub, как только появится интернет.
-        // Hub сохранил сообщение сам (kMesh App Protocol), досылка по HTTP не нужна.
-        console.log('[kmesh]', 'queued text sent', item.chatId);
-      } catch (error) {
-        if (isPermanentFailure(error)) {
+        void attempt.then(
+          (ok) => finishLateAttempt(item, ok),
+          (error) => finishLateAttempt(item, false, error),
+        );
+        continue;
+      }
+      liveAttempts.delete(item);
+      if (!outcome.ok) {
+        if (isPermanentFailure(outcome.error)) {
           // Ядовитый элемент (не влезает в сегменты и шлюза нет): снимаем с mesh-очереди сейчас,
           // пузырь уже получил честный статус событием failed из meshPeer, outbox элемент хранит.
           // Очередь НЕ ставим на паузу: тексты позади идут дальше.
@@ -216,7 +253,15 @@ async function flushV1Queue(): Promise<void> {
         }
         if (!v1Sender) break;
         failTransient();
+        continue;
       }
+      pendingV1.splice(pendingV1.indexOf(item), 1);
+      removePersistedMeshText(item.persistId);
+      activeClientId = undefined;
+      emitQueue();
+      // Доставлено по mesh — запомним для досылки в Hub, как только появится интернет.
+      // Hub сохранил сообщение сам (kMesh App Protocol), досылка по HTTP не нужна.
+      console.log('[kmesh]', 'queued text sent', item.chatId);
     }
   } finally {
     flushingV1 = false;

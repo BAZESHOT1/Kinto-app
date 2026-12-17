@@ -201,7 +201,6 @@ function UserProfileScreen() {
     status: profile.status ?? mine?.status,
   };
   const title = profile.displayName || profile.username;
-  const nodeOnline = profile.nodeOnline ?? Boolean(mine?.nodes?.some((n) => n.status === 'online'));
   const moduleOnline = profile.moduleOnline ?? Boolean(mine?.moduleOnline);
   const roleLabel = profile.role === 'admin' ? 'Администратор' : profile.role === 'moderator' ? 'Модератор' : undefined;
   const userMuted = mutedUsers.includes(profile.username.toLowerCase());
@@ -303,7 +302,6 @@ function UserProfileScreen() {
           subtitle={isBot ? 'бот' : isSelf || profile.online ? 'в сети' : lastSeenLabel(profile.lastSeenAt)}
           subtitleAccent={!isBot && (isSelf || profile.online)}
           avatar={shown.avatar ?? null}
-          nodeOnline={isBot ? undefined : nodeOnline}
           moduleOnline={isBot ? undefined : moduleOnline}
           tag={isBot ? 'бот' : roleLabel}
         />
@@ -323,8 +321,6 @@ function UserProfileScreen() {
               : {
                   createdAt: profile.createdAt,
                   sharedChats: profile.sharedChats?.length ?? 0,
-                  nodeOnline,
-                  hasNodes: mine ? Boolean(mine.nodes?.length) : undefined,
                   moduleOnline,
                 }
           }

@@ -34,6 +34,7 @@ import { useMotionScale } from '../../theme/perf';
 import { useStore } from '../../state/useStore';
 import { useModuleConnection } from '../../modules/ModuleProvider';
 import type { ConnectionPhase } from '../ConnectionStatus';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 
 export type MobileCapsuleKind = 'connecting' | 'updating' | 'mesh' | 'lost';
 
@@ -197,12 +198,11 @@ export function ConnectionCapsule({
       style={({ pressed }) => [
         styles.pill,
         {
-          backgroundColor: theme.surfacePressed,
-          borderColor: theme.glassBorder,
           opacity: pressed ? 0.85 : 1,
         },
       ]}
     >
+      <Glass radius={999} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
       <View style={[styles.dot, { backgroundColor: dotColor }]} />
       <Text numberOfLines={1} style={[styles.brand, { color: theme.textPrimary }]}>
         Kinto
@@ -257,11 +257,11 @@ const styles = StyleSheet.create({
     width: '100%',
     height: 42,
     borderRadius: 21,
-    borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 12,
+    overflow: 'hidden',
   },
   dot: { width: 8, height: 8, borderRadius: 4, flexShrink: 0 },
   brand: { fontSize: 13.5, fontWeight: '800', flexShrink: 0 },

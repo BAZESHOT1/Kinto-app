@@ -35,9 +35,6 @@ export interface ProfileBadgeFacts {
   createdAt?: string | null;
   /** Количество общих (для своего профиля — всех) чатов. */
   sharedChats?: number;
-  nodeOnline?: boolean;
-  /** У пользователя вообще есть узлы (для своего профиля считаем по /v1/me). */
-  hasNodes?: boolean;
   moduleOnline?: boolean;
 }
 
@@ -46,17 +43,6 @@ export function buildProfileBadges(facts: ProfileBadgeFacts, theme: ReturnType<t
   const badges: ProfileBadge[] = [];
   const chats = facts.sharedChats ?? 0;
   const days = daysSince(facts.createdAt);
-
-  if (facts.nodeOnline || facts.hasNodes) {
-    badges.push({
-      key: 'node',
-      title: 'Узел сети',
-      description: facts.nodeOnline ? 'Узел сейчас онлайн' : 'Есть узел Kinto',
-      icon: 'hardware-chip-outline',
-      color: theme.ringNode,
-      soft: theme.dark ? 'rgba(245,166,35,0.16)' : 'rgba(247,144,9,0.14)',
-    });
-  }
 
   if (facts.moduleOnline) {
     badges.push({

@@ -1216,6 +1216,15 @@ export class NativeBleTransport implements ModuleConnection {
 
   /** Полезная нагрузка одной GATT-записи: MTU-3, не больше ATT-максимума и MTU модуля. */
   private chunkSize(): number {
+    // iOS не отдаёт MTU в device.mtu, а Apple-стек не обещает конкретного
+    // значения. Единственный достоверный источник — MTU из INFO модуля
+    // (getPeerMTU на его стороне). До INFO пишем консервативные 20 байт:
+    // завышенный чанк iOS молча отвергает целиком («invalid length»),
+    // и кадр не уходит вообще.
+    if (Platform.OS === 'ios') {
+      if (!this.moduleMtu) return 20;
+      return Math.max(20, Math.min(this.moduleMtu - 3, BLE_MAX_WRITE_PAYLOAD));
+    }
     const mtu = this.moduleMtu ? Math.min(this.mtu, this.moduleMtu) : this.mtu;
     if (mtu < 103) return 20;
     return Math.max(20, Math.min(mtu - 3, BLE_MAX_WRITE_PAYLOAD));

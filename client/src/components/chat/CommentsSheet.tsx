@@ -196,7 +196,7 @@ const CommentItem = React.memo(function CommentItem({
   const removable = comment.canDelete ?? mine;
   return (
     <View style={styles.commentRow}>
-      <Avatar name={comment.username || '?'} size={30} hasModule={false} hasNode={false} />
+      <Avatar name={comment.username || '?'} size={30} hasModule={false} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>

@@ -121,6 +121,7 @@ import { CommentsSheet, type CommentsPost } from '../../../src/components/chat/C
 import { HistorySheet } from '../../../src/components/chat/HistorySheet';
 import { ReactorsSheet } from '../../../src/components/chat/ReactorsSheet';
 import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
+import { MediaViewerHost } from '../../../src/components/media/MediaViewer';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
 import type { PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
@@ -3593,10 +3594,29 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       setError('');
       try {
         const mod = (await import('../../../src/data/messaging')) as unknown as {
-          editMessage?: (chatId: string, messageId: string, payload: { text: string }, myUsername: string) => Promise<unknown>;
+          editMessage?: (
+            chatId: string,
+            messageId: string,
+            payload: {
+              text: string;
+              file?: ViewMessage['file'];
+              files?: ViewMessage['files'];
+              caption?: string;
+              forward?: ViewMessage['forward'];
+            },
+            myUsername: string,
+          ) => Promise<unknown>;
         };
         if (typeof mod.editMessage !== 'function') throw new Error('Редактирование пока недоступно');
-        await mod.editMessage(chatId, editing.id, { text: body }, myUsername);
+        // Правка заменяет объект-конверт целиком: переносим вложения, подпись и шапку
+        // пересылки исходного сообщения, иначе фото/forward исчезли бы из поста.
+        await mod.editMessage(chatId, editing.id, {
+          text: body,
+          ...(editing.file ? { file: editing.file } : {}),
+          ...(editing.files ? { files: editing.files } : {}),
+          ...(editing.caption ? { caption: editing.caption } : {}),
+          ...(editing.forward ? { forward: editing.forward } : {}),
+        }, myUsername);
         setEditing(null);
         setText('');
         inputRef.current?.clear();
@@ -4508,7 +4528,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setSheetMessage(null);
     setReplyTo(null);
     setEditing(m);
-    setText(m.text ?? '');
+    setText(m.text ?? m.caption ?? '');
     setInputHeight(INPUT_MIN);
     setTimeout(() => inputRef.current?.focus(), 60);
   }
@@ -4616,17 +4636,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     });
   }
 
-  function removeLocalMessage(m: ViewMessage) {
+  function removeLocalMessage(m: ViewMessage): Promise<void> {
     const key = m.clientId ?? m.id;
     removeOptimistic(key);
     removeOptimistic(m.id);
     qc.setQueryData<any[]>(['messages', chatId], (prev) =>
       Array.isArray(prev) ? prev.filter((row) => row?.id !== m.id && row?.clientId !== m.clientId) : prev,
     );
-    void (async () => {
+    return (async () => {
       const cached = await loadCachedMessages(chatId).catch(() => null);
       if (Array.isArray(cached)) {
-        saveMessages(chatId, cached.filter((row: any) => row?.id !== m.id && row?.clientId !== m.clientId));
+        await saveMessages(chatId, cached.filter((row: any) => row?.id !== m.id && row?.clientId !== m.clientId));
       }
     })();
   }
@@ -4646,20 +4666,32 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const upload = m.clientId ? uploadsRef.current.get(m.clientId) : undefined;
     upload?.controller.abort();
     if (m.clientId) uploadsRef.current.delete(m.clientId);
-    removeLocalMessage(m);
+    await removeLocalMessage(m);
     pushToast({ kind: 'info', message: 'Отправка отменена' });
   }
 
   /** Можно ли удалить сообщение у всех: своё, либо есть право «Удаление сообщений» (владелец/админ/модератор по матрице). */
   function canDeleteForAll(m: ViewMessage): boolean {
     if (m.mine) return true;
-    if (chat?.myRole === 'owner') return true;
-    return Boolean(chat && hasRight(chat as never, myUsername, 'deleteMessages'));
+    if (!chat) return false;
+    // myRole уже с фолбэком на список участников (см. выше): не теряем права,
+    // если сервер не прислал myRole в самом объекте чата.
+    if (chat.ownerUsername === myUsername || myRole === 'owner') return true;
+    return hasRight({ ...chat, myRole } as never, myUsername, 'deleteMessages');
+  }
+
+  /** Можно ли править сообщение: своё, либо пост канала при правах владельца/админа. */
+  function canEditMessage(m: ViewMessage): boolean {
+    if (!m.id || m.failed || m.pending) return false;
+    if (m.kind !== 'text' && m.kind !== 'media') return false;
+    if (m.mine) return true;
+    if (!isChannel || !chat || !canCompose) return false;
+    if (chat.ownerUsername === myUsername || myRole === 'owner') return true;
+    return hasRight({ ...chat, myRole } as never, myUsername, 'deleteMessages');
   }
 
   /** «Удалить у меня»: сообщение пропадает только у этого аккаунта — на всех его устройствах. */
   async function deleteForMe(m: ViewMessage) {
-    removeLocalMessage(m);
     try {
       await deleteMsg.mutateAsync({ messageId: m.id, scope: 'me' });
     } catch (e: unknown) {
@@ -4667,6 +4699,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       pushToast({ kind: 'error', message: humanError(e) });
       return;
     }
+    // Успех: снимаем намерение из очереди (иначе mergeQueuedSends вернёт пузырь)
+    // и чистим диск/возможные дубли по clientId/id.
+    removeQueuedSend(m.clientId ?? m.id);
+    await removeLocalMessage(m);
     // Undo: тост с действием (5 с) снимает message_hidden через /unhide и перечитывает ленту.
     let undone = false;
     pushToast({
@@ -4690,10 +4726,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }
 
   function deleteForAll(m: ViewMessage) {
-    void deleteMsg
-      .mutateAsync({ messageId: m.id, scope: 'all' })
-      .then(() => chatQuery.refetch())
-      .catch((e: unknown) => pushToast({ kind: 'error', message: humanError(e) }));
+    // Снимаем намерение из очереди: иначе mergeQueuedSends вернёт пузырь при рефетче.
+    removeQueuedSend(m.clientId ?? m.id);
+    void (async () => {
+      // Оптимистичный слой и дисковый кэш живут отдельно от кэша запроса: без их очистки
+      // mergeFeed/loadChatMessages добавят пузырь обратно после инвалидации.
+      await removeLocalMessage(m);
+      try {
+        await deleteMsg.mutateAsync({ messageId: m.id, scope: 'all' });
+        await chatQuery.refetch();
+      } catch (e: unknown) {
+        pushToast({ kind: 'error', message: humanError(e) });
+      }
+    })();
   }
 
   function confirmDelete(m: ViewMessage) {
@@ -4710,12 +4755,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       buttons.push({
         text: 'Удалить у всех',
         style: 'destructive',
-        onPress: () => {
-          void deleteMsg
-            .mutateAsync({ messageId: m.id, scope: 'all' })
-            .then(() => chatQuery.refetch())
-            .catch((e: unknown) => pushToast({ kind: 'error', message: humanError(e) }));
-        },
+        onPress: () => deleteForAll(m),
       });
     }
     buttons.push({
@@ -4890,12 +4930,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const canCreateSecret = Boolean(chat && chat.type === 'direct' && (chat as ChatExt).encryption === 'server');
 
   /* ---------------------- онлайн-статусы участников для обводок аватаров */
-  const prevMemberPresenceRef = useRef<Map<string, { nodeOnline?: boolean; moduleOnline?: boolean; avatar?: { objectId: string; key: string; mime: string } | null }>>(new Map());
+  const prevMemberPresenceRef = useRef<Map<string, { moduleOnline?: boolean; avatar?: { objectId: string; key: string; mime: string } | null }>>(new Map());
   const memberPresence = useMemo(() => {
     // Переиспользуем прошлую запись: новый chat-объект из polling'а не должен
     // ломать стабильность avatar-пропа пузырей (objectId/key/mime равны → ref прежний).
     const prev = prevMemberPresenceRef.current;
-    const map = new Map<string, { nodeOnline?: boolean; moduleOnline?: boolean; avatar?: { objectId: string; key: string; mime: string } | null }>();
+    const map = new Map<string, { moduleOnline?: boolean; avatar?: { objectId: string; key: string; mime: string } | null }>();
     for (const member of chat?.members ?? []) {
       const avatar = member.avatar as { objectId: string; key: string; mime: string } | null | undefined;
       const old = prev.get(member.username);
@@ -4909,24 +4949,29 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           old!.avatar!.mime === avatar!.mime);
       map.set(
         member.username,
-        old && old.nodeOnline === member.nodeOnline && old.moduleOnline === member.moduleOnline && avatarSame
+        old && old.moduleOnline === member.moduleOnline && avatarSame
           ? old
-          : { nodeOnline: member.nodeOnline, moduleOnline: member.moduleOnline, avatar },
+          : { moduleOnline: member.moduleOnline, avatar },
       );
     }
     prevMemberPresenceRef.current = map;
     return map;
   }, [chat]);
   const peerPresence = chat?.type === 'direct' && peer ? memberPresence.get(peer.username) : undefined;
+  // Аватар отправителя для шапки медиа-просмотрщика (стабилен между рендерами чата).
+  const viewerAvatarFor = useCallback(
+    (username: string) => memberPresence.get(username)?.avatar ?? null,
+    [memberPresence],
+  );
   // Строка присутствия под именем: «В сети» / «Был(а) …». Пока профиль не загружен
-  // и обводок нет, ничего не выдумываем. node/module online считается онлайном сразу.
+  // и обводок нет, ничего не выдумываем. module online считается онлайном сразу.
   const peerProfile = peerProfileQuery.data;
   const peerPresenceKnown =
-    Boolean(peerProfile) || Boolean(peerPresence?.nodeOnline || peerPresence?.moduleOnline);
+    Boolean(peerProfile) || Boolean(peerPresence?.moduleOnline);
   const peerPresenceInfo =
     chat?.type === 'direct' && peer && !isBotDirect && peerPresenceKnown
       ? {
-          online: Boolean(peerProfile?.online) || Boolean(peerPresence?.nodeOnline || peerPresence?.moduleOnline),
+          online: Boolean(peerProfile?.online) || Boolean(peerPresence?.moduleOnline),
           lastSeenAt: peerProfile?.lastSeenAt ?? null,
         }
       : null;
@@ -5123,7 +5168,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       }
                       onReactionPress={h.onReactionPress}
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
-                      nodeOnline={memberPresence.get(row.m.senderUsername)?.nodeOnline}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
                       onOpenComments={isChannel ? h.onOpenComments : undefined}
                       commentsCount={
@@ -5155,7 +5199,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onReactionPress={h.onReactionPress}
                       onEditedPress={h.onEditedPress}
                       onDoubleTap={h.onDoubleTap}
-                      nodeOnline={memberPresence.get(row.m.senderUsername)?.nodeOnline}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
                       role={row.m.mine ? myRole : rolesByUsername.get(row.m.senderUsername)}
@@ -5329,7 +5372,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           isBot={isBotDirect}
           botMiniAppId={botMiniAppId}
           onBotAppPress={openBotMiniApp}
-          nodeOnline={isBotDirect ? undefined : peerPresence?.nodeOnline}
           moduleOnline={isBotDirect ? undefined : peerPresence?.moduleOnline}
           presence={peerPresenceInfo}
           avatar={chat?.type === 'direct' ? peerPresence?.avatar ?? null : chat?.avatar ?? null}
@@ -6011,6 +6053,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onPollCreate={(draft) => void sendPoll(draft)}
           pollDisabled={isE2e || !transportOnline}
           pollDisabledHint={isE2e ? 'Опросы недоступны в секретных чатах' : 'Опросы доступны только с интернетом'}
+          chatType={chat?.type === 'group' || chat?.type === 'channel' ? chat.type : 'direct'}
         />
 
         <SchedulePicker
@@ -6101,7 +6144,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                   onReply={() => undefined}
                   onDelete={() => undefined}
                   quoted={quotedFor((reactionTarget ?? sheetMessage) as ViewMessage)}
-                  nodeOnline={memberPresence.get((reactionTarget ?? sheetMessage)?.senderUsername ?? '')?.nodeOnline}
                   moduleOnline={memberPresence.get((reactionTarget ?? sheetMessage)?.senderUsername ?? '')?.moduleOnline}
                   avatar={memberPresence.get((reactionTarget ?? sheetMessage)?.senderUsername ?? '')?.avatar}
                   role={(reactionTarget ?? sheetMessage)?.mine ? myRole : rolesByUsername.get((reactionTarget ?? sheetMessage)?.senderUsername ?? '')}
@@ -6134,12 +6176,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 onLayoutHeight={onHeight}
                 pinned={Boolean(sheetMessage && pinned?.id === sheetMessage.id)}
                 allowCopy={!secret}
+                editAllowed={Boolean(sheetMessage && canEditMessage(sheetMessage))}
                 onReply={() => { if (sheetMessage) startReply(sheetMessage); closeHoldMenu(); }}
                 onForward={secret ? undefined : () => { if (sheetMessage) void startForward(sheetMessage); closeHoldMenu(); }}
                 onCopy={() => { if (sheetMessage) void copyMessageText(sheetMessage.text ?? ''); closeHoldMenu(); }}
                 onSaveGif={(() => {
                   const f = sheetMessage?.kind === 'media' ? (sheetMessage.file ?? sheetMessage.files?.[0]) : null;
-                  if (!f || !f.id || !f.key || !/^image\/(gif|webp)$/.test(f.mime)) return undefined;
+                  // «В мои GIF» только для настоящего GIF: флаг gif (панель GIF) или mime image/gif.
+                  // Обычное фото, сжатое в webp, GIF не считается (см. isGifFile).
+                  if (!f || !f.id || !f.key || !isGifFile(f)) return undefined;
                   return () => {
                     closeHoldMenu();
                     const key = String(f.key).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -6189,6 +6234,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           messageId={reactorsTarget?.messageId ?? ''}
           emoji={reactorsTarget?.emoji}
           onClose={() => setReactorsTarget(null)}
+        />
+
+        {/* Медиа-просмотрщик чата: пузыри/альбомы открывают его по id через шину,
+            листание идёт по всем медиа активного топика. Последний в дереве, чтобы
+            модалка была поверх остальных оверлеев. */}
+        <MediaViewerHost
+          messages={topicMessages}
+          chatTitle={chat?.title ?? title ?? ''}
+          avatarFor={viewerAvatarFor}
         />
 
         {dragActive ? (

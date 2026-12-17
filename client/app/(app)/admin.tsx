@@ -181,6 +181,19 @@ export default function AdminScreen() {
     });
   };
 
+  const requestNodeDrain = (node: { id: string; name: string; status: string }) => {
+    setPending({
+      title: 'Вывести узел из эксплуатации?',
+      message: `Реплики с узла «${node.name}» будут перенесены на живые узлы, после чего он погасится. Данные не удаляются, пока у каждого объекта не появится живая копия.`,
+      confirmLabel: 'Вывести',
+      danger: true,
+      run: async () => {
+        await api.api.adminDrainNode(node.id);
+        refresh();
+      },
+    });
+  };
+
   /* ---------------------------------------------------------------- модули -- */
 
   const requestModuleBlock = (module: { id: string; board_uuid: string; blocked_reason: string | null }) => {
@@ -439,7 +452,7 @@ export default function AdminScreen() {
                           {node.name}
                         </Text>
                         <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-                          @{node.owner_username ?? '—'} · {node.region || 'регион не указан'}
+                          {node.owner_username ? `@${node.owner_username}` : 'системный узел'} · {node.region || 'регион не указан'}
                         </Text>
                       </View>
                       <StatusBadge text={node.status} tone={toneForStatus(node.status)} />
@@ -466,7 +479,13 @@ export default function AdminScreen() {
                       {node.blocked_reason ? ` · причина: ${node.blocked_reason}` : ''}
                     </Text>
 
-                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                      <Btn
+                        title="Вывести"
+                        size="s"
+                        variant="ghost"
+                        onPress={() => requestNodeDrain(node)}
+                      />
                       <Btn
                         title={blocked ? 'Разблокировать' : 'Заблокировать'}
                         size="s"

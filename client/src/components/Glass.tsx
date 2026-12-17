@@ -58,7 +58,7 @@ export function Glass({
 }: GlassProps) {
   const theme = useTheme();
   const liquid = useLiquidGlass();
-  // Автобаланс/«Скорость»: без размытия — плотная поверхность из токенов.
+  // «Скорость»: без размытия — плотная поверхность из токенов.
   const perfReduced = usePerfReduced();
   if (transparent) {
     return (
@@ -96,6 +96,9 @@ export function Glass({
         style={[{ borderRadius: radius, borderWidth, borderColor: effBorder, overflow: 'hidden' }, style]}
         radius={radius}
         scheme={theme.dark ? 'dark' : 'light'}
+        // pointerEvents из rest терялся в liquid-ветке: декоративное стекло
+        // перехватывало касания (кнопки/оверлеи) только на iOS 26.
+        pointerEvents={rest.pointerEvents as 'none' | 'auto' | 'box-none' | 'box-only' | undefined}
       >
         <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: effFill }]} />
         {children}

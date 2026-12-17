@@ -1,5 +1,5 @@
 /**
- * Режим качества графики (автобаланс) и его потребители.
+ * Режим качества графики и его потребители.
  *
  * Отдельный zustand-store рядом с темой, а не поле в общем useStore:
  * тема/акцент живут в useStore + синхронизируются с Hub (PATCH /v1/me,
@@ -8,24 +8,26 @@
  * синхронно в localStorage тем же ключом), как соседние appearance-pref'ы.
  * Серверный синк качества потребует миграции на Hub — follow-up.
  *
- * Режимы:
- *  - auto   («Автобаланс», по умолчанию) — FPS-монитор решает сам;
- *  - beauty («Красота») — всегда полный графический режим;
- *  - speed  («Скорость») — всегда облегчённый режим.
+ * Режимы ровно два:
+ *  - beauty («Красота»)  — полный графический режим;
+ *  - speed  («Скорость») — облегчённый: без размытия и тяжёлых анимаций.
+ *
+ * Автобаланса по FPS больше нет (governor и монитор удалены): дефолт один раз
+ * выбирается по устройству (defaultQualityMode), а сохранённое старым клиентом
+ * значение 'auto' мигрирует в этот дефолт при первом чтении.
  *
  * Облегчённый режим (perfReduced) отключает размытие в централизованных
  * поверхностях (Glass, AppBlur) и даёт анимациям масштаб 0 через
  * useMotionScale()/scaledDuration(). Системный «уменьшить движение»
- * (AccessibilityInfo) дополнительно глушит анимации при любом режиме.
+ * (AccessibilityInfo) дополнительно глушит анимации при любом режиме —
+ * это отдельная доступностная настройка, не режим качества.
  */
-import React from 'react';
-import { AccessibilityInfo, AppState, Platform } from 'react-native';
+import { AccessibilityInfo, Platform } from 'react-native';
 import { create } from 'zustand';
 import { kv } from '../crypto/storage';
-import { createGovernor, governorFrame, resetGovernor, type GovernorState } from './perfGovernor';
 
-export type QualityMode = 'auto' | 'beauty' | 'speed';
-export const QUALITY_MODES: readonly QualityMode[] = ['auto', 'beauty', 'speed'];
+export type QualityMode = 'beauty' | 'speed';
+export const QUALITY_MODES: readonly QualityMode[] = ['beauty', 'speed'];
 
 /** Ключ локального персиста — рядом с «sg:theme»/«sg:accent». */
 export const QUALITY_MODE_KEY = 'sg:quality-mode';
@@ -33,24 +35,63 @@ export const QUALITY_MODE_KEY = 'sg:quality-mode';
 interface PerfState {
   qualityMode: QualityMode;
   setQualityMode: (mode: QualityMode) => void;
-  /** Результат FPS-монитора; значим только при qualityMode='auto'. */
-  autoReduced: boolean;
-  setAutoReduced: (v: boolean) => void;
   /** Системный reduced-motion; обновляется подпиской AccessibilityInfo. */
   osReduceMotion: boolean;
 }
 
-/** На web читаем синхронно (как тему в useStore) — первый кадр уже с нужным режимом. */
+/** Android 14 (API 34) — граница «современного» устройства. */
+const ANDROID_14_API = 34;
+/** iOS 16 — минимальная общая версия для iPhone 13+ (см. defaultQualityMode). */
+const IOS_BEAUTY_MAJOR = 16;
+
+/**
+ * Дефолт качества по устройству:
+ *  - Android: API 34+ (Android 14+) → beauty, старее → speed;
+ *  - iOS: iPad или iOS 16+ → beauty, старее → speed;
+ *  - web и прочее: beauty (композитинг размытия делает GPU браузера).
+ *
+ * expo-device в клиенте НЕ установлен (нет ни в package.json, ни в
+ * node_modules), поэтому точной модели iPhone нет: Platform.constants на iOS
+ * отдаёт только osVersion/interfaceIdiom/systemName. iPhone 13+ всегда
+ * работают на iOS 16+, так что major-версия ОС — консервативный прокси;
+ * точная модель («iPhone 13 и новее») потребовала бы новой зависимости
+ * expo-device, а новые зависимости в этой задаче запрещены.
+ */
+export function defaultQualityMode(): QualityMode {
+  if (Platform.OS === 'android') {
+    return Number(Platform.Version) >= ANDROID_14_API ? 'beauty' : 'speed';
+  }
+  if (Platform.OS === 'ios') {
+    const constants = Platform.constants as unknown as { interfaceIdiom?: string; osVersion?: string };
+    // iPad — заведомо мощнее телефона, у всех актуальных моделей есть Metal.
+    if (constants?.interfaceIdiom === 'pad') return 'beauty';
+    const raw = String(constants?.osVersion ?? Platform.Version ?? '');
+    const major = Number.parseInt(raw.split('.')[0] ?? '', 10);
+    return Number.isFinite(major) && major >= IOS_BEAUTY_MAJOR ? 'beauty' : 'speed';
+  }
+  return 'beauty';
+}
+
+/**
+ * На web читаем синхронно (как тему в useStore) — первый кадр уже с нужным
+ * режимом. Старое 'auto' мигрирует в дефолт устройства и сразу перезаписывается,
+ * чтобы решение не пересчитывалось на каждом запуске.
+ */
 function readStoredQualityMode(): QualityMode {
   try {
     if (typeof localStorage !== 'undefined') {
       const v = localStorage.getItem(QUALITY_MODE_KEY);
-      if (v === 'auto' || v === 'beauty' || v === 'speed') return v;
+      if (v === 'beauty' || v === 'speed') return v;
+      if (v === 'auto') {
+        const migrated = defaultQualityMode();
+        localStorage.setItem(QUALITY_MODE_KEY, migrated);
+        return migrated;
+      }
     }
   } catch {
-    /* хранилище недоступно — дефолт auto */
+    /* хранилище недоступно — дефолт устройства */
   }
-  return 'auto';
+  return defaultQualityMode();
 }
 
 /** Пользователь успел выбрать режим до асинхронной гидратации native kv. */
@@ -60,23 +101,28 @@ export const usePerfStore = create<PerfState>((set) => ({
   qualityMode: readStoredQualityMode(),
   setQualityMode: (qualityMode) => {
     userPickedQuality = true;
-    // Вне auto монитор не работает — устаревший autoReduced сбрасываем сразу,
-    // чтобы возвращение в auto не применяло вчерашнее решение.
-    set({ qualityMode, autoReduced: false });
+    set({ qualityMode });
     void kv.set(QUALITY_MODE_KEY, qualityMode).catch(() => undefined);
   },
-  autoReduced: false,
-  setAutoReduced: (autoReduced) => set({ autoReduced }),
   osReduceMotion: false,
 }));
 
-/* Native: localStorage нет, первый кадр — auto; stored-значение подхватываем
-   из kv один раз при загрузке модуля (паттерн sg:module-notify в useStore). */
+/* Native: localStorage нет, первый кадр — дефолт устройства; stored-значение
+   подхватываем из kv один раз при загрузке модуля (паттерн sg:module-notify
+   в useStore). 'auto' от старой версии мигрирует в дефолт и перезаписывается. */
 void kv
   .get(QUALITY_MODE_KEY)
   .then((v) => {
     if (userPickedQuality) return;
-    if (v === 'auto' || v === 'beauty' || v === 'speed') usePerfStore.setState({ qualityMode: v });
+    if (v === 'beauty' || v === 'speed') {
+      usePerfStore.setState({ qualityMode: v });
+      return;
+    }
+    if (v === 'auto') {
+      const migrated = defaultQualityMode();
+      usePerfStore.setState({ qualityMode: migrated });
+      void kv.set(QUALITY_MODE_KEY, migrated).catch(() => undefined);
+    }
   })
   .catch(() => undefined);
 
@@ -96,9 +142,9 @@ try {
 
 /* ------------------------------------------------------------ производные --- */
 
-/** Облегчённый режим прямо сейчас: «Скорость» всегда, «Автобаланс» — по FPS. */
-export function isPerfReduced(s: Pick<PerfState, 'qualityMode' | 'autoReduced'>): boolean {
-  return s.qualityMode === 'speed' || (s.qualityMode === 'auto' && s.autoReduced);
+/** Облегчённый режим: только «Скорость». Системный reduced-motion — отдельно (useEffectiveReduceMotion). */
+export function isPerfReduced(s: Pick<PerfState, 'qualityMode'>): boolean {
+  return s.qualityMode === 'speed';
 }
 
 /** Non-reactive чтение для мест вне компонентов (константы motion и т.п.). */
@@ -140,84 +186,4 @@ export function getMotionScale(): 0 | 1 {
 /** Длительность с учётом масштаба: при 0 — мгновенно (принятый в кодбейзе паттерн). */
 export function scaledDuration(ms: number): number {
   return Math.round(ms * getMotionScale());
-}
-
-/* ---------------------------------------------------------- FPS-монитор --- */
-
-function readForeground(): boolean {
-  if (Platform.OS === 'web' && typeof document !== 'undefined' && document.hidden) return false;
-  const state = AppState.currentState;
-  return state == null || state === 'active';
-}
-
-/**
- * Лёгкий монитор FPS. Монтируется ОДИН раз в AppShell.
- * Активен только при qualityMode='auto' и foreground-приложении:
- * native — useFrameCallback (Reanimated v3), web — rAF-цикл.
- * Пороги и гистерезис — в perfGovernor.ts (PERF).
- */
-export function usePerfMonitor(): void {
-  const qualityMode = usePerfStore((s) => s.qualityMode);
-  const governorRef = React.useRef<GovernorState | null>(null);
-  if (!governorRef.current) governorRef.current = createGovernor();
-
-  const feedRef = React.useRef((_deltaMs: number) => undefined as void);
-  feedRef.current = (deltaMs: number) => {
-    const governor = governorRef.current;
-    if (!governor) return;
-    const next = governorFrame(governor, deltaMs);
-    if (next !== usePerfStore.getState().autoReduced) usePerfStore.getState().setAutoReduced(next);
-  };
-
-  // ВАЖНО: НЕ используем Reanimated useFrameCallback — колбэк трогает JS-only
-  // состояние (feedRef/zustand), а не-worklet функция через useRef().current
-  // плагином не превращается в worklet и в release на UI-рантайме приходит как
-  // host-object → «Object is not a function» на первом активном кадре (краш
-  // 1.32.5–1.32.20 на Android после логина). Гувернёр работает на JS-потоке
-  // через rAF (эффект ниже) на всех платформах — таймингов RN rAF достаточно.
-
-  const [foreground, setForeground] = React.useState<boolean>(() => readForeground());
-  React.useEffect(() => {
-    const update = () => setForeground(readForeground());
-    const sub = AppState.addEventListener('change', update);
-    if (Platform.OS === 'web' && typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', update);
-    }
-    update();
-    return () => {
-      sub.remove();
-      if (Platform.OS === 'web' && typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', update);
-      }
-    };
-  }, []);
-
-  const active = qualityMode === 'auto' && foreground;
-
-  // Монитор неактивен → сбросить окно гувернёра и редьюс-флаг.
-  React.useEffect(() => {
-    if (!active) {
-      const governor = governorRef.current;
-      if (governor) {
-        governor.reduced = false;
-        resetGovernor(governor);
-      }
-      if (usePerfStore.getState().autoReduced) usePerfStore.getState().setAutoReduced(false);
-    }
-  }, [active]);
-
-  // rAF на JS-потоке (все платформы): на скрытой вкладке/в фоне rAF замирает
-  // сам, а foreground-гард выше сбрасывает окно при возврате.
-  React.useEffect(() => {
-    if (!active) return undefined;
-    let raf = 0;
-    let last: number | null = null;
-    const loop = (t: number) => {
-      if (last != null) feedRef.current(t - last);
-      last = t;
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [active]);
 }

@@ -108,7 +108,6 @@ export function InfoHeader({
   subtitle,
   subtitleAccent,
   avatar,
-  nodeOnline,
   moduleOnline,
   tag,
   locked,
@@ -117,7 +116,6 @@ export function InfoHeader({
   subtitle?: string;
   subtitleAccent?: boolean;
   avatar?: AvatarInfo | null;
-  nodeOnline?: boolean;
   moduleOnline?: boolean;
   /** Короткая метка под именем: роль аккаунта, тип чата. */
   tag?: string;
@@ -136,7 +134,6 @@ export function InfoHeader({
         name={name || '?'}
         size={116}
         avatar={avatar ?? null}
-        nodeOnline={nodeOnline}
         moduleOnline={moduleOnline}
         ringSize={3}
       />

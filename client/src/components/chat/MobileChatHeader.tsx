@@ -30,7 +30,7 @@ import Reanimated, {
 } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { useMotionScale } from '../../theme/perf';
-import { Glass, GLASS_FILL_DOCK } from '../Glass';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
 import { HeaderCreateMenu } from '../HeaderCreateMenu';
 import { useHaptics } from '../useHaptics';
 import type { ConnectionPhase } from '../ConnectionStatus';
@@ -124,6 +124,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
             hitSlop={4}
             style={({ pressed }) => [styles.iconButton, { opacity: pressed ? 0.6 : 1 }]}
           >
+            <Glass radius={20} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
             <Ionicons name="arrow-back" size={22} color={theme.textPrimary} />
           </Pressable>
         ) : (
@@ -161,12 +162,11 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
                 style={({ pressed }) => [
                   styles.searchPill,
                   {
-                    backgroundColor: theme.surfacePressed,
-                    borderColor: theme.glassBorder,
                     opacity: pressed ? 0.85 : 1,
                   },
                 ]}
               >
+                <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
                 <Ionicons name="search" size={18} color={theme.textSecondary} />
                 <Text numberOfLines={1} style={[styles.searchPillLabel, { color: theme.textSecondary }]}>
                   Поиск
@@ -193,6 +193,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
             hitSlop={4}
             style={({ pressed }) => [styles.iconButton, { opacity: pressed ? 0.6 : 1 }]}
           >
+            <Glass radius={20} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
             <Ionicons name="search" size={20} color={theme.textPrimary} />
           </Pressable>
         ) : null}
@@ -253,11 +254,11 @@ const styles = StyleSheet.create({
     width: '100%',
     height: 42,
     borderRadius: 21,
-    borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
     paddingHorizontal: 14,
+    overflow: 'hidden',
   },
   searchPillLabel: { fontSize: 15, fontWeight: '500', flexShrink: 1, minWidth: 0 },
 });

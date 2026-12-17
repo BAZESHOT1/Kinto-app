@@ -152,7 +152,7 @@ export function ManageBans({
                 style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} hasNode={false} />
+                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
                       {item.displayName || item.username}
@@ -204,7 +204,7 @@ export function ManageBans({
                 style={{ borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, borderRadius: 12, padding: 10 }}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} hasNode={false} />
+                  <Avatar name={item.displayName || item.username || '?'} size={34} hasModule={false} />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
                       {item.displayName || item.username}

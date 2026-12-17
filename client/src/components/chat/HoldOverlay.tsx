@@ -16,7 +16,7 @@ import React from 'react';
 import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { MotiView } from 'moti';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';
-import { OverlayBackdrop } from './FloatingActionOverlay';
+import { OverlayBackdrop, OVERLAY_CARD } from './FloatingActionOverlay';
 
 export type HoldFrame = { x: number; y: number; width: number; height: number };
 /** Горизонтальная рамка меню в координатах окна: края пузыря и границы колонки диалога. */
@@ -144,7 +144,7 @@ export function HoldOverlay({
       >
         {/* Пустые места колонки тоже закрывают оверлей, а вложенные элементы получают свои нажатия. */}
         <Pressable onPress={onClose} accessible={false} style={{ gap: GAP }}>
-          <MotiView from={{ opacity: 0, translateY: 6 }} animate={{ opacity: 1, translateY: 0 }} transition={{ type: 'timing', duration: 140 }} style={{ gap: GAP }}>
+          <MotiView from={{ opacity: 0, translateY: 6 }} animate={{ opacity: 1, translateY: 0 }} transition={OVERLAY_CARD.spring} style={{ gap: GAP }}>
             {order.map((k) => parts[k])}
           </MotiView>
         </Pressable>

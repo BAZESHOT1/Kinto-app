@@ -8,6 +8,7 @@ import { useTheme } from '../../theme/useTheme';
 import { usePerfReduced } from '../../theme/perf';
 import type { ViewMessage } from '../../data/messaging';
 import type { HoldSlotFrame } from './HoldOverlay';
+import { OVERLAY_CARD } from './FloatingActionOverlay';
 
 /** Текст самого меню не выделяется (выделяется только текст сообщения). */
 const NO_SELECT = { userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none' } as never;
@@ -60,6 +61,7 @@ export function MessageActionSheet({
   onPin,
   onRetry,
   allowCopy = true,
+  editAllowed,
   anchor,
   inline = false,
   inlineFrame,
@@ -84,6 +86,11 @@ export function MessageActionSheet({
   onRetry?: () => void;
   /** Секретный чат: копирование запрещено. */
   allowCopy?: boolean;
+  /**
+   * Разрешить правку сверх правила «своё сообщение»: пост канала для владельца/админа
+   * с правом удаления сообщений. Окно 48 часов действует и здесь.
+   */
+  editAllowed?: boolean;
   /** Экранные координаты сообщения — меню раскрывается под ним. */
   anchor?: { x: number; y: number; width: number; height: number } | null;
   /** Встроенный режим: меню лежит в потоке оверлея и прокручивается вместе с сообщением. */
@@ -112,11 +119,20 @@ export function MessageActionSheet({
 
   const failed = Boolean(message?.failed);
   const canRetry = Boolean(onRetry) && failed && Boolean(message?.mine);
-  // База правки/закрепа — без окна: закреплять можно и старое сообщение.
-  const editableBase = Boolean(message?.mine) && message?.kind === 'text' && !failed && Boolean(message?.id);
-  const editExpired = editableBase && editWindowExpired(message?.createdAt);
-  const canEdit = editableBase && !editExpired;
+  // Править можно текст и медиа (подпись): медиа-конверт при правке переносится
+  // в новый объект целиком (см. editMessage в экране чата), поэтому фото не теряется.
+  const editableKind = message?.kind === 'text' || message?.kind === 'media';
+  const canEditBase =
+    Boolean(message?.id) &&
+    !failed &&
+    !message?.pending &&
+    editableKind &&
+    (editAllowed ?? Boolean(message?.mine));
+  const editExpired = canEditBase && editWindowExpired(message?.createdAt);
+  const canEdit = canEditBase && !editExpired;
   const canCopy = allowCopy && Boolean(message?.text);
+  // Закрепление оставляем там же, где было: только для своего текстового сообщения.
+  const pinnableBase = Boolean(message?.mine) && message?.kind === 'text' && !failed && Boolean(message?.id);
 
   type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string };
   const items: Item[] = [];
@@ -127,7 +143,7 @@ export function MessageActionSheet({
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });
   else if (editExpired) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit, disabled: true, hint: 'Редактирование доступно 48 часов с момента отправки' });
-  if (editableBase) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
+  if (pinnableBase) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
   const pendingLike = Boolean(message?.pending || failed);
   if (deleteStage) {
     // Подменю «Удалить»: у меня / у всех.
@@ -185,7 +201,7 @@ export function MessageActionSheet({
       <MotiView
         from={{ opacity: 0, scale: 0.88, translateY: -8 }}
         animate={{ opacity: 1, scale: 1, translateY: 0 }}
-        transition={{ type: 'spring', damping: 22, stiffness: 320 }}
+        transition={OVERLAY_CARD.spring}
         style={[
           styles.card,
           inline
@@ -201,7 +217,7 @@ export function MessageActionSheet({
       >
         {showBlur ? (
           <BlurView
-            intensity={Platform.OS === 'web' ? 0 : 80}
+            intensity={Platform.OS === 'web' ? 0 : OVERLAY_CARD.blurIntensity}
             tint={theme.dark ? 'dark' : 'light'}
             style={[StyleSheet.absoluteFill, { backgroundColor: fill }, Platform.OS === 'web' ? ({ backdropFilter: 'blur(40px) saturate(1.8)', WebkitBackdropFilter: 'blur(40px) saturate(1.8)' } as object) : null]}
             pointerEvents="none"
@@ -243,15 +259,16 @@ export function MessageActionSheet({
 const styles = StyleSheet.create({
   root: { ...StyleSheet.absoluteFillObject },
   card: {
-    borderRadius: 26,
-    borderWidth: StyleSheet.hairlineWidth,
+    // Единый пресет карточек hold-меню (OVERLAY_CARD): радиус, обводка, отступ.
+    borderRadius: OVERLAY_CARD.radius,
+    borderWidth: OVERLAY_CARD.borderWidth,
     overflow: 'hidden',
     shadowColor: '#000',
     shadowOpacity: 0.35,
     shadowRadius: 24,
     shadowOffset: { width: 0, height: 12 },
     elevation: 16,
-    paddingBottom: 6,
+    paddingBottom: OVERLAY_CARD.padding,
   },
   header: {
     height: HEADER_H,
