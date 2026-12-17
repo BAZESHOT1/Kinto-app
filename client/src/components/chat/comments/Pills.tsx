@@ -9,7 +9,6 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Glass, GLASS_FILL_BUTTON } from '../../Glass';
 import { useTheme } from '../../../theme/useTheme';
-import type { Theme } from '../../../theme/theme';
 import type { CommentSort } from './model';
 
 export function DateChip({ label }: { label: string }) {
@@ -62,9 +61,10 @@ export function OpBadge() {
 }
 
 /**
- * Вертикальные линии ветки слева от комментария (Reddit-style): по одной на
- * уровень, цвет меняется с глубиной. После MAX_THREAD_INDENT новые не
- * добавляются - отступ перестаёт расти, но строка остаётся в ветке.
+ * Вертикальные линии ветки слева от комментария: по одной на уровень.
+ * Цвет нейтральный (как в Telegram), а не радужный по глубине: линия - это
+ * структура, а не ещё один смысловой слой. После MAX_THREAD_INDENT новые
+ * линии не добавляются - отступ перестаёт расти, но строка остаётся в ветке.
  */
 export function ThreadLines({ depth, max = 4 }: { depth: number; max?: number }) {
   const theme = useTheme();
@@ -74,17 +74,11 @@ export function ThreadLines({ depth, max = 4 }: { depth: number; max?: number })
     <View style={styles.lines} pointerEvents="none">
       {Array.from({ length: count }, (_, level) => (
         <View key={level} style={styles.lineCol}>
-          <View style={[styles.threadLine, { backgroundColor: threadLineColor(theme, level) }]} />
+          <View style={[styles.threadLine, { backgroundColor: theme.textDisabled }]} />
         </View>
       ))}
     </View>
   );
-}
-
-/** Цвет линии по уровню: повторяющаяся палитра темы, не новый набор цветов. */
-function threadLineColor(theme: Theme, level: number): string {
-  const palette = [theme.accent, theme.success, theme.warning, '#A78BFA', '#F472B6'];
-  return palette[level % palette.length] ?? theme.accent;
 }
 
 const SORT_OPTIONS: Array<{ value: CommentSort; label: string }> = [
@@ -135,7 +129,11 @@ export function SortTabs({
   );
 }
 
-/** Пилюля-переключатель ветки: «Ещё N ответов», «Продолжить ветку», остаток лимита. */
+/**
+ * Переключатель ветки: «N ответов», «Продолжить ветку», остаток лимита.
+ * Короткая вертикальная линия слева продолжает линию родителя и связывает
+ * ссылку с деревом - тот же приём, что у строк комментариев.
+ */
 export function ThreadToggle({
   label,
   icon = 'chevron-down',
@@ -148,20 +146,20 @@ export function ThreadToggle({
   onPress?: () => void;
 }) {
   const theme = useTheme();
+  const lineLeft = Math.max(0, indent - 12);
   return (
-    <Pressable
-      onPress={onPress}
-      disabled={!onPress}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      style={({ pressed }) => [
-        styles.threadToggle,
-        { marginLeft: indent, opacity: pressed ? 0.6 : 1 },
-      ]}
-    >
-      <Ionicons name={icon} size={13} color={theme.accent} />
-      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>{label}</Text>
-    </Pressable>
+    <View style={[styles.threadToggleWrap, { marginLeft: lineLeft, borderLeftColor: theme.line }]}>
+      <Pressable
+        onPress={onPress}
+        disabled={!onPress}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        style={({ pressed }) => [styles.threadToggle, { opacity: pressed ? 0.6 : 1 }]}
+      >
+        <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>{label}</Text>
+        <Ionicons name={icon} size={13} color={theme.accent} />
+      </Pressable>
+    </View>
   );
 }
 
@@ -190,7 +188,7 @@ const styles = StyleSheet.create({
   badgeText: { fontSize: 9.5, fontWeight: '800', textTransform: 'lowercase' },
   lines: { flexDirection: 'row', alignSelf: 'stretch' },
   lineCol: { width: 12, alignItems: 'center', alignSelf: 'stretch' },
-  threadLine: { width: 1.5, flex: 1, opacity: 0.55, borderRadius: 1 },
+  threadLine: { width: 1.5, flex: 1, opacity: 0.3, borderRadius: 1 },
   sortWrap: {
     flexDirection: 'row',
     alignSelf: 'flex-start',
@@ -201,13 +199,17 @@ const styles = StyleSheet.create({
     padding: 2,
   },
   sortOption: { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
+  threadToggleWrap: {
+    alignSelf: 'flex-start',
+    borderLeftWidth: 1.5,
+    paddingLeft: 8,
+  },
   threadToggle: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    alignSelf: 'flex-start',
     paddingVertical: 5,
-    paddingHorizontal: 4,
+    paddingRight: 4,
   },
   unread: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6, paddingHorizontal: 2 },
   unreadLine: { flex: 1, height: StyleSheet.hairlineWidth, opacity: 0.6 },

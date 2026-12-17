@@ -41,6 +41,18 @@ export function moduleEnvironmentLabel(kind: string | undefined | null, transpor
   return 'Wi-Fi';
 }
 
+/* ---- маршрут на карте покрытия (public/geomap.html) ---- */
+
+/** Радио одного участка пути: ESP-NOW, LoRa или неизвестно. */
+export type MapPathKind = 'espnow' | 'lora' | 'unknown';
+
+/** Участок маршрута в [lon, lat] — формат GeoJSON/MapLibre. */
+export interface MapPathSegment {
+  from: [number, number];
+  to: [number, number];
+  kind: MapPathKind;
+}
+
 export type ModuleStatusText = 'онлайн' | 'офлайн' | 'заблокирован' | 'отвязан';
 export type ModuleStatusTone = 'success' | 'neutral' | 'danger' | 'warning';
 

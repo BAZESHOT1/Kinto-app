@@ -98,7 +98,7 @@ export function KMeshFleetPanel() {
     try {
       if (kind === 'notify') {
         const r = await api.adminKmeshBulkNotify(problemIds, bulkTitle.trim(), bulkText.trim());
-        toast('success', `Уведомление отправлено: модулей ${r.modules}, владельцев ${r.owners}`);
+        toast('success', `В «Поддержку» владельцам: модулей ${r.modules}, владельцев ${r.owners}`);
       } else {
         const r = await api.adminKmeshOtaPush({ moduleIds: problemIds, reason: 'bulk problems OTA' });
         toast('success', `OTA поставлена: ${r.queued} из ${r.requested}`);
@@ -409,7 +409,9 @@ export function KMeshFleetPanel() {
             <GlassCard>
               <View style={{ padding: 12, gap: 8 }}>
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
-                  {bulkConfirm === 'notify' ? 'Массовое уведомление владельцам' : 'OTA на все проблемные модули'}
+                  {bulkConfirm === 'notify'
+                    ? 'Массовое сообщение владельцам в чат «Поддержка»'
+                    : 'OTA на все проблемные модули'}
                 </Text>
                 {bulkConfirm === 'notify' ? (
                   <>

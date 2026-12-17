@@ -96,7 +96,7 @@ export function KMeshModuleSheet({
     setBusy(true);
     try {
       await api.adminKmeshModuleNotify(id, notifyTitle.trim(), notifyText.trim());
-      toast('success', 'Уведомление отправлено владельцу');
+      toast('success', 'Сообщение отправлено в чат «Поддержка» владельца');
       setNotifyText('');
     } catch (e) {
       toast('error', humanError(e));
@@ -245,7 +245,9 @@ export function KMeshModuleSheet({
         {id ? (
           <GlassCard>
             <View style={{ padding: 12, gap: 8 }}>
-              <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Сообщение владельцу</Text>
+              <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
+                Сообщение владельцу · чат «Поддержка»
+              </Text>
               <SettingsInput value={notifyTitle} onChangeText={setNotifyTitle} placeholder="Заголовок" accessibilityLabel="Заголовок уведомления" maxLength={80} />
               <SettingsInput value={notifyText} onChangeText={setNotifyText} placeholder="Текст уведомления" accessibilityLabel="Текст уведомления" maxLength={500} multiline />
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>

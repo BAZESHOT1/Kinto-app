@@ -2,11 +2,21 @@
  * Карта покрытия kMesh: шлюзы и модули сети, примерные зоны слышимости ESP-NOW/LoRa. Подложка — OpenFreeMap (MapLibre),
  * данные — измерения участников по согласию (Hub). Фильтры, легенда и карточка устройства рисуются здесь, сама карта —
  * в public/geomap.html.
+ *
+ * Честность данных:
+ *  - модуль показывается, если heartbeat (presence.last_seen_at) не старше 24 часов;
+ *  - «в сети» — heartbeat до 5 минут, «был в сети» — до суток (см. heartbeatView);
+ *  - LoRa показывается только по реальным возможностям радио (radio_caps/hw/loraState),
+ *    без догадки «раз нет сигнала, значит радио есть»;
+ *  - маршрут до шлюза: точный путь прошивка наружу не отдаёт. Если Hub знает
+ *    наблюдённые связи (topology), строим путь по ним и красим каждый хоп по радио;
+ *    иначе рисуем прямую и честно подписываем её приблизительной.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
+import { useQuery } from '@tanstack/react-query';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
 import { StatusBadge } from '../settings/SettingsWidgets';
@@ -16,9 +26,12 @@ import type { GeoNode } from '../../data/api';
 import { isGeoEnabled } from '../../geo/geoCollector';
 import { GeoMap } from './GeoMap';
 import { nodeIdFromMac } from './ClusterMap';
-import { useKmesh } from './kmeshHome';
+import { heartbeatView, loraTruth, useKmesh } from './kmeshHome';
 import { kv } from '../../crypto/storage';
 import { useStore } from '../../state/useStore';
+import type { ModuleInfo } from '../../modules/types';
+import type { MapPathKind, MapPathSegment } from './moduleUi';
+import { getMeshLinkState } from '../../call/meshLinkState';
 
 type Kind = 'gateway' | 'public' | 'personal';
 type Filter = 'all' | 'gateway' | 'module' | 'mine';
@@ -34,9 +47,9 @@ const LEVELS: Array<[string, string]> = [['#43A047', 'сильный'], ['#FDD83
 const FILTERS: Array<[Filter, string]> = [['all', 'Все'], ['gateway', 'Шлюзы'], ['module', 'Модули'], ['mine', 'Мои']];
 const RADIOS: Array<[Radio, string]> = [['all', 'Всё радио'], ['espnow', 'ESP-NOW'], ['lora', 'LoRa']];
 const CACHE_KEY = 'sg:geo-map-nodes';
-const ONLINE_MS = 30 * 60_000;
 
 type SaleInfo = { priceMilli: number; sellerUsername: string | null; mac: string | null };
+type TopoLink = { a: number; b: number; rssi: number; flags: number; loraRssi?: number; espnowRssi?: number };
 
 /** Продажа модуля за KOIN из полей geo-ответа Hub (имя поля может отличаться — читаем все варианты). */
 function saleOf(n: GeoNode, fallbackMac: string | null): SaleInfo | null {
@@ -58,12 +71,152 @@ function ago(iso: string): string {
   return `${Math.round(s / 86400)} дн назад`;
 }
 
+/** Радио отдельной связи: флаги прошивки (1 шлюз, 2 LoRa, 4 ESP-NOW) + измеренные RSSI. */
+function linkKinds(l: TopoLink): MapPathKind[] {
+  const lora = (l.flags & 2) !== 0 || (l.loraRssi ?? 0) !== 0;
+  const espnow = (l.flags & 4) !== 0 || (l.espnowRssi ?? 0) !== 0;
+  if (lora && espnow) return ['espnow', 'lora'];
+  if (lora) return ['lora'];
+  if (espnow) return ['espnow'];
+  return ['unknown'];
+}
+
+/** Кратчайший путь по наблюдённым связям (BFS). Маршрут прошивки может отличаться. */
+function shortestPath(links: TopoLink[], from: number, to: number): { path: number[]; links: TopoLink[] } | null {
+  if (from === to) return null;
+  const adj = new Map<number, Array<{ to: number; link: TopoLink }>>();
+  const push = (a: number, b: number, link: TopoLink) => {
+    const list = adj.get(a) ?? [];
+    list.push({ to: b, link });
+    adj.set(a, list);
+  };
+  for (const l of links) {
+    if (!Number.isInteger(l.a) || !Number.isInteger(l.b) || l.a <= 1 || l.b <= 1 || l.a === l.b) continue;
+    push(l.a, l.b, l);
+    push(l.b, l.a, l);
+  }
+  const prev = new Map<number, { from: number; link: TopoLink }>();
+  const seen = new Set<number>([from]);
+  const queue = [from];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    if (cur === to) break;
+    for (const edge of adj.get(cur) ?? []) {
+      if (seen.has(edge.to)) continue;
+      seen.add(edge.to);
+      prev.set(edge.to, { from: cur, link: edge.link });
+      queue.push(edge.to);
+    }
+  }
+  if (!seen.has(to)) return null;
+  const path = [to];
+  const used: TopoLink[] = [];
+  let cur = to;
+  while (cur !== from) {
+    const step = prev.get(cur);
+    if (!step) return null;
+    used.push(step.link);
+    cur = step.from;
+    path.push(cur);
+  }
+  path.reverse();
+  used.reverse();
+  return { path, links: used };
+}
+
+/** Радио первой связи до шлюза, когда точного пути нет: gi/lp из INFO, сосед-шлюз, отсутствие LoRa. */
+function directKinds(info: ModuleInfo): MapPathKind[] {
+  const link = getMeshLinkState();
+  if (link) {
+    if (link.gwIface === 0 || link.gwIface === 254) {
+      // lp: на пути есть LoRa-хоп дальше первого ESP-NOW участка — рисуем оба радио.
+      return link.loraPath && link.gwIface === 0 ? ['espnow', 'lora'] : ['espnow'];
+    }
+    if (link.gwIface === 1) return ['lora'];
+    if (link.gwIface === 255 && !link.gateway) return ['unknown'];
+  }
+  const nb = (info.nb ?? []).find((n) => ((n[2] ?? 0) & 1) !== 0);
+  if (nb) {
+    const flags = nb[2] ?? 0;
+    const lora = (flags & 2) !== 0;
+    const espnow = (flags & 4) !== 0;
+    if (lora && espnow) return ['espnow', 'lora'];
+    if (lora) return ['lora'];
+    if (espnow) return ['espnow'];
+  }
+  const truth = loraTruth({ hw: info.hw, lora: info.lora });
+  if (truth.present === false) return ['espnow'];
+  return ['unknown'];
+}
+
+export interface MapPathModel {
+  segments: MapPathSegment[];
+  /** Сколько связей в самом длинном построенном пути. */
+  hops: number;
+  kinds: MapPathKind[];
+  /** Путь построен по наблюдённым связям, а не прямой. */
+  multiHop: boolean;
+  /** Краткое честное описание для карточки/легенды. */
+  label: string;
+}
+
+/** Строит визуальный маршрут от подключённых модулей до их шлюзов. */
+export function buildMapPath(args: {
+  modules: Array<{ info: ModuleInfo; gatewayId?: number }>;
+  nodes: GeoNode[];
+  links?: TopoLink[] | null;
+}): MapPathModel {
+  const pos = new Map<number, [number, number]>();
+  for (const n of args.nodes) pos.set(n.nodeId, [n.lon, n.lat]);
+  const segments: MapPathSegment[] = [];
+  const kinds = new Set<MapPathKind>();
+  let hops = 0;
+  let multiHop = false;
+  for (const m of args.modules) {
+    const from = Number(m.info.nodeId ?? 0);
+    const to = Number(m.gatewayId ?? 0);
+    if (!from || !to || from === to) continue;
+    const a = pos.get(from);
+    const b = pos.get(to);
+    if (!a || !b) continue;
+    const route = args.links ? shortestPath(args.links, from, to) : null;
+    const full = route && route.path.every((id) => pos.has(id));
+    if (route && full) {
+      multiHop = true;
+      hops = Math.max(hops, route.path.length - 1);
+      for (const l of route.links) {
+        const p1 = pos.get(l.a)!;
+        const p2 = pos.get(l.b)!;
+        for (const kind of linkKinds(l)) {
+          segments.push({ from: p1, to: p2, kind });
+          kinds.add(kind);
+        }
+      }
+      continue;
+    }
+    // Точного пути нет: прямая до шлюза, типы — по первому хопу/возможностям радио.
+    for (const kind of directKinds(m.info)) {
+      segments.push({ from: a, to: b, kind });
+      kinds.add(kind);
+    }
+    hops = Math.max(hops, 1);
+  }
+  const list = [...kinds];
+  const hopWord = (n: number) => (n === 1 ? 'хоп' : n < 5 ? 'хопа' : 'хопов');
+  const label = !segments.length
+    ? ''
+    : multiHop
+      ? `${hops} ${hopWord(hops)} по наблюдённым связям${list.includes('lora') ? ' · есть LoRa' : ''}`
+      : `Прямая до шлюза${list.includes('lora') ? ' · LoRa' : list.includes('espnow') ? ' · ESP-NOW' : ' · радио неизвестно'}`;
+  return { segments, hops, kinds: list, multiHop, label };
+}
+
 function Chip({ label, on, onPress }: { label: string; on: boolean; onPress: () => void }) {
   const theme = useTheme();
   return (
     <Pressable onPress={onPress} accessibilityRole="button" accessibilityState={{ selected: on }} hitSlop={4}
-      style={{ minHeight: 34, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 999, borderWidth: 1, borderColor: on ? theme.accent : theme.line, backgroundColor: on ? theme.accent : theme.surfaceElevated }}>
-      <Text style={{ color: on ? theme.onAccent : theme.textPrimary, fontSize: 13, fontWeight: '700' }}>{label}</Text>
+      style={{ minHeight: 32, justifyContent: 'center', paddingHorizontal: 12, borderRadius: 999, borderWidth: 1, borderColor: on ? theme.accent : theme.line, backgroundColor: on ? theme.accent : theme.surfaceElevated }}>
+      <Text style={{ color: on ? theme.onAccent : theme.textPrimary, fontSize: 12.5, fontWeight: '700' }}>{label}</Text>
     </Pressable>
   );
 }
@@ -74,6 +227,34 @@ function Row({ label, value }: { label: string; value: string }) {
     <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
       <Text style={{ color: theme.textSecondary, fontSize: 13 }}>{label}</Text>
       <Text style={{ flexShrink: 1, color: theme.textPrimary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>{value}</Text>
+    </View>
+  );
+}
+
+function PathLegend() {
+  const theme = useTheme();
+  const line = (color: string, dashed: boolean) => (
+    <View style={{ width: 26, flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+      {(dashed ? [0, 1, 2, 3] : [0]).map((i) => (
+        <View key={i} style={{ flex: dashed ? undefined : 1, width: dashed ? 4 : undefined, height: 3, borderRadius: 2, backgroundColor: color }} />
+      ))}
+    </View>
+  );
+  const item = (color: string, label: string, dashed: boolean) => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+      {line(color, dashed)}
+      <Text style={{ color: theme.textPrimary, fontSize: 12 }}>{label}</Text>
+    </View>
+  );
+  return (
+    <View style={{ gap: 6 }}>
+      <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>МАРШРУТ ДО ШЛЮЗА</Text>
+      {item(theme.accent, 'ESP-NOW (прямая радиосвязь)', false)}
+      {item('#F97316', 'LoRa (дальний хоп)', true)}
+      {item(theme.textDisabled, 'радио неизвестно', true)}
+      <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
+        Точный маршрут прошивка наружу не отдаёт. Путь строится по наблюдённым связям между узлами; без них рисуется прямая до шлюза.
+      </Text>
     </View>
   );
 }
@@ -120,10 +301,53 @@ export function GeoMapPanel() {
     return () => clearInterval(t);
   }, [load]);
 
+  // Топология нужна только когда телефон действительно подключён к модулю.
+  const primaryNodeId = Number(k.primary?.nodeId ?? 0);
+  const topology = useQuery({
+    queryKey: ['kmesh-topology', primaryNodeId],
+    queryFn: () => api.api.kmeshV1Topology(primaryNodeId),
+    enabled: primaryNodeId > 1,
+    refetchInterval: 30_000,
+    staleTime: 15_000,
+  });
+  // Presence даёт шлюз и хопы для основного подключённого модуля (в т.ч. чужого).
+  const presence = useQuery({
+    queryKey: ['kmesh-presence', primaryNodeId],
+    queryFn: () => api.api.kmeshV1Presence(primaryNodeId),
+    enabled: primaryNodeId > 1,
+    refetchInterval: 30_000,
+    staleTime: 15_000,
+  });
+
+  /** Все узлы со связью за сутки: карта и маршрут используют одно правило 24 часов. */
+  const inDay = React.useMemo(() => nodes.filter((n) => heartbeatView(n.lastHeartbeatAt).withinDay), [nodes]);
   const shown = React.useMemo(
-    () => nodes.filter((n) => filter === 'all' || (filter === 'mine' ? n.mine : (kindOf(n) === 'gateway') === (filter === 'gateway'))),
-    [nodes, filter],
+    () => inDay.filter((n) => filter === 'all' || (filter === 'mine' ? n.mine : (kindOf(n) === 'gateway') === (filter === 'gateway'))),
+    [inDay, filter],
   );
+
+  const connected = React.useMemo(() => {
+    const out: Array<{ info: ModuleInfo; gatewayId?: number }> = [];
+    const seen = new Set<string>();
+    const add = (info: ModuleInfo) => {
+      if (seen.has(info.hardwareId)) return;
+      seen.add(info.hardwareId);
+      const mod6 = String(info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
+      const known = k.devices.find((d) => d.mod6 === mod6)?.gatewayId;
+      // Для основного модуля шлюз знает и presence (работает и для чужого модуля).
+      const fromPresence = Number(info.nodeId) === primaryNodeId ? presence.data?.gatewayId : undefined;
+      out.push({ info, gatewayId: known ?? fromPresence });
+    };
+    if (k.primary) add(k.primary);
+    for (const l of k.pool.links) add(l.info);
+    return out;
+  }, [k.primary, k.pool.links, k.devices, primaryNodeId, presence.data?.gatewayId]);
+
+  const path = React.useMemo(
+    () => buildMapPath({ modules: connected, nodes: shown, links: (topology.data?.links ?? null) as TopoLink[] | null }),
+    [connected, shown, topology.data],
+  );
+
   const select = React.useCallback((id: number) => {
     setSelected(id || null);
     setDetails(false);
@@ -147,7 +371,7 @@ export function GeoMapPanel() {
   const bottom = wide ? 12 : CONTENT_BOTTOM_PAD;
   const sel = shown.find((n) => n.nodeId === selected) ?? null;
   const card = {
-    position: 'absolute', left: 10, bottom, ...(wide ? { width: 360 } : { right: 10 }), padding: 14, gap: 10, borderRadius: 18,
+    position: 'absolute', left: 10, bottom, ...(wide ? { width: 380 } : { right: 10 }), padding: 14, gap: 10, borderRadius: 18,
     borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surfaceElevated, shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 16, elevation: 8,
   } as const;
   const gateways = shown.filter((n) => kindOf(n) === 'gateway').length;
@@ -156,6 +380,14 @@ export function GeoMapPanel() {
     : !sharing ? 'Геопозиция выключена: вы видите данные других участников.' : '';
   const mine = sel ? k.devices.find((d) => nodeIdFromMac(d.mac) === sel.nodeId) : undefined;
   const sale = sel ? saleOf(sel, mine?.mac ?? null) : null;
+  const hb = sel ? heartbeatView(sel.lastHeartbeatAt) : null;
+  const lora = sel
+    ? loraTruth({
+        radioCaps: sel.hasLora ? (sel.radioCaps ?? 1) : sel.radioCaps,
+        // Состояние LoRa учитываем только если сервер подтвердил наличие радио.
+        loraState: sel.hasLora ? sel.loraState : null,
+      })
+    : null;
 
   async function buySaleModule(s: SaleInfo) {
     if (!s.mac || buying) return;
@@ -191,7 +423,7 @@ export function GeoMapPanel() {
 
   return (
     <View style={{ flex: 1, minHeight: 320, position: 'relative' }}>
-      <GeoMap nodes={shown} radio={radio} selectedId={selected} onSelect={select} onTilesError={() => setTilesError(true)} />
+      <GeoMap nodes={shown} radio={radio} selectedId={selected} path={path.segments} onSelect={select} onTilesError={() => setTilesError(true)} />
 
       <View pointerEvents="box-none" style={{ position: 'absolute', top: 8, left: 0, right: 0, gap: 6 }}>
         {[FILTERS.map(([id, label]) => <Chip key={id} label={label} on={filter === id} onPress={() => { setFilter(id); setSelected(null); }} />),
@@ -220,23 +452,25 @@ export function GeoMapPanel() {
             </Pressable>
           </View>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-            {Date.now() - new Date(sel.lastHeartbeatAt).getTime() < ONLINE_MS
-              ? <StatusBadge text="В сети" tone="success" />
-              : <StatusBadge text={`Был в сети ${ago(sel.lastHeartbeatAt)}`} tone="neutral" />}
+            {hb ? <StatusBadge text={hb.text} tone={hb.tone} /> : null}
+            {lora ? <StatusBadge text={`LoRa: ${lora.label}`} tone={lora.tone} /> : null}
+            {sel.hasEspnow ? <StatusBadge text="ESP-NOW" tone="neutral" /> : null}
             {sel.official ? <StatusBadge text="Узел Kinto" tone="accent" /> : null}
             {sale ? <StatusBadge text={`Продаётся · ${api.formatKoin(sale.priceMilli)}`} tone="accent" /> : null}
-            {sel.hasLora ? <StatusBadge text="LoRa" tone="neutral" /> : null}
           </View>
           {sale?.sellerUsername ? <Row label="Продавец" value={`@${sale.sellerUsername}`} /> : null}
           {sale ? <Row label="Цена" value={api.formatKoin(sale.priceMilli)} /> : null}
           <Row label="Питание" value={sel.externalPower ? 'от сети' : sel.battery != null ? `батарея ${sel.battery}%` : 'нет данных'} />
+          <Row label="Последняя связь" value={hb ? hb.text : 'нет данных'} />
+          <Row label="Шлюз" value={sel.gatewayId ? `#${sel.gatewayId}` : 'не сообщён'} />
+          <Row label="Хопы до шлюза" value={sel.hops != null ? `${sel.hops}` : 'нет данных'} />
           <Row label="Место на карте" value={`${sel.placed ? 'указано владельцем' : 'примерное'}, ±${sel.accuracyM} м`} />
           {sel.coverage?.espnow?.length || sel.coverage?.lora?.length ? null : <Row label="Зона покрытия" value="мало замеров: нужно 3 разных места" />}
           {sel.coverageRadiusM?.espnow != null ? <Row label="Радиус ESP-NOW" value={`≈ ${sel.coverageRadiusM.espnow} м`} /> : null}
           {sel.coverageRadiusM?.lora != null ? <Row label="Радиус LoRa" value={`≈ ${sel.coverageRadiusM.lora} м`} /> : null}
           {details ? (
             <>
-              <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, sel.hasLora ? 'LoRa' : null].filter(Boolean).join(' и ') || 'нет данных'} />
+              <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, lora?.present === true ? `LoRa (${lora.label})` : lora?.present === false ? 'LoRa: нет' : 'LoRa: нет данных'].filter(Boolean).join(' · ')} />
               <Row label="Измерений" value={`${sel.measurements} от ${sel.observers} участников`} />
               <Row label="Последнее измерение" value={ago(sel.lastMeasuredAt)} />
               <Row label="Уверенность" value={`${Math.round(sel.confidence * 100)}%`} />
@@ -251,13 +485,14 @@ export function GeoMapPanel() {
           ) : null}
         </View>
       ) : legend ? (
-        <View style={card}>
+        <View style={{ ...card, maxHeight: '88%' }}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Text style={{ flex: 1, color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>Обозначения</Text>
             <Pressable onPress={() => setLegend(false)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Закрыть обозначения">
               <Ionicons name="close" size={22} color={theme.textSecondary} />
             </Pressable>
           </View>
+          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
           {(Object.keys(KINDS) as Kind[]).map((id) => (
             <View key={id} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
               <View style={{ width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: KINDS[id].color }}>
@@ -284,12 +519,19 @@ export function GeoMapPanel() {
           <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
             Цвет зоны — уровень сигнала. Сплошная заливка — ESP-NOW, сетка — LoRa. Зона строится только по замерам минимум из трёх разных мест; пока замеров меньше, зоны нет.
           </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+            На карте — модули со связью за последние 24 часа. «В сети» — heartbeat до 5 минут, «был в сети» — до суток.
+          </Text>
+          <PathLegend />
+          </ScrollView>
         </View>
       ) : (
         <Pressable onPress={() => setLegend(true)} accessibilityRole="button" accessibilityLabel="Показать обозначения"
           style={{ position: 'absolute', alignSelf: 'center', bottom, flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40, paddingHorizontal: 16, borderRadius: 999, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surfaceElevated }}>
           <Ionicons name="information-circle-outline" size={18} color={theme.accent} />
-          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>Шлюзов: {gateways} · Модулей: {shown.length - gateways}</Text>
+          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
+            Шлюзов: {gateways} · Модулей: {shown.length - gateways}{path.segments.length ? ` · маршрут: ${path.hops} хоп${path.hops === 1 ? '' : 'а'}` : ''}
+          </Text>
         </Pressable>
       )}
     </View>

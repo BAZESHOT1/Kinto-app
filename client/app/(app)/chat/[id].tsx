@@ -417,7 +417,7 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
  * в данных (pinned из chat, activeCall, seeking, error/status):
  * слот резервируется в том же рендере, где баннер монтируется, поэтому
  * появление пина не двигает ленту. Высоты слотов — щедрые оценки
- * компонентов (PinnedBanner ~52, ActiveCallBanner ~64,
+ * компонентов (PinnedBanner ~50, ActiveCallBanner ~64,
  * seekPill ~44, notice-строка ~32):
  * перерезерв виден лишь как лишние px пустого фона у верха, недорезерв —
  * как пара px сообщения под полупрозрачным баннером в самой верхней
@@ -426,7 +426,7 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
  * оверлей прямо под шапкой поверх пина и верха ленты (открытие/закрытие
  * поиска ленту не двигает; пилюля даты на время поиска скрыта).
  */
-const TOP_PINNED_SLOT_H = 54;
+const TOP_PINNED_SLOT_H = 50;
 const TOP_CALL_SLOT_H = 66;
 const TOP_SEEK_SLOT_H = 44;
 const TOP_NOTICE_SLOT_H = 32;

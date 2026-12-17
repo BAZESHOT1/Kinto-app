@@ -1,7 +1,8 @@
 /**
- * Комментарий под постом канала: линии ветки слева, аватар, имя в цвете
- * роли или имя канала, бейдж «админ»/«мод»/«автор», цитата ответа, текст и
- * время справа снизу.
+ * Комментарий под постом канала в духе Telegram: строка с аватаром, имя
+ * автора и время в одной строке, текст без «пузыря», реакции под текстом и
+ * вертикальная линия ветки слева. Цитата ответа встроена в комментарий:
+ * акцентная полоса слева, имя родителя и две строки текста.
  *
  * Владелец и админы канала не подписываются личным ником: Hub помечает их
  * `asChannel`, и строка показывает название и аватар канала. Модераторы и
@@ -21,7 +22,6 @@ import { roleColor } from '../roles';
 import { DateChip, OpBadge, RoleBadge, ThreadLines, UnreadDivider } from './Pills';
 import { CommentReactions } from './CommentReactions';
 import {
-  commentReactionsTotal,
   displayCommentText,
   fmtTime,
   loadCommentBody,
@@ -142,15 +142,13 @@ export const CommentBubble = React.memo(function CommentBubble({
   const authorName = asChannel ? channel!.title : comment.username || 'Участник';
   const authorAvatar = asChannel ? channel!.avatar : undefined;
   const nameColor = asChannel
-    ? theme.textPrimary
+    ? theme.accent
     : mine
       ? theme.accent
       : role && role !== 'member'
         ? roleColor(theme, role)
         : theme.textPrimary;
-  const bubbleBg = mine ? theme.accentSoft : theme.surface;
-  const bubbleBorder = mine ? theme.accent : theme.line;
-  const score = commentReactionsTotal(comment);
+  const time = fmtTime(comment.createdAt);
 
   return (
     <View>
@@ -158,7 +156,7 @@ export const CommentBubble = React.memo(function CommentBubble({
       {unread ? <UnreadDivider /> : null}
       <View style={styles.row}>
         <ThreadLines depth={vdepth} />
-        <Avatar name={authorName} avatar={authorAvatar} size={depth > 0 ? 26 : 32} hasModule={false} />
+        <Avatar name={authorName} avatar={authorAvatar} size={depth > 0 ? 26 : 30} hasModule={false} />
         <View style={styles.column}>
           <Pressable
             onLongPress={() => onReply(comment, body?.text ?? '')}
@@ -166,24 +164,18 @@ export const CommentBubble = React.memo(function CommentBubble({
             accessibilityRole="button"
             accessibilityLabel={`Комментарий ${authorName}`}
             accessibilityHint="Долгое нажатие — ответить"
-            style={[styles.bubble, { backgroundColor: bubbleBg, borderColor: bubbleBorder }]}
+            style={styles.content}
           >
-            {/* Хвостик пузыря к аватару. */}
-            <View style={[styles.tail, { backgroundColor: bubbleBg, borderColor: bubbleBorder }]} />
             <View style={styles.nameRow}>
-              {hasChildren ? (
+              {hasChildren && !collapsed ? (
                 <Pressable
                   onPress={() => onToggleCollapse?.(comment.id)}
                   hitSlop={8}
                   accessibilityRole="button"
-                  accessibilityLabel={collapsed ? 'Развернуть ответы' : 'Свернуть ответы'}
+                  accessibilityLabel="Свернуть ответы"
                   style={({ pressed }) => [{ opacity: pressed ? 0.55 : 1 }]}
                 >
-                  <Ionicons
-                    name={collapsed ? 'chevron-forward' : 'chevron-down'}
-                    size={13}
-                    color={theme.textSecondary}
-                  />
+                  <Ionicons name="chevron-up" size={12} color={theme.textSecondary} />
                 </Pressable>
               ) : null}
               <Text style={[styles.name, { color: nameColor }]} numberOfLines={1}>
@@ -195,16 +187,38 @@ export const CommentBubble = React.memo(function CommentBubble({
                 <RoleBadge role={role} />
               )}
               {comment.isPostAuthor ? <OpBadge /> : null}
+              {time ? <Text style={[styles.time, { color: theme.textDisabled }]}>{time}</Text> : null}
+              <View style={styles.spacer} />
+              <Pressable
+                onPress={() => onReply(comment, body?.text ?? '')}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Ответить ${authorName}`}
+                style={({ pressed }) => [styles.action, { opacity: pressed ? 0.55 : 1 }]}
+              >
+                <Ionicons name="arrow-undo-outline" size={13} color={theme.textDisabled} />
+              </Pressable>
+              {removable ? (
+                <Pressable
+                  onPress={() => onDelete(comment)}
+                  disabled={deleting}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Удалить комментарий"
+                  style={({ pressed }) => [styles.action, { opacity: deleting ? 0.5 : pressed ? 0.55 : 1 }]}
+                >
+                  {deleting ? (
+                    <ActivityIndicator size="small" color={theme.danger} />
+                  ) : (
+                    <Ionicons name="trash-outline" size={13} color={theme.textDisabled} />
+                  )}
+                </Pressable>
+              ) : null}
             </View>
             {body?.reply ? (
-              <View
-                style={[
-                  styles.quote,
-                  { backgroundColor: theme.surfacePressed, borderColor: theme.line },
-                ]}
-              >
+              <View style={[styles.quote, { backgroundColor: theme.surfacePressed }]}>
                 <View style={[styles.quoteBar, { backgroundColor: theme.accent }]} />
-                <View style={{ flex: 1, minWidth: 0 }}>
+                <View style={styles.quoteBody}>
                   <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '800' }} numberOfLines={1}>
                     @{body.reply.username}
                   </Text>
@@ -217,48 +231,6 @@ export const CommentBubble = React.memo(function CommentBubble({
             <Text style={[styles.body, { color: theme.textPrimary }]}>
               {body ? highlight(displayCommentText(body), searchQuery ?? '', theme.accent, theme.accentSoft) : '…'}
             </Text>
-            <View style={styles.footer}>
-              <View style={styles.footerSide}>
-                <Pressable
-                  onPress={() => onReply(comment, body?.text ?? '')}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Ответить ${authorName}`}
-                  style={({ pressed }) => [styles.footerBtn, { opacity: pressed ? 0.55 : 1 }]}
-                >
-                  <Ionicons name="arrow-undo-outline" size={13} color={theme.textDisabled} />
-                </Pressable>
-                {score > 0 ? (
-                  <View
-                    style={styles.footerBtn}
-                    accessible
-                    accessibilityLabel={`Реакций: ${score}`}
-                  >
-                    <Ionicons name="happy-outline" size={12} color={theme.textDisabled} />
-                    <Text style={[styles.time, { color: theme.textDisabled }]}>{score}</Text>
-                  </View>
-                ) : null}
-              </View>
-              <View style={styles.footerSide}>
-                <Text style={[styles.time, { color: theme.textDisabled }]}>{fmtTime(comment.createdAt)}</Text>
-                {removable ? (
-                  <Pressable
-                    onPress={() => onDelete(comment)}
-                    disabled={deleting}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel="Удалить комментарий"
-                    style={({ pressed }) => [styles.footerBtn, { opacity: deleting ? 0.5 : pressed ? 0.55 : 1 }]}
-                  >
-                    {deleting ? (
-                      <ActivityIndicator size="small" color={theme.danger} />
-                    ) : (
-                      <Ionicons name="trash-outline" size={13} color={theme.textDisabled} />
-                    )}
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
           </Pressable>
           {onToggleReaction ? (
             <CommentReactions
@@ -273,43 +245,24 @@ export const CommentBubble = React.memo(function CommentBubble({
 });
 
 const styles = StyleSheet.create({
-  row: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, paddingVertical: 4, paddingHorizontal: 2 },
+  row: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, paddingVertical: 5, paddingHorizontal: 2 },
   column: { flex: 1, minWidth: 0 },
-  bubble: {
-    borderRadius: 16,
-    borderTopLeftRadius: 6,
-    borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingTop: 7,
-    paddingBottom: 5,
-    maxWidth: 620,
-  },
-  tail: {
-    position: 'absolute',
-    left: -5,
-    top: 5,
-    width: 9,
-    height: 9,
-    borderLeftWidth: 1,
-    borderBottomWidth: 1,
-    transform: [{ rotate: '45deg' }],
-  },
-  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingRight: 2 },
+  content: { paddingRight: 2 },
+  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 5, minHeight: 18 },
   name: { fontSize: 13, fontWeight: '800', flexShrink: 1, minWidth: 0 },
+  time: { fontSize: 10.5, fontWeight: '600', marginLeft: 1 },
+  spacer: { flex: 1 },
+  action: { minWidth: 20, height: 20, alignItems: 'center', justifyContent: 'center' },
   quote: {
     flexDirection: 'row',
     gap: 7,
-    borderRadius: 9,
-    borderWidth: 1,
-    paddingRight: 7,
-    paddingVertical: 5,
+    borderRadius: 8,
     marginTop: 4,
+    paddingRight: 8,
+    paddingVertical: 5,
     overflow: 'hidden',
   },
   quoteBar: { width: 3, alignSelf: 'stretch', borderRadius: 2, marginLeft: 1 },
+  quoteBody: { flex: 1, minWidth: 0 },
   body: { fontSize: 14.5, lineHeight: 20, marginTop: 2 },
-  footer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 2 },
-  footerSide: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  footerBtn: { minWidth: 20, height: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 3 },
-  time: { fontSize: 10.5, fontWeight: '600' },
 });

@@ -11,6 +11,7 @@ import { BOT_KB } from './content/bots';
 import { ADMIN_KB_GROUPS } from './content/admin';
 import { KMESH_KB } from './content/kmesh';
 import { FEED_KB } from './content/feed';
+import { PARSER_ADMIN_KB, PARSER_KB } from './content/parser';
 import type { KbEntry, KbGroup, KbSpace } from './types';
 
 export type { KbEntry, KbGroup, KbSection, KbSpace } from './types';
@@ -189,7 +190,7 @@ const API_KB: KbGroup[] = [
 
 ## Свернуть и док
 
-- В правом верхнем углу окна мини-приложения две круглые кнопки: свернуть (шеврон вниз) и закрыть (крестик).
+- В правом верхнем углу окна мини-приложения две круглые кнопки: свернуть (шеврон вниз) и закрыть (крестик). Они стоят внутри safe-area — не под вырезом, статус-баром или Dynamic Island.
 - Свёрнутое приложение продолжает работать в фоне и появляется строкой в доке снизу: иконка и имя.
 - Тап по строке возвращает приложение без перезагрузки; крестик в строке закрывает его полностью и освобождает память.
 - Одновременно живут не больше трёх мини-приложений: открытие четвёртого выгружает самое старое (тост и исчезнувшая строка дока).
@@ -206,6 +207,7 @@ const API_KB: KbGroup[] = [
 ## Если приложение не загрузилось
 
 - Медленная страница не считается ошибкой: пока загрузка продвигается, Kinto ждёт до 30 секунд.
+- Если страница загрузилась, но не подтвердила готовность, Kinto сам переспрашивает её (до двух раз), прежде чем показать ошибку.
 - При временном обрыве соединения приложение один раз переподключается автоматически.
 - Если не помогло, показывается причина и кнопки «Повторить»/«Закрыть».
 - Ошибка отдельной картинки или скрипта внутри страницы приложение не закрывает: важна только ошибка самой страницы.
@@ -229,9 +231,9 @@ const API_KB: KbGroup[] = [
   },
 ];
 
-export const USER_KB: KbGroup[] = [START_KB, FEED_KB, ...API_KB];
+export const USER_KB: KbGroup[] = [START_KB, FEED_KB, ...API_KB, PARSER_KB];
 
-export const ADMIN_KB: KbGroup[] = ADMIN_KB_GROUPS;
+export const ADMIN_KB: KbGroup[] = [...ADMIN_KB_GROUPS, PARSER_ADMIN_KB];
 
 export function kbGroups(space: KbSpace): KbGroup[] {
   return space === 'admin' ? ADMIN_KB : USER_KB;

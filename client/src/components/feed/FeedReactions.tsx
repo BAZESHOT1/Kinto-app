@@ -32,6 +32,8 @@ export const FeedReactions = React.memo(function FeedReactions({
 }) {
   const theme = useTheme();
   const [picker, setPicker] = React.useState(false);
+  // ПК: подсветка чипса под курсором (на телефоне hover-событий нет).
+  const [hovered, setHovered] = React.useState<string | null>(null);
   if (!reactions.length && !onToggle) return null;
   const shown = reactions.slice(0, MAX_CHIPS);
   const shownSum = shown.reduce((sum, r) => sum + r.count, 0);
@@ -40,11 +42,12 @@ export const FeedReactions = React.memo(function FeedReactions({
     <View style={styles.wrap}>
       <View style={styles.row} accessibilityLabel="Реакции">
         {shown.map((r) => {
+          const hover = hovered === r.emoji;
           const chip = [
             styles.chip,
             {
-              backgroundColor: r.mine ? theme.accentSoft : theme.surfaceElevated,
-              borderColor: r.mine ? theme.accent : theme.line,
+              backgroundColor: r.mine ? theme.accentSoft : hover ? theme.surfacePressed : theme.surfaceElevated,
+              borderColor: r.mine ? theme.accent : hover ? theme.textDisabled : theme.line,
             },
           ];
           const content = (
@@ -59,6 +62,8 @@ export const FeedReactions = React.memo(function FeedReactions({
             <Pressable
               key={r.emoji}
               onPress={() => onToggle(r.emoji)}
+              onHoverIn={() => setHovered(r.emoji)}
+              onHoverOut={() => setHovered((cur) => (cur === r.emoji ? null : cur))}
               accessibilityRole="button"
               accessibilityLabel={`Реакция ${r.emoji}, ${r.count}`}
               accessibilityHint="Поставить или снять реакцию"
@@ -81,11 +86,17 @@ export const FeedReactions = React.memo(function FeedReactions({
           <Pressable
             onPress={() => setPicker((v) => !v)}
             hitSlop={6}
+            onHoverIn={() => setHovered('__add')}
+            onHoverOut={() => setHovered((cur) => (cur === '__add' ? null : cur))}
             accessibilityRole="button"
             accessibilityLabel={picker ? 'Скрыть быстрые реакции' : 'Добавить реакцию'}
             style={({ pressed }) => [
               styles.chip,
-              { backgroundColor: theme.surfaceElevated, borderColor: theme.line, opacity: pressed ? 0.6 : 1 },
+              {
+                backgroundColor: hovered === '__add' ? theme.surfacePressed : theme.surfaceElevated,
+                borderColor: hovered === '__add' ? theme.textDisabled : theme.line,
+                opacity: pressed ? 0.6 : 1,
+              },
             ]}
           >
             <Ionicons name={picker ? 'close' : 'happy-outline'} size={13} color={theme.textSecondary} />

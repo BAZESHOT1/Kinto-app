@@ -66,8 +66,10 @@ import {
   useFeedPrefs,
 } from '../../src/state/feedPrefs';
 
-/** Колонка ленты: длинные строки читаются до ~720px, на ПК остаётся по центру. */
-const FEED_MAX_WIDTH = 720;
+/** Колонка ленты: длинные строки читаются до ~760px, на ПК остаётся по центру. */
+const FEED_MAX_WIDTH = 760;
+/** Оценка высоты шапки до первого onLayout: список не прыгает при монтировании. */
+const HEADER_ESTIMATE = 106;
 const LIST_ESTIMATED_ROW = 280;
 
 const keyPost = (post: FeedPost) => post.id;
@@ -97,7 +99,7 @@ function FeedScreen() {
   const prefsCount = feedPrefsActiveCount(prefs);
   const [manageOpen, setManageOpen] = React.useState(false);
   /** Высота шапки-оверлея: список начинается под ней, но прокручивается и сквозь неё. */
-  const [headerHeight, setHeaderHeight] = React.useState(0);
+  const [headerHeight, setHeaderHeight] = React.useState(HEADER_ESTIMATE);
   const myUsername = useStore((s) => s.session?.username ?? '');
   const transportOnline = useStore((s) => s.transportOnline);
   const me = React.useMemo(() => getCachedMe(), []);
@@ -392,12 +394,57 @@ function FeedScreen() {
     <View style={{ height: 8 }} />
   );
 
+  // Баннеры живут в списке (ListHeaderComponent), а не над ним: так список
+  // занимает всю высоту и уезжает под прозрачную шапку вместе с ними.
+  const listBanners = (
+    <>
+      {/* Ошибка обновления при уже показанных постах: лента остаётся, сверху retry. */}
+      {!searchActive && feed.isError && posts.length ? (
+        <Pressable
+          onPress={() => void onRefresh()}
+          accessibilityRole="button"
+          accessibilityLabel={`${loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}. Повторить`}
+          style={({ pressed }) => [
+            styles.errorBanner,
+            { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
+          ]}
+        >
+          <Ionicons name="cloud-offline-outline" size={17} color={theme.warning} />
+          <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 13 }}>
+            {loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}
+          </Text>
+          <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Повторить</Text>
+        </Pressable>
+      ) : null}
+
+      {/* Локальный фильтр: часть постов убрана, но страницы/курсор живы. */}
+      {filteredCount > 0 && visiblePosts.length ? (
+        <Pressable
+          onPress={() => setManageOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`Скрыто постов: ${filteredCount}. Настроить`}
+          style={({ pressed }) => [
+            styles.filterBanner,
+            { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
+          ]}
+        >
+          <Ionicons name="eye-off-outline" size={16} color={theme.textSecondary} />
+          <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 12.5 }}>
+            Скрыто постов: {filteredCount}
+          </Text>
+          <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 12.5 }}>Настроить</Text>
+        </Pressable>
+      ) : null}
+    </>
+  );
+
   return (
     <View style={styles.screen}>
       <View style={styles.column}>
         {/* ------------------------------------------- шапка в стиле «Чатов» --
-            Прозрачный оверлей: список живёт под ней (paddingTop по замеру),
-            поэтому строки уезжают под шапку при скролле, как в «Чатах». */}
+            Прозрачный оверлей без подложки и скрима: список занимает всю
+            высоту, а его контент начинается с отступа на высоту шапки, поэтому
+            строки уезжают ПОД шапку при скролле, как в «Чатах». */}
         <View
           style={styles.headerOverlay}
           onLayout={(e) => {
@@ -420,55 +467,17 @@ function FeedScreen() {
           />
         </View>
 
-        <View style={{ flex: 1, paddingTop: headerHeight }}>
-
-        {/* Ошибка обновления при уже показанных постах: лента остаётся, сверху retry. */}
-        {!searchActive && feed.isError && posts.length ? (
-          <Pressable
-            onPress={() => void onRefresh()}
-            accessibilityRole="button"
-            accessibilityLabel={`${loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}. Повторить`}
-            style={({ pressed }) => [
-              styles.errorBanner,
-              { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
-            ]}
-          >
-            <Ionicons name="cloud-offline-outline" size={17} color={theme.warning} />
-            <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 13 }}>
-              {loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}
-            </Text>
-            <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Повторить</Text>
-          </Pressable>
-        ) : null}
-
-        {/* Локальный фильтр: часть постов убрана, но страницы/курсор живы. */}
-        {filteredCount > 0 && visiblePosts.length ? (
-          <Pressable
-            onPress={() => setManageOpen(true)}
-            accessibilityRole="button"
-            accessibilityLabel={`Скрыто постов: ${filteredCount}. Настроить`}
-            style={({ pressed }) => [
-              styles.filterBanner,
-              { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
-            ]}
-          >
-            <Ionicons name="eye-off-outline" size={16} color={theme.textSecondary} />
-            <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 12.5 }}>
-              Скрыто постов: {filteredCount}
-            </Text>
-            <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 12.5 }}>Настроить</Text>
-          </Pressable>
-        ) : null}
-
         {searchActive ? (
-          <FeedSearchResults
-            query={debouncedSearch}
-            data={feedSearch.data}
-            loading={feedSearch.isLoading}
-            error={feedSearch.isError ? humanError(feedSearch.error) : null}
-            onOpenPost={openSearchPost}
-            onOpenChannel={openChannel}
-          />
+          <View style={{ flex: 1, paddingTop: headerHeight, paddingHorizontal: wide ? 12 : 0 }}>
+            <FeedSearchResults
+              query={debouncedSearch}
+              data={feedSearch.data}
+              loading={feedSearch.isLoading}
+              error={feedSearch.isError ? humanError(feedSearch.error) : null}
+              onOpenPost={openSearchPost}
+              onOpenChannel={openChannel}
+            />
+          </View>
         ) : (
           <FlashList
             data={visiblePosts}
@@ -480,14 +489,22 @@ function FeedScreen() {
             onEndReachedThreshold={0.6}
             onRefresh={onRefresh}
             refreshing={refreshing}
+            // Спиннер pull-to-refresh не прячется за прозрачной шапкой.
+            progressViewOffset={headerHeight}
+            ListHeaderComponent={listBanners}
             ListEmptyComponent={empty}
             ListFooterComponent={posts.length ? footer : null}
-            contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: 2 }}
+            contentContainerStyle={{
+              paddingBottom: CONTENT_BOTTOM_PAD,
+              // Контент стартует под шапкой, но viewport списка — на весь экран.
+              paddingTop: headerHeight + 2,
+              // ПК: воздух по краям колонки (на телефоне отступы даёт AppShell).
+              paddingHorizontal: wide ? 12 : 0,
+            }}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           />
         )}
-        </View>
         <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
       </View>
     </View>
@@ -586,7 +603,8 @@ export default function FeedRoute() {
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   column: { flex: 1, width: '100%', maxWidth: FEED_MAX_WIDTH, alignSelf: 'center' },
-  headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20 },
+  // Прозрачная шапка: без фоновой полосы и скрима, список виден под ней.
+  headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20, backgroundColor: 'transparent' },
   filterBanner: {
     flexDirection: 'row',
     alignItems: 'center',

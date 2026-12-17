@@ -314,6 +314,20 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
         {chatError ? <Text style={{ color: theme.danger, fontSize: 12 }}>{chatError}</Text> : null}
       </Pressable>
 
+      <Pressable
+        onPress={() => router.push('/parser' as never)}
+        accessibilityRole="button"
+        style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name="sync-outline" size={18} color={theme.accent} />
+          <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 15 }}>Парсер-бот Reddit/VK</Text>
+        </View>
+        <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+          Автопубликация постов из сообществ Reddit и VK в ваши каналы: источники, шаблон подписи, медиа и подписка.
+        </Text>
+      </Pressable>
+
       {bots.isLoading ? <Text style={{ color: theme.textSecondary }}>Загружаем ваших ботов…</Text> : null}
       {bots.isError ? (
         <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}>

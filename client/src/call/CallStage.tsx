@@ -16,7 +16,7 @@ import type { Theme } from '../theme/theme';
 import { Avatar } from '../components/Avatar';
 import type { CallParticipantView, CallVideoTrackInfo } from './room';
 import { GroupCallGrid } from './GroupCallGrid';
-import { CallBackdrop, CallCaption, CallRoundButton } from './CallVisuals';
+import { CallBackdrop, CallCaption, CallRoundButton, SpeakingPulse } from './CallVisuals';
 import { CallVideoView } from './CallVideoView';
 
 export type ScreenShareState = {
@@ -50,6 +50,7 @@ export function CallStage({
   insets,
   title,
   avatar,
+  avatars,
   status,
   participants,
   muted,
@@ -76,6 +77,8 @@ export function CallStage({
   insets: EdgeInsets;
   title: string;
   avatar?: AvatarInfo | null;
+  /** Аватарки участников по identity (userId): в сетке и в личном звонке. */
+  avatars?: Record<string, AvatarInfo | null>;
   status: string;
   participants: CallParticipantView[];
   muted: boolean;
@@ -103,6 +106,10 @@ export function CallStage({
   const pad = { paddingTop: insets.top + 10, paddingBottom: insets.bottom + 14, paddingHorizontal: 20 };
   const remoteSpeaking = participants.some((p) => p.speaking && !p.local);
   const localSpeaking = participants.some((p) => p.speaking && p.local);
+  // Личный звонок: собеседник (первый не-локальный участник) и его аватарка.
+  const remote = participants.find((p) => !p.local) ?? null;
+  const remoteAvatar = (remote && avatars?.[remote.id]) ?? avatar ?? null;
+  const remoteMuted = Boolean(remote && (remote.muted || remote.modMuted));
   // Нажатие на видео собеседника увеличивает/уменьшает своё превью (как в iOS).
   const [pipLarge, setPipLarge] = React.useState(false);
   const pipW = pipLarge ? 168 : 104;
@@ -121,7 +128,7 @@ export function CallStage({
 
   return (
     <View style={{ flex: 1 }}>
-      <CallBackdrop name={title} avatar={avatar} theme={theme} dim={isDirect ? 0.52 : 0.68} />
+      <CallBackdrop name={isDirect ? remote?.name || title : title} avatar={isDirect ? remoteAvatar : avatar} theme={theme} dim={isDirect ? 0.52 : 0.68} />
       <View style={[{ flex: 1 }, pad]}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
           <CallRoundButton icon="chevron-down" label="Свернуть звонок" onPress={onMinimize} theme={theme} size={42} />
@@ -162,24 +169,55 @@ export function CallStage({
                       onPress={() => setPipLarge((v) => !v)}
                       accessibilityRole="button"
                       accessibilityLabel={pipLarge ? 'Уменьшить своё превью' : 'Увеличить своё превью'}
-                      style={{ flex: 1, width: '100%', borderRadius: 24, overflow: 'hidden', backgroundColor: '#07070C' }}
+                      style={{
+                        flex: 1,
+                        width: '100%',
+                        borderRadius: 24,
+                        overflow: 'hidden',
+                        backgroundColor: '#07070C',
+                        borderWidth: remoteSpeaking ? 2 : 0,
+                        borderColor: theme.accent,
+                      }}
                     >
                       <CallVideoView info={camera.remote} />
                     </Pressable>
                   ) : (
-                    <View
-                      style={{
-                        borderRadius: 999,
-                        padding: 5,
-                        borderWidth: remoteSpeaking ? 3 : 0,
-                        borderColor: theme.accent,
-                        shadowColor: theme.accent,
-                        shadowOpacity: remoteSpeaking ? 0.45 : 0,
-                        shadowRadius: 18,
-                        shadowOffset: { width: 0, height: 0 },
-                      }}
-                    >
-                      <Avatar name={title} avatar={avatar} size={150} />
+                    <View style={{ width: 172, height: 172, alignItems: 'center', justifyContent: 'center' }}>
+                      {/* Пульсирующее кольцо: видно, что собеседник говорит (isSpeaking из LiveKit). */}
+                      <SpeakingPulse active={remoteSpeaking} size={172} radius={86} color={theme.accent} />
+                      <View
+                        style={{
+                          borderRadius: 999,
+                          padding: 5,
+                          borderWidth: remoteSpeaking ? 3 : 0,
+                          borderColor: theme.accent,
+                          shadowColor: theme.accent,
+                          shadowOpacity: remoteSpeaking ? 0.45 : 0,
+                          shadowRadius: 18,
+                          shadowOffset: { width: 0, height: 0 },
+                        }}
+                      >
+                        <Avatar name={remote?.name || title} avatar={remoteAvatar} size={150} />
+                        {remoteMuted ? (
+                          <View
+                            style={{
+                              position: 'absolute',
+                              right: 4,
+                              bottom: 4,
+                              width: 34,
+                              height: 34,
+                              borderRadius: 17,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              backgroundColor: theme.surface,
+                              borderWidth: 1,
+                              borderColor: theme.line,
+                            }}
+                          >
+                            <Ionicons name="mic-off" size={17} color={remote?.modMuted ? theme.danger : theme.textSecondary} />
+                          </View>
+                        ) : null}
+                      </View>
                     </View>
                   )}
                   {camera.local ? (
@@ -297,7 +335,7 @@ export function CallStage({
             </View>
 
             <View style={{ flex: 1 }}>
-              <GroupCallGrid participants={participants} theme={theme} onParticipantPress={onSelectParticipant} />
+              <GroupCallGrid participants={participants} theme={theme} avatars={avatars} onParticipantPress={onSelectParticipant} />
             </View>
 
             {screenShare.active ? (

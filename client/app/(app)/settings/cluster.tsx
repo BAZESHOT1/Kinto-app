@@ -1,16 +1,14 @@
 /**
- * «Сервер и сеть»: живой статус текущего Hub.
+ * «Сервер и сеть»: живой статус всего флота серверов.
  *
- * Честность данных:
- *  - проверяем только тот сервер, к которому реально подключён клиент
- *    (`apiBase`): другие узлы кластера клиенту неизвестны, их здоровье
- *    смотрит сам Hub;
- *  - «доступен» = GET /health ответил 2xx и `ok:true` (Hub проверяет БД);
- *  - задержка измерена вокруг самого запроса, версия и время — из ответа;
- *  - «последняя успешная связь» — время последнего удачного опроса, а не
- *    выдуманная метка синхронизации;
- *  - опрос идёт только пока карточка на экране: react-query refetchInterval
- *    30 с, `enabled` привязан к фокусу экрана.
+ * Честность и приватность:
+ *  - клиент знает только свой base URL, поэтому Hub сам опрашивает соседей и
+ *    отдаёт санитизированный ответ GET /v1/status/fleet: без адресов, доменов и
+ *    имён узлов, только нейтральные метки «Сервер 1..N»;
+ *  - по каждому серверу: Hub (онлайн, версия, задержка), база (роль, состояние,
+ *    лаг реплики в МБ); отдельно — сборщик прошивок (доступен, платы, очередь);
+ *  - опрос идёт только пока экран в фокусе и приложение активно (15 с);
+ *    кнопка в шапке обновляет вручную.
  */
 import React from 'react';
 import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -18,62 +16,210 @@ import { Ionicons } from '@expo/vector-icons';
 import { useIsFocused } from '@react-navigation/native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTheme } from '../../../src/theme/useTheme';
-import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../../src/components/settings/SettingsUI';
+import { GlassCard, SettingsPage, SettingsSection } from '../../../src/components/settings/SettingsUI';
 import { HeaderIconButton, SettingsDivider } from '../../../src/components/settings/SettingsWidgets';
-import { api, apiBase } from '../../../src/data/api';
-import { useStore } from '../../../src/state/useStore';
+import { SkeletonBlock } from '../../../src/components/skeletons/Skeleton';
+import { api, type FleetServerStatus, type FleetStatus } from '../../../src/data/api';
 
-interface HubHealth {
-  ok: boolean;
-  service?: string;
-  version?: string;
-  serverTime?: string;
-  latencyMs: number;
-  checkedAt: number;
-}
+type Tone = 'ok' | 'warn' | 'bad' | 'idle';
 
-/** GET /health с жёстким таймаутом 6 с: зависший Hub не должен держать спиннер. */
-async function fetchHubHealth(signal?: AbortSignal): Promise<HubHealth> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6_000);
-  const onAbort = () => controller.abort();
-  signal?.addEventListener?.('abort', onAbort);
-  const started = Date.now();
-  try {
-    const res = await fetch(`${apiBase}/health`, {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    const latencyMs = Date.now() - started;
-    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) throw new Error(`health_${res.status}`);
-    return {
-      ok: body.ok === true,
-      service: typeof body.service === 'string' ? body.service : undefined,
-      version: typeof body.version === 'string' ? body.version : undefined,
-      serverTime: typeof body.time === 'string' ? body.time : undefined,
-      latencyMs,
-      checkedAt: Date.now(),
-    };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener?.('abort', onAbort);
+function toneColor(theme: ReturnType<typeof useTheme>, tone: Tone): string {
+  switch (tone) {
+    case 'ok':
+      return theme.success;
+    case 'warn':
+      return theme.warning;
+    case 'bad':
+      return theme.danger;
+    default:
+      return theme.textDisabled;
   }
 }
 
-function formatClock(ms: number): string {
-  if (!ms) return 'ещё не было';
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+/** Цветная точка статуса: единственный «светофор» строки. */
+function StatusDot({ tone }: { tone: Tone }) {
+  const theme = useTheme();
+  return <View style={[styles.dot, { backgroundColor: toneColor(theme, tone) }]} />;
 }
 
-function formatNumber(n: number): string {
-  try {
-    return new Intl.NumberFormat('ru-RU').format(n);
-  } catch {
-    return String(n);
-  }
+/** Строка карточки: иконка, подпись и значение с цветной точкой. */
+function FleetRow({
+  icon,
+  title,
+  subtitle,
+  tone,
+  value,
+}: {
+  icon: keyof typeof Ionicons.glyphMap;
+  title: string;
+  subtitle?: string;
+  tone: Tone;
+  value: string;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={styles.row}>
+      <View style={[styles.rowIcon, { backgroundColor: theme.accentSoft }]}>
+        <Ionicons name={icon} size={16} color={theme.accent} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600' }}>
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text numberOfLines={2} style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1.5 }}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      <View style={styles.valueWrap}>
+        <StatusDot tone={tone} />
+        <Text numberOfLines={2} style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700', flexShrink: 1 }}>
+          {value}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+const DB_STATE: Record<string, string> = {
+  primary: 'основная',
+  streaming: 'поток',
+  lagging: 'отстаёт',
+  running: 'работает',
+  unknown: 'неизвестно',
+};
+
+function dbTone(server: FleetServerStatus): Tone {
+  if (!server.db) return 'idle';
+  if (server.db.role === 'leader') return 'ok';
+  if (server.db.state === 'lagging') return 'warn';
+  if (server.db.role === 'replica') return 'ok';
+  return 'idle';
+}
+
+function dbValue(server: FleetServerStatus): string {
+  const db = server.db;
+  if (!db) return 'нет данных';
+  const role = db.role === 'leader' ? 'лидер' : db.role === 'replica' ? 'реплика' : db.role || 'роль?';
+  const state = DB_STATE[db.state] ?? db.state;
+  // Лаг показываем только реплике: у лидера он всегда нулевой и только шумит.
+  const lag = db.role === 'replica' && db.lagMb !== null ? ` · лаг ${db.lagMb} МБ` : '';
+  return `${role} · ${state}${lag}`;
+}
+
+function hubTone(server: FleetServerStatus): Tone {
+  if (server.hub.online === null) return 'idle';
+  return server.hub.online ? 'ok' : 'bad';
+}
+
+function hubValue(server: FleetServerStatus): string {
+  if (server.hub.online === null) return 'не проверялся';
+  if (!server.hub.online) return 'недоступен';
+  const parts = [
+    server.hub.version ? `v${server.hub.version}` : null,
+    server.hub.latencyMs !== null ? `${server.hub.latencyMs} мс` : null,
+  ].filter(Boolean);
+  return parts.length ? parts.join(' · ') : 'онлайн';
+}
+
+function ServerCard({ server }: { server: FleetServerStatus }) {
+  const theme = useTheme();
+  const roleTone = dbTone(server);
+  const roleLabel = server.db?.role === 'leader' ? 'ЛИДЕР БД' : server.db?.role === 'replica' ? 'РЕПЛИКА' : 'СЕРВЕР';
+  return (
+    <GlassCard style={styles.card}>
+      <View style={styles.cardHead}>
+        <View style={[styles.dot, { backgroundColor: toneColor(theme, hubTone(server)) }]} />
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800', flex: 1 }}>
+          {server.label}
+        </Text>
+        <View
+          style={[
+            styles.roleChip,
+            { backgroundColor: roleTone === 'ok' ? theme.accentSoft : theme.surfacePressed },
+          ]}
+        >
+          <Text
+            style={{
+              color: roleTone === 'ok' ? theme.accent : theme.textSecondary,
+              fontSize: 9.5,
+              fontWeight: '800',
+              letterSpacing: 0.4,
+            }}
+          >
+            {roleLabel}
+          </Text>
+        </View>
+      </View>
+      <SettingsDivider />
+      <FleetRow
+        icon="server-outline"
+        title="Hub"
+        subtitle="Версия и время ответа"
+        tone={hubTone(server)}
+        value={hubValue(server)}
+      />
+      <SettingsDivider />
+      <FleetRow
+        icon="layers-outline"
+        title="База данных"
+        subtitle="Роль, состояние и лаг репликации"
+        tone={dbTone(server)}
+        value={dbValue(server)}
+      />
+    </GlassCard>
+  );
+}
+
+function BuilderCard({ builder }: { builder: FleetStatus['builder'] }) {
+  const theme = useTheme();
+  const boards = builder.boards.length ? builder.boards.join(', ') : 'нет данных';
+  return (
+    <GlassCard style={styles.card}>
+      <View style={styles.cardHead}>
+        <View style={[styles.dot, { backgroundColor: toneColor(theme, builder.available ? 'ok' : 'bad') }]} />
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800', flex: 1 }}>
+          Сборщик прошивок
+        </Text>
+        <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>
+          {builder.available ? 'ДОСТУПЕН' : 'НЕДОСТУПЕН'}
+        </Text>
+      </View>
+      <SettingsDivider />
+      <FleetRow
+        icon="hardware-chip-outline"
+        title="Платы"
+        subtitle="Чипы, которые умеет собирать флот"
+        tone={builder.boards.length ? 'ok' : 'idle'}
+        value={boards}
+      />
+      <SettingsDivider />
+      <FleetRow
+        icon="layers-outline"
+        title="Очередь"
+        subtitle="Активные сборки и ожидающие"
+        tone={builder.queue.active > 0 ? 'warn' : builder.available ? 'ok' : 'bad'}
+        value={`${builder.queue.active} в работе · ${builder.queue.queued} ждут`}
+      />
+    </GlassCard>
+  );
+}
+
+function FleetSkeleton() {
+  return (
+    <>
+      {[0, 1].map((i) => (
+        <GlassCard key={i} style={styles.card}>
+          <View style={{ padding: 14, gap: 10 }}>
+            <SkeletonBlock width="36%" height={14} radius={7} />
+            <SkeletonBlock width="74%" height={11} radius={6} />
+            <SkeletonBlock width="58%" height={11} radius={6} />
+          </View>
+        </GlassCard>
+      ))}
+    </>
+  );
 }
 
 /** Приложение на переднем плане: в фоне опрос останавливаем, даже если экран «виден» стеку. */
@@ -92,181 +238,78 @@ function ClusterContent() {
   const appActive = useAppActive();
   // «Карточка видима» = экран в фокусе и приложение не свёрнуто.
   const visible = focused && appActive;
-  const online = useStore((s) => s.transportOnline);
-  const known = useStore((s) => s.transportKnown);
-  const moduleLink = useStore((s) => s.transportModule);
 
-  const health = useQuery({
-    queryKey: ['cluster', 'health', apiBase],
-    queryFn: ({ signal }) => fetchHubHealth(signal),
+  const fleet = useQuery({
+    queryKey: ['cluster', 'fleet'],
+    queryFn: () => api.fleetStatus(),
     enabled: visible,
-    refetchInterval: visible ? 30_000 : false,
+    refetchInterval: visible ? 15_000 : false,
     retry: 1,
-    staleTime: 15_000,
+    staleTime: 10_000,
   });
 
-  const stats = useQuery({
-    queryKey: ['cluster', 'stats', apiBase],
-    queryFn: () => api.stats(),
-    enabled: visible && health.data?.ok === true,
-    refetchInterval: visible ? 30_000 : false,
-    retry: 0,
-    staleTime: 15_000,
-  });
-
-  const connection = online
-    ? 'Интернет (Hub)'
-    : moduleLink
-      ? moduleLink.gateway
-        ? 'kMesh через шлюз'
-        : 'kMesh напрямую'
-      : known
-        ? 'Нет связи'
-        : 'Проверяется…';
-
-  const reachable = health.data?.ok === true;
-  const statusColor = health.isError || health.data?.ok === false ? theme.danger : reachable ? theme.accent : theme.textDisabled;
-  const statusTitle = health.isLoading
-    ? 'Проверяем Hub…'
-    : health.isError
-      ? 'Hub не отвечает'
-      : reachable
-        ? 'Hub работает'
-        : 'Hub отвечает с ошибкой';
-  const statusNote = health.isError
-    ? 'Нет ответа на /health: проверьте интернет или подключение модуля.'
-    : reachable
-      ? 'Ответил на /health и подтвердил доступ к базе данных.'
-      : health.data
-        ? 'Сервер ответил, но сообщил, что база данных недоступна.'
-        : 'Ждём первый ответ сервера.';
+  const servers = fleet.data?.servers ?? [];
 
   return (
     <>
-      {/* --------------------------------------------------- статус Hub ---- */}
-      <SettingsSection title="Текущий Hub" delay={0}>
-        <GlassCard>
-          <View style={styles.head}>
-            <View style={[styles.dot, { backgroundColor: statusColor }]} />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '800' }}>{statusTitle}</Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 17, marginTop: 2 }}>
-                {statusNote}
+      <SettingsSection title="Серверы">
+        {fleet.isLoading ? (
+          <FleetSkeleton />
+        ) : fleet.isError && !fleet.data ? (
+          <GlassCard style={styles.card}>
+            <View style={styles.state}>
+              <Ionicons name="cloud-offline-outline" size={26} color={theme.warning} />
+              <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '700' }}>Статус недоступен</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5, textAlign: 'center', lineHeight: 17 }}>
+                Hub не ответил на запрос статуса. Проверьте соединение и повторите.
+              </Text>
+              <Pressable
+                onPress={() => void fleet.refetch()}
+                accessibilityRole="button"
+                accessibilityLabel="Повторить запрос статуса"
+                style={({ pressed }) => [
+                  styles.retry,
+                  { borderColor: theme.line, backgroundColor: pressed ? theme.surfacePressed : theme.surface },
+                ]}
+              >
+                <Ionicons name="refresh-outline" size={16} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>Повторить</Text>
+              </Pressable>
+            </View>
+          </GlassCard>
+        ) : servers.length ? (
+          servers.map((server) => <ServerCard key={server.label} server={server} />)
+        ) : (
+          <GlassCard style={styles.card}>
+            <View style={styles.state}>
+              <Ionicons name="server-outline" size={26} color={theme.textDisabled} />
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5, textAlign: 'center' }}>
+                Hub не вернул ни одного сервера.
               </Text>
             </View>
-          </View>
-          <SettingsDivider />
-          <SettingsRow
-            icon="server-outline"
-            title="Адрес"
-            subtitle={apiBase}
-            right={health.data?.version ? (
-              <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>v{health.data.version}</Text>
-            ) : undefined}
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="pulse-outline"
-            title="Задержка"
-            subtitle="Время ответа /health этого сервера"
-            right={
-              <Text style={{ color: health.isError ? theme.danger : theme.textPrimary, fontSize: 14, fontWeight: '700' }}>
-                {health.data ? `${health.data.latencyMs} мс` : '—'}
-              </Text>
-            }
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="layers-outline"
-            title="База данных"
-            subtitle="Проверяется самим Hub в /health"
-            right={
-              <Text style={{ color: reachable ? theme.accent : theme.danger, fontSize: 13, fontWeight: '700' }}>
-                {health.isLoading ? '…' : reachable ? 'OK' : 'Нет'}
-              </Text>
-            }
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="wifi-outline"
-            title="Режим связи"
-            subtitle="Как это устройство сейчас достаёт сервер"
-            right={<Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>{connection}</Text>}
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="time-outline"
-            title="Последняя успешная связь"
-            subtitle="Последний удачный опрос Hub (обновляется каждые 30 с)"
-            right={
-              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-                {formatClock(health.dataUpdatedAt)}
-              </Text>
-            }
-          />
-        </GlassCard>
-        <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
-          Показан только сервер, к которому подключён клиент. Остальные узлы кластера проверяет
-          сам Hub; с телефона их адреса неизвестны.
-        </Text>
+          </GlassCard>
+        )}
       </SettingsSection>
 
-      {/* ------------------------------------------------- статистика ---- */}
-      <SettingsSection title="Сеть" delay={40}>
-        <GlassCard>
-          {stats.isLoading ? (
-            <SettingsRow icon="cloud-outline" title="Статистика" subtitle="Запрашиваем у Hub…" />
-          ) : stats.isError ? (
-            <SettingsRow
-              icon="cloud-offline-outline"
-              title="Статистика недоступна"
-              subtitle="Hub не отдал /v1/stats — статус выше всё равно актуален"
-            />
-          ) : (
-            <>
-              <SettingsRow
-                icon="people-outline"
-                title="Пользователи"
-                subtitle="Активные аккаунты"
-                right={<Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>{formatNumber(stats.data?.users ?? 0)}</Text>}
-              />
-              <SettingsDivider />
-              <SettingsRow
-                icon="cube-outline"
-                title="Узлы хранения"
-                subtitle="Онлайн из всех"
-                right={
-                  <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>
-                    {stats.data?.nodes.online ?? 0} / {stats.data?.nodes.total ?? 0}
-                  </Text>
-                }
-              />
-              <SettingsDivider />
-              <SettingsRow
-                icon="chatbubbles-outline"
-                title="Сообщения"
-                subtitle={`${formatNumber(stats.data?.objects ?? 0)} объектов в хранилище`}
-                right={<Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>{formatNumber(stats.data?.messages ?? 0)}</Text>}
-              />
-            </>
-          )}
-        </GlassCard>
+      <SettingsSection title="Сборщик прошивок">
+        {fleet.isLoading ? (
+          <FleetSkeleton />
+        ) : fleet.data ? (
+          <BuilderCard builder={fleet.data.builder} />
+        ) : (
+          <GlassCard style={styles.card}>
+            <View style={styles.state}>
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Данных о сборщике нет.</Text>
+            </View>
+          </GlassCard>
+        )}
       </SettingsSection>
 
-      {health.isError ? (
-        <Pressable
-          onPress={() => void health.refetch()}
-          accessibilityRole="button"
-          accessibilityLabel="Повторить проверку Hub"
-          style={({ pressed }) => [
-            styles.retry,
-            { borderColor: theme.line, backgroundColor: pressed ? theme.surfacePressed : theme.surface },
-          ]}
-        >
-          <Ionicons name="refresh-outline" size={16} color={theme.accent} />
-          <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>Проверить ещё раз</Text>
-        </Pressable>
-      ) : null}
+      <Text style={[styles.note, { color: theme.textSecondary }]}>
+        Адреса серверов не показываются: Hub проверяет весь флот сам и отдаёт только версии, роли и цифры.
+        Список обновляется каждые 15 секунд, пока экран открыт и приложение активно.
+        {fleet.data?.checkedAt ? ` Проверено: ${new Date(fleet.data.checkedAt).toLocaleTimeString('ru-RU')}.` : ''}
+      </Text>
     </>
   );
 }
@@ -275,7 +318,7 @@ export default function ClusterScreen() {
   return (
     <SettingsPage
       title="Сервер и сеть"
-      subtitle="Живой статус Hub, к которому подключено устройство"
+      subtitle="Статус серверов, базы данных и сборщика прошивок"
       right={<ClusterRefresh />}
     >
       <ClusterContent />
@@ -283,7 +326,7 @@ export default function ClusterScreen() {
   );
 }
 
-/** Кнопка обновления в шапке: переиспользует refetch обеих карточек. */
+/** Кнопка обновления в шапке: перечитывает статус флота. */
 function ClusterRefresh() {
   const queryClient = useQueryClient();
   return (
@@ -298,8 +341,14 @@ function ClusterRefresh() {
 }
 
 const styles = StyleSheet.create({
-  head: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 },
-  dot: { width: 12, height: 12, borderRadius: 6 },
+  card: { marginBottom: 10 },
+  cardHead: { flexDirection: 'row', alignItems: 'center', gap: 9, padding: 12 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 11, paddingHorizontal: 10, paddingVertical: 10, minHeight: 48 },
+  rowIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  valueWrap: { flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '58%' },
+  dot: { width: 9, height: 9, borderRadius: 4.5 },
+  roleChip: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 },
+  state: { alignItems: 'center', gap: 7, padding: 18 },
   retry: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -307,6 +356,9 @@ const styles = StyleSheet.create({
     gap: 7,
     borderWidth: 1,
     borderRadius: 12,
-    paddingVertical: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    marginTop: 4,
   },
+  note: { fontSize: 11.5, lineHeight: 16, paddingHorizontal: 4, marginTop: -4 },
 });

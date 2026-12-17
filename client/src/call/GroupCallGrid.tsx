@@ -2,16 +2,19 @@
  * Адаптивная сетка участников группового звонка:
  * 1 участник — крупная плитка, 2–4 — две колонки, 5+ — три колонки,
  * при активном говорящем в звонке на 3+ человека он выносится в «спотлайт»
- * сверху, остальные уезжают в горизонтальную ленту. Видео-плитка рисуется,
- * только если вызывающий передал готовый элемент в `video` (сейчас видеотреков
- * в звонке нет: avatar-плитка — честное состояние по умолчанию).
+ * сверху, остальные уезжают в горизонтальную ленту. Плитка показывает настоящее
+ * фото участника (avatar по identity, иначе инициалы), имя, значок выключенного
+ * микрофона и пульсирующее кольцо, когда участник говорит. Видео-плитка рисуется,
+ * только если вызывающий передал готовый элемент в `video`.
  */
 import React from 'react';
 import { Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Avatar } from '../components/Avatar';
+import type { AvatarInfo } from '../data/api';
 import type { Theme } from '../theme/theme';
 import type { CallParticipantView } from './room';
+import { SpeakingPulse } from './CallVisuals';
 
 /** Участник звонка + необязательный готовый видеоэлемент (будущий видеотрек). */
 export type CallParticipantTile = CallParticipantView & { video?: React.ReactNode };
@@ -22,6 +25,7 @@ function Tile({
   width,
   height,
   compact = false,
+  avatar,
   onPress,
 }: {
   p: CallParticipantTile;
@@ -29,6 +33,8 @@ function Tile({
   width?: number;
   height?: number;
   compact?: boolean;
+  /** Аватарка участника по identity; нет/ошибка загрузки — инициалы. */
+  avatar?: AvatarInfo | null;
   onPress?: () => void;
 }) {
   const speaking = p.speaking && !p.muted && !p.modMuted;
@@ -62,7 +68,9 @@ function Tile({
           borderColor: theme.accent,
         }}
       >
-        {p.video ?? <Avatar name={p.name} size={avatarSize} />}
+        {/* Пульс вокруг аватарки: участник говорит (isSpeaking из LiveKit). */}
+        <SpeakingPulse active={speaking} size={avatarSize + 6} radius={(avatarSize + 6) / 2} color={theme.accent} />
+        {p.video ?? <Avatar name={p.name} avatar={avatar} size={avatarSize} />}
         {p.muted || p.modMuted ? (
           <View
             style={{
@@ -103,10 +111,13 @@ const StyleSheetHairline = 1;
 export function GroupCallGrid({
   participants,
   theme,
+  avatars,
   onParticipantPress,
 }: {
   participants: CallParticipantTile[];
   theme: Theme;
+  /** Аватарки участников по identity (userId). */
+  avatars?: Record<string, AvatarInfo | null>;
   onParticipantPress?: (id: string) => void;
 }) {
   const { width: winWidth } = useWindowDimensions();
@@ -129,10 +140,10 @@ export function GroupCallGrid({
     const mainHeight = Math.max(190, Math.min(340, Math.round(contentWidth * 0.56)));
     return (
       <View style={{ flex: 1, width: '100%', maxWidth: 720, alignSelf: 'center', paddingHorizontal: 16, gap: 10 }}>
-        <Tile p={speaker} theme={theme} width={contentWidth} height={mainHeight} onPress={press(speaker)} />
+        <Tile p={speaker} theme={theme} width={contentWidth} height={mainHeight} avatar={avatars?.[speaker.id]} onPress={press(speaker)} />
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 2 }}>
           {others.map((p) => (
-            <Tile key={p.id} p={p} theme={theme} width={92} height={112} compact onPress={press(p)} />
+            <Tile key={p.id} p={p} theme={theme} width={92} height={112} compact avatar={avatars?.[p.id]} onPress={press(p)} />
           ))}
         </ScrollView>
       </View>
@@ -147,7 +158,7 @@ export function GroupCallGrid({
     <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingVertical: 8 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap }}>
         {participants.map((p) => (
-          <Tile key={p.id} p={p} theme={theme} width={tileWidth} height={tileHeight} onPress={press(p)} />
+          <Tile key={p.id} p={p} theme={theme} width={tileWidth} height={tileHeight} avatar={avatars?.[p.id]} onPress={press(p)} />
         ))}
       </View>
     </ScrollView>

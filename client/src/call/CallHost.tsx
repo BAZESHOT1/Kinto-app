@@ -8,10 +8,10 @@
  */
 import { playCallConnect, playCallLeave, playMic, startLoop, stopLoop } from './callSounds';
 import React from 'react';
-import { BackHandler, Platform, StyleSheet, View } from 'react-native';
+import { BackHandler, PermissionsAndroid, Platform, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useTheme';
-import { api, type AvatarInfo } from '../data/api';
+import { api, type AvatarInfo, type ChatMember } from '../data/api';
 import { useStore } from '../state/useStore';
 import { useCallStore, type CallSession } from './callStore';
 import { startMeshVoice, type MeshVoiceHandle } from './meshVoice';
@@ -27,12 +27,14 @@ import { CallPill } from './CallPill';
 import { AudioRouteSheet } from './CallVisuals';
 import { useCallQuality } from './callQuality';
 import {
+  canShareScreen,
   joinCallRoom,
   type CallParticipantView,
   type CallPhase,
   type CallRoomHandle,
   type CallVideoState,
 } from './room';
+import { ScreenShareView } from './ScreenShareView';
 
 const ERRORS: Record<string, string> = {
   calls_unavailable: 'Звонки временно недоступны',
@@ -73,26 +75,21 @@ async function pickReachableServer(): Promise<string | undefined> {
 
 const fmt = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
-/** Видео демонстрации экрана. Только web: на телефонах отдельный RTCView не подключён. */
-function ScreenShareVideo({ track }: { track: MediaStreamTrack | null }) {
-  const ref = React.useRef<HTMLVideoElement | null>(null);
-  React.useEffect(() => {
-    const el = ref.current;
-    if (!el || Platform.OS !== 'web' || !track) return undefined;
-    el.srcObject = new MediaStream([track]);
-    void el.play().catch(() => undefined);
-    return () => {
-      el.srcObject = null;
-    };
-  }, [track]);
-  if (Platform.OS !== 'web' || !track) return null;
-  return React.createElement('video', {
-    ref,
-    autoPlay: true,
-    playsInline: true,
-    muted: true,
-    style: { width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#07070C' },
-  });
+/**
+ * Android 14+ требует foreground service типа mediaProjection до захвата экрана:
+ * без разрешения FOREGROUND_SERVICE_MEDIA_PROJECTION нативный слой бросит
+ * SecurityException (не ловится из JS). Старые Android работают без сервиса.
+ * Проверка разрешения = проверка сборки: оно появляется в манифесте только вместе
+ * с включённым сервисом демонстрации экрана.
+ */
+async function androidProjectionReady(): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  if (Number(Platform.Version) < 34) return true;
+  try {
+    return await PermissionsAndroid.check('android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION' as never);
+  } catch {
+    return false;
+  }
 }
 
 export function CallHost() {
@@ -133,6 +130,8 @@ function ActiveCall({ session }: { session: CallSession }) {
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [audioOpen, setAudioOpen] = React.useState(false);
   const [chatAvatar, setChatAvatar] = React.useState<AvatarInfo | null>(null);
+  // Аватарки участников чата: экран звонка сопоставляет их с identity участников комнаты.
+  const [memberAvatars, setMemberAvatars] = React.useState<Record<string, AvatarInfo | null>>({});
   const [screenShare, setScreenShare] = React.useState<ScreenShareState>({ supported: false, active: false });
   // Камера 1:1: живые видеотреки, намерение пользователя и занятость захвата.
   const [camera, setCamera] = React.useState<CallVideoState>({ local: null, remote: null });
@@ -154,6 +153,10 @@ function ActiveCall({ session }: { session: CallSession }) {
     void api.getChat(chatId).then((c) => {
       if (!alive) return;
       setChatAvatar(c.avatar ?? null);
+      const members = (c as unknown as { members?: ChatMember[] }).members ?? [];
+      const map: Record<string, AvatarInfo | null> = {};
+      for (const m of members) map[m.userId] = m.avatar ?? null;
+      setMemberAvatars(map);
       const role = (c as unknown as { myRole?: string }).myRole;
       setCanModerate(role === 'owner' || role === 'admin' || role === 'moderator');
     }).catch(() => undefined);
@@ -239,18 +242,17 @@ function ActiveCall({ session }: { session: CallSession }) {
   const bindScreenShare = React.useCallback((room: CallRoomHandle) => {
     unbindScreenRef.current?.();
     unbindScreenRef.current = null;
-    setScreenShare({ supported: Platform.OS === 'web', active: false });
-    if (Platform.OS !== 'web') return;
+    setScreenShare({ supported: canShareScreen, active: false });
     unbindScreenRef.current = room.onScreenShareTrack((info) => {
       if (!info) {
-        setScreenShare((s) => (s.active ? { supported: true, active: false } : s));
+        setScreenShare((s) => (s.active ? { supported: canShareScreen, active: false } : s));
         return;
       }
       setScreenShare({
-        supported: true,
+        supported: canShareScreen,
         active: true,
         viewerName: info.local ? undefined : info.participantName,
-        viewer: <ScreenShareVideo track={info.track} />,
+        viewer: <ScreenShareView info={info} />,
       });
     });
   }, []);
@@ -779,16 +781,24 @@ function ActiveCall({ session }: { session: CallSession }) {
         await room?.setScreenShare(false);
       } catch { /* ниже вернём состояние */ }
       // Удалённую демонстрацию остановить нельзя — оставляем её на экране.
-      setScreenShare((s) => (s.viewerName ? s : { supported: true, active: false }));
+      setScreenShare((s) => (s.viewerName ? s : { supported: canShareScreen, active: false }));
       return;
     }
-    if (Platform.OS !== 'web') {
-      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана доступна только в веб-версии и на ПК' });
+    if (!canShareScreen) {
+      setScreenShare({
+        supported: false,
+        active: false,
+        reason: Platform.OS === 'ios' ? 'На iPhone демонстрация экрана пока недоступна' : 'Демонстрация экрана недоступна на этом устройстве',
+      });
       return;
     }
     const room = roomRef.current;
     if (!room) {
       setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана: звонок ещё не подключён' });
+      return;
+    }
+    if (Platform.OS === 'android' && !(await androidProjectionReady())) {
+      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана станет доступна после обновления приложения' });
       return;
     }
     try {
@@ -801,11 +811,13 @@ function ActiveCall({ session }: { session: CallSession }) {
         supported: true,
         active: false,
         reason: /native_unsupported/.test(code)
-          ? 'Демонстрация экрана доступна только в веб-версии и на ПК'
+          ? 'На этом устройстве демонстрация экрана недоступна'
           : /NotAllowed|Permission/i.test(code)
-            ? 'Разрешите доступ к экрану в браузере'
+            ? Platform.OS === 'android'
+              ? 'Разрешите запись экрана в системном окне'
+              : 'Разрешите доступ к экрану в браузере'
             : /screen_share_unsupported/.test(code)
-              ? 'Браузер не поддерживает демонстрацию экрана'
+              ? 'Устройство не поддерживает демонстрацию экрана'
               : 'Не удалось начать демонстрацию экрана',
       });
     }
@@ -848,13 +860,10 @@ function ActiveCall({ session }: { session: CallSession }) {
           seconds={seconds}
           connected={phase === 'connected'}
           muted={muted}
-          speaker={speaker}
-          showSpeaker={supportsSpeakerToggle}
-          routeSupported={supportsAudioRouteSwitch}
+          participants={participants.length}
           onExpand={() => useCallStore.getState().setMinimized(false)}
           onToggleMute={() => void toggleMute()}
-          onToggleSpeaker={() => void toggleSpeaker()}
-          onOpenRoute={() => void openRoute()}
+          onEnd={() => void leave(true)}
         />
       ) : (
         <View style={[StyleSheet.absoluteFill, { zIndex: 9990, elevation: 9990 }]}>
@@ -863,6 +872,7 @@ function ActiveCall({ session }: { session: CallSession }) {
             insets={insets}
             title={title}
             avatar={chatAvatar}
+            avatars={memberAvatars}
             status={status}
             participants={participants}
             muted={muted}
@@ -898,6 +908,7 @@ function ActiveCall({ session }: { session: CallSession }) {
       />
       <ParticipantSheet
         participant={participants.find((p) => p.id === selectedId) ?? null}
+        avatar={selectedId ? memberAvatars[selectedId] ?? null : null}
         canModerate={canModerate}
         onClose={() => setSelectedId(null)}
         onVolume={setVolume}

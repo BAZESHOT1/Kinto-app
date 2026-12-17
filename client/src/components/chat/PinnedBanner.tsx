@@ -1,18 +1,26 @@
-import { Plate } from './Plate';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { bubblePalette } from './bubbleTokens';
 
 /**
- * Плашка закреплённого сообщения под шапкой (Telegram-style): иконка, подпись
- * «Закреплённое сообщение», одна строка сниппета с иконкой типа вложения.
- * Тап ведёт к сообщению, крестик открепляет (только при наличии права).
+ * Плашка закреплённого сообщения под шапкой (Telegram-style): одна строка
+ * «отправитель · иконка вложения · сниппет», тап ведёт к сообщению и
+ * подсвечивает его, крестик открепляет (только при наличии права).
+ *
+ * Иконка: контурная канцелярская кнопка `pin-outline`, повёрнутая на 45°.
+ * Это осознанно другой знак, чем залитый `pin` в меню действий и в карточке
+ * закрепа в информации о чате: контур читается легче в тонкой строке, а
+ * наклон повторяет пушпин Telegram. Поворот только у иконки, строка остаётся
+ * ровной.
  *
  * Данные: Hub хранит одно закреплённое сообщение на чат, поэтому count/index
  * сегодня всегда 1. Пропсы count/index/onPrev/onNext уже поддерживают стек,
- * чтобы плашка не переделывалась, когда сервер начнёт отдавать несколько пинов.
+ * чтобы плашка не переделывалась, когда сервер начнёт отдавать несколько пинов:
+ * при count > 1 справа появляются счётчик и оба шеврона, а свайп по строке
+ * листает стек.
  */
 export function PinnedBanner({
   text,
@@ -40,21 +48,36 @@ export function PinnedBanner({
   onUnpin?: () => void;
 }) {
   const theme = useTheme();
+  // Тот же нейтральный пузырь, что у входящих сообщений: плашка живёт в ленте
+  // и не должна выглядеть отдельным стеклянным островом.
+  const palette = bubblePalette(theme);
   const multiple = count > 1;
-  const label = multiple ? `Закреплённое сообщение · ${count}` : 'Закреплённое сообщение';
-  // Свайп по плашке листает стек закреплённых (когда он появится на сервере).
   const touchX = React.useRef<number | null>(null);
   const swiped = React.useRef(false);
+
+  const sideButton = (
+    icon: keyof typeof Ionicons.glyphMap,
+    label: string,
+    onPressSide: () => void,
+  ) => (
+    <Pressable
+      onPress={onPressSide}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={6}
+      style={({ pressed }) => [styles.side, { opacity: pressed ? 0.5 : 1 }]}
+    >
+      <Ionicons name={icon} size={16} color={palette.meta} />
+    </Pressable>
+  );
+
   return (
     <MotiView
       from={{ opacity: 0, translateY: -8 }}
       animate={{ opacity: 1, translateY: 0 }}
       transition={{ type: 'spring', damping: 24, stiffness: 300 }}
-      style={[styles.wrap, { borderColor: theme.line }]}
+      style={[styles.wrap, { backgroundColor: palette.background, borderColor: palette.border }]}
     >
-      <Plate radius={14} style={StyleSheet.absoluteFillObject}>
-        <View />
-      </Plate>
       <Pressable
         onPress={() => {
           if (swiped.current) {
@@ -87,58 +110,39 @@ export function PinnedBanner({
             : undefined
         }
         accessibilityRole="button"
-        accessibilityLabel={multiple ? `Перейти к закреплённому сообщению ${index + 1} из ${count}` : 'Перейти к закреплённому сообщению'}
-        style={({ pressed }) => [styles.body, { backgroundColor: pressed ? theme.surfacePressed : 'transparent' }]}
+        accessibilityLabel={
+          multiple
+            ? `Перейти к закреплённому сообщению ${index + 1} из ${count}`
+            : 'Перейти к закреплённому сообщению'
+        }
+        style={({ pressed }) => [
+          styles.body,
+          { backgroundColor: pressed ? palette.pressed : 'transparent' },
+        ]}
       >
-        <View style={[styles.iconChip, { backgroundColor: theme.accentSoft }]}>
-          <Ionicons name="pin" size={15} color={theme.accent} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={[styles.label, { color: theme.accent }]} numberOfLines={1}>
-            {label}
-            {multiple ? <Text style={{ color: theme.textSecondary, fontWeight: '600' }}>{`  ${index + 1}/${count}`}</Text> : null}
-          </Text>
-          <View style={styles.snippetRow}>
-            {mediaIcon ? <Ionicons name={mediaIcon} size={11} color={theme.textSecondary} /> : null}
-            <Text style={[styles.snippet, { color: theme.textSecondary }]} numberOfLines={1}>
-              {username ? <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>{username}: </Text> : null}
-              {text}
+        <Ionicons name="pin-outline" size={15} color={theme.accent} style={styles.pinIcon} />
+        <View style={styles.line}>
+          {username ? (
+            <Text style={[styles.sender, { color: theme.accent }]} numberOfLines={1}>
+              {username}
             </Text>
-          </View>
+          ) : null}
+          {mediaIcon ? <Ionicons name={mediaIcon} size={12} color={palette.meta} /> : null}
+          <Text style={[styles.snippet, { color: palette.meta }]} numberOfLines={1}>
+            {text}
+          </Text>
         </View>
       </Pressable>
-      {multiple && onNext ? (
-        <Pressable
-          onPress={onNext}
-          accessibilityRole="button"
-          accessibilityLabel="Следующее закреплённое сообщение"
-          hitSlop={6}
-          style={({ pressed }) => [styles.side, { opacity: pressed ? 0.5 : 1 }]}
-        >
-          <Ionicons name="chevron-forward" size={16} color={theme.textSecondary} />
-        </Pressable>
-      ) : multiple && onPrev ? (
-        <Pressable
-          onPress={onPrev}
-          accessibilityRole="button"
-          accessibilityLabel="Предыдущее закреплённое сообщение"
-          hitSlop={6}
-          style={({ pressed }) => [styles.side, { opacity: pressed ? 0.5 : 1 }]}
-        >
-          <Ionicons name="chevron-back" size={16} color={theme.textSecondary} />
-        </Pressable>
+      {multiple ? (
+        <>
+          <Text style={[styles.counter, { color: palette.meta }]}>
+            {index + 1}/{count}
+          </Text>
+          {onPrev ? sideButton('chevron-back', 'Предыдущее закреплённое сообщение', onPrev) : null}
+          {onNext ? sideButton('chevron-forward', 'Следующее закреплённое сообщение', onNext) : null}
+        </>
       ) : null}
-      {onUnpin ? (
-        <Pressable
-          onPress={onUnpin}
-          accessibilityRole="button"
-          accessibilityLabel="Открепить сообщение"
-          hitSlop={8}
-          style={({ pressed }) => [styles.side, { opacity: pressed ? 0.5 : 1 }]}
-        >
-          <Ionicons name="close" size={17} color={theme.textSecondary} />
-        </Pressable>
-      ) : null}
+      {onUnpin ? sideButton('close', 'Открепить сообщение', onUnpin) : null}
     </MotiView>
   );
 }
@@ -147,16 +151,27 @@ const styles = StyleSheet.create({
   wrap: {
     marginHorizontal: 10,
     marginTop: 8,
-    borderRadius: 14,
-    borderWidth: 1,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
     overflow: 'hidden',
   },
-  body: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6, paddingLeft: 8, paddingRight: 4 },
-  iconChip: { width: 30, height: 30, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
-  label: { fontSize: 11.5, fontWeight: '800' },
-  snippetRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 1 },
-  snippet: { fontSize: 12.5, flexShrink: 1 },
-  side: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
+  body: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    minHeight: 40,
+    paddingVertical: 6,
+    paddingLeft: 10,
+    paddingRight: 4,
+  },
+  pinIcon: { transform: [{ rotate: '45deg' }] },
+  line: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  sender: { fontSize: 13, fontWeight: '800', flexShrink: 1, maxWidth: '45%' },
+  snippet: { fontSize: 13, flexShrink: 1 },
+  counter: { fontSize: 11, fontWeight: '700', fontVariant: ['tabular-nums'], marginRight: 2 },
+  side: { width: 30, height: 38, alignItems: 'center', justifyContent: 'center' },
 });

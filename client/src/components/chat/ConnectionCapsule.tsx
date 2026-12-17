@@ -35,7 +35,6 @@ import {
   Text,
   useWindowDimensions,
   View,
-  type LayoutChangeEvent,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import Reanimated, {
@@ -125,7 +124,15 @@ const ROLE_LABEL: Record<string, string> = {
 /** Канал общей сети SG-MESH (прошивка: KL_MESH_CHANNEL 11). */
 const MESH_CHANNEL = 11;
 
-/** Замер высоты + пружинная анимация раскрытия (height/opacity, Reanimated). */
+/**
+ * Замер высоты + пружинная анимация раскрытия (height/opacity, Reanimated).
+ *
+ * Высоту задаёт вызывающий через setContentHeight: раньше она снималась
+ * onLayout с содержимого ВНУТРИ анимированного контейнера, и пока панель была
+ * закрыта (height 0), лэйаут отдавал высоту обрезанного вьюпорта, а не
+ * контента. Панель раскрывалась в одну строку. Теперь высота приходит из
+ * contentSize вложенного ScrollView (он не зависит от вьюпорта).
+ */
 export function useCollapsibleHeight(open: boolean) {
   const motionScale = useMotionScale();
   const [contentHeight, setContentHeight] = useState(0);
@@ -150,12 +157,12 @@ export function useCollapsibleHeight(open: boolean) {
     [contentHeight],
   );
 
-  const onContentLayout = (e: LayoutChangeEvent) => {
-    const h = e.nativeEvent.layout.height;
-    if (h > 0 && Math.abs(h - contentHeight) > 0.5) setContentHeight(h);
-  };
+  const onContentHeight = React.useCallback((height: number) => {
+    const h = Math.max(0, Math.round(height));
+    setContentHeight((prev) => (h > 0 && Math.abs(prev - h) > 0.5 ? h : prev));
+  }, []);
 
-  return { style, onContentLayout };
+  return { style, setContentHeight: onContentHeight };
 }
 
 /* --------------------------------------------------------- данные модуля -- */
@@ -619,6 +626,9 @@ export function ConnectionDetails({
   const { height: windowHeight } = useWindowDimensions();
   // На низком экране панель не должна занимать пол-чата: скролл внутри карточки.
   const scrollMax = Math.max(180, Math.min(340, Math.round(windowHeight * 0.42)));
+  // Внешняя рамка карточки: paddingTop 8 у detailsMeasure + paddingVertical 12
+  // у Glass. Высота анимируемой панели = контент (не больше scrollMax) + это.
+  const CARD_CHROME = 8 + 12 * 2;
   const collapsible = useCollapsibleHeight(expanded);
   const userId = useStore((s) => s.session?.userId ?? '');
   const online = useStore((s) => s.transportOnline);
@@ -669,7 +679,7 @@ export function ConnectionDetails({
       accessibilityElementsHidden={!expanded}
       importantForAccessibility={expanded ? 'auto' : 'no-hide-descendants'}
     >
-      <View onLayout={collapsible.onContentLayout} style={styles.detailsMeasure}>
+      <View style={styles.detailsMeasure}>
         <Glass radius={18} fill={GLASS_FILL_DOCK} priority="high" style={styles.detailsCard}>
           <ScrollView
             style={[styles.detailsScroll, { maxHeight: scrollMax }]}
@@ -677,6 +687,9 @@ export function ConnectionDetails({
             showsVerticalScrollIndicator={false}
             nestedScrollEnabled
             bounces={false}
+            onContentSizeChange={(_width, height) =>
+              collapsible.setContentHeight(Math.min(height, scrollMax) + CARD_CHROME)
+            }
           >
             <View style={styles.detailsMain}>
               {state.modules.map((m) => (

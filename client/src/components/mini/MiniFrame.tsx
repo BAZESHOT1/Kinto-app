@@ -172,7 +172,11 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   React.useEffect(() => {
     const send = (msg: Record<string, unknown>) => ref.current?.contentWindow?.postMessage({ kinto: 1, ...msg }, origin);
     const onMessage = async (e: MessageEvent) => {
-      if (e.source !== ref.current?.contentWindow || e.origin !== origin) return;
+      // origin нормализуем как URL: запись mini_apps.origin в БД может хранить
+      // 'https://host/' с хвостовым слэшем, а e.origin браузера всегда 'https://host'.
+      let expectedOrigin = origin;
+      try { expectedOrigin = new URL(origin).origin; } catch { /* кривой origin — сравниваем как есть */ }
+      if (e.source !== ref.current?.contentWindow || e.origin !== expectedOrigin) return;
       const d = e.data as { kinto?: number; type?: string; id?: unknown; method?: unknown; params?: unknown; fromHost?: unknown } | null;
       if (!d || d.kinto !== 1) return;
       if (d.type === 'close') onClose();

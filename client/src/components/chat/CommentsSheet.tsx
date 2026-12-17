@@ -494,7 +494,7 @@ export function CommentsScreen({
       ? `Найдено: ${filtered.length}`
       : count > 0
         ? commentsLabel(count)
-        : 'Комментарии';
+        : '';
 
   /* ---------------------------------------------------------------- разметка -- */
 
@@ -507,14 +507,19 @@ export function CommentsScreen({
           accessibilityLabel="Назад"
           style={({ pressed }) => [styles.headerBtnPress, { opacity: pressed ? 0.6 : 1 }]}
         >
-          <Ionicons name="chevron-back" size={20} color={theme.textPrimary} />
+          <Ionicons name="arrow-back" size={20} color={theme.textPrimary} />
         </Pressable>
       </Glass>
-      <Glass radius={999} fill={GLASS_FILL_BUTTON} intensity={64} style={styles.countPill}>
-        <Text style={[styles.countText, { color: theme.textPrimary }]} numberOfLines={1}>
-          {countText}
+      <View style={styles.headerTitleWrap}>
+        <Text style={[styles.headerTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+          Комментарии
         </Text>
-      </Glass>
+        {countText ? (
+          <Text style={[styles.headerSubtitle, { color: theme.textSecondary }]} numberOfLines={1}>
+            {countText}
+          </Text>
+        ) : null}
+      </View>
       {secretsOnly ? (
         <View style={styles.headerBtn} />
       ) : (
@@ -597,7 +602,6 @@ export function CommentsScreen({
               <PostCard
                 post={post}
                 chat={chat}
-                chatId={chatId}
                 loading={!post && (postQuery.isLoading || chatQuery.isLoading)}
                 onReact={(emoji) => setReactors({ emoji })}
               />
@@ -658,7 +662,7 @@ export function CommentsScreen({
                       if (item.kind === 'more') {
                         return (
                           <ThreadToggle
-                            label={`Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`}
+                            label={`${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`}
                             indent={Math.min(item.depth + 1, MAX_THREAD_INDENT) * 12 + 40}
                             onPress={() => toggleNode(item.nodeId)}
                           />
@@ -668,7 +672,6 @@ export function CommentsScreen({
                         return (
                           <ThreadToggle
                             label={`Продолжить ветку · ${item.hidden}`}
-                            icon="arrow-forward"
                             indent={Math.min(item.depth + 1, MAX_THREAD_INDENT) * 12 + 40}
                             onPress={() => continueThread(item.nodeId)}
                           />
@@ -677,8 +680,7 @@ export function CommentsScreen({
                       if (item.kind === 'truncated') {
                         return (
                           <ThreadToggle
-                            label={`Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`}
-                            icon="refresh-outline"
+                            label={`Показать ещё ${item.hidden}`}
                             indent={16}
                             onPress={() => void refetch()}
                           />
@@ -783,14 +785,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingTop: 6,
     paddingBottom: 6,
   },
   headerBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   headerBtnPress: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  countPill: { flex: 1, height: 36, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14 },
-  countText: { fontSize: 13.5, fontWeight: '800' },
+  headerTitleWrap: { flex: 1, minWidth: 0, paddingHorizontal: 2 },
+  headerTitle: { fontSize: 17, fontWeight: '800' },
+  headerSubtitle: { fontSize: 11.5, fontWeight: '600', marginTop: 1 },
   searchPill: {
     flexDirection: 'row',
     alignItems: 'center',

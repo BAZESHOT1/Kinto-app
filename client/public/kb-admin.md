@@ -50,6 +50,7 @@
 - [Диагностика / Метрики маршрутизации kMesh](#admin-diagnostics-routing)
 - [Диагностика / Отладка модуля через bridge](#admin-diagnostics-module-debug)
 - [Диагностика / Типичные проблемы](#admin-diagnostics-common)
+- [Парсер-бот / Парсер-бот: сервис, подписки и данные](#admin-parser-bot)
 
 # Администрирование
 
@@ -1161,6 +1162,7 @@ select module_mac, custom_name, owner_user_id from user_modules
 - `ESP32_BOARDS` задаёт поддерживаемые платы; `MIN_FREE_MB` (4000) - минимум для полной установки пакетов, `MIN_BUILD_FREE_MB` (300) - перед каждой сборкой. Неиспользуемые чипы из пакета удаляются автоматически.
 - Предзагрузка при старте идёт СИНХРОННО до HTTP-сервера (никаких pio-процессов параллельно сборке), бюджет - `WARMUP_BUDGET_SEC` (1800 с).
 - Флот: `FIRMWARE_BUILDER_PEERS` - базовые URL Hub'ов соседних серверов через запятую. Hub опрашивает `/health` всех сборщиков (`queue.active`, `queue.queued`, `freeMb`, `libChips`) и отправляет сборку наименее загруженному; запрос к соседу идёт через `/v1/internal/builder/*` с короткоживущим внутренним JWT (общий `HUB_JWT_SECRET`). Порты сборщиков наружу НЕ открываются. Для HTTPS по IP сертификат проверяется по SNI `FIRMWARE_BUILDER_PEER_SNI` (hub.kintoapp.xyz).
+- Статус флота для «Сервер и сеть»: `FLEET_STATUS_URLS` - базовые URL соседних серверов через запятую (по умолчанию пусто). Одна запись = один сервер: при записи Hub'а (`https://<ip>`) Patroni REST пробуется на том же хосте `http://<host>:8008` (порт 8008 без TLS), а при записи Patroni (`http://<host>:8008`) Hub ищется на том же хосте по HTTPS 443. Hub отдаёт `GET /v1/status/fleet` БЕЗ адресов: метки «Сервер 1..N», версия и задержка Hub, роль/состояние/лаг БД, наличие плат и очередь сборщика. Указывайте прямые адреса серверов (как у `FIRMWARE_BUILDER_PEERS`), а не общий домен Cloudflare: иначе запрос уйдёт на случайный узел.
 - Сборка возвращает **merged.bin** (пишется с `0x0`). Старые app-only сборки помечены `merged=false` и из браузера не прошиваются.
 - Длинные сборки: Hub и builder ждут до 50-55 минут. `sdkconfig.defaults` сохраняется между сборками по окружению (`/data/pio-sdkconfig`), поэтому pioarduino не пересобирает ESP-IDF на каждый запуск; build-path на плату кэширует объекты. Зависшая сборка без heartbeat от Hub 3 минуты помечается failed, а при падении сборщика Hub один раз повторяет сборку автоматически.
 
@@ -1438,7 +1440,7 @@ node scripts/publish-public.mjs   # guard-проверка встроена
 **kMesh**
 
 - **Узлы** - узлы хранения и блокировки по IP/HW.
-- **Модули** - модули по MAC, блокировка/разблокировка с причиной.
+- **Модули** - модули по MAC, блокировка/разблокировка с причиной. «Уведомить владельца» (одиночно и массово) доставляется сообщением в чат «Поддержка» владельца: push открывает этот чат, отдельного системного уведомления нет.
 - **OTA** (`OtaPanel`) - релизы OTA, раскатка по кластерам и транспортам, прогресс.
 
 **Система**
@@ -1868,3 +1870,64 @@ Bridge слушает `127.0.0.1:8787` и даёт браузеру: списо�
 ## Главный принцип
 
 Сначала проверьте самое дешёвое: `/health`, `docker ps`, логи, диск, время (`date`). Потом трогайте данные. Любое изменение в проде - с записью, что сделано.
+
+# Парсер-бот
+
+<a id="admin-parser-bot"></a>
+
+## Парсер-бот: сервис, подписки и данные
+
+# Парсер-бот (админ)
+
+## Архитектура
+
+- `services/parser-bot/server.mjs` — отдельный Node-сервис без npm-зависимостей (только built-ins): опрос Reddit/VK, дедупликация, клонирование медиа, публикация через Bot API Hub.
+- `services/hub/src/routes/parserBot.ts` — API Hub для клиента (`/v1/parser-bot/*`, `/v1/bot-subscriptions/*`), сев @kinto_parser_bot, подписки и переключатели прав ботов-участников.
+- `services/hub/sql/121_parser_bot.sql` — `bot_subscription_plans`, `bot_subscriptions`, `chat_members.bot_permissions`.
+- `client/app/(app)/parser.tsx` — экран; вход из Mini → «Мои приложения».
+
+Hub проксирует конфиги парсеров в сервис по `PARSER_BOT_URL` с заголовком `x-parser-secret` и `x-parser-user` (id пользователя). Наружу порт сервиса не публикуется.
+
+## Env
+
+Hub: `PARSER_BOT_URL` (http://parser-bot:8090), `PARSER_BOT_INTERNAL_SECRET`, `PARSER_BOT_TOKEN`.
+Сервис: `PORT`, `DATA_DIR` (/data), `HUB_URL` (http://hub:8080), `PARSER_BOT_TOKEN` (тот же, что в Hub), `PARSER_BOT_INTERNAL_SECRET` (тот же), `VK_API_TOKEN` (без него VK-источники пропускаются), `VK_API_VERSION`, `REDDIT_USER_AGENT`, `POLL_TICK_MS`, `MEDIA_MAX_MB`.
+
+Токен @kinto_parser_bot задаётся `PARSER_BOT_TOKEN` при первом старте (Hub кладёт в bots только sha256). Смена токена = ротация в BotFather/кабинете и обновление env в обоих контейнерах.
+
+## Хранилище
+
+Postgres не используется: каждый парсер лежит отдельным JSON-файлом `/data/parsers/<uuid>.json` (конфиг, состояние дедупликации seen[], последний пост, ошибки, журнал). Запись атомарная (tmp → rename), сервис однопроцессный. Volume `parser_data`; бэкап — копия каталога. Ограничения: кампания не рассчитана на несколько инстансов сервиса одновременно (каждый имел бы своё состояние и дублировал бы посты).
+
+## Подписки и деньги
+
+- План `pro`: 100 Koin/мес (100000 milli), период 30 дней, max_units 15; free-лимит 5 зашит в `parserBot.ts`.
+- Списание идёт двумя проводками `koin_ledger`: `bot_subscription` (минус у подписчика) и `bot_subscription_income` (плюс владельцу бота или самому боту, если owner NULL), `ref_type='bot_subscription'`, `ref_id='<botId>:<userId>:<periodStart>'` — идемпотентность держит `applyLedger`.
+- Продление: фоновая задача каждые 10 минут под advisory-lock (`singleton.ts`). Неудача: `past_due`, `grace_until` +3 дня, повторы 1ч/6ч/24ч, затем `expired`.
+- Управление: `GET/POST /v1/bot-subscriptions/:botId` (+ `/subscribe`, `/cancel`, `/resume`, `/retry`). Контракт переиспользуемый: тарифы любого бота задаются строками `bot_subscription_plans`.
+
+## Права ботов-участников
+
+`chat_members.bot_permissions = {canPost, canDelete, canPin}`. `getMembership` (chats.ts) накладывает их на матрицу роли (publish/deleteMessages/pinMessages), Bot API явный canPost=false отклоняет. Меняет владелец или админ с `manageMembers`: `PUT /v1/parser-bot/chats/:chatId/members/:userId/permissions`.
+
+## Деплой
+
+Одиночный сервер: `docker-compose.hub.yml` (сервис `parser-bot` + volume `parser_data`).
+
+Кластер: сервис с профилем `parser` в `docker-compose.cluster.yml`. Запускайте **только на одном, наименее загруженном сервере**:
+
+```bash
+docker compose -f docker-compose.cluster.yml --profile parser up -d --build parser-bot
+```
+
+На всех Hub'ах `PARSER_BOT_URL` должен указывать на этот единственный экземпляр (приватный IP/сеть), иначе запросы, попавшие на другой сервер, увидят «сервис недоступен». Порт наружу не открывайте.
+
+## Диагностика
+
+```bash
+docker logs klinto-parser-bot --since 10m
+curl -s http://parser-bot:8090/health   # из hub-контейнера
+curl -s http://127.0.0.1:8080/health
+```
+
+`/health` отдаёт число парсеров и `vkConfigured`. Ошибки Reddit/VK видны в журнале парсера в клиенте и в JSON-файлах.

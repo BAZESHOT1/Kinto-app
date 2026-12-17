@@ -15,7 +15,17 @@
  * (?msg=), где живёт обсуждение.
  */
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  Animated,
+  Easing,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type GestureResponderEvent,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
@@ -24,6 +34,31 @@ import { FeedMedia } from './FeedMedia';
 import { FeedReactions } from './FeedReactions';
 import { channelMetaLine, formatCount, formatPostDate } from './feedFormat';
 import type { FeedChannel, FeedPost } from './feedTypes';
+
+/** Сердечко двойного тапа: та же реакция, что в быстром наборе. */
+const HEART = '❤️';
+/** Окно двойного тапа, мс: как у Instagram и системных двойных кликов. */
+const DOUBLE_TAP_MS = 300;
+const BURST_MS = 620;
+
+/**
+ * Состояние наведения для ПК. Pressable сам обрабатывает onHoverIn/out на web
+ * (на нативе события просто не приходят), поэтому хук безопасен везде.
+ */
+function useHover(): {
+  hovered: boolean;
+  hoverProps: { onHoverIn: () => void; onHoverOut: () => void };
+} {
+  const [hovered, setHovered] = React.useState(false);
+  const hoverProps = React.useMemo(
+    () => ({
+      onHoverIn: () => setHovered(true),
+      onHoverOut: () => setHovered(false),
+    }),
+    [],
+  );
+  return { hovered, hoverProps };
+}
 
 export interface FeedPostCardProps {
   post: FeedPost;
@@ -56,6 +91,7 @@ export const FeedPostCard = React.memo(function FeedPostCard({
   // «идёт подписка» не должно переехать на чужую карточку.
   const [subscribingId, setSubscribingId] = React.useState<string | null>(null);
   const subscribing = subscribingId === channel.id;
+  const [subscribeHover, setSubscribeHover] = React.useState(false);
   // Меню действий канала: открывается из «…» в шапке карточки.
   const [menuOpen, setMenuOpen] = React.useState(false);
   const closeMenu = React.useCallback(() => setMenuOpen(false), []);
@@ -70,6 +106,82 @@ export const FeedPostCard = React.memo(function FeedPostCard({
 
   // Строка канала: подписчики/тема форматируются один раз на пост.
   const meta = React.useMemo(() => channelMetaLine(channel), [channel]);
+
+  // ПК: подсветка наведения на действиях карточки (на телефоне не срабатывает).
+  const menuHover = useHover();
+  const commentsHover = useHover();
+
+  /**
+   * Двойной тап по содержимому поста: как в Instagram, ставит ❤️ (или снимает
+   * его вторым двойным тапом). Координаты вспышки берём из события: locationX/Y
+   * отсчитываются от зоны контента, поэтому сердце появляется под пальцем или
+   * курсором, а не в фиксированном месте.
+   */
+  const burst = React.useRef(new Animated.Value(0)).current;
+  const lastTapAt = React.useRef(0);
+  const zoneRef = React.useRef<View | null>(null);
+  const [burstAt, setBurstAt] = React.useState<{ x: number; y: number; on: boolean } | null>(null);
+  // FlashList переиспользует ячейку под другой пост: тап и вспышка не должны
+  // переезжать на соседнюю карточку.
+  React.useEffect(() => {
+    lastTapAt.current = 0;
+    setBurstAt(null);
+  }, [post.id]);
+  const playBurst = React.useCallback(
+    (x: number, y: number, on: boolean) => {
+      setBurstAt({ x, y, on });
+      burst.stopAnimation();
+      burst.setValue(0);
+      Animated.timing(burst, {
+        toValue: 1,
+        duration: BURST_MS,
+        easing: Easing.out(Easing.quad),
+        // На web нативный драйвер не поддерживается: анимация идёт на JS, но
+        // она короткая и не блокирует скролл (только transform/opacity).
+        useNativeDriver: Platform.OS !== 'web',
+      }).start();
+    },
+    [burst],
+  );
+  // Реакции Hub принимает только от участников канала: у неподписанного поста
+  // двойной тап ничего не делает (как и чипсы реакций без onToggle).
+  const canReact = channel.subscribed === true;
+  const handleContentPress = React.useCallback(
+    (event: GestureResponderEvent) => {
+      const now = Date.now();
+      const doubleTap = now - lastTapAt.current <= DOUBLE_TAP_MS;
+      lastTapAt.current = doubleTap ? 0 : now;
+      if (!doubleTap || !canReact) return;
+      const hadHeart = post.reactions.some((r) => r.emoji === HEART && r.mine);
+      const { pageX, pageY, locationX, locationY } = event.nativeEvent;
+      if (Platform.OS === 'web') {
+        // react-native-web считает locationX/Y от самого Pressable.
+        playBurst(Number.isFinite(locationX) ? locationX : 24, Number.isFinite(locationY) ? locationY : 24, !hadHeart);
+      } else if (zoneRef.current && Number.isFinite(pageX) && Number.isFinite(pageY)) {
+        // Нативно locationX/Y считаются от дочернего target (Text, подпись):
+        // переводим оконные координаты в координаты зоны контента.
+        zoneRef.current.measureInWindow((x, y, width, height) => {
+          const clamp = (v: number, max: number) => Math.max(0, Math.min(v, max));
+          playBurst(clamp(pageX - x, width), clamp(pageY - y, height), !hadHeart);
+        });
+      } else {
+        playBurst(24, 24, !hadHeart);
+      }
+      // PUT /reactions — toggle: Hub сам решает, поставить или снять реакцию.
+      onToggleReaction(post, HEART);
+    },
+    [canReact, onToggleReaction, playBurst, post],
+  );
+  const burstStyle = React.useMemo(
+    () => ({
+      opacity: burst.interpolate({ inputRange: [0, 0.12, 0.72, 1], outputRange: [0, 1, 1, 0] }),
+      transform: [
+        { scale: burst.interpolate({ inputRange: [0, 0.22, 0.6, 1], outputRange: [0.45, 1.28, 1.02, 1.45] }) },
+        { translateY: burst.interpolate({ inputRange: [0, 1], outputRange: [0, -26] }) },
+      ],
+    }),
+    [burst],
+  );
 
   const handleSubscribe = React.useCallback(() => {
     if (subscribing || !channel.id) return;
@@ -121,18 +233,20 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           <PressableScale
             pressedScale={0.94}
             onPress={handleSubscribe}
+            onHoverIn={() => setSubscribeHover(true)}
+            onHoverOut={() => setSubscribeHover(false)}
             disabled={subscribing || !channel.id}
             accessibilityRole="button"
             accessibilityLabel={`Подписаться на ${channel.name}`}
             style={({ pressed }) => [
               styles.subscribe,
               {
-                backgroundColor: theme.accentSoft,
+                backgroundColor: subscribeHover ? theme.accent : theme.accentSoft,
                 opacity: subscribing || !channel.id ? 0.5 : pressed ? 0.7 : 1,
               },
             ]}
           >
-            <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '800' }}>
+            <Text style={{ color: subscribeHover ? theme.onAccent : theme.accent, fontSize: 12.5, fontWeight: '800' }}>
               {subscribing ? '…' : 'Подписаться'}
             </Text>
           </PressableScale>
@@ -142,34 +256,62 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           accessibilityRole="button"
           accessibilityLabel={`Действия с каналом ${channel.name}`}
           hitSlop={6}
-          style={({ pressed }) => [styles.menuBtn, { opacity: pressed ? 0.55 : 1 }]}
+          {...menuHover.hoverProps}
+          style={({ pressed }) => [
+            styles.menuBtn,
+            {
+              opacity: pressed ? 0.55 : 1,
+              backgroundColor: menuHover.hovered ? theme.surfacePressed : 'transparent',
+            },
+          ]}
         >
           <Ionicons name="ellipsis-horizontal" size={18} color={theme.textSecondary} />
         </Pressable>
       </View>
 
-      {/* ------------------------------------------------------- содержимое -- */}
-      {post.text ? (
-        <Text style={[styles.body, { color: theme.textPrimary }]} selectable>
-          {post.text}
-        </Text>
-      ) : null}
-      {post.poll ? (
-        <View style={[styles.poll, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
-          <Ionicons name="stats-chart-outline" size={15} color={theme.accent} />
-          <Text numberOfLines={2} style={{ flex: 1, color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }}>
-            {post.poll.question && post.poll.question !== post.text ? post.poll.question : 'Опрос'}
+      {/* ------------------------------------------------------- содержимое --
+          Вся зона контента — детектор двойного тапа. Вложенные кнопки медиа
+          остаются кликабельными: в RN жест забирает ближайший Pressable. */}
+      <Pressable
+        ref={zoneRef}
+        onPress={handleContentPress}
+        accessibilityHint={canReact ? 'Двойное нажатие ставит или снимает сердечко' : undefined}
+        style={styles.contentZone}
+      >
+        {post.text ? (
+          <Text style={[styles.body, { color: theme.textPrimary }]} selectable>
+            {post.text}
           </Text>
-        </View>
-      ) : null}
-      {post.media ? (
-        <FeedMedia media={post.media} postId={post.id} createdAt={post.createdAt} channelName={channel.name} />
-      ) : null}
-      {post.caption ? (
-        <Text style={[styles.caption, { color: theme.textSecondary }]} selectable>
-          {post.caption}
-        </Text>
-      ) : null}
+        ) : null}
+        {post.poll ? (
+          <View style={[styles.poll, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+            <Ionicons name="stats-chart-outline" size={15} color={theme.accent} />
+            <Text numberOfLines={2} style={{ flex: 1, color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }}>
+              {post.poll.question && post.poll.question !== post.text ? post.poll.question : 'Опрос'}
+            </Text>
+          </View>
+        ) : null}
+        {post.media ? (
+          <FeedMedia media={post.media} postId={post.id} createdAt={post.createdAt} channelName={channel.name} />
+        ) : null}
+        {post.caption ? (
+          <Text style={[styles.caption, { color: theme.textSecondary }]} selectable>
+            {post.caption}
+          </Text>
+        ) : null}
+        {burstAt ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.burst,
+              { left: burstAt.x - 40, top: burstAt.y - 40 },
+              burstStyle,
+            ]}
+          >
+            <Text style={styles.burstHeart}>{burstAt.on ? '❤️' : '🤍'}</Text>
+          </Animated.View>
+        ) : null}
+      </Pressable>
 
       {/* ----------------------------------------------------------- футер -- */}
       <View style={styles.footer}>
@@ -187,10 +329,11 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           accessibilityRole="button"
           accessibilityLabel={commentsLabel}
           hitSlop={6}
+          {...commentsHover.hoverProps}
           style={({ pressed }) => [
             styles.commentsBtn,
             {
-              backgroundColor: pressed ? theme.surfacePressed : theme.surfaceElevated,
+              backgroundColor: pressed || commentsHover.hovered ? theme.surfacePressed : theme.surfaceElevated,
               borderColor: theme.line,
               opacity: post.chatId ? 1 : 0.45,
             },
@@ -280,8 +423,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  contentZone: { gap: 10 },
   body: { fontSize: 15, lineHeight: 21 },
   caption: { fontSize: 13, lineHeight: 18, marginTop: -2 },
+  burst: {
+    position: 'absolute',
+    width: 80,
+    height: 80,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  burstHeart: { fontSize: 54 },
   poll: {
     flexDirection: 'row',
     alignItems: 'center',

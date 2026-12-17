@@ -1,6 +1,8 @@
 /**
- * Закреплённая карточка поста в обсуждении: автор, текст, медиа с бейджем
- * длительности, реакции (кластер аватарок + счётчик) и просмотры.
+ * Карточка поста в обсуждении в духе поста Telegram-канала: аватар канала,
+ * имя и время, текст, медиа и нижняя строка с реакциями и просмотрами.
+ * Реакции - компактные чипсы «эмодзи + число»; тап открывает список
+ * отреагировавших (onReact), как в ленте канала.
  *
  * Данные поста берём из кэша ленты (`messages`) или одиночного `getMessage`,
  * реакции обновляются теми же WS-патчами, что и в ленте канала.
@@ -9,14 +11,13 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
-import { useQuery } from '@tanstack/react-query';
 import { Avatar } from '../../Avatar';
 import { useTheme } from '../../../theme/useTheme';
-import type { Chat, MessageReactorGroup } from '../../../data/api';
-import * as api from '../../../data/api';
+import type { Chat } from '../../../data/api';
 import type { ViewMessage } from '../../../data/messaging';
 import { formatDuration, formatSize } from '../MediaMessage';
 import { getCachedMediaUri, loadMediaUri } from '../mediaCache';
+import { bubblePalette } from '../bubbleTokens';
 import { ReactionGlyph } from '../ReactionRow';
 import { SkeletonBlock } from '../../skeletons/Skeleton';
 import { fmtTime, fmtViews } from './model';
@@ -112,61 +113,37 @@ function PostMedia({ post }: { post: ViewMessage }) {
   );
 }
 
-/** Плашки реакций поста с кластером аватарок; тап открывает «кто отреагировал». */
-function PostReactions({
-  chatId,
-  post,
-  onReact,
-}: {
-  chatId: string;
-  post: ViewMessage;
-  onReact: (emoji?: string) => void;
-}) {
+/** Нижняя строка поста: чипсы реакций слева, просмотры справа. */
+function PostReactions({ post, onReact }: { post: ViewMessage; onReact: (emoji?: string) => void }) {
   const theme = useTheme();
   const reactions = post.reactions ?? [];
-  const reactors = useQuery<MessageReactorGroup[]>({
-    queryKey: ['message-reactors', chatId, post.id],
-    queryFn: () => api.api.messageReactions(chatId, post.id),
-    enabled: reactions.length > 0,
-    staleTime: 20_000,
-  });
-  if (!reactions.length) return null;
-  const groups = new Map((reactors.data ?? []).map((group) => [group.emoji, group.users]));
   return (
-    <View style={styles.reactions}>
-      {reactions.map((r) => {
-        const users = groups.get(r.emoji) ?? [];
-        return (
-          <Pressable
-            key={r.emoji}
-            onPress={() => onReact(r.emoji)}
-            accessibilityRole="button"
-            accessibilityLabel={`Реакция ${r.emoji}, ${r.count}. Показать, кто отреагировал`}
-            style={({ pressed }) => [
-              styles.reactionChip,
-              {
-                backgroundColor: r.mine ? theme.accentSoft : theme.surfacePressed,
-                borderColor: r.mine ? theme.accent : theme.line,
-                opacity: pressed ? 0.7 : 1,
-              },
-            ]}
-          >
-            <ReactionGlyph emoji={r.emoji} playOnce={false} />
-            {users.slice(0, 2).map((user, index) => (
-              <View
-                key={user.id}
-                style={[
-                  styles.stackAvatar,
-                  { marginLeft: index ? -7 : 0, borderColor: r.mine ? theme.accentSoft : theme.surfacePressed },
-                ]}
-              >
-                <Avatar name={user.displayName || user.username || '?'} size={15} hasModule={false} />
-              </View>
-            ))}
-            <Text style={[styles.reactionCount, { color: r.mine ? theme.accent : theme.textSecondary }]}>{r.count}</Text>
-          </Pressable>
-        );
-      })}
+    <View style={styles.footRow}>
+      {reactions.map((r) => (
+        <Pressable
+          key={r.emoji}
+          onPress={() => onReact(r.emoji)}
+          accessibilityRole="button"
+          accessibilityLabel={`Реакция ${r.emoji}, ${r.count}. Показать, кто отреагировал`}
+          style={({ pressed }) => [
+            styles.reactionChip,
+            {
+              backgroundColor: r.mine ? theme.accentSoft : theme.surfacePressed,
+              borderColor: r.mine ? theme.accent : theme.line,
+              opacity: pressed ? 0.7 : 1,
+            },
+          ]}
+        >
+          <ReactionGlyph emoji={r.emoji} playOnce={false} />
+          <Text style={[styles.reactionCount, { color: r.mine ? theme.accent : theme.textSecondary }]}>{r.count}</Text>
+        </Pressable>
+      ))}
+      <View style={{ flex: 1 }} />
+      <View style={styles.views}>
+        <Ionicons name="eye-outline" size={13} color={theme.textDisabled} />
+        <Text style={{ color: theme.textDisabled, fontSize: 11.5, fontWeight: '600' }}>{fmtViews(post.viewsCount)}</Text>
+        {post.edited ? <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>· изменён</Text> : null}
+      </View>
     </View>
   );
 }
@@ -174,23 +151,22 @@ function PostReactions({
 export function PostCard({
   post,
   chat,
-  chatId,
   loading,
   onReact,
 }: {
   post: ViewMessage | null;
   chat: Chat | null;
-  chatId: string;
   loading?: boolean;
   onReact: (emoji?: string) => void;
 }) {
   const theme = useTheme();
+  const palette = bubblePalette(theme, { post: true });
   const [expanded, setExpanded] = React.useState(false);
   const [collapsed, setCollapsed] = React.useState(false);
 
   if (loading && !post) {
     return (
-      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+      <View style={[styles.card, { backgroundColor: palette.background, borderColor: palette.border }]}>
         <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}>
           <SkeletonBlock width={30} height={30} radius={15} />
           <View style={{ flex: 1, gap: 6 }}>
@@ -204,7 +180,7 @@ export function PostCard({
 
   if (!post) {
     return (
-      <View style={[styles.card, styles.missing, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+      <View style={[styles.card, styles.missing, { backgroundColor: palette.background, borderColor: palette.border }]}>
         <Ionicons name="chatbox-ellipses-outline" size={22} color={theme.textDisabled} />
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Пост недоступен</Text>
@@ -220,11 +196,11 @@ export function PostCard({
   // В канале лицо поста — сам канал, а не личный аккаунт автора публикации.
   const authorName = chat?.title || post.senderUsername || 'Канал';
   return (
-    <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+    <View style={[styles.card, { backgroundColor: palette.background, borderColor: palette.border }]}>
       <View style={styles.head}>
         <Avatar
           name={authorName}
-          size={30}
+          size={32}
           avatar={chat?.type === 'channel' ? chat?.avatar : undefined}
           hasModule={false}
         />
@@ -233,10 +209,9 @@ export function PostCard({
             {authorName}
           </Text>
           <Text style={{ color: theme.textDisabled, fontSize: 11 }} numberOfLines={1}>
-            {post.asChannel ? 'от имени канала' : 'пост канала'}
+            {post.asChannel ? 'от имени канала' : 'пост канала'} · {fmtTime(post.createdAt)}
           </Text>
         </View>
-        <Text style={{ color: theme.textDisabled, fontSize: 11, fontWeight: '600' }}>{fmtTime(post.createdAt)}</Text>
         <Pressable
           onPress={() => setCollapsed((v) => !v)}
           hitSlop={8}
@@ -283,15 +258,7 @@ export function PostCard({
             <PostMedia post={post} />
           </View>
 
-          <PostReactions chatId={chatId} post={post} onReact={onReact} />
-
-          <View style={styles.foot}>
-            <Ionicons name="eye-outline" size={13} color={theme.textDisabled} />
-            <Text style={{ color: theme.textDisabled, fontSize: 11.5, fontWeight: '600' }}>
-              {fmtViews(post.viewsCount)}
-            </Text>
-            {post.edited ? <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>· изменён</Text> : null}
-          </View>
+          <PostReactions post={post} onReact={onReact} />
         </>
       )}
     </View>
@@ -299,7 +266,7 @@ export function PostCard({
 }
 
 const styles = StyleSheet.create({
-  card: { borderRadius: 16, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 10 },
+  card: { borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 12, paddingVertical: 10 },
   missing: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   head: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   mediaWrap: { borderRadius: 12, overflow: 'hidden' },
@@ -322,18 +289,17 @@ const styles = StyleSheet.create({
   docRow: { flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 12, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 9 },
   docName: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: '600' },
   docMeta: { fontSize: 11.5, fontWeight: '600' },
-  reactions: { flexDirection: 'row', flexWrap: 'wrap', gap: 5, marginTop: 7 },
+  footRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5, marginTop: 8 },
   reactionChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 999,
-    paddingHorizontal: 6,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     minHeight: 24,
   },
-  stackAvatar: { borderRadius: 999, borderWidth: 1.5, overflow: 'hidden' },
   reactionCount: { fontSize: 11, fontWeight: '800' },
-  foot: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 7 },
+  views: { flexDirection: 'row', alignItems: 'center', gap: 4 },
 });

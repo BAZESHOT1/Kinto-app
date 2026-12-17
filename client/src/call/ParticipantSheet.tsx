@@ -7,6 +7,7 @@ import { Modal, Pressable, Text, View, type GestureResponderEvent } from 'react-
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme/useTheme';
 import { Avatar } from '../components/Avatar';
+import type { AvatarInfo } from '../data/api';
 import type { CallParticipantView } from './room';
 
 /** Горизонтальный ползунок 0…max (по нажатию и перетаскиванию). */
@@ -42,12 +43,15 @@ export function VolumeSlider({ value, max = 2, onChange }: { value: number; max?
 
 export function ParticipantSheet({
   participant,
+  avatar,
   canModerate,
   onClose,
   onVolume,
   onModMute,
 }: {
   participant: CallParticipantView | null;
+  /** Аватарка участника (по identity), нет — инициалы. */
+  avatar?: AvatarInfo | null;
   /** Администратор, модератор или владелец группы в групповом звонке. */
   canModerate: boolean;
   onClose: () => void;
@@ -67,7 +71,7 @@ export function ParticipantSheet({
           style={{ alignSelf: 'center', width: '100%', maxWidth: 420, borderRadius: 26, padding: 18, gap: 14, backgroundColor: theme.surfaceElevated, borderWidth: 1, borderColor: theme.line }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
-            <Avatar name={participant.name} size={56} />
+            <Avatar name={participant.name} avatar={avatar} size={56} />
             <View style={{ flex: 1 }}>
               <Text style={{ color: theme.textPrimary, fontSize: 18, fontWeight: '800' }} numberOfLines={1}>{participant.name}</Text>
               <Text style={{ color: participant.modMuted ? theme.danger : theme.textSecondary, fontSize: 12.5, marginTop: 2 }}>

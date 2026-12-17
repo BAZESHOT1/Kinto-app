@@ -7,21 +7,125 @@ import { api, type KmeshAccessItem, type KmeshModuleAccess, type KmeshSignedConf
 import { humanError, MODULES_KEY } from '../../data/queries';
 import { useModuleConnection } from '../../modules/ModuleProvider';
 import { useMeshPool } from '../../modules/meshPool';
-import type { ModuleInfo } from '../../modules/types';
+import type { ModuleHw, ModuleInfo } from '../../modules/types';
 import { useStore } from '../../state/useStore';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
 import { GlassCard } from '../settings/SettingsUI';
-import { StatusBadge } from '../settings/SettingsWidgets';
+import { formatRelative, StatusBadge } from '../settings/SettingsWidgets';
 
 export type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent';
 type IconName = keyof typeof Ionicons.glyphMap;
 
+/** Границы состояний связи по heartbeat: «в сети» — 5 минут, «был в сети» — сутки. */
+export const HEARTBEAT_FRESH_MS = 5 * 60_000;
+export const HEARTBEAT_ONLINE_MS = 24 * 3600_000;
+
+export type HeartbeatKey = 'live' | 'online' | 'recent' | 'offline' | 'unknown';
+export interface HeartbeatView {
+  key: HeartbeatKey;
+  text: string;
+  short: string;
+  tone: Tone;
+  ageMs: number | null;
+  /** Модуль считается достижимым: heartbeat не старше 24 часов. */
+  withinDay: boolean;
+}
+
+/**
+ * Честное состояние связи по последнему heartbeat (presence.last_seen_at).
+ * live — телефон подключён к модулю прямо сейчас. Ничего не додумываем:
+ * без отметки времени состояние «нет данных», а не «в сети».
+ */
+export function heartbeatView(lastSeenAt: string | null | undefined, live = false): HeartbeatView {
+  if (live) return { key: 'live', text: 'Подключён к телефону', short: 'Подключён', tone: 'success', ageMs: 0, withinDay: true };
+  const at = lastSeenAt ? new Date(lastSeenAt).getTime() : NaN;
+  if (!Number.isFinite(at)) {
+    return { key: 'unknown', text: 'Нет данных о связи', short: 'Нет данных', tone: 'neutral', ageMs: null, withinDay: false };
+  }
+  const ageMs = Math.max(0, Date.now() - at);
+  if (ageMs <= HEARTBEAT_FRESH_MS) return { key: 'online', text: 'В сети', short: 'В сети', tone: 'success', ageMs, withinDay: true };
+  if (ageMs <= HEARTBEAT_ONLINE_MS) {
+    return { key: 'recent', text: `Был в сети ${formatRelative(lastSeenAt)}`, short: formatRelative(lastSeenAt), tone: 'warning', ageMs, withinDay: true };
+  }
+  return { key: 'offline', text: 'Нет связи больше суток', short: 'Нет связи', tone: 'neutral', ageMs, withinDay: false };
+}
+
+/** LoRa: есть ли радио вообще и что с ним сейчас. */
+export interface LoraTruth {
+  /** true — радио есть (хотя бы в сборке/по возможностям), false — нет, null — неизвестно. */
+  present: boolean | null;
+  /** 0 — нет, 1 — работает, 2 — ошибка инициализации (как в прошивке). */
+  state: number | null;
+  label: string;
+  detail: string;
+  tone: Tone;
+}
+
+/**
+ * Настоящая возможность LoRa вместо догадки «если не работает, значит есть, но без сигнала».
+ * Источники по приоритету: живой INFO (hw.i — бит LoRa-транспорта, hw.lb — LoRa в сборке,
+ * lora[0] — состояние), затем данные Hub (loraState, radioCaps из NODE_PRESENCE).
+ */
+export function loraTruth(input: {
+  radioCaps?: number | null;
+  loraState?: number | null;
+  hw?: ModuleHw | null;
+  lora?: readonly number[] | null;
+}): LoraTruth {
+  const hw = input.hw ?? null;
+  const caps = Number.isFinite(Number(input.radioCaps)) ? Number(input.radioCaps) : null;
+  const state = input.lora?.[0] != null
+    ? Number(input.lora[0])
+    : Number.isFinite(Number(input.loraState)) ? Number(input.loraState) : null;
+  const hwEnabled = hw?.i != null && Number.isFinite(Number(hw.i)) ? (Number(hw.i) & 2) !== 0 : null;
+  const hwBuilt = hw?.lb != null && Number.isFinite(Number(hw.lb)) ? Number(hw.lb) > 0 : null;
+  let present: boolean | null = null;
+  // Живой INFO важнее всего; работающее радио доказывает наличие даже при старых caps.
+  if (hwEnabled !== null) present = hwEnabled;
+  else if (state === 1) present = true;
+  else if (caps !== null) present = (caps & 1) !== 0;
+  else if (state === 2) present = true;
+  else if (hwBuilt !== null) present = hwBuilt;
+  if (present === false) {
+    return { present, state, label: 'нет', detail: 'В этой плате нет активного LoRa-радио', tone: 'neutral' };
+  }
+  if (state === 1) return { present: true, state, label: 'работает', detail: 'LoRa инициализирована и передаёт', tone: 'success' };
+  if (state === 2) return { present: true, state, label: 'ошибка', detail: 'Радио есть, но инициализация не удалась', tone: 'danger' };
+  if (present === true) return { present, state, label: 'нет данных', detail: 'Радио есть, состояние пока неизвестно', tone: 'neutral' };
+  return { present: null, state, label: 'нет данных', detail: 'Модуль не сообщил состав радио', tone: 'neutral' };
+}
+
+/** ESP-NOW включён по живому INFO (hw.i, бит 0); null — неизвестно. */
+export function espnowEnabled(hw?: ModuleHw | null): boolean | null {
+  if (hw?.i == null || !Number.isFinite(Number(hw.i))) return null;
+  return (Number(hw.i) & 1) !== 0;
+}
+
 export interface KmeshDevice {
-  mac: string; mod6: string; name: string; gateway: boolean; online: boolean; lastSeenAt?: string;
-  firmware: string; lora: boolean; access?: KmeshModuleAccess & { apiKey?: { scopes: string[]; lastUsedAt: string | null } | null };
+  mac: string; mod6: string; name: string; gateway: boolean;
+  /** Достижим по heartbeat: подключён или был слышен за последние 24 часа. */
+  online: boolean;
+  /** Свежая связь: подключён или heartbeat младше 5 минут. */
+  fresh: boolean;
+  lastSeenAt?: string;
+  heartbeat: HeartbeatView;
+  firmware: string;
+  firmwareBuild?: number;
+  lora: LoraTruth;
+  access?: KmeshModuleAccess & { apiKey?: { scopes: string[]; lastUsedAt: string | null } | null };
   /** Данные напрямую с модуля, если телефон к нему подключён. */
   live?: ModuleInfo; active?: boolean;
+  rssi?: number | null;
+  neighbors?: number | null;
+  radioCaps?: number;
+  loraState?: number;
+  /** Шлюз, через который модуль слышен (presence), и его кластер. */
+  gatewayId?: number;
+  clusterName?: string;
+  salePriceMilli?: number | null;
+  /** Чип из телеметрии Hub (esp32c3, esp32s3…), если он известен без подключения. */
+  chip?: string;
 }
 
 const mod6Of = (info: ModuleInfo): string => String(info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
@@ -37,13 +141,26 @@ export function useKmesh() {
   if (primary) live.set(mod6Of(primary), primary);
   const devices: KmeshDevice[] = (modules.data?.modules ?? []).map((m) => {
     const info = live.get(m.mod6);
-    const extra = m as { roleName?: string; fwVersion?: string; radioCaps?: number; lastSeenAt?: string };
+    const extra = m as {
+      roleName?: string; fwVersion?: string; fwBuild?: number; radioCaps?: number; loraState?: number;
+      lastSeenAt?: string; clusterName?: string; salePriceMilli?: number | null; rssi?: number | null; chip?: string;
+    };
     const gateway = extra.roleName === 'gateway' || info?.role === 'gateway';
+    // Сервер считает online по presence < 30 минут, но карточки и карта живут
+    // правилом 24 часов: «в сети» / «был в сети» / «нет связи» различает heartbeat.
+    const heartbeat = heartbeatView(extra.lastSeenAt, Boolean(info));
     return {
       mac: m.moduleMac, mod6: m.mod6, name: m.customName || (gateway ? 'Шлюз' : `Модуль ${m.mod6.toUpperCase()}`), gateway,
-      online: Boolean(info) || m.online === true, lastSeenAt: extra.lastSeenAt, firmware: info?.firmware || extra.fwVersion || '',
-      lora: ((extra.radioCaps ?? 0) & 1) !== 0 || (info?.lora?.[0] ?? 0) === 1,
+      online: heartbeat.withinDay, fresh: heartbeat.key === 'live' || heartbeat.key === 'online',
+      lastSeenAt: extra.lastSeenAt, heartbeat,
+      firmware: info?.firmware || extra.fwVersion || '', firmwareBuild: info?.build ?? extra.fwBuild,
+      lora: loraTruth({ radioCaps: extra.radioCaps, loraState: extra.loraState, hw: info?.hw, lora: info?.lora }),
       access: access.data?.modules.find((a) => a.mod6 === m.mod6), live: info, active: Boolean(primary && mod6Of(primary) === m.mod6),
+      rssi: info?.rssi ?? extra.rssi ?? null,
+      neighbors: info?.neighbors ?? (info?.nb ? info.nb.length : null),
+      radioCaps: extra.radioCaps, loraState: extra.loraState,
+      gatewayId: (m as { gatewayId?: number }).gatewayId,
+      clusterName: extra.clusterName, salePriceMilli: extra.salePriceMilli, chip: extra.chip,
     };
   });
   const linked = live.size;

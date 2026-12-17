@@ -68,20 +68,25 @@ function clamp(value: number, min: number, max: number): number {
  * Размытие и затемнение всего экрана; нажатие по пустому месту закрывает.
  * Ровно тот же слой, что был в HoldOverlay: web — CSS backdrop-filter,
  * native — AppBlur (BlurView), облегчённый режим/Fallback Android <12 —
- * плотная заливка.
+ * плотная заливка. blur=false оставляет только затемнение (без размытия):
+ * так открывается меню «⋯» шапки чатов.
  */
 export function OverlayBackdrop({
   onClose,
   label,
+  blur = true,
 }: {
   onClose: () => void;
   label: string;
+  /** Размывать фон. false — обычный затемняющий скрим без blur. */
+  blur?: boolean;
 }) {
   const theme = useTheme();
   const perfReduced = usePerfReduced();
   const fillDim = theme.dark ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.38)';
   const fillDimReduced = theme.dark ? 'rgba(0,0,0,0.62)' : 'rgba(255,255,255,0.55)';
   const dimFill = perfReduced ? fillDimReduced : fillDim;
+  const showBlur = blur && !perfReduced;
   return (
     <Pressable
       onPress={onClose}
@@ -97,24 +102,28 @@ export function OverlayBackdrop({
             top: 0,
             right: 0,
             bottom: 0,
-            ...(perfReduced ? null : { backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)' }),
+            ...(showBlur ? { backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)' } : null),
             background: dimFill,
           },
         })
-      ) : perfReduced || !NATIVE_BLUR_OK ? (
-        <View
-          pointerEvents="none"
-          style={[
-            StyleSheet.absoluteFill,
-            { backgroundColor: theme.dark ? 'rgba(0,0,0,0.82)' : 'rgba(255,255,255,0.8)' },
-          ]}
-        />
-      ) : (
+      ) : showBlur && NATIVE_BLUR_OK ? (
         <BlurView
           intensity={OVERLAY_CARD.backdropIntensity}
           tint={theme.dark ? 'dark' : 'light'}
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
+        />
+      ) : (
+        <View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              // Без blur (или на слабом устройстве) скрим должен сам давать
+              // контраст карточке: обычное затемнение, в облегчённом режиме плотнее.
+              backgroundColor: !blur ? fillDim : perfReduced ? fillDimReduced : theme.dark ? 'rgba(0,0,0,0.82)' : 'rgba(255,255,255,0.8)',
+            },
+          ]}
         />
       )}
     </Pressable>
@@ -132,6 +141,7 @@ export function FloatingActionOverlay({
   align = 'start',
   style,
   backdropLabel,
+  backdropBlur = true,
 }: {
   visible: boolean;
   /** Прямоугольник вызвавшего контрола в координатах окна. */
@@ -147,6 +157,8 @@ export function FloatingActionOverlay({
   align?: 'start' | 'end' | 'center';
   style?: StyleProp<ViewStyle>;
   backdropLabel?: string;
+  /** Размывать фон под карточкой. false — только затемняющий скрим. */
+  backdropBlur?: boolean;
 }) {
   const reduced = useReducedMotion();
   const insets = useLayoutInsets();
@@ -195,7 +207,7 @@ export function FloatingActionOverlay({
       statusBarTranslucent
     >
       <View style={styles.root}>
-        <OverlayBackdrop onClose={onClose} label={backdropLabel ?? label} />
+        <OverlayBackdrop onClose={onClose} label={backdropLabel ?? label} blur={backdropBlur} />
         <MotiView
           from={
             reduced

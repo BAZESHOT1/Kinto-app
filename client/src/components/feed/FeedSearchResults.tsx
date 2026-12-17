@@ -70,14 +70,17 @@ function PostRow({
   onPress: () => void;
 }) {
   const theme = useTheme();
+  const [hover, setHover] = React.useState(false);
   return (
     <Pressable
       onPress={onPress}
+      onHoverIn={() => setHover(true)}
+      onHoverOut={() => setHover(false)}
       accessibilityRole="button"
       accessibilityLabel={`Открыть обсуждение поста канала ${post.channel.name}`}
       style={({ pressed }) => [
         styles.row,
-        { backgroundColor: pressed ? theme.surfacePressed : 'transparent' },
+        { backgroundColor: pressed ? theme.surfacePressed : hover ? theme.surface : 'transparent' },
       ]}
     >
       <Avatar
@@ -123,6 +126,7 @@ function ChannelRow({
   onPress: () => void;
 }) {
   const theme = useTheme();
+  const [hover, setHover] = React.useState(false);
   const meta = [
     channel.username ? `@${channel.username}` : null,
     channel.subscribers !== undefined ? `${formatCount(channel.subscribers)} подписчиков` : null,
@@ -132,11 +136,13 @@ function ChannelRow({
   return (
     <Pressable
       onPress={onPress}
+      onHoverIn={() => setHover(true)}
+      onHoverOut={() => setHover(false)}
       accessibilityRole="button"
       accessibilityLabel={`Открыть канал ${channel.title}`}
       style={({ pressed }) => [
         styles.row,
-        { backgroundColor: pressed ? theme.surfacePressed : 'transparent' },
+        { backgroundColor: pressed ? theme.surfacePressed : hover ? theme.surface : 'transparent' },
       ]}
     >
       <Avatar name={channel.title} avatar={channel.avatarRef ?? null} size={38} squircle hasModule={false} />

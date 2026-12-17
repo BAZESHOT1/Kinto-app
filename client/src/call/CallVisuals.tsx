@@ -6,11 +6,22 @@
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import Reanimated, {
+  Easing,
+  Extrapolation,
+  cancelAnimation,
+  interpolate,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import type { AudioRoute } from './audioSession';
 import { BlurView } from '../components/AppBlur';
 import { Avatar } from '../components/Avatar';
 import { PressableScale } from '../components/chat/PressableScale';
 import type { AvatarInfo } from '../data/api';
+import { useEffectiveReduceMotion } from '../theme/perf';
 import type { Theme } from '../theme/theme';
 
 /** 00:07 · 01:32 · 1:02:03 */
@@ -133,6 +144,51 @@ export function CallRoundButton({
         {badge}
       </View>
     </PressableScale>
+  );
+}
+
+/**
+ * Пульсирующее кольцо говорящего: круглый контур расширяется и тает.
+ * Живёт на UI-потоке (Reanimated); при «уменьшить движение» просто не рисуется.
+ */
+export function SpeakingPulse({
+  active,
+  size,
+  radius,
+  color,
+}: {
+  active: boolean;
+  /** Диаметр кольца. */
+  size: number;
+  /** Радиус скругления (по умолчанию круг). */
+  radius?: number;
+  color: string;
+}) {
+  const reduced = useEffectiveReduceMotion();
+  const t = useSharedValue(0);
+  React.useEffect(() => {
+    if (active && !reduced) {
+      t.value = 0;
+      t.value = withRepeat(withTiming(1, { duration: 1300, easing: Easing.out(Easing.quad) }), -1, false);
+    } else {
+      cancelAnimation(t);
+      t.value = 0;
+    }
+    return () => cancelAnimation(t);
+  }, [active, reduced, t]);
+  const style = useAnimatedStyle(() => ({
+    opacity: interpolate(t.value, [0, 1], [0.55, 0], Extrapolation.CLAMP),
+    transform: [{ scale: interpolate(t.value, [0, 1], [1, 1.22], Extrapolation.CLAMP) }],
+  }));
+  if (!active || reduced) return null;
+  return (
+    <Reanimated.View
+      pointerEvents="none"
+      style={[
+        { position: 'absolute', top: 0, left: 0, width: size, height: size, borderRadius: radius ?? size / 2, borderWidth: 2.5, borderColor: color },
+        style,
+      ]}
+    />
   );
 }
 

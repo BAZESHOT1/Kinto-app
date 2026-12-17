@@ -3241,13 +3241,13 @@ export function ChatsList() {
       )}
 
 
-      {/* Поиск поверх списка чатов: всё под ним размыто (история и результаты). */}
+      {/* Поиск поверх списка чатов: история и результаты. Подложки/размытия под
+          входом нет — только прозрачный слой, который на мобильной по тапу
+          прячет клавиатуру; само поле поиска остаётся в шапке. */}
       {searchLayerVisible ? (
         <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom + (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0) }]}>
           {/* На мобильной тап по подложке лишь прячет клавиатуру — окно поиска не закрывает (выход — кнопка «назад»). */}
-          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel={wide ? 'Закрыть поиск' : 'Скрыть клавиатуру'}>
-            <Glass radius={0} borderWidth={0} intensity={60} fill={theme.dark ? 'rgba(0,0,0,0.55)' : 'rgba(255,255,255,0.55)'} style={StyleSheet.absoluteFill} />
-          </Pressable>
+          <Pressable style={StyleSheet.absoluteFill} onPress={blurSearch} accessibilityRole="button" accessibilityLabel={wide ? 'Закрыть поиск' : 'Скрыть клавиатуру'} />
           {search.trim() ? (
         <MotiView
           from={reduced ? { opacity: 0 } : { opacity: 0, translateY: -10, scale: 0.99 }}

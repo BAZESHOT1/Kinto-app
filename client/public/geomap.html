@@ -20,7 +20,7 @@
 </head>
 <body>
 <div id="map"></div>
-<div id="empty" class="empty">Здесь пока ничего нет. Точки появляются, когда участники карты проходят рядом с устройствами kMesh.</div>
+<div id="empty" class="empty">Здесь пока ничего нет. Точки появляются, когда участники карты проходят рядом с устройствами kMesh, которые были на связи за последние сутки.</div>
 <div id="dl" class="dl"></div>
 <script src="/maplibre/maplibre-gl.js"></script>
 <script>
@@ -34,6 +34,9 @@
   var COLORS = { 0: '#8B5A2B', 1: '#E53935', 2: '#FDD835', 3: '#43A047' };
   /* Типы устройств: шлюз, публичный модуль сети, личный модуль сети. */
   var KIND_COLOR = { gateway: '#3B82F6', public: '#22C55E', personal: '#8B5CF6' };
+  /* Маршрут до шлюза: ESP-NOW сплошной, LoRa пунктир, неизвестно - точки. */
+  var PATH_COLOR = { espnow: ACCENT, lora: '#F97316', unknown: '#9CA3AF' };
+  var STALE_MS = 5 * 60 * 1000, ONLINE_MS = 24 * 3600 * 1000;
   var radio = 'all';
   function kindOf(n) {
     if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
@@ -47,34 +50,38 @@
   function koinLabel(milli) {
     return (milli / 1000).toLocaleString('ru-RU', { maximumFractionDigits: 3 }) + ' KOIN';
   }
-  /* Значок: цветной кружок с рисунком; обводка цвета акцента — своё устройство.
-     Продаётся за KOIN: золотое кольцо + монетка «K» поверх. */
+  /* Значок: цветной кружок с рисунком; обводка цвета акцента - своё устройство.
+     Продаётся за KOIN: золотое кольцо + монетка «K» поверх. Размер увеличен,
+     у кружка мягкая тень - метка не теряется на светлой подложке. */
   function marker(kind, mine, sale) {
-    var c = document.createElement('canvas'); c.width = c.height = 64;
+    var S = 72, C = S / 2, c = document.createElement('canvas'); c.width = c.height = S;
     var x = c.getContext('2d');
-    x.beginPath(); x.arc(32, 32, 29, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
-    x.beginPath(); x.arc(32, 32, mine ? 23 : 25, 0, 6.2832); x.fillStyle = KIND_COLOR[kind]; x.fill();
-    x.strokeStyle = x.fillStyle = '#ffffff'; x.lineWidth = 3.5; x.lineCap = 'round';
+    x.save();
+    x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 7; x.shadowOffsetY = 2;
+    x.beginPath(); x.arc(C, C, 32, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
+    x.restore();
+    x.beginPath(); x.arc(C, C, mine ? 26 : 28, 0, 6.2832); x.fillStyle = KIND_COLOR[kind]; x.fill();
+    x.strokeStyle = x.fillStyle = '#ffffff'; x.lineWidth = 4; x.lineCap = 'round';
     if (kind === 'gateway') {
-      x.beginPath(); x.moveTo(32, 31); x.lineTo(24, 46); x.moveTo(32, 31); x.lineTo(40, 46); x.moveTo(27, 41); x.lineTo(37, 41); x.stroke();
-      x.beginPath(); x.arc(32, 27, 3.5, 0, 6.2832); x.fill();
-      x.beginPath(); x.arc(32, 27, 10, 2.5, 3.8); x.stroke();
-      x.beginPath(); x.arc(32, 27, 10, -0.66, 0.66); x.stroke();
+      x.beginPath(); x.moveTo(C, C - 1); x.lineTo(C - 9, C + 16); x.moveTo(C, C - 1); x.lineTo(C + 9, C + 16); x.moveTo(C - 5, C + 11); x.lineTo(C + 5, C + 11); x.stroke();
+      x.beginPath(); x.arc(C, C - 5, 4, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(C, C - 5, 11, 2.5, 3.8); x.stroke();
+      x.beginPath(); x.arc(C, C - 5, 11, -0.66, 0.66); x.stroke();
     } else if (kind === 'public') {
-      x.beginPath(); x.arc(32, 32, 4.5, 0, 6.2832); x.fill();
-      [10, 17].forEach(function (r) { x.beginPath(); x.arc(32, 32, r, 2.45, 3.83); x.stroke(); x.beginPath(); x.arc(32, 32, r, -0.69, 0.69); x.stroke(); });
+      x.beginPath(); x.arc(C, C, 5, 0, 6.2832); x.fill();
+      [11, 19].forEach(function (r) { x.beginPath(); x.arc(C, C, r, 2.45, 3.83); x.stroke(); x.beginPath(); x.arc(C, C, r, -0.69, 0.69); x.stroke(); });
     } else {
-      x.fillRect(22, 30, 20, 15);
-      x.beginPath(); x.arc(32, 29, 6.5, 3.1416, 6.2832); x.stroke();
+      x.fillRect(C - 11, C - 2, 22, 16);
+      x.beginPath(); x.arc(C, C - 4, 7, 3.1416, 6.2832); x.stroke();
     }
     if (sale) {
-      x.beginPath(); x.arc(32, 32, 29, 0, 6.2832); x.strokeStyle = SALE_COLOR; x.lineWidth = 5; x.stroke();
-      x.beginPath(); x.arc(50, 14, 10, 0, 6.2832); x.fillStyle = SALE_COLOR; x.fill();
+      x.beginPath(); x.arc(C, C, 32, 0, 6.2832); x.strokeStyle = SALE_COLOR; x.lineWidth = 5; x.stroke();
+      x.beginPath(); x.arc(C + 20, C - 20, 11, 0, 6.2832); x.fillStyle = SALE_COLOR; x.fill();
       x.strokeStyle = '#ffffff'; x.lineWidth = 2; x.stroke();
-      x.fillStyle = '#1A1206'; x.font = 'bold 13px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
-      x.fillText('K', 50, 14.5);
+      x.fillStyle = '#1A1206'; x.font = 'bold 14px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText('K', C + 20, C - 19.5);
     }
-    return x.getImageData(0, 0, 64, 64);
+    return x.getImageData(0, 0, S, S);
   }
   function post(msg) {
     var s = JSON.stringify(msg);
@@ -82,7 +89,7 @@
     else if (window.parent && window.parent !== window) window.parent.postMessage(s, '*');
   }
 
-  /* ---------- кэш карты: сеть, при отказе — сохранённые ответы (стиль, шрифты, спрайты, тайлы) ---------- */
+  /* ---------- кэш карты: сеть, при отказе - сохранённые ответы (стиль, шрифты, спрайты, тайлы) ---------- */
   var cachePromise = (window.caches ? caches.open(CACHE) : Promise.resolve(null)).catch(function () { return null; });
   function timeout(ms) { return new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timeout')); }, ms); }); }
   function cachedFetch(url) {
@@ -107,7 +114,7 @@
   });
   function viaCache(url) { return url.indexOf('https://tiles.openfreemap.org/') === 0 ? 'kc://' + encodeURIComponent(url) : url; }
 
-  var map = null, styleJson = null, nodesData = [], pending = null, ready = false;
+  var map = null, styleJson = null, nodesData = [], pathData = [], pending = null, ready = false;
 
   function hatch(color) {
     var c = document.createElement('canvas'); c.width = c.height = 12;
@@ -133,67 +140,174 @@
       var fc = { type: 'FeatureCollection', features: [] };
       map.addSource('cov-espnow', { type: 'geojson', data: fc });
       map.addSource('cov-lora', { type: 'geojson', data: fc });
+      map.addSource('path-all', { type: 'geojson', data: fc });
+      map.addSource('path-espnow', { type: 'geojson', data: fc });
+      map.addSource('path-lora', { type: 'geojson', data: fc });
+      map.addSource('path-unknown', { type: 'geojson', data: fc });
+      map.addSource('spider-legs', { type: 'geojson', data: fc });
       map.addSource('pts', { type: 'geojson', data: fc });
       var colorExpr = ['match', ['get', 'level'], 0, COLORS[0], 1, COLORS[1], 2, COLORS[2], COLORS[3]];
-      // ESP-NOW — сплошная полупрозрачная заливка; слабые уровни рисуются раньше сильных (fill-sort-key)
-      map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.42, ['boolean', ['get', 'dim'], false], 0.07, 0.22], 'fill-outline-color': 'rgba(0,0,0,0)' } });
-      // LoRa — сетчатая (штриховая) заливка тех же цветов
-      map.addLayer({ id: 'cov-lora', type: 'fill', source: 'cov-lora', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-pattern': ['match', ['get', 'level'], 0, 'hatch-0', 1, 'hatch-1', 2, 'hatch-2', 'hatch-3'], 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.95, ['boolean', ['get', 'dim'], false], 0.2, 0.65] } });
-      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', filter: ['==', ['get', 'sel'], true], paint: { 'circle-radius': 24, 'circle-color': ACCENT, 'circle-opacity': 0.3, 'circle-stroke-width': 2, 'circle-stroke-color': ACCENT } });
-      map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 9, 0.75, 15, 1.05] }, paint: { 'icon-opacity': ['get', 'opacity'] } });
+      // ESP-NOW - сплошная полупрозрачная заливка; слабые уровни рисуются раньше сильных (fill-sort-key)
+      map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.42, ['boolean', ['get', 'dim'], false], 0.07, ['boolean', ['get', 'stale'], false], 0.12, 0.22], 'fill-outline-color': 'rgba(0,0,0,0)' } });
+      // LoRa - сетчатая (штриховая) заливка тех же цветов
+      map.addLayer({ id: 'cov-lora', type: 'fill', source: 'cov-lora', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-pattern': ['match', ['get', 'level'], 0, 'hatch-0', 1, 'hatch-1', 2, 'hatch-2', 'hatch-3'], 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.95, ['boolean', ['get', 'dim'], false], 0.2, ['boolean', ['get', 'stale'], false], 0.35, 0.65] } });
+      // Маршрут: светлая подложка держит контраст на любом фоне, поверх - цветные линии.
+      map.addLayer({ id: 'path-casing', type: 'line', source: 'path-all', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': DARK ? '#0f1115' : '#ffffff', 'line-width': 7, 'line-opacity': 0.55 } });
+      map.addLayer({ id: 'path-espnow', type: 'line', source: 'path-espnow', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.espnow, 'line-width': 4, 'line-opacity': 0.95 } });
+      map.addLayer({ id: 'path-lora', type: 'line', source: 'path-lora', layout: { 'line-cap': 'butt', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.lora, 'line-width': 4, 'line-opacity': 0.95, 'line-dasharray': [2, 1.6] } });
+      map.addLayer({ id: 'path-unknown', type: 'line', source: 'path-unknown', layout: { 'line-cap': 'butt', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.unknown, 'line-width': 3, 'line-opacity': 0.9, 'line-dasharray': [0.6, 1.6] } });
+      map.addLayer({ id: 'spider-legs', type: 'line', source: 'spider-legs', paint: { 'line-color': DARK ? '#e5e7eb' : '#374151', 'line-width': 1, 'line-opacity': 0.35 } });
+      // Мягкое свечение под меткой: контраст на пёстрой подложке.
+      map.addLayer({ id: 'pts-glow', type: 'circle', source: 'pts', paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 11, 12, 17, 16, 22],
+        'circle-color': ['get', 'kindColor'],
+        'circle-blur': 0.85,
+        'circle-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.4, ['boolean', ['get', 'stale'], false], 0.1, 0.24]
+      } });
+      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', filter: ['==', ['get', 'sel'], true], paint: { 'circle-radius': 26, 'circle-color': ACCENT, 'circle-opacity': 0.28, 'circle-stroke-width': 2.5, 'circle-stroke-color': ACCENT } });
+      map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', layout: {
+        'icon-image': ['get', 'icon'], 'icon-allow-overlap': true,
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 8, 0.8, 12, 0.95, 16, 1.1],
+        'symbol-sort-key': ['get', 'sortKey']
+      }, paint: { 'icon-opacity': ['get', 'opacity'] } });
       if (styleJson && styleJson.glyphs) {
-        map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 13, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-offset': [0, 1.7], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': DARK ? '#f3f4f6' : '#111827', 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.4 } });
+        map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 12, filter: ['!=', ['get', 'name'], ''], layout: {
+          'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12.5,
+          'text-offset': [0, 2.1], 'text-anchor': 'top', 'text-optional': true,
+          'text-allow-overlap': false, 'text-ignore-placement': false, 'text-padding': 4,
+          'symbol-sort-key': ['get', 'sortKey']
+        }, paint: { 'text-color': DARK ? '#f3f4f6' : '#111827', 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.8, 'text-opacity': ['get', 'labelOpacity'] } });
         // Цена продажи за KOIN под меткой (только выставленные модули).
-        map.addLayer({ id: 'pts-sale', type: 'symbol', source: 'pts', filter: ['==', ['get', 'sale'], true], layout: { 'text-field': ['get', 'saleLabel'], 'text-font': ['Noto Sans Regular'], 'text-size': 11.5, 'text-offset': [0, 1.05], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': SALE_COLOR, 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.6 } });
+        map.addLayer({ id: 'pts-sale', type: 'symbol', source: 'pts', filter: ['==', ['get', 'sale'], true], layout: {
+          'text-field': ['get', 'saleLabel'], 'text-font': ['Noto Sans Regular'], 'text-size': 11.5,
+          'text-offset': [0, 3.3], 'text-anchor': 'top', 'text-optional': true,
+          'text-allow-overlap': false, 'text-ignore-placement': false, 'text-padding': 3
+        }, paint: { 'text-color': SALE_COLOR, 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.6 } });
       }
       map.on('click', function (e) {
-        var f = map.queryRenderedFeatures([[e.point.x - 14, e.point.y - 14], [e.point.x + 14, e.point.y + 14]], { layers: ['pts'] })[0];
+        var f = map.queryRenderedFeatures([[e.point.x - 16, e.point.y - 16], [e.point.x + 16, e.point.y + 16]], { layers: ['pts'] })[0];
         selected = f ? Number(f.properties.nodeId) : null;
         setNodes(nodesData);
         post({ type: 'select', nodeId: selected === null ? 0 : selected });
       });
       map.on('mouseenter', 'pts', function () { map.getCanvas().style.cursor = 'pointer'; });
       map.on('mouseleave', 'pts', function () { map.getCanvas().style.cursor = ''; });
+      // Спайдерфай зависит от экранных координат - пересобираем после зума.
+      map.on('zoomend', function () { if (ready) setNodes(nodesData); });
       ready = true;
       post({ type: 'ready' });
       if (pending) { setNodes(pending); pending = null; }
+      setPath(pathData);
     });
     // отдельные ошибки тайлов/глифов не фатальны; сообщаем об ошибке, только если карта так и не отрисовалась
     setTimeout(function () { if (map && !map.loaded() && !map.isStyleLoaded()) post({ type: 'tiles-error' }); }, 20000);
     map.on('error', function (e) { try { console.warn('map error', e && e.error && e.error.message); } catch (x) {} });
   }
 
+  /**
+   * Разводит совпадающие/близкие метки по кругу (спайдерфай) в экранных
+   * пикселях текущего зума. Порядок детерминирован по nodeId, поэтому выбор
+   * узла не переставляет метки. Возвращает смещённые точки и «ножки» к центру.
+   */
+  /* @layout-start */
+  function spiderfy(points) {
+    if (!map || points.length < 2) return { points: points, legs: [] };
+    var screen = points.map(function (p) { return map.project(p.geometry.coordinates); });
+    var used = new Array(points.length);
+    var groups = [];
+    var THRESHOLD = 30;
+    for (var i = 0; i < points.length; i++) {
+      if (used[i]) continue;
+      var group = [i]; used[i] = true;
+      for (var j = i + 1; j < points.length; j++) {
+        if (used[j]) continue;
+        if (Math.hypot(screen[i].x - screen[j].x, screen[i].y - screen[j].y) <= THRESHOLD) { group.push(j); used[j] = true; }
+      }
+      groups.push(group);
+    }
+    var legs = [];
+    groups.forEach(function (group) {
+      if (group.length < 2) return;
+      group.sort(function (a, b) { return points[a].properties.nodeId - points[b].properties.nodeId; });
+      var n = group.length;
+      group.forEach(function (idx, order) {
+        var perRing = 6;
+        var ring = Math.floor(order / perRing);
+        var inRing = Math.min(perRing, n - ring * perRing);
+        var angle = ((order % perRing) / Math.max(1, inRing)) * Math.PI * 2 - Math.PI / 2;
+        var radius = 24 + ring * 20;
+        var origin = screen[idx];
+        var target = map.unproject([origin.x + Math.cos(angle) * radius, origin.y + Math.sin(angle) * radius]);
+        legs.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [points[idx].geometry.coordinates, [target.lng, target.lat]] }, properties: {} });
+        points[idx] = { type: 'Feature', geometry: { type: 'Point', coordinates: [target.lng, target.lat] }, properties: points[idx].properties };
+      });
+    });
+    return { points: points, legs: legs };
+  }
+  /* @layout-end */
+
   var selected = null, fitted = false;
   function setNodes(nodes) {
     nodesData = nodes;
     if (!ready) { pending = nodes; return; }
     var feat = { espnow: [], lora: [] }, pts = [];
+    var now = Date.now();
     nodes.forEach(function (n) {
-      var ageH = (Date.now() - new Date(n.lastMeasuredAt).getTime()) / 3600000;
-      if (ageH > 24 * 7) return;
+      // Карта живёт правилом 24 часов: heartbeat старше суток - не показываем.
+      var beat = n.lastHeartbeatAt ? new Date(n.lastHeartbeatAt).getTime() : NaN;
+      var ageMs = now - beat;
+      if (!isFinite(ageMs) || ageMs > ONLINE_MS) return;
+      var stale = ageMs > STALE_MS;
+      var kind = kindOf(n);
       var sp = salePriceOf(n);
-      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { nodeId: n.nodeId, name: n.name || '', icon: 'dev-' + kindOf(n) + (n.mine ? '-mine' : '') + (sp > 0 ? '-sale' : ''), opacity: ageH > 6 ? 0.55 : 1, sel: selected === n.nodeId, sale: sp > 0, saleLabel: sp > 0 ? koinLabel(sp) : '' } });
+      pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: {
+        nodeId: n.nodeId, name: n.name || '', kindColor: KIND_COLOR[kind],
+        icon: 'dev-' + kind + (n.mine ? '-mine' : '') + (sp > 0 ? '-sale' : ''),
+        opacity: stale ? 0.72 : 1, labelOpacity: stale ? 0.8 : 1,
+        sel: selected === n.nodeId, stale: stale, sortKey: stale ? 1 : 2,
+        sale: sp > 0, saleLabel: sp > 0 ? koinLabel(sp) : ''
+      } });
       ['espnow', 'lora'].filter(function (k) { return radio === 'all' || radio === k; }).forEach(function (k) {
         ((n.coverage && n.coverage[k]) || []).forEach(function (lv) {
           if (!lv.polygon || lv.polygon.length < 3) return;
           var ring = lv.polygon.slice(); ring.push(ring[0]);
-          feat[k].push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: { level: lv.level, nodeId: n.nodeId, sel: selected === n.nodeId, dim: selected !== null && selected !== n.nodeId } });
+          feat[k].push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: { level: lv.level, nodeId: n.nodeId, sel: selected === n.nodeId, stale: stale, dim: selected !== null && selected !== n.nodeId } });
         });
       });
     });
+    var laid = spiderfy(pts);
     map.getSource('cov-espnow').setData({ type: 'FeatureCollection', features: feat.espnow });
     map.getSource('cov-lora').setData({ type: 'FeatureCollection', features: feat.lora });
-    map.getSource('pts').setData({ type: 'FeatureCollection', features: pts });
-    document.getElementById('empty').style.display = pts.length ? 'none' : 'block';
-    if (!fitted && pts.length) {
+    map.getSource('spider-legs').setData({ type: 'FeatureCollection', features: laid.legs });
+    map.getSource('pts').setData({ type: 'FeatureCollection', features: laid.points });
+    document.getElementById('empty').style.display = laid.points.length ? 'none' : 'block';
+    if (!fitted && laid.points.length) {
       var b = new maplibregl.LngLatBounds();
-      pts.forEach(function (p) { b.extend(p.geometry.coordinates); });
+      laid.points.forEach(function (p) { b.extend(p.geometry.coordinates); });
       map.fitBounds(b, { padding: 60, maxZoom: 15, duration: 0 }); fitted = true;
       if (NATIVE) setTimeout(function () { prefetch(map.getCenter().lat, map.getCenter().lng, 60); }, 4000);
     }
   }
 
-  /* ---------- офлайн-кэш: z0–14 (максимальная детализация векторных тайлов OpenFreeMap — до домов), радиус 60 км ---------- */
+  /** Маршрут до шлюза: массивы участков {from:[lon,lat], to:[lon,lat], kind}. */
+  function setPath(segments) {
+    pathData = Array.isArray(segments) ? segments : [];
+    if (!ready) return;
+    var by = { espnow: [], lora: [], unknown: [] }, all = [];
+    pathData.forEach(function (s) {
+      if (!s || !Array.isArray(s.from) || !Array.isArray(s.to) || s.from.length < 2 || s.to.length < 2) return;
+      var f = { type: 'Feature', geometry: { type: 'LineString', coordinates: [s.from, s.to] }, properties: {} };
+      var kind = s.kind === 'espnow' || s.kind === 'lora' ? s.kind : 'unknown';
+      by[kind].push(f);
+      all.push(f);
+    });
+    map.getSource('path-all').setData({ type: 'FeatureCollection', features: all });
+    map.getSource('path-espnow').setData({ type: 'FeatureCollection', features: by.espnow });
+    map.getSource('path-lora').setData({ type: 'FeatureCollection', features: by.lora });
+    map.getSource('path-unknown').setData({ type: 'FeatureCollection', features: by.unknown });
+  }
+
+  /* ---------- офлайн-кэш: z0-14 (максимальная детализация векторных тайлов OpenFreeMap - до домов), радиус 60 км ---------- */
   var prefetching = false;
   function tileXY(lat, lon, z) {
     var n = Math.pow(2, z), x = Math.floor((lon + 180) / 360 * n);
@@ -233,7 +347,7 @@
     }).catch(function () {}).then(function () { prefetching = false; });
   }
 
-  // стиль: из сети либо из кэша; без них — пустой фон, чтобы точки и зоны покрытия были видны и без интернета
+  // стиль: из сети либо из кэша; без них - пустой фон, чтобы точки и зоны покрытия были видны и без интернета
   var BLANK = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': DARK ? '#0f1115' : '#e8eaed' } }] };
   cachedFetch(STYLE_URL).then(function (r) { return r.json(); }).then(function (s) { styleJson = s; init(s); })
     .catch(function () { var d = document.getElementById('dl'); d.textContent = 'Без интернета: подложка не сохранена'; d.style.display = 'block'; styleJson = null; init(BLANK); });
@@ -247,6 +361,7 @@
     var m; try { m = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
     if (!m) return;
     if (m.type === 'nodes') setNodes(m.nodes || []);
+    else if (m.type === 'path') setPath(m.segments || []);
     else if (m.type === 'me') setMe(m);
     else if (m.type === 'select') { selected = m.nodeId || null; setNodes(nodesData); }
     else if (m.type === 'radio') { radio = m.radio || 'all'; setNodes(nodesData); }

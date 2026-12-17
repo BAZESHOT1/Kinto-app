@@ -8,6 +8,7 @@ import { Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useTheme } from '../../src/theme/useTheme';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
+import { StatusBadge } from '../../src/components/settings/SettingsWidgets';
 import { Btn } from '../../src/components/Btn';
 import { ModuleConfigSheet } from '../../src/components/modules/ModuleConfigSheet';
 import { GatewayWifiModal } from '../../src/components/modules/GatewayWifiModal';
@@ -17,7 +18,8 @@ import * as api from '../../src/data/api';
 import { ConnectionTestPanel } from '../../src/components/modules/ConnectionTestPanel';
 import { bestRssi, type RemoteModuleSnapshot } from '../../src/components/modules/connectionTest';
 import { fetchRemoteSnapshot } from '../../src/components/modules/useConnectionTest';
-import { moduleRoleLabel } from '../../src/components/modules/moduleUi';
+import { espnowEnabled, heartbeatView, IconTile, loraTruth } from '../../src/components/modules/kmeshHome';
+import { firmwareLabel, moduleRoleLabel } from '../../src/components/modules/moduleUi';
 
 export default function ModuleManageScreen() {
   const theme = useTheme();
@@ -96,8 +98,33 @@ export default function ModuleManageScreen() {
     }
   };
 
+  const lora = loraTruth({ hw: live?.hw, lora: live?.lora });
+  const espnow = espnowEnabled(live?.hw);
+  const heartbeat = heartbeatView(row?.lastSeenAt ?? row?.last_seen_at ?? null, Boolean(live));
+  const mod6 = mac.replace(/[^0-9a-f]/gi, '').slice(-6).toUpperCase() || '—';
+
   return (
     <SettingsPage title={name || 'Модуль'} subtitle={`Mac: ${mac || '—'}`}>
+      <GlassCard style={{ marginBottom: 14 }}>
+        <View style={{ padding: 14, gap: 9 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <IconTile icon={isGateway ? 'git-network-outline' : 'radio-outline'} size={50} />
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: 18, fontWeight: '800' }} numberOfLines={1}>{name || 'Модуль'}</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5 }} numberOfLines={1}>
+                {moduleRoleLabel(live?.role ?? row?.role)} · mod6 {mod6} · ваш модуль
+              </Text>
+            </View>
+            <StatusBadge text={heartbeat.short} tone={heartbeat.tone} />
+          </View>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            <StatusBadge text={`LoRa: ${lora.label}`} tone={lora.tone} />
+            <StatusBadge text={`ESP-NOW: ${espnow == null ? 'нет данных' : espnow ? 'вкл' : 'выкл'}`} tone="neutral" />
+            <StatusBadge text={`прошивка ${firmwareLabel(live?.firmware ?? row?.firmware)}`} tone="neutral" />
+          </View>
+          {live ? <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 17 }}>{lora.detail}. Заряд {live.battery > 0 ? `${Math.round(live.battery)}%` : 'не сообщён'}.</Text> : null}
+        </View>
+      </GlassCard>
       <SettingsSection title="Название" delay={0}>
         <GlassCard>
           <View style={{ padding: 12, gap: 8 }}>
@@ -173,8 +200,14 @@ export default function ModuleManageScreen() {
           <SettingsRow
             icon="options-outline"
             title="Тип узла, батарея, LED, LoRa, мощность ESP-NOW"
-            subtitle="Пины и значения хранятся в памяти модуля; после применения модуль перезагружается"
+            subtitle={`LoRa: ${lora.label}. Пины и значения хранятся в памяти модуля; после применения модуль перезагружается`}
             onPress={() => setHwOpen(true)}
+          />
+          <SettingsRow
+            icon="hardware-chip-outline"
+            title="Прошивка"
+            subtitle={`${firmwareLabel(live?.firmware ?? row?.firmware)}${live?.build ? ` · build ${live.build}` : ''}`}
+            right={<StatusBadge text={live?.custom ? 'своя' : 'Kinto'} tone="neutral" />}
           />
           {isGateway ? (
             <SettingsRow

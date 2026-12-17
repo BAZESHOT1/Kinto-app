@@ -34,11 +34,20 @@ export type CallParticipantView = {
 export type ScreenShareTrackInfo = {
   /** Видеотрек экрана (web: MediaStreamTrack). */
   track: MediaStreamTrack;
+  /** URL MediaStream для нативного RTCView (на web пустой: трек рисует <video>). */
+  streamUrl: string;
   /** true — показывает мой экран. */
   local: boolean;
   participantId: string;
   participantName: string;
 };
+
+/**
+ * Захват своего экрана: web (getDisplayMedia браузера) и Android (MediaProjection в
+ * @livekit/react-native-webrtc). На iOS нужен ReplayKit broadcast-extension + App Group:
+ * библиотека умеет только приём кадров из расширения, поэтому честно недоступно.
+ */
+export const canShareScreen = Platform.OS === 'web' || Platform.OS === 'android';
 
 /** Какая камера снимает: фронтальная (зеркалим превью) или тыловая. */
 export type CameraFacing = 'user' | 'environment';
@@ -339,6 +348,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       if (track.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
         setScreenTrack(p.identity, {
           track: track.mediaStreamTrack,
+          streamUrl: streamUrlOf(track as RemoteVideoTrack),
           local: false,
           participantId: p.identity,
           participantName: p.name || p.identity,
@@ -509,8 +519,8 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   }
   emit();
 
-  // Локальная демонстрация экрана: захват экрана браузера и публикация видеотрека.
-  // На iOS/Android getDisplayMedia нет — честно отклоняем, интерфейс покажет «недоступно».
+  // Локальная демонстрация экрана: захват экрана (web / Android MediaProjection) и публикация видеотрека.
+  // На iOS честно отклоняем: без ReplayKit broadcast-extension кадры не приходят, интерфейс покажет причину.
   const stopLocalScreenShare = async () => {
     wantScreenShare = false;
     const track = localScreenTrack;
@@ -528,13 +538,16 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     try { track.stop(); } catch { /* уже остановлен */ }
   };
   const startLocalScreenShare = async () => {
-    if (Platform.OS !== 'web') throw new Error('native_unsupported');
+    if (!canShareScreen) throw new Error('native_unsupported');
     if (localScreenTrack) return;
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!md?.getDisplayMedia) throw new Error('screen_share_unsupported');
     wantScreenShare = true;
+    // Android: системный диалог «Начать запись экрана?» открывает MediaProjection из react-native-webrtc.
     const stream = await md.getDisplayMedia({ video: true, audio: false });
     const track = stream.getVideoTracks()[0];
+    // RTCView рисует поток по reactTag; на web видео привязывается к <video> через track.
+    const streamUrl = Platform.OS === 'web' ? '' : ((stream as unknown as { toURL?: () => string }).toURL?.() ?? '');
     // Пока браузер выбирал экран, пользователь мог передумать.
     if (!wantScreenShare || !track) {
       stream.getTracks().forEach((t) => t.stop());
@@ -545,7 +558,15 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     // Кнопка «остановить» самого браузера завершает трек — снимаем публикацию и состояние.
     track.addEventListener('ended', () => { void stopLocalScreenShare(); });
     try {
-      await room.localParticipant.publishTrack(track, { source: Track.Source.ScreenShare, name: 'screen' });
+      // Экран — статичная картинка с редкими изменениями: 15 кадров/с и умеренный битрейт
+      // хватает для текста и экономят канал; резкость важнее плавности.
+      await room.localParticipant.publishTrack(track, {
+        source: Track.Source.ScreenShare,
+        name: 'screen',
+        simulcast: false,
+        videoEncoding: { maxBitrate: 900_000, maxFramerate: 15 },
+        degradationPreference: 'maintain-resolution',
+      });
     } catch (e) {
       if (localScreenTrack === track) localScreenTrack = null;
       setScreenTrack(localScreenKey, null);
@@ -559,6 +580,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     }
     setScreenTrack(localScreenKey, {
       track,
+      streamUrl,
       local: true,
       participantId: room.localParticipant.identity,
       participantName: room.localParticipant.name || room.localParticipant.identity,
@@ -590,8 +612,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       else await stopLocalScreenShare();
     },
     onScreenShareTrack: (cb) => {
-      // Видеоэкран рисует только web; на телефонах RTCView для этого не подключён.
-      if (Platform.OS !== 'web') return () => undefined;
+      // Просмотр работает везде: web рисует <video>, iOS/Android — RTCView по streamUrl.
       screenListeners.add(cb);
       const cur = currentScreen();
       if (cur) cb(cur);

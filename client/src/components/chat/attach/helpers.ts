@@ -53,6 +53,17 @@ export function formatFileSize(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
+/** Длительность видео/голосового: 0:07, 3:42, 1:02:03. */
+export function formatDuration(seconds: number | undefined): string {
+  if (!seconds || seconds <= 0) return '';
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+  return `${h > 0 ? `${h}:` : ''}${mm}:${String(s).padStart(2, '0')}`;
+}
+
 /**
  * Файлы из web-инпута: читаем до 10 штук, значение инпута сбрасываем,
  * чтобы повторный выбор того же файла снова сработал.

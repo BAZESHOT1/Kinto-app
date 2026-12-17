@@ -1,10 +1,12 @@
 /** Окно мини-приложения (Android/iOS): WebView, навигация ограничена адресом приложения. Протокол — см. MiniFrame.tsx.
  *
- * Надёжность: watchdog 8 секунд после загрузки (onLoadEnd) без ответа SDK 'ready'
+ * Надёжность: watchdog 12 секунд после загрузки (onLoadEnd) без ответа SDK 'ready'
  * -> onLoadError; до первого onLoadEnd действует стартовый grace-период 20 секунд
- * (холодный WebView на слабом устройстве может грузиться дольше 8 секунд — иначе
- * watchdog срабатывал до загрузки страницы). Если onLoadProgress растёт, grace
- * продлевается, но не дольше 30 секунд от монтирования; onError/onHttpError(>=400,
+ * (холодный WebView на слабом устройстве может грузиться дольше обычного watchdog'а —
+ * иначе он срабатывал до загрузки страницы). Если onLoadProgress растёт, grace
+ * продлевается, но не дольше 30 секунд от монтирования. Если страница загрузилась,
+ * а 'ready' не дошёл, хост дважды (2.5с и 5с) инжектит повторный Kinto.ready() —
+ * публичный метод SDK заново шлёт ready тем же мостом. onError/onHttpError(>=400,
  * только главный кадр)/onRenderProcessGone/onContentProcessDidTerminate до первого
  * успешного init -> onLoadError; вызовы onCall ограничены таймаутом 15 секунд.
  * canGoBack отслеживается через onNavigationStateChange и отдаётся хосту через
@@ -40,7 +42,8 @@ import React from 'react';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { MiniFrameProps, MiniRpcResult } from './MiniFrame';
 
-const READY_WATCHDOG_MS = 8000;
+/** 12с после загрузки: хватает на повторный handshake (2.5с + 2.5с) и init по сети. */
+const READY_WATCHDOG_MS = 12000;
 /** Grace до первого onLoadEnd: холодный старт WebView на слабом Android-устройстве
  *  (спавн рендерера + TLS + парсинг) может превышать обычные 8 секунд watchdog'а. */
 const INITIAL_WATCHDOG_MS = 20000;
@@ -90,6 +93,12 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const canGoBack = React.useRef(false);
   const startedAt = React.useRef(Date.now());
   const lastProgress = React.useRef(0);
+  /** 'ready' от страницы уже приходил (даже если init ещё в пути). */
+  const readySeen = React.useRef(false);
+  /** Страница реально догрузилась (onLoadEnd) — для диагностики timeout. */
+  const loadEnded = React.useRef(false);
+  const probeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeCount = React.useRef(0);
 
   const clearWatchdog = React.useCallback(() => {
     if (watchdog.current) {
@@ -98,14 +107,47 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     }
   }, []);
 
+  const clearProbe = React.useCallback(() => {
+    if (probeTimer.current) {
+      clearTimeout(probeTimer.current);
+      probeTimer.current = null;
+    }
+  }, []);
+
+  /**
+   * Повторный handshake, если страница загрузилась, а её 'ready' до нас не дошёл
+   * (потерялось событие моста/гонка с монтированием WebView). Kinto.ready() —
+   * публичный метод SDK: каждый вызов заново шлёт {type:'ready'} тем же мостом.
+   * Не больше двух проб с шагом 2.5с: укладываемся в watchdog и не спамим
+   * launch-эндпоинт повторными ready, если первый уже обрабатывается (readySeen).
+   */
+  const scheduleProbe = React.useCallback(function schedule(): void {
+    if (probeTimer.current || readySeen.current || failed.current || probeCount.current >= 2) return;
+    probeTimer.current = setTimeout(() => {
+      probeTimer.current = null;
+      if (readySeen.current || failed.current) return;
+      probeCount.current += 1;
+      ref.current?.injectJavaScript(
+        '(function(){try{if(window.Kinto&&typeof window.Kinto.ready==="function"){window.Kinto.ready().catch(function(){});}}catch(e){}})();true;',
+      );
+      schedule();
+    }, 2500);
+  }, []);
+
   const fail = React.useCallback((reason: string) => {
     clearWatchdog();
+    clearProbe();
     // После успешного init приложение считается загруженным: поздние
     // onHttpError вложенных ресурсов оверлей не поднимают.
     if (failed.current || readyOk.current) return;
     failed.current = true;
+    // Маркер для adb logcat (ReactNativeJS): по нему видно, был ли кадр вообще
+    // загружен и дошёл ли ready, когда сработал watchdog.
+    if (reason === 'timeout') {
+      console.warn(`[mini] ready timeout loaded=${loadEnded.current} progress=${lastProgress.current} readySeen=${readySeen.current}`);
+    }
     live.current.onLoadError?.(reason);
-  }, [clearWatchdog]);
+  }, [clearWatchdog, clearProbe]);
 
   /**
    * Watchdog «ready»: при монтировании — стартовый grace (INITIAL_WATCHDOG_MS),
@@ -128,12 +170,15 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   React.useEffect(() => {
     failed.current = false;
     readyOk.current = false;
+    readySeen.current = false;
+    loadEnded.current = false;
     canGoBack.current = false;
+    probeCount.current = 0;
     startedAt.current = Date.now();
     lastProgress.current = 0;
     armWatchdog(INITIAL_WATCHDOG_MS);
-    return clearWatchdog;
-  }, [url, armWatchdog, clearWatchdog]);
+    return () => { clearWatchdog(); clearProbe(); };
+  }, [url, armWatchdog, clearWatchdog, clearProbe]);
 
   React.useEffect(() => {
     const c = live.current.controlsRef;
@@ -162,12 +207,31 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     }
     if (!d || d.kinto !== 1) return;
     // Защита от чужой страницы: сообщения принимаются, только пока WebView на адресе приложения.
-    if (!e.nativeEvent.url || !e.nativeEvent.url.startsWith(origin)) return;
+    // Сравниваем origin как URL, а не префикс строки: 'https://hub.kintoapp.xyz.evil.tld'
+    // тоже начинается с origin. Пустой url (Android getUrl() бывает null в ранних
+    // колбэках, iOS отдаёт '' при nil _webView.URL) не отбрасываем: навигация и так
+    // ограничена onShouldStartLoadWithRequest ниже, а потеря 'ready' из-за этого
+    // оставляла приложение навсегда на сплэше до watchdog.
+    const messageUrl = e.nativeEvent.url;
+    if (messageUrl) {
+      let messageOrigin = '';
+      let expectedOrigin = origin;
+      try {
+        messageOrigin = new URL(messageUrl).origin;
+        expectedOrigin = new URL(origin).origin;
+      } catch { return; }
+      if (messageOrigin !== expectedOrigin) {
+        console.warn(`[mini] message dropped: origin ${messageOrigin} != ${expectedOrigin}`);
+        return;
+      }
+    }
     if (d.type === 'close') onClose();
     else if (d.type === 'back-attempt') live.current.onBackAttempt?.(Boolean(d.fromHost));
     else if (d.type === 'ready') {
       // Страница доказала, что жива: watchdog готовности больше не нужен.
       // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
+      readySeen.current = true;
+      clearProbe();
       clearWatchdog();
       try {
         send({ type: 'init', ...(await getInit()), theme });
@@ -202,7 +266,13 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
         live.current.onNavState?.(s.canGoBack);
       }}
       onLoadStart={() => { lastProgress.current = 0; }}
-      onLoadEnd={() => armWatchdog()}
+      onLoadEnd={() => {
+        loadEnded.current = true;
+        armWatchdog();
+        // Страница загрузилась — если ready потерялся, повторный Kinto.ready()
+        // отправит его ещё раз (см. scheduleProbe).
+        scheduleProbe();
+      }}
       // Прогресс доказывает, что загрузка жива (медленный TLS, тяжёлая страница):
       // продлеваем grace до потолка MAX_LOAD_MS вместо жёстких 8с.
       onLoadProgress={(e) => {

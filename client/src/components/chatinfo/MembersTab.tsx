@@ -23,6 +23,8 @@ export interface ChatMemberRow {
   moduleOnline?: boolean;
   /** Активное заглушение (ISO until); сервер отдаёт модераторам и самому участнику. */
   mutedUntil?: string | null;
+  /** Действующие переключатели прав бота-участника (mig 121; только для ботов). */
+  botPermissions?: { canPost: boolean; canDelete: boolean; canPin: boolean };
 }
 
 const MUTE_OPTIONS: { minutes: number; label: string; hint: string }[] = [
@@ -121,6 +123,7 @@ export function MembersTab({
   onChangeRole,
   onRemove,
   onInviteOverride,
+  onBotPermission,
   onMute,
   onUnmute,
   onRefresh,
@@ -137,6 +140,8 @@ export function MembersTab({
   onRemove?: (member: ChatMemberRow) => Promise<void>;
   /** Разрешить / запретить конкретному участнику приглашать (null — по политике чата). */
   onInviteOverride?: (member: ChatMemberRow, value: 'allow' | 'deny' | null) => Promise<void>;
+  /** Переключатель права бота-участника (canPost/canDelete/canPin). */
+  onBotPermission?: (member: ChatMemberRow, key: 'canPost' | 'canDelete' | 'canPin', value: boolean) => Promise<void>;
   /** Временно заглушить участника на N минут (право manageBans). */
   onMute?: (member: ChatMemberRow, minutes: number) => Promise<void>;
   /** Снять заглушение досрочно. */
@@ -162,10 +167,12 @@ export function MembersTab({
 
   const canEditMember = React.useCallback(
     (m: ChatMemberRow) =>
-      Boolean((canManage && (onChangeRole || onInviteOverride)) || onMute) &&
+      Boolean(
+        (canManage && (onChangeRole || onInviteOverride || (m.isBot && onBotPermission))) || onMute,
+      ) &&
       m.role !== 'owner' &&
       m.username !== myUsername,
-    [canManage, onChangeRole, onInviteOverride, onMute, myUsername],
+    [canManage, onChangeRole, onInviteOverride, onBotPermission, onMute, myUsername],
   );
 
   // Стабильные колбэки для memo-строк: FlashList переиспользует ячейки.
@@ -223,6 +230,26 @@ export function MembersTab({
       setActionMember(null);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Не удалось изменить право приглашать');
+    } finally {
+      setBusyUser('');
+    }
+  }
+
+  /** Переключатель права бота: остаёмся в карточке, чтобы можно было переключить несколько. */
+  async function toggleBotPermission(key: 'canPost' | 'canDelete' | 'canPin') {
+    if (!actionMember || !onBotPermission || busyUser) return;
+    const member = actionMember;
+    const value = !member.botPermissions?.[key];
+    setBusyUser(member.username);
+    setError('');
+    try {
+      await onBotPermission(member, key, value);
+      setActionMember({
+        ...member,
+        botPermissions: { canPost: false, canDelete: false, canPin: false, ...(member.botPermissions ?? {}), [key]: value },
+      });
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Не удалось изменить право бота');
     } finally {
       setBusyUser('');
     }
@@ -353,6 +380,41 @@ export function MembersTab({
                 <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600', flex: 1 }}>{o.label}</Text>
               </Pressable>
             ))}
+          </View>
+        ) : null}
+        {actionMember?.isBot && onBotPermission ? (
+          <View style={{ gap: 6, marginTop: 10 }}>
+            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700', paddingHorizontal: 2 }}>
+              Права бота в этом чате
+            </Text>
+            {([
+              { key: 'canPost' as const, label: 'Публиковать сообщения', icon: 'send-outline' as const },
+              { key: 'canDelete' as const, label: 'Удалять сообщения', icon: 'trash-outline' as const },
+              { key: 'canPin' as const, label: 'Закреплять сообщения', icon: 'pin-outline' as const },
+            ]).map((o) => {
+              const on = Boolean(actionMember.botPermissions?.[o.key]);
+              return (
+                <Pressable
+                  key={o.key}
+                  onPress={() => void toggleBotPermission(o.key)}
+                  disabled={Boolean(busyUser)}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: on }}
+                  accessibilityLabel={o.label}
+                  style={({ pressed }) => [
+                    styles.optionRow,
+                    { borderColor: theme.line, backgroundColor: pressed ? theme.surfacePressed : theme.surface, opacity: busyUser ? 0.55 : 1 },
+                  ]}
+                >
+                  <Ionicons name={on ? 'checkbox' : 'square-outline'} size={20} color={on ? theme.accent : theme.textSecondary} />
+                  <Ionicons name={o.icon} size={15} color={theme.accent} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600', flex: 1 }}>{o.label}</Text>
+                </Pressable>
+              );
+            })}
+            <Text style={{ color: theme.textDisabled, fontSize: 11, paddingHorizontal: 2 }}>
+              Действует поверх роли участника: канал требует права публикации, для остальных прав — решения модерации.
+            </Text>
           </View>
         ) : null}
         {onMute ? (

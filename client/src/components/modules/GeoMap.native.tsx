@@ -4,6 +4,7 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { View } from 'react-native';
 import { useTheme } from '../../theme/useTheme';
 import type { GeoNode } from '../../data/api';
+import type { MapPathSegment } from './moduleUi';
 // HTML карты (~878 КБ строки) грузим лениво при первом монтировании карты:
 // жадный импорт держал его в памяти с первого кадра приложения, даже если
 // карту никто не откроет.
@@ -20,6 +21,8 @@ export type GeoMapProps = {
   radio?: 'all' | 'espnow' | 'lora';
   selectedId?: number | null;
   me?: { lat: number; lon: number } | null;
+  /** Маршрут до шлюза: участки в [lon, lat], тип радио у каждого. */
+  path?: MapPathSegment[];
   /** 0 — выбор снят. */
   onSelect: (nodeId: number) => void;
   onTilesError?: () => void;
@@ -28,7 +31,7 @@ export type GeoMapProps = {
 
 const MAP_URL = 'https://kintoapp.xyz/geomap.html?native=1';
 
-export function GeoMap({ nodes, radio = 'all', selectedId, me, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
+export function GeoMap({ nodes, radio = 'all', selectedId, me, path, onSelect, onTilesError, height = '100%' }: GeoMapProps) {
   const theme = useTheme();
   const ref = React.useRef<WebView | null>(null);
   const [ready, setReady] = React.useState(false);
@@ -40,6 +43,7 @@ export function GeoMap({ nodes, radio = 'all', selectedId, me, onSelect, onTiles
   React.useEffect(() => { if (ready) send({ type: 'radio', radio }); }, [ready, radio, send]);
   React.useEffect(() => { if (ready) send({ type: 'select', nodeId: selectedId ?? 0 }); }, [ready, selectedId, send]);
   React.useEffect(() => { if (ready) send({ type: 'nodes', nodes }); }, [ready, nodes, send]);
+  React.useEffect(() => { if (ready) send({ type: 'path', segments: path ?? [] }); }, [ready, path, send]);
   React.useEffect(() => { if (ready && me) send({ type: 'me', lat: me.lat, lon: me.lon }); }, [ready, me, send]);
   const onMessage = (e: WebViewMessageEvent) => {
     try {

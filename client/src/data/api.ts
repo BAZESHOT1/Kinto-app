@@ -302,6 +302,13 @@ export type GeoNode = {
   externalPower: boolean;
   hasLora: boolean;
   hasEspnow: boolean;
+  /** Реальные возможности радио из NODE_PRESENCE: биты LoRa/SX1262/SX127x/BLE/Wi-Fi mesh. */
+  radioCaps?: number | null;
+  /** Состояние LoRa: 0 нет, 1 работает, 2 ошибка инициализации. */
+  loraState?: number | null;
+  /** Шлюз, через который узел слышен, и число хопов до него (presence). */
+  gatewayId?: number;
+  hops?: number;
   /** Штатный узел покрытия Kinto. */
   official: boolean;
   /** Продажа модуля за KOIN: цена в милии KOIN (>0 — выставлен на продажу). Hub может
@@ -1376,6 +1383,8 @@ export interface ChatMember {
   mini_app_id?: string | null;
   /** Активное заглушение (ISO until): видно модераторам и самому участнику, иначе null. */
   mutedUntil?: string | null;
+  /** Действующие переключатели прав бота-участника (mig 121; только для ботов). */
+  botPermissions?: { canPost: boolean; canDelete: boolean; canPin: boolean };
 }
 
 /** Пользователь из поиска. */
@@ -1955,6 +1964,109 @@ export interface BotScenarioInput {
   resultTemplate?: string;
 }
 
+/* ------------------------------------------ парсер-бот (Reddit/VK) ------ */
+
+/** Парсер Reddit/VK из services/parser-bot (конфиг + состояние). */
+export interface ParserBotParser {
+  id: string;
+  source: string;
+  sourceType: 'reddit' | 'vk';
+  sourceKey: string;
+  sourceLabel: string;
+  targetChatId: string;
+  targetChatType: 'group' | 'channel';
+  captionTemplate: string;
+  cloneMedia: boolean;
+  intervalMinutes: number;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+  state: {
+    primed: boolean;
+    lastPostId: string | null;
+    lastPostAt: string | null;
+    lastPostUrl: string | null;
+    lastRunAt: string | null;
+    nextRunAt: string | null;
+    lastError: string | null;
+    errorCount: number;
+    backoffUntil: string | null;
+    pausedReason: string | null;
+  };
+  log: { at: string; level: string; message: string }[];
+}
+
+/** Подписка на бота (bot_subscriptions, общий контракт для ботов и мини-приложений). */
+export interface BotSubscription {
+  id: string;
+  plan: string;
+  amountMilli: number;
+  amount: number;
+  periodStart: string;
+  periodEnd: string;
+  status: 'active' | 'past_due' | 'canceled' | 'expired' | string;
+  active: boolean;
+  autoRenew: boolean;
+  graceUntil: string | null;
+  retryCount: number;
+  nextRetryAt: string | null;
+  lastChargeAt: string | null;
+  lastError: string | null;
+}
+
+export interface BotSubscriptionPlan {
+  id: string;
+  label: string;
+  amountMilli: number;
+  amount: number;
+  periodDays: number;
+  maxUnits: number | null;
+  features?: unknown;
+}
+
+export interface ParserBotConfig {
+  botId: string | null;
+  botUsername: string;
+  plans: BotSubscriptionPlan[];
+  subscription: BotSubscription | null;
+  used: number;
+  limit: number;
+  freeMax: number;
+  proMax: number;
+  serviceOnline: boolean;
+  vkConfigured: boolean;
+}
+
+export interface ParserBotList {
+  parsers: ParserBotParser[];
+  count: number;
+  serviceOnline: boolean;
+  vkConfigured: boolean;
+  subscription: BotSubscription | null;
+  limit: number;
+  freeMax: number;
+  proMax: number;
+  plans: BotSubscriptionPlan[];
+}
+
+/** Тело создания/редактирования парсера (Hub проверяет источник и целевой канал). */
+export interface ParserBotInput {
+  source?: string;
+  targetChatId?: string;
+  captionTemplate?: string;
+  cloneMedia?: boolean;
+  intervalMinutes?: number;
+  enabled?: boolean;
+}
+
+/** Переключатели прав бота-участника: null снимает переопределение. */
+export interface BotChatPermissions {
+  canPost?: boolean | null;
+  canDelete?: boolean | null;
+  canPin?: boolean | null;
+}
+
+
 /** Приветствие бота из payload любого вида (chatInfo.botWelcomeText / BotInfo.welcomeText). */
 export function botWelcomeTextOf(x: unknown): string | null {
   if (!x || typeof x !== 'object') return null;
@@ -2125,6 +2237,36 @@ export interface PushPreferences {
   hideContent: boolean;
   sound: boolean;
   vibration: boolean;
+}
+
+/** Hub-сервер в санитизированном статусе флота (GET /v1/status/fleet). */
+export interface FleetServerStatus {
+  /** Нейтральная метка «Сервер N»: адресов и имён узлов здесь нет. */
+  label: string;
+  hub: {
+    /** Онлайн ли сервер; null — данных нет (неполный/старый ответ). */
+    online: boolean | null;
+    version: string | null;
+    latencyMs: number | null;
+  };
+  db: {
+    /** leader | replica | unknown */
+    role: string;
+    /** primary | streaming | lagging | running | unknown */
+    state: string;
+    lagMb: number | null;
+  } | null;
+}
+
+/** Санитизированный статус флота: серверы, БД и сборщик прошивок. */
+export interface FleetStatus {
+  servers: FleetServerStatus[];
+  builder: {
+    available: boolean;
+    boards: string[];
+    queue: { active: number; queued: number };
+  };
+  checkedAt?: string;
 }
 
 export const api = {
@@ -3135,6 +3277,47 @@ export const api = {
     }),
   botScenarioDelete: (id: string, scenarioId: string) =>
     req<{ ok: true }>(`/v1/bots/${encodeURIComponent(id)}/scenarios/${encodeURIComponent(scenarioId)}`, { method: 'DELETE' }),
+
+  /* ------------------------------- парсер-бот (Reddit/VK → каналы) ------ */
+  /** Конфиг экрана парсера: бот, тарифы, подписка, использовано/лимит. */
+  parserBotConfig: () => req<ParserBotConfig>('/v1/parser-bot/config'),
+  /** Мои парсеры + подписка и лимит (сервис парсинга может быть offline). */
+  parserBotList: () => req<ParserBotList>('/v1/parser-bot/parsers'),
+  /** Каналы/группы, где парсер-бот участник, а я могу управлять правами. */
+  parserBotChannels: () => req<{ id: string; title: string; type: string }[]>('/v1/parser-bot/channels'),
+  parserBotCreate: (body: ParserBotInput & { source: string; targetChatId: string }) =>
+    req<ParserBotParser>('/v1/parser-bot/parsers', { method: 'POST', body: JSON.stringify(body) }),
+  parserBotUpdate: (id: string, body: ParserBotInput) =>
+    req<ParserBotParser>(`/v1/parser-bot/parsers/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  parserBotDelete: (id: string) =>
+    req<{ ok: true }>(`/v1/parser-bot/parsers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** Внеочередной тик парсера («Проверить сейчас»). */
+  parserBotCheck: (id: string) =>
+    req<ParserBotParser>(`/v1/parser-bot/parsers/${encodeURIComponent(id)}/check`, { method: 'POST' }),
+
+  /* --------------------------- подписки ботов (общий контракт) --------- */
+  botSubscription: (botId: string) =>
+    req<{ botId: string; plans: BotSubscriptionPlan[]; subscription: BotSubscription | null }>(
+      `/v1/bot-subscriptions/${encodeURIComponent(botId)}`,
+    ),
+  botSubscribe: (botId: string, plan: string) =>
+    req<{ ok: true; subscription: BotSubscription }>(`/v1/bot-subscriptions/${encodeURIComponent(botId)}/subscribe`, {
+      method: 'POST',
+      body: JSON.stringify({ plan }),
+    }),
+  botCancelSubscription: (botId: string) =>
+    req<{ ok: true; subscription: BotSubscription | null }>(`/v1/bot-subscriptions/${encodeURIComponent(botId)}/cancel`, { method: 'POST' }),
+  botResumeSubscription: (botId: string) =>
+    req<{ ok: true; subscription: BotSubscription | null }>(`/v1/bot-subscriptions/${encodeURIComponent(botId)}/resume`, { method: 'POST' }),
+  botRetrySubscription: (botId: string) =>
+    req<{ ok: true; subscription: BotSubscription | null }>(`/v1/bot-subscriptions/${encodeURIComponent(botId)}/retry`, { method: 'POST' }),
+  /** Переключатели canPost/canDelete/canPin бота-участника (владелец/админ чата). */
+  setBotChatPermissions: (chatId: string, userId: string, permissions: BotChatPermissions) =>
+    req<{ ok: true; userId: string; permissions: Record<string, boolean> }>(
+      `/v1/parser-bot/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}/permissions`,
+      { method: 'PUT', body: JSON.stringify(permissions) },
+    ),
+
   /** Нажатие callback-кнопки бота (POST /v1/chats/:id/messages/:mid/callback; Hub читает row/column или buttonPath). */
   messageCallback: (chatId: string, messageId: string, row: number, col: number) =>
     req<{ callbackId?: string; text?: string; ok?: boolean }>(`/v1/chats/${chatId}/messages/${messageId}/callback`, {
@@ -3254,6 +3437,8 @@ export const api = {
       objects: number;
       messages: number;
     }>('/v1/stats'),
+  /** Статус всех серверов кластера без адресов: Hub/БД/сборщик (санитизировано Hub'ом). */
+  fleetStatus: () => req<FleetStatus>('/v1/status/fleet'),
   /* ---- Аудиозвонки (личные и групповые): LiveKit, сервер звонка выдаёт Hub ---- */
   callStart: (body: {
     chatId?: string;

@@ -47,7 +47,9 @@ export function FeedHeader({
 }: FeedHeaderProps) {
   const theme = useTheme();
   return (
-    <View style={styles.wrap}>
+    // Прозрачная шапка: никакой подложки/скрима, список уезжает под неё.
+    // На ПК добавляем боковой отступ, чтобы заголовок и поиск не липли к краю колонки.
+    <View style={[styles.wrap, wide && styles.wrapWide]}>
       <View style={styles.titleRow}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text
@@ -134,7 +136,8 @@ export function FeedHeader({
 }
 
 const styles = StyleSheet.create({
-  wrap: { paddingTop: 2, paddingBottom: 10, gap: 10 },
+  wrap: { paddingTop: 2, paddingBottom: 10, gap: 10, backgroundColor: 'transparent' },
+  wrapWide: { paddingHorizontal: 12 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   action: {
     width: 42,

@@ -394,6 +394,20 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
     }
   }
 
+  /** Переключатель прав бота-участника (canPost/canDelete/canPin). */
+  async function changeBotPermission(member: ChatMemberRow, key: 'canPost' | 'canDelete' | 'canPin', value: boolean) {
+    try {
+      await api.api.setBotChatPermissions(chatId, member.userId, { [key]: value });
+      pushToast({ kind: 'success', message: `Права @${member.username} обновлены` });
+      await loadChat();
+      void qc.invalidateQueries({ queryKey: ['chats'] });
+    } catch (e: unknown) {
+      const message = manageError(e);
+      pushToast({ kind: 'error', message });
+      throw new Error(message);
+    }
+  }
+
   /** Персональное разрешение/запрет участнику приглашать. */
   async function changeInviteOverride(member: ChatMemberRow, value: 'allow' | 'deny' | null) {
     try {
@@ -996,6 +1010,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
                 onChangeRole={canManagePeople ? changeMemberRole : undefined}
                 onRemove={removeChatMember}
                 onInviteOverride={canManagePeople ? changeInviteOverride : undefined}
+                onBotPermission={canManagePeople ? changeBotPermission : undefined}
                 onMute={canMutePeople ? muteChatMember : undefined}
                 onUnmute={canMutePeople ? unmuteChatMember : undefined}
                 onRefresh={loadChat}
