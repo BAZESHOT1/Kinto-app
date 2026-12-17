@@ -9,6 +9,7 @@ import { forgetModuleFromCaches, IconTile, ProfilePicker, toast, useApplyConfig,
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { SettingsConfirm, StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
 import { ModuleApiKey, ModuleFirmware, ModuleStats } from '../../src/components/modules/ModulePanels';
+import { KMeshTrafficCard } from '../../src/components/modules/KMeshTrafficCard';
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { Btn } from '../../src/components/Btn';
 import { useTheme } from '../../src/theme/useTheme';
@@ -106,6 +107,8 @@ export default function ModuleViewScreen() {
         {battery ? <Tile label="Заряд" value={battery} /> : <Tile label="Прошивка" value={d.firmware || 'Неизвестна'} />}
       </View>
       {airLoad != null ? <Text style={{ color: theme.textSecondary, fontSize: 13.5, marginBottom: 12 }}>Нагрузка эфира: {airLoad}%</Text> : null}
+
+      <KMeshTrafficCard modules={[{ mac: d.mac, mod6: d.mod6, name: d.name, own: true }]} mod6={d.mod6} />
 
       {!d.gateway && a ? (
         <>

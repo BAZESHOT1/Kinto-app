@@ -16,7 +16,6 @@ const BRAND_LOGO = require('../assets/logo.png');
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { Stack, useLocalSearchParams, usePathname, useRouter, useSegments } from 'expo-router';
 import { MotiView } from 'moti';
-import { Ionicons } from '@expo/vector-icons';
 import { ThemeProvider, DefaultTheme, DarkTheme } from '@react-navigation/native';
 import { AppState, Platform, View, ActivityIndicator, StyleSheet, Text } from 'react-native';
 
@@ -30,7 +29,6 @@ try {
 import Head from 'expo-router/head';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
-import { startPresencePolling } from '../src/data/presence';
 import { RealtimeBatcher } from '../src/transport/realtimeQueue';
 import { useTheme, useThemeHydrated, markThemeHydrated } from '../src/theme/useTheme';
 import { SkeletonBlock, SkeletonChatList } from '../src/components/skeletons/Skeleton';
@@ -53,26 +51,30 @@ import { invalidateStickerInfo } from '../src/data/stickers';
 import { flushPeerPending, onPeerEvent } from '../src/modules/meshPeer';
 import { flushKoinTraffic } from '../src/modules/trafficReport';
 import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
-import { isNonceSeen, loadSeenNonces } from '../src/data/seenNonces';
+import { isNonceSeen } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 import { APP_VERSION_LABEL } from '../src/version';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
 import { handleCallIncomingEvent, useCallStore } from '../src/call/callStore';
-import { CallHost } from '../src/call/CallHost';
 import { api, apiBase, ensureAccessToken, getSession, setSession, initSession, wsUrl, wsFallbackUrl, type Envelope } from '../src/data/api';
-import { applyServerPreferences, initPreferenceSync } from '../src/data/preferences';
 import { loadCaches, loadProfileCaches, preloadMessageCaches, loadCachedMessages, saveMessages, getCachedMe, getCachedChatPreviews, findCachedChat } from '../src/data/cache';
-import { ensureWebPushPermission, initPush, requestWebPushPermission } from '../src/push';
-import { registerAppServiceWorker } from '../src/web/appSw';
 import { showMeshLocalNotification } from '../src/push/local';
-import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
 import { flushSignedOfflineBatch } from '../src/mesh/OfflineSyncService';
 import { takeHandoffSession } from '../src/utils/secureContext';
 import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartup';
-import { installMemoryPressureWatcher } from '../src/utils/memory';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
+
+/**
+ * Звонковый UI грузится лениво: CallHost тянет LiveKit, CallStage, групповую
+ * сетку и аудио-слой, а нужны они только когда звонок реально открыт.
+ * React.lazy начинает загрузку в момент монтирования (callHostReady после
+ * первого кадра), поэтому стартовый граф модулей звонки не включает.
+ */
+const LazyCallHost = React.lazy(() =>
+  import('../src/call/CallHost').then((module) => ({ default: module.CallHost })),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
@@ -613,7 +615,11 @@ function RealtimeBridge() {
           } else if (event.type === 'koin_balance') {
             // Баланс изменился (чек активирован/возвращён): кошелёк перечитает снимок.
             void qc.invalidateQueries({ queryKey: ['koin'] });
-          } else if (event.type === 'comment_added' || event.type === 'comment_deleted') {
+          } else if (
+            event.type === 'comment_added' ||
+            event.type === 'comment_deleted' ||
+            event.type === 'comment_reaction'
+          ) {
             // Комментарии под постами каналов: страница комментариев открыта по
             // (chatId, postId) — перечитываем её точечно, без полной ленты чата.
             const postId = typeof (event as any).messageId === 'string' ? (event as any).messageId : '';
@@ -1367,8 +1373,9 @@ export default function RootLayout() {
   // Веб PWA: offline app-shell — регистрируем единый SW (app-sw.js, он же
   // обслуживает push) после первого кадра; ошибки глотаем, приложение без SW
   // работает как раньше. Сама регистрация и тост обновления — в src/web/appSw.ts.
+  // Динамический импорт: модуль нужен только web и только после первого кадра.
   useAfterFirstFrame(Platform.OS === 'web' && ready, () => {
-    void registerAppServiceWorker().catch(() => undefined);
+    void import('../src/web/appSw').then((m) => m.registerAppServiceWorker()).catch(() => undefined);
   });
 
   // Веб: название вкладки всегда «Kinto». Часть экранов ставит title:'' —
@@ -1390,17 +1397,26 @@ export default function RootLayout() {
         cleanup();
         return;
       }
-      void requestWebPushPermission().then((permission) => {
-        if (permission === 'unsupported' || permission === 'denied') {
-          done = true;
-          cleanup();
-        } else if (permission === 'granted') {
-          done = true;
-          void ensureWebPushPermission().catch(() => undefined);
-          cleanup();
-        }
-      }).catch(() => undefined);
-      void ensureWebPushPermission().catch(() => undefined);
+      // Push-модуль тянет firebase/notifee: грузим его только когда реально
+      // спрашиваем разрешение, а не в стартовом графе.
+      void import('../src/push')
+        .then((push) => {
+          void push
+            .requestWebPushPermission()
+            .then((permission) => {
+              if (permission === 'unsupported' || permission === 'denied') {
+                done = true;
+                cleanup();
+              } else if (permission === 'granted') {
+                done = true;
+                void push.ensureWebPushPermission().catch(() => undefined);
+                cleanup();
+              }
+            })
+            .catch(() => undefined);
+          void push.ensureWebPushPermission().catch(() => undefined);
+        })
+        .catch(() => undefined);
     };
     const cleanup = () => {
       window.removeEventListener('pointerdown', attempt, true);
@@ -1480,8 +1496,11 @@ export default function RootLayout() {
           try {
             const u = await api.me();
             useStore.getState().setMe(u);
-            // Настройки с сервера применяем без отправки обратно.
-            applyServerPreferences(u);
+            // Настройки с сервера применяем без отправки обратно. Модуль
+            // настроек грузится лениво: первому кадру он не нужен.
+            void import('../src/data/preferences')
+              .then((m) => m.applyServerPreferences(u))
+              .catch(() => undefined);
           } catch (meError) {
             // протухший access — пробуем refresh
             try {
@@ -1491,7 +1510,9 @@ export default function RootLayout() {
               await setSession({ ...s2, accessToken: r.accessToken, refreshToken: r.refreshToken, accessExp: Date.now() + r.expiresIn * 1000 });
               const u2 = await api.me();
               useStore.getState().setMe(u2);
-              applyServerPreferences(u2);
+              void import('../src/data/preferences')
+                .then((m) => m.applyServerPreferences(u2))
+                .catch(() => undefined);
             } catch (refreshError) {
               // Н�КОГДА не сбрасываем сессию автоматически: без интернета
               // пользователь продолжает общаться через подключённый модуль.
@@ -1516,10 +1537,17 @@ export default function RootLayout() {
     void loadProfileCaches();
     void preloadMessageCaches();
     // Список недавних nonce нужен mesh-приёму, а не первому кадру.
-    void loadSeenNonces();
+    void import('../src/data/seenNonces').then((m) => m.loadSeenNonces()).catch(() => undefined);
     // Синхронизация настроек включается после первого кадра: серверные
     // значения применяются в applyServerPreferences и без неё.
-    initPreferenceSync();
+    void import('../src/data/preferences').then((m) => m.initPreferenceSync()).catch(() => undefined);
+    // Возрастная очистка файлового кэша медиа: скан каталога не нужен первому кадру.
+    void import('../src/components/chat/mediaCache')
+      .then((m) => m.scheduleMediaCacheAgeCleanup())
+      .catch(() => undefined);
+    // Push-модуль прогреваем после кадра: запрос разрешения по первому тапу
+    // должен идти из уже загруженного модуля, иначе браузер может не зачесть жест.
+    void import('../src/push').catch(() => undefined);
     // Хост звонка монтируем после кадра: вход в звонок тяжёлый, а входящий
     // рингтон показывает IncomingCallOverlay в (app)-лейауте.
     setCallHostReady(true);
@@ -1534,11 +1562,14 @@ export default function RootLayout() {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     const cancel = runAfterFirstFrame(() => {
-      void initPush({
-        deviceId: sessionState.deviceId,
-        userId: sessionState.userId,
-        accessToken: sessionState.accessToken,
-      } as never)
+      void import('../src/push')
+        .then((push) =>
+          push.initPush({
+            deviceId: sessionState.deviceId,
+            userId: sessionState.userId,
+            accessToken: sessionState.accessToken,
+          } as never),
+        )
         .then((stop) => {
           if (cancelled) stop?.();
           else cleanup = stop;
@@ -1564,7 +1595,10 @@ export default function RootLayout() {
     let cancelled = false;
     const cancel = runAfterFirstFrame(() => {
       if (cancelled) return;
-      stop = startPresencePolling(queryClient);
+      void import('../src/data/presence').then((m) => {
+        if (cancelled) return;
+        stop = m.startPresencePolling(queryClient);
+      }).catch(() => undefined);
     });
     return () => {
       cancelled = true;
@@ -1579,7 +1613,11 @@ export default function RootLayout() {
     let stop: (() => void) | undefined;
     let cancelled = false;
     const cancel = runAfterFirstFrame(() => {
-      if (!cancelled) stop = startNetworkStateMonitor();
+      if (cancelled) return;
+      void import('../src/mesh/NetworkStateMonitor').then((m) => {
+        if (cancelled) return;
+        stop = m.startNetworkStateMonitor();
+      }).catch(() => undefined);
     });
     return () => {
       cancelled = true;
@@ -1590,8 +1628,21 @@ export default function RootLayout() {
 
   useEffect(() => {
     // Нехватка памяти: подрезка кэшей по memoryWarning (iOS)/фону в «Скорости»
-    // (Android). Дёшево и не нужно первому кадру.
-    return installMemoryPressureWatcher();
+    // (Android). Дёшево и не нужно первому кадру: модуль (и его кэши) грузится
+    // после первого кадра.
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    const cancel = runAfterFirstFrame(() => {
+      void import('../src/utils/memory').then((m) => {
+        if (cancelled) return;
+        stop = m.installMemoryPressureWatcher();
+      }).catch(() => undefined);
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+      stop?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -1658,7 +1709,9 @@ export default function RootLayout() {
               <ModuleAutoBanner />
               {callHostReady ? (
                 <ErrorBoundary zone="calls" compact>
-                  <CallHost />
+                  <React.Suspense fallback={null}>
+                    <LazyCallHost />
+                  </React.Suspense>
                 </ErrorBoundary>
               ) : null}
               <InAppNotifications />

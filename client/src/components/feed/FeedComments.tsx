@@ -407,8 +407,8 @@ export function FeedCommentsScreen({
       const keys = await storage.loadKeys();
       if (!keys) throw new Error('Нет ключей устройства');
       const { key, version } = await getServerChatKey(chatId);
-      // Отдельной ветки ответов Hub не хранит: упоминание в тексте + снимок
-      // цитаты рядом в payload (старые клиенты видят обычный текст).
+      // Ветку хранит Hub (parentCommentId), но упоминание в тексте + снимок
+      // цитаты рядом в payload понимают и старые клиенты.
       const payloadText = reply ? `@${reply.username}, ${body}` : body;
       const payload = {
         text: payloadText,
@@ -420,6 +420,7 @@ export function FeedCommentsScreen({
         objectId: uploaded.objectId,
         nonce,
         header: { scheme: 'server', keyVersion: version, nonce },
+        parentCommentId: reply?.commentId ?? null,
       });
       const row: CommentRow = { ...created, localBody: { text: body, ...(reply ? { reply } : {}) } };
       qc.setQueryData<CommentRow[]>(['comments', postId], (old) => (old ? [...old, row] : [row]));
@@ -465,7 +466,7 @@ export function FeedCommentsScreen({
   }, []);
 
   const handleReply = React.useCallback((comment: CommentRow, body: string) => {
-    setReply({ username: comment.username, text: body });
+    setReply({ username: comment.username, text: body, commentId: comment.id });
   }, []);
 
   const openChannel = React.useCallback(() => onOpenChat(), [onOpenChat]);

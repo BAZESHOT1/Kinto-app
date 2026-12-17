@@ -1,14 +1,16 @@
 /**
  * Обсуждение под постом канала — полноценная страница, а не нижний лист.
  *
- * Модель данных: Hub хранит плоский список `post_comments` под конкретным
- * сообщением канала (без веток, реакций и вложений). Пост показываем карточкой
- * сверху, комментарии расшифровываем тем же серверным ключом чата.
+ * Модель данных: Hub отдаёт `post_comments` под конкретным сообщением канала
+ * плоским списком с метаданными ветки (parentCommentId/rootCommentId/depth/
+ * repliesCount) и реакциями. Пост показываем карточкой сверху, комментарии
+ * расшифровываем тем же серверным ключом чата; дерево (1–3 уровня) собирает UI,
+ * длинные ветки сворачиваются в «Ещё N ответов».
  *
- * Реалтайм: Hub публикует `comment_added`/`comment_deleted`, но корневой
- * realtime-диспетчер приложения их пока не разбирает, поэтому открытая
- * страница обновляется опросом `channelComments` (12 с) и по возврату
- * приложения в foreground; отправленный комментарий вставляется в кэш сразу.
+ * Реалтайм: Hub публикует `comment_added`/`comment_deleted`/`comment_reaction`;
+ * диспетчер приложения инвалидирует кэш обсуждения, плюс страница обновляется
+ * опросом `channelComments` (12 с) и по возврату в foreground; отправленный
+ * комментарий вставляется в кэш сразу.
  */
 import React from 'react';
 import {
@@ -53,12 +55,23 @@ import {
   dayKey,
   dayLabel,
   loadCommentBody,
+  plural,
   type CommentBody,
   type CommentRow,
   type ReplyTarget,
 } from './comments/model';
 
 export type { CommentRow } from './comments/model';
+
+/**
+ * Строка обсуждения с ветками: корневой комментарий, его ответы (отступ по
+ * глубине) и управляющие пилюли «ещё N ответов» / «свернуть». При активном
+ * поиске дерево не строим — показываем плоские совпадения.
+ */
+type ThreadItem =
+  | { key: string; kind: 'comment'; comment: CommentRow; depth: number }
+  | { key: string; kind: 'more'; rootId: string; hidden: number }
+  | { key: string; kind: 'less'; rootId: string };
 
 /** Один контроллер клавиатуры: KeyboardProvider в корне приложения. */
 const Avoider: React.ComponentType<any> =
@@ -164,8 +177,10 @@ export function CommentsScreen({
   const [newCount, setNewCount] = React.useState(0);
   const [unreadId, setUnreadId] = React.useState<string | null>(null);
   const [reactors, setReactors] = React.useState<{ emoji?: string } | null>(null);
+  /** Развёрнутые ветки ответов: rootId → true (по умолчанию свёрнуты после 2). */
+  const [expandedThreads, setExpandedThreads] = React.useState<Record<string, boolean>>({});
 
-  const listRef = React.useRef<FlashList<CommentRow>>(null);
+  const listRef = React.useRef<FlashList<ThreadItem>>(null);
   const nearBottomRef = React.useRef(true);
   const newCountRef = React.useRef(0);
   const prevLenRef = React.useRef(0);
@@ -211,6 +226,52 @@ export function CommentsScreen({
     );
   }, [list, searchQuery, bodies]);
 
+  const threadItems = React.useMemo<ThreadItem[]>(() => {
+    if (searchQuery.trim()) {
+      return filtered.map((comment) => ({ key: comment.id, kind: 'comment' as const, comment, depth: 0 }));
+    }
+    const roots: CommentRow[] = [];
+    const repliesByRoot = new Map<string, CommentRow[]>();
+    for (const comment of list) {
+      const rootId = comment.rootCommentId ?? comment.id;
+      const isReply = Boolean(comment.parentCommentId) && rootId !== comment.id;
+      if (!isReply) {
+        roots.push(comment);
+        continue;
+      }
+      const bucket = repliesByRoot.get(rootId) ?? [];
+      bucket.push(comment);
+      repliesByRoot.set(rootId, bucket);
+    }
+    const out: ThreadItem[] = [];
+    const used = new Set<string>();
+    for (const root of roots) {
+      out.push({ key: root.id, kind: 'comment', comment: root, depth: 0 });
+      used.add(root.id);
+      const replies = (repliesByRoot.get(root.id) ?? []).filter((c) => !used.has(c.id));
+      const expanded = Boolean(expandedThreads[root.id]);
+      // Свёрнутая ветка: корень + первые два ответа, остальное под «ещё N».
+      const shown = expanded ? replies : replies.slice(0, 2);
+      for (const reply of shown) {
+        out.push({
+          key: reply.id,
+          kind: 'comment',
+          comment: reply,
+          depth: Math.max(1, Math.min(reply.depth ?? 1, 3)),
+        });
+        used.add(reply.id);
+      }
+      const hidden = replies.length - shown.length;
+      if (hidden > 0) out.push({ key: `more:${root.id}`, kind: 'more', rootId: root.id, hidden });
+      else if (expanded && replies.length > 2) out.push({ key: `less:${root.id}`, kind: 'less', rootId: root.id });
+    }
+    // Ответ без корня в выдаче (лимит 500): не теряем строку.
+    for (const comment of list) {
+      if (!used.has(comment.id)) out.push({ key: comment.id, kind: 'comment', comment, depth: 0 });
+    }
+    return out;
+  }, [list, filtered, searchQuery, expandedThreads]);
+
   const count = comments.data ? list.length : post?.commentsCount ?? 0;
 
   // Первый непрочитанный: позиция по времени последнего открытия страницы.
@@ -225,10 +286,16 @@ export function CommentsScreen({
     }
     const index = lastSeen ? list.findIndex((c) => Date.parse(c.createdAt) > lastSeen) : -1;
     if (index > 0) {
-      setUnreadId(list[index].id);
+      const targetId = list[index].id;
+      setUnreadId(targetId);
       setTimeout(() => {
+        // В дереве строка может быть внутри свёрнутой ветки — тогда не скроллим.
+        const displayIndex = threadItems.findIndex(
+          (item) => item.kind === 'comment' && item.comment.id === targetId,
+        );
+        if (displayIndex < 0) return;
         try {
-          listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.15 });
+          listRef.current?.scrollToIndex({ index: displayIndex, animated: false, viewPosition: 0.15 });
         } catch {
           /* список ещё не разложен — остаёмся сверху */
         }
@@ -239,7 +306,7 @@ export function CommentsScreen({
     } catch {
       /* хранилище недоступно — непрочитанные просто не запомнятся */
     }
-  }, [list, seenKey, searchOpen]);
+  }, [list, threadItems, seenKey, searchOpen]);
 
   // Новые комментарии из опроса: внизу следуем за лентой, иначе показываем пилюлю.
   React.useEffect(() => {
@@ -294,6 +361,42 @@ export function CommentsScreen({
     [qc, chatId, postId],
   );
 
+  /** Реакция на комментарий: оптимистичный патч кэша, затем сверка с Hub. */
+  const toggleReaction = React.useCallback(
+    (comment: CommentRow, emoji: string) => {
+      const mine = (comment.reactions ?? []).some((r) => r.emoji === emoji && r.mine);
+      qc.setQueryData<CommentRow[]>(['comments', postId], (old) =>
+        old?.map((row) => {
+          if (row.id !== comment.id) return row;
+          const reactions = row.reactions ?? [];
+          const existing = reactions.find((r) => r.emoji === emoji);
+          const next = mine
+            ? existing && existing.count > 1
+              ? reactions.map((r) => (r.emoji === emoji ? { ...r, count: r.count - 1, mine: false } : r))
+              : reactions.filter((r) => r.emoji !== emoji)
+            : existing
+              ? reactions.map((r) => (r.emoji === emoji ? { ...r, count: r.count + 1, mine: true } : r))
+              : [...reactions, { emoji, count: 1, mine: true }];
+          return { ...row, reactions: next };
+        }),
+      );
+      const request = mine
+        ? api.api.removeChannelCommentReaction(chatId, postId, comment.id, emoji)
+        : api.api.addChannelCommentReaction(chatId, postId, comment.id, emoji);
+      void request
+        .then((reactions) => {
+          qc.setQueryData<CommentRow[]>(['comments', postId], (old) =>
+            old?.map((row) => (row.id === comment.id ? { ...row, reactions } : row)),
+          );
+        })
+        .catch(() => {
+          // Откат к серверу: следующий опрос вернёт настоящее состояние.
+          void refetch();
+        });
+    },
+    [qc, chatId, postId, refetch],
+  );
+
   async function onSend() {
     const body = text.trim();
     if (!body || sending) return;
@@ -304,7 +407,7 @@ export function CommentsScreen({
       const freshChat = chat ?? (await api.api.getChat(chatId));
       if (freshChat.encryption === 'e2e') throw new Error('Обсуждения недоступны для секретных каналов');
       const { key, version } = await getServerChatKey(chatId);
-      // Отдельной ветки ответов Hub не хранит: в тексте остаётся упоминание
+      // Ветку хранит Hub (parentCommentId), но в тексте остаётся упоминание
       // автора (поймут все клиенты), а снимок цитаты едет рядом в payload.
       const payloadText = reply ? `@${reply.username}, ${body}` : body;
       const payload = {
@@ -317,6 +420,8 @@ export function CommentsScreen({
         objectId: uploaded.objectId,
         nonce,
         header: { scheme: 'server', keyVersion: version, nonce },
+        // Ветка: ответ привязан к конкретному комментарию на Hub.
+        parentCommentId: reply?.commentId ?? null,
       });
       const row: CommentRow = {
         ...created,
@@ -342,8 +447,12 @@ export function CommentsScreen({
     setDeletingId(comment.id);
     try {
       await api.api.deleteChannelComment(chatId, postId, comment.id);
-      qc.setQueryData<CommentRow[]>(['comments', postId], (old) => old?.filter((c) => c.id !== comment.id));
-      patchCount(Math.max(0, list.length - 1));
+      // Hub удаляет ветку каскадом: убираем и ответы этого корня.
+      qc.setQueryData<CommentRow[]>(['comments', postId], (old) =>
+        old?.filter((c) => c.id !== comment.id && c.rootCommentId !== comment.id),
+      );
+      // Каскад Hub удаляет и ответы ветки (у корня repliesCount — вся ветка).
+      patchCount(Math.max(0, list.length - 1 - (comment.repliesCount ?? 0)));
       void refetch();
       pushToast({ kind: 'success', message: 'Комментарий удалён' });
     } catch (error) {
@@ -367,7 +476,7 @@ export function CommentsScreen({
   }, []);
 
   const handleReply = React.useCallback((comment: CommentRow, body: string) => {
-    setReply({ username: comment.username, text: body });
+    setReply({ username: comment.username, text: body, commentId: comment.id });
   }, []);
 
   const openChatHint = (what: string) =>
@@ -536,28 +645,63 @@ export function CommentsScreen({
                 ) : (
                   <FlashList
                     ref={listRef}
-                    data={filtered}
+                    data={threadItems}
                     estimatedItemSize={92}
-                    keyExtractor={(item) => item.id}
+                    keyExtractor={(item) => item.key}
                     renderItem={({ item, index }) => {
-                      const prev = filtered[index - 1];
-                      // Первый комментарий дня: не дублируем чип, если пост уже показал эту дату.
+                      if (item.kind === 'more' || item.kind === 'less') {
+                        return (
+                          <Pressable
+                            onPress={() =>
+                              setExpandedThreads((prev) => ({ ...prev, [item.rootId]: item.kind === 'more' }))
+                            }
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              item.kind === 'more' ? `Показать ещё ${item.hidden} ответов` : 'Свернуть ответы'
+                            }
+                            style={({ pressed }) => [styles.threadToggle, { opacity: pressed ? 0.6 : 1 }]}
+                          >
+                            <Ionicons
+                              name={item.kind === 'more' ? 'chevron-down' : 'chevron-up'}
+                              size={13}
+                              color={theme.accent}
+                            />
+                            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                              {item.kind === 'more'
+                                ? `Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`
+                                : 'Свернуть ответы'}
+                            </Text>
+                          </Pressable>
+                        );
+                      }
+                      const comment = item.comment;
+                      // Предыдущий показанный комментарий: чип даты не дублируется.
+                      let prev: CommentRow | undefined;
+                      for (let i = index - 1; i >= 0; i -= 1) {
+                        const before = threadItems[i];
+                        if (before.kind === 'comment') {
+                          prev = before.comment;
+                          break;
+                        }
+                      }
                       const firstOfDay = prev
-                        ? dayKey(prev.createdAt) !== dayKey(item.createdAt)
-                        : searchOpen || !post?.createdAt || dayKey(post.createdAt) !== dayKey(item.createdAt);
+                        ? dayKey(prev.createdAt) !== dayKey(comment.createdAt)
+                        : searchOpen || !post?.createdAt || dayKey(post.createdAt) !== dayKey(comment.createdAt);
                       return (
                         <CommentBubble
-                          comment={item}
+                          comment={comment}
                           chatId={chatId}
-                          role={roles.get(item.userId)}
+                          role={roles.get(comment.userId)}
                           myUserId={myUserId}
                           myUsername={myUsername}
-                          deleting={deletingId === item.id}
-                          dateLabel={firstOfDay ? dayLabel(item.createdAt) : null}
-                          unread={item.id === unreadId}
+                          deleting={deletingId === comment.id}
+                          dateLabel={firstOfDay ? dayLabel(comment.createdAt) : null}
+                          unread={comment.id === unreadId}
                           searchQuery={searchQuery}
+                          depth={item.depth}
                           onDelete={confirmDelete}
                           onReply={handleReply}
+                          onToggleReaction={toggleReaction}
                           onDecoded={handleDecoded}
                         />
                       );
@@ -647,6 +791,15 @@ const styles = StyleSheet.create({
   empty: { alignItems: 'center', gap: 6, paddingVertical: 30, paddingHorizontal: 18 },
   state: { alignItems: 'center', gap: 8, paddingVertical: 26, paddingHorizontal: 18 },
   retry: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 6 },
+  threadToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    alignSelf: 'flex-start',
+    marginLeft: 42,
+    paddingVertical: 5,
+    paddingHorizontal: 4,
+  },
   secret: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 26, paddingHorizontal: 16 },
   newPill: {
     position: 'absolute',

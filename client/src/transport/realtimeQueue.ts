@@ -146,6 +146,11 @@ export function mergeKeyOf(event: RealtimeEvent): string | null {
       return `views:${event.chatId ?? ''}:${event.messageId ?? event.id ?? ''}`;
     case 'message_reaction':
       return `reaction:${event.chatId ?? ''}:${event.messageId ?? ''}`;
+    case 'comment_added':
+    case 'comment_deleted':
+    case 'comment_reaction':
+      // Все три ведут к одной инвалидации обсуждения поста.
+      return `comment:${event.chatId ?? ''}:${event.messageId ?? ''}`;
     case 'message_edited':
       return `edited:${event.chatId ?? ''}:${event.messageId ?? ''}`;
     case 'message_played':

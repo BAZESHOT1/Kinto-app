@@ -66,6 +66,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   bool wifi_was_up_ = false;
   uint32_t wifi_attempt_ms_ = 0;
   uint32_t wifi_down_since_ = 0;
+  /* Сторож фрагментации кучи: подряд идущие замеры max-блока ниже порога. */
+  uint8_t heap_low_streak_ = 0;
   void add_auth_headers();
   /* Тело ответа с жёстким пределом времени. HTTPClient::getString() читает без таймаута: на испорченном
    * keep-alive соединении он крутился бесконечно и останавливал весь шлюз. out==nullptr — только дочитать. */

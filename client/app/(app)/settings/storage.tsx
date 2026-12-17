@@ -3,6 +3,7 @@
  *
  * Источники размеров (все — только чтение, ошибки → «не удалось подсчитать» на строке):
  *  - Медиа: in-memory LRU mediaCache (исходные байты; data-URI в памяти длиннее) + настраиваемый лимит 32/128/512 МБ.
+ *    Плюс срок хранения временных файлов на диске (7/30/90 дней / всегда) и их очистка по возрасту.
  *  - Голосовые: in-memory байтовый кэш voicePlayback (+ его native temp-файлы по записям).
  *  - Аватарки: постоянный кэш `sg:avatar:<objectId>` — web: localStorage, native: AsyncStorage.
  *  - Стикеры: in-memory расшифрованные байты + native временные dotLottie-файлы (stk-*) в cacheDirectory.
@@ -12,7 +13,7 @@
  * Очистка — только для кэшей (медиа/голос/аватарки/стикеры): сообщения и данные аккаунта не трогаем.
  */
 import React from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../../src/theme/useTheme';
 import { SkeletonBlock } from '../../../src/components/skeletons/Skeleton';
@@ -27,11 +28,16 @@ import { ConfirmDialog } from '../../../src/components/chat/ConfirmDialog';
 import { ErrorBoundary } from '../../../src/components/ErrorBoundary';
 import {
   MEDIA_CACHE_MB_OPTIONS,
+  MEDIA_KEEP_DAYS_OPTIONS,
+  cleanupMediaCacheByAge,
   clearMediaCache,
+  getMediaCacheKeepDays,
   getMediaCacheMaxMb,
   getMediaCacheStats,
+  setMediaCacheKeepDays,
   setMediaCacheMaxMb,
   type MediaCacheMb,
+  type MediaKeepDays,
 } from '../../../src/components/chat/mediaCache';
 import { clearVoiceCache, getVoiceCacheStats } from '../../../src/components/chat/voicePlayback';
 import { clearStickerCache, getStickerCacheStats } from '../../../src/data/stickers';
@@ -155,6 +161,9 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
   const [drafts, setDrafts] = React.useState<CatState>(LOADING);
 
   const [mediaMb, setMediaMb] = React.useState<MediaCacheMb>(() => getMediaCacheMaxMb());
+  const [keepDays, setKeepDays] = React.useState<MediaKeepDays>(() => getMediaCacheKeepDays());
+  const [cleanupBusy, setCleanupBusy] = React.useState(false);
+  const [cleanupInfo, setCleanupInfo] = React.useState<string | null>(null);
   const [confirm, setConfirm] = React.useState<ClearKind | null>(null);
   const [confirmBusy, setConfirmBusy] = React.useState(false);
 
@@ -313,6 +322,46 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
     useStore.getState().pushToast({ kind: 'success', message: `Лимит кэша медиа: ${applied} МБ` });
   }
 
+  /** Прогон возрастной очистки: удаляет только пересоздаваемые файлы кэша. */
+  async function runAgeCleanup(days: MediaKeepDays) {
+    if (days <= 0 || cleanupBusy) {
+      if (days <= 0) setCleanupInfo(null);
+      return;
+    }
+    setCleanupBusy(true);
+    try {
+      const res = await cleanupMediaCacheByAge({ maxAgeDays: days });
+      setCleanupInfo(
+        res.removed
+          ? `Освобождено ${formatBytes(res.bytes)} · удалено ${res.removed} ${plural(res.removed, ['файл', 'файла', 'файлов'])}`
+          : 'Старых файлов не найдено',
+      );
+      if (res.removed) {
+        useStore.getState().pushToast({ kind: 'success', message: `Освобождено ${formatBytes(res.bytes)}` });
+        // Голосовые и стикеры держали временные файлы на диске — обновляем их размеры.
+        loadVoice();
+        void loadStickers();
+      }
+    } catch {
+      useStore.getState().pushToast({ kind: 'error', message: 'Не удалось очистить старые файлы' });
+    } finally {
+      setCleanupBusy(false);
+    }
+  }
+
+  function changeKeepDays(days: MediaKeepDays) {
+    if (days === keepDays) return;
+    const applied = setMediaCacheKeepDays(days);
+    setKeepDays(applied);
+    setCleanupInfo(null);
+    if (applied > 0) {
+      useStore.getState().pushToast({ kind: 'info', message: `Хранить медиа: ${applied} дн.` });
+      void runAgeCleanup(applied);
+    } else {
+      useStore.getState().pushToast({ kind: 'info', message: 'Медиа хранится всегда' });
+    }
+  }
+
   /* ------------------------------------------------------------- производное -- */
 
   const categories: CatState[] = [media, voice, avatars, stickers, appData, drafts];
@@ -449,6 +498,73 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
         </Text>
       </SettingsSection>
 
+      {/* ------------------------------------------- возраст файлового кэша ---- */}
+      <SettingsSection title="Хранение медиа" delay={45}>
+        <GlassCard>
+          <View style={{ paddingHorizontal: 10, paddingVertical: 10, gap: 10 }}>
+            <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17 }}>
+              Сколько дней хранить временные файлы медиа на устройстве (копии голосовых, анимации стикеров,
+              просмотренные видео). Старше срока удаляются при запуске приложения и сразу при смене настройки.
+              Черновики и сохранённые вами файлы не удаляются.
+            </Text>
+            <View style={styles.segmentedRow} accessibilityRole="radiogroup" accessibilityLabel="Хранить медиа">
+              {MEDIA_KEEP_DAYS_OPTIONS.map((days) => {
+                const selected = days === keepDays;
+                return (
+                  <Pressable
+                    key={days}
+                    onPress={() => changeKeepDays(days)}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={days === 0 ? 'Хранить всегда' : `${days} дней`}
+                    style={({ pressed }) => [
+                      styles.segment,
+                      {
+                        borderColor: selected ? theme.accent : theme.line,
+                        backgroundColor: selected ? theme.accentSoft : 'transparent',
+                        opacity: pressed ? 0.75 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: selected ? theme.accent : theme.textSecondary, fontSize: 13.5, fontWeight: '700' }}>
+                      {days === 0 ? 'Всегда' : `${days} дн.`}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {keepDays > 0 ? (
+              <Pressable
+                onPress={() => void runAgeCleanup(keepDays)}
+                disabled={cleanupBusy}
+                accessibilityRole="button"
+                accessibilityLabel="Очистить старые файлы медиа"
+                style={({ pressed }) => [
+                  styles.cleanupBtn,
+                  {
+                    borderColor: theme.line,
+                    backgroundColor: pressed ? theme.surfacePressed : 'transparent',
+                    opacity: cleanupBusy ? 0.6 : 1,
+                  },
+                ]}
+              >
+                {cleanupBusy ? (
+                  <ActivityIndicator size="small" color={theme.accent} />
+                ) : (
+                  <Ionicons name="trash-outline" size={15} color={theme.accent} />
+                )}
+                <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>
+                  {cleanupBusy ? 'Сканирую…' : 'Очистить старые файлы'}
+                </Text>
+              </Pressable>
+            ) : null}
+            {cleanupInfo ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17 }}>{cleanupInfo}</Text>
+            ) : null}
+          </View>
+        </GlassCard>
+      </SettingsSection>
+
       {/* ------------------------------------------------ подтверждение очистки -- */}
       {copy ? (
         <ConfirmDialog
@@ -509,5 +625,15 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  cleanupBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 38,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 12,
   },
 });

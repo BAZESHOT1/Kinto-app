@@ -5,6 +5,7 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { GeoMapPanel } from '../../src/components/modules/GeoMapPanel';
 import { FirmwareStore } from '../../src/components/modules/FirmwareStore';
 import { NetworkLoadCard } from '../../src/components/modules/NetworkLoadCard';
+import { KMeshTrafficCard, type TrafficModuleRef } from '../../src/components/modules/KMeshTrafficCard';
 import { AccessRequestCard, IconTile, useKmesh, type KmeshDevice, type Tone } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
 import { StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
@@ -55,6 +56,15 @@ export default function KmeshHomeScreen() {
   const foreign = [...(k.primary ? [k.primary] : []), ...k.pool.links.map((l) => l.info)]
     .filter((i) => !k.devices.some((d) => d.mod6 === i.bleMod6));
   const color = { success: theme.success, warning: theme.warning, danger: theme.danger, neutral: theme.textPrimary, accent: theme.accent }[k.state.tone];
+  // Для сводки трафика: свои модули (бесплатно) и подключённые чужие.
+  const mod6OfInfo = (info: { bleMod6?: string; hardwareId: string }) => String(info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
+  const trafficModules: TrafficModuleRef[] = [
+    ...k.devices.map((d) => ({ mac: d.mac, mod6: d.mod6, name: d.name, own: true })),
+    ...k.pool.links.map((l) => ({ mac: l.info.hardwareId, mod6: l.mod6, name: `Модуль ${l.mod6.toUpperCase()}`, own: false })),
+    ...(k.primary
+      ? [{ mac: k.primary.hardwareId, mod6: mod6OfInfo(k.primary), name: `Модуль ${mod6OfInfo(k.primary).toUpperCase()}`, own: false }]
+      : []),
+  ];
 
   return (
     <SettingsPage title="kMesh" fullBleed={tab === 'map'} right={<TabSwitch value={tab} onChange={setTab} />}>
@@ -76,6 +86,8 @@ export default function KmeshHomeScreen() {
       </GlassCard>
 
       {k.primary ? <NetworkLoadCard info={k.primary} /> : null}
+
+      <KMeshTrafficCard modules={trafficModules} />
 
       {requests.length ? (
         <SettingsSection title="Запросы доступа">

@@ -194,7 +194,7 @@ docker ps --format '{{.Names}} {{.Status}}'
 - `auth.ts` - регистрация, вход, подтверждение email, refresh токена, восстановление пароля.
 - `users.ts`, `devices.ts` - профиль `/me`, username, устройства и prekeys.
 - `accountKeys.ts`, `keys.ts` - публичные ключи аккаунта (ECDH P-256) и резерв ключей.
-- `chats.ts`, `channels.ts`, `messages.ts` - чаты, группы, каналы, сообщения, реакции, просмотры, приглашения.
+- `chats.ts`, `channels.ts`, `messages.ts`, `search.ts` - чаты, группы, каналы (комментарии с ветками и реакциями), сообщения, реакции, просмотры, приглашения, глобальный поиск каналов `/channels/search`.
 - `objects.ts`, `nodes.ts` - хранение шифртекстов: `objects/init` → 3 реплики → `commit`; регистрация и heartbeat узлов.
 - `modules.ts` - модули аккаунта (устаревшая серверная модель), привязка, блокировка, передача, OTA-задачи.
 - `kmeshV1.ts`, `kmeshV2.ts` - всё про kMesh: presence, relay, архив, поиск, лента, downlink, топология, модули по MAC, OTA, баны.
@@ -204,6 +204,10 @@ docker ps --format '{{.Names}} {{.Status}}'
 - `mini.ts`, `stickers.ts`, `bots.ts`, `botFather.ts`, `walletBot.ts`, `koin.ts`, `polls.ts`, `topics.ts`, `support.ts` - мини-приложения, стикеры, боты, кошелёк, опросы, темы, поддержка.
 - `admin.ts`, `adminStickers.ts` - админ-API: аккаунты, узлы, модули, чаты, жалобы, аудит, документация `/admin/docs`.
 - `notifications.ts`, `stats.ts`, `network.ts`, `export.ts` - push-настройки, статистика, сеть, экспорт данных.
+
+## Кэш ленты
+
+`GET /v1/feed` кэширует первую страницу (запрос без курсора) в памяти инстанса Hub: LRU по ключу `userId:limit`, 200 записей, TTL 45 с. Новый пост канала инкрементит глобальную эпоху кэша (`bumpFeedEpoch` из `routes/messages.ts`), после чего все записи старой эпохи считаются промахом. Хит помечен заголовком `x-feed-cache: hit`. Кэш не разделяется между инстансами и не требует БД; потолок памяти ≈ 200 × 24 КБ.
 
 ## Хранение объектов
 
@@ -373,7 +377,7 @@ docker exec klinto-patroni psql -U klinto -d klinto -c   'select pid, state, wai
 - `chat_keys`, `chat_key_versions` - ключи чатов; в `key_enc` серверные ключи, зашифрованные `HUB_KEY_SECRET`.
 - `messages` - `kind`, `header` (JSON), `object_id`/`nonce` или встроенный шифртекст, `msg_uuid` (уникален в чате).
 - `message_receipts`, `message_reactions`, `message_views` - доставка, реакции, просмотры.
-- `chat_invite_links`, `chat_join_requests`, `chat_bans`, `chat_audit`, `post_comments` - группы и каналы.
+- `chat_invite_links`, `chat_join_requests`, `chat_bans`, `chat_audit`, `post_comments`, `post_comment_reactions` - группы и каналы; у комментариев `parent_comment_id` (ветка, удаление корня каскадом), реакции — PK (комментарий, автор, эмодзи).
 
 ## Хранение (узлы)
 

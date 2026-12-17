@@ -1031,7 +1031,17 @@ export interface ChatAuditEntry {
   createdAt: string;
 }
 
-/** Комментарий под постом канала. */
+/** Реакция на комментарий (агрегат по эмодзи). */
+export interface CommentReaction {
+  emoji: string;
+  count: number;
+  mine: boolean;
+}
+
+/**
+ * Комментарий под постом канала. Hub отдаёт плоский список с метаданными
+ * ветки: parentCommentId + rootCommentId/depth/repliesCount (дерево строит UI).
+ */
 export interface ChannelComment {
   id: string;
   messageId: string;
@@ -1042,6 +1052,15 @@ export interface ChannelComment {
   nonce: string;
   header: unknown;
   canDelete: boolean;
+  /** Ответ на комментарий (null у корня). */
+  parentCommentId?: string | null;
+  /** Корень ветки: у корня он сам. */
+  rootCommentId?: string;
+  /** 0 у корня, 1 у ответа, 2 у ответа на ответ… */
+  depth?: number;
+  /** У корня — все ответы ветки, у остальных — прямые ответы. */
+  repliesCount?: number;
+  reactions?: CommentReaction[];
 }
 
 /** Группа в каталоге поиска. */
@@ -1447,6 +1466,12 @@ export interface ChannelSummary {
   subscribed: boolean;
   posts: number;
   last_post: string | null;
+}
+
+/** Глобальный поиск каналов (GET /v1/channels/search): каталог + фрагмент. */
+export interface ChannelSearchHit extends ChannelSummary {
+  snippet: string | null;
+  matchedIn: 'title' | 'description' | null;
 }
 
 export type ModuleRole = 'gateway' | 'repeater' | 'wearable';
@@ -2498,6 +2523,9 @@ export const api = {
 
   /* ---- каналы ---- */
   listChannels: (search = '') => req<ChannelSummary[]>(`/v1/channels?search=${encodeURIComponent(search)}`),
+  /** Глобальный поиск каналов по названию/описанию (pg_trgm на Hub). */
+  searchChannels: (q: string, limit = 20) =>
+    req<ChannelSearchHit[]>(`/v1/channels/search?q=${encodeURIComponent(q)}&limit=${limit}`),
   searchGroups: (search = '') => req<GroupSummary[]>(`/v1/groups?search=${encodeURIComponent(search)}`),
   mySubscriptions: () => req<Chat[]>('/v1/channels/subscriptions'),
   createChannel: (title: string) => req<Chat>('/v1/channels', { method: 'POST', body: JSON.stringify({ title }) }),
@@ -2514,7 +2542,7 @@ export const api = {
   createChannelComment: (
     chatId: string,
     messageId: string,
-    input: { objectId: string; nonce: string; header?: unknown },
+    input: { objectId: string; nonce: string; header?: unknown; parentCommentId?: string | null },
   ) =>
     req<ChannelComment>(`/v1/chats/${chatId}/posts/${messageId}/comments`, {
       method: 'POST',
@@ -2522,6 +2550,17 @@ export const api = {
     }),
   deleteChannelComment: (chatId: string, messageId: string, commentId: string) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}`, { method: 'DELETE' }),
+  /** Реакция на комментарий: POST ставит, DELETE снимает; ответ — агрегаты. */
+  addChannelCommentReaction: (chatId: string, messageId: string, commentId: string, emoji: string) =>
+    req<CommentReaction[]>(
+      `/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}/reactions`,
+      { method: 'POST', body: JSON.stringify({ emoji }) },
+    ),
+  removeChannelCommentReaction: (chatId: string, messageId: string, commentId: string, emoji: string) =>
+    req<CommentReaction[]>(
+      `/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}/reactions`,
+      { method: 'DELETE', body: JSON.stringify({ emoji }) },
+    ),
 
   /* ---- лента ---- */
   /** Лента постов каналов: opaque-курсор из ответа передаётся обратно как ?cursor=.

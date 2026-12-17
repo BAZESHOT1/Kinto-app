@@ -11,15 +11,16 @@
  *  - скелетоны на первую загрузку, пустое состояние, баннер ошибки с retry;
  *  - строки memo: точечный патч кэша меняет объект только затронутого поста.
  *
- * Фильтров нет намеренно: бэкенд отдаёт фиксированный микс «Все», вкладки
- * «Для вас/Подписки/Темы» без серверной поддержки были бы бутафорией.
+ * Фильтры «меньше такого/скрыть канал» живут на клиенте (state/feedPrefs.ts):
+ * страницы и opaque-курсор не меняются, из показа просто убираются посты
+ * скрытых каналов. Серверных вкладок «Для вас/Подписки/Темы» по-прежнему нет.
  *
  * Комментарии: кнопка ведёт на /feed/comments?post=<postId>&chat=<chatId> —
  * страницу обсуждения внутри «Ленты» (свой layout: пост сверху, плоский список
  * комментариев, композер). Данные те же, что у страницы в чате (useChannelComments).
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
@@ -37,8 +38,19 @@ import { FeedPostCard } from '../../src/components/feed/FeedPostCard';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { getCachedFeedPage, saveFeedPage } from '../../src/components/feed/feedCache';
 import { FEED_QUERY_KEY, patchFeedChannel } from '../../src/components/feed/feedQuery';
-import { normalizeFeedPage, type FeedPost } from '../../src/components/feed/feedTypes';
+import { normalizeFeedPage, type FeedChannel, type FeedPost } from '../../src/components/feed/feedTypes';
 import { useStore } from '../../src/state/useStore';
+import {
+  applyFeedPrefs,
+  feedPrefsActiveCount,
+  getFeedPrefs,
+  hideFeedChannel,
+  replaceFeedPrefs,
+  resetFeedPrefs,
+  restoreFeedChannel,
+  showLessFeedChannel,
+  useFeedPrefs,
+} from '../../src/state/feedPrefs';
 
 /** Колонка ленты: длинные строки читаются до ~720px, на ПК остаётся по центру. */
 const FEED_MAX_WIDTH = 720;
@@ -50,6 +62,10 @@ function FeedScreen() {
   const theme = useTheme();
   const wide = useIsWide();
   const qc = useQueryClient();
+  // Локальные фильтры ленты: скрытые/приглушённые каналы и веса тем.
+  const prefs = useFeedPrefs();
+  const prefsCount = feedPrefsActiveCount(prefs);
+  const [manageOpen, setManageOpen] = React.useState(false);
 
   // Снимок первой страницы читается один раз на монтирование: синхронно из
   // syncKv (web — Map поверх localStorage, native — MMKV), без ожидания сети.
@@ -84,6 +100,11 @@ function FeedScreen() {
     }
     return out;
   }, [feed.data]);
+
+  // Фильтр «меньше такого/скрыть канал» применяется только к показу: страницы
+  // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
+  const visiblePosts = React.useMemo(() => applyFeedPrefs(posts, prefs), [posts, prefs]);
+  const filteredCount = posts.length - visiblePosts.length;
 
   // Офлайн-снимок: только первая страница, и только после реального ответа
   // сети (initialDataUpdatedAt 0 отличим по dataUpdatedAt > 0).
@@ -156,11 +177,54 @@ function FeedScreen() {
     router.push(`/feed/comments?post=${encodeURIComponent(post.id)}&chat=${encodeURIComponent(post.chatId)}` as never);
   }, []);
 
+  /**
+   * Действие с каналом + snackbar с отменой: снимок настроек до изменения
+   * возвращается по «Отменить» из тоста. Если после этого было ещё действие,
+   * старый undo не применяется (иначе он откатил бы и новое).
+   */
+  const undoSeq = React.useRef(0);
+  const withUndo = React.useCallback((message: string, mutate: () => void) => {
+    const before = getFeedPrefs();
+    mutate();
+    const seq = ++undoSeq.current;
+    useStore.getState().pushToast({
+      kind: 'info',
+      message,
+      actionLabel: 'Отменить',
+      action: () => {
+        if (seq !== undoSeq.current) return;
+        replaceFeedPrefs(before);
+      },
+      durationMs: 4000,
+    });
+  }, []);
+
+  const showLess = React.useCallback(
+    (channel: FeedChannel) => {
+      withUndo(`Меньше постов «${channel.name}»`, () => showLessFeedChannel(channel));
+    },
+    [withUndo],
+  );
+
+  const hideChannel = React.useCallback(
+    (channel: FeedChannel) => {
+      withUndo('Канал скрыт', () => hideFeedChannel(channel));
+    },
+    [withUndo],
+  );
+
   const renderPost = React.useCallback(
     ({ item }: { item: FeedPost }) => (
-      <FeedPostCard post={item} onOpenChannel={openChannel} onOpenComments={openComments} onSubscribe={subscribe} />
+      <FeedPostCard
+        post={item}
+        onOpenChannel={openChannel}
+        onOpenComments={openComments}
+        onSubscribe={subscribe}
+        onShowLess={showLess}
+        onHideChannel={hideChannel}
+      />
     ),
-    [openChannel, openComments, subscribe],
+    [hideChannel, openChannel, openComments, showLess, subscribe],
   );
 
   // Пул рециклинга по типу контента: медиа-карточки и текстовые не мешают
@@ -182,12 +246,25 @@ function FeedScreen() {
         </View>
       );
     }
+    if (posts.length && !visiblePosts.length) {
+      return (
+        <View style={{ minHeight: 320 }}>
+          <EmptyState
+            title="Все посты скрыты"
+            subtitle="Вы скрыли каналы или нажали «меньше такого». Вернуть их можно в настройках ленты."
+            actionLabel="Настроить"
+            onAction={() => setManageOpen(true)}
+            icon="eye-off-outline"
+          />
+        </View>
+      );
+    }
     return (
       <View style={{ minHeight: 320 }}>
         <EmptyState title="В ленте пока пусто" subtitle="Посты каналов появятся здесь" icon="newspaper-outline" />
       </View>
     );
-  }, [feed.isLoading, feed.isError, onRefresh]);
+  }, [feed.isLoading, feed.isError, onRefresh, posts.length, visiblePosts.length]);
 
   const footer = feed.isFetchingNextPage ? (
     <View style={styles.footerSpinner}>
@@ -218,6 +295,23 @@ function FeedScreen() {
             </Text>
             <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>Посты каналов</Text>
           </View>
+          {prefsCount ? (
+            <PressableScale
+              pressedScale={0.92}
+              onPress={() => setManageOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel={`Скрытые каналы: ${prefsCount}. Настроить ленту`}
+            >
+              <Glass radius={21} fill={GLASS_FILL_BUTTON} style={styles.refreshBtn}>
+                <Ionicons name="eye-off-outline" size={19} color={theme.textPrimary} />
+                <View style={[styles.prefsBadge, { backgroundColor: theme.accent }]}>
+                  <Text style={{ color: theme.onAccent, fontSize: 9.5, fontWeight: '800' }}>
+                    {prefsCount > 99 ? '99+' : prefsCount}
+                  </Text>
+                </View>
+              </Glass>
+            </PressableScale>
+          ) : null}
           <PressableScale
             pressedScale={0.92}
             onPress={() => void onRefresh()}
@@ -253,8 +347,27 @@ function FeedScreen() {
           </Pressable>
         ) : null}
 
+        {/* Локальный фильтр: часть постов убрана, но страницы/курсор живы. */}
+        {filteredCount > 0 && visiblePosts.length ? (
+          <Pressable
+            onPress={() => setManageOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel={`Скрыто постов: ${filteredCount}. Настроить`}
+            style={({ pressed }) => [
+              styles.filterBanner,
+              { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
+            ]}
+          >
+            <Ionicons name="eye-off-outline" size={16} color={theme.textSecondary} />
+            <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 12.5 }}>
+              Скрыто постов: {filteredCount}
+            </Text>
+            <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 12.5 }}>Настроить</Text>
+          </Pressable>
+        ) : null}
+
         <FlashList
-          data={posts}
+          data={visiblePosts}
           renderItem={renderPost}
           keyExtractor={keyPost}
           getItemType={getItemType}
@@ -269,8 +382,90 @@ function FeedScreen() {
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
         />
+        <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
       </View>
     </View>
+  );
+}
+
+/** Нижняя шторка «Скрытые каналы»: вернуть канал или сбросить все настройки ленты. */
+function FeedPrefsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const theme = useTheme();
+  const prefs = useFeedPrefs();
+  const rows = React.useMemo(
+    () => [
+      ...prefs.hidden.map((c) => ({ ...c, kind: 'hidden' as const, weight: 0 })),
+      ...prefs.less.map((c) => ({ ...c, kind: 'less' as const })),
+    ],
+    [prefs],
+  );
+  const hasTopics = Object.keys(prefs.topics).length > 0;
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <View style={styles.sheetBackdrop}>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Закрыть настройки ленты"
+        />
+        <View style={[styles.sheetCard, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+          <View style={styles.sheetHead}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>Скрытые каналы</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }}>
+                {rows.length ? 'Посты этих каналов не попадают в ленту' : 'Пока ничего не скрыто'}
+              </Text>
+            </View>
+            <Pressable
+              onPress={onClose}
+              accessibilityRole="button"
+              accessibilityLabel="Закрыть"
+              hitSlop={8}
+              style={({ pressed }) => [styles.sheetClose, { opacity: pressed ? 0.55 : 1 }]}
+            >
+              <Ionicons name="close" size={20} color={theme.textSecondary} />
+            </Pressable>
+          </View>
+          {rows.length ? (
+            <ScrollView style={{ maxHeight: 380 }} bounces={false}>
+              {rows.map((row) => (
+                <View key={`${row.kind}:${row.id}`} style={[styles.sheetRow, { borderTopColor: theme.line }]}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>
+                      {row.name}
+                    </Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+                      {row.kind === 'hidden' ? 'Скрыт' : `«Меньше такого» · вес ${row.weight}`}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => restoreFeedChannel(row.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Вернуть канал ${row.name}`}
+                    hitSlop={6}
+                    style={({ pressed }) => [styles.sheetAction, { opacity: pressed ? 0.6 : 1 }]}
+                  >
+                    <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 12.5 }}>Вернуть</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          ) : null}
+          {hasTopics || rows.length ? (
+            <Pressable
+              onPress={() => resetFeedPrefs()}
+              accessibilityRole="button"
+              accessibilityLabel="Сбросить все настройки ленты"
+              style={({ pressed }) => [styles.sheetReset, { opacity: pressed ? 0.6 : 1 }]}
+            >
+              <Ionicons name="refresh-outline" size={16} color={theme.textSecondary} />
+              <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '700' }}>Сбросить всё</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -287,6 +482,67 @@ const styles = StyleSheet.create({
   column: { flex: 1, width: '100%', maxWidth: FEED_MAX_WIDTH, alignSelf: 'center' },
   header: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 2, paddingBottom: 12 },
   refreshBtn: { width: 42, height: 42, alignItems: 'center', justifyContent: 'center' },
+  prefsBadge: {
+    position: 'absolute',
+    top: 5,
+    right: 5,
+    minWidth: 15,
+    height: 15,
+    borderRadius: 999,
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    height: 38,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 10,
+  },
+  sheetBackdrop: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    padding: 14,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  sheetCard: {
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 6,
+    overflow: 'hidden',
+  },
+  sheetHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingTop: 14,
+    paddingBottom: 10,
+  },
+  sheetClose: { width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  sheetAction: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10 },
+  sheetReset: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 4,
+    marginHorizontal: 8,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
   errorBanner: {
     flexDirection: 'row',
     alignItems: 'center',

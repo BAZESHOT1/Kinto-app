@@ -2,9 +2,10 @@
  * Общая модель экрана обсуждения под постом канала.
  *
  * Комментарии приходят из `GET /v1/chats/:id/posts/:messageId/comments`
- * (плоский список `post_comments`, без веток и реакций). Текст лежит
- * зашифрованным объектом на узлах: расшифровываем его тем же серверным
- * ключом чата, что и обычные сообщения, и кэшируем по objectId.
+ * (плоский список `post_comments` с метаданными ветки: parentCommentId,
+ * rootCommentId, depth, repliesCount, reactions). Текст лежит зашифрованным
+ * объектом на узлах: расшифровываем его тем же серверным ключом чата, что и
+ * обычные сообщения, и кэшируем по objectId.
  */
 import type { ChannelComment } from '../../../data/api';
 import { decryptPayload, downloadObject, getServerChatKey } from '../../../data/chatkit';
@@ -17,14 +18,16 @@ import { toB64 } from '../../../crypto/core';
 export type CommentRow = ChannelComment & { text?: string; localBody?: CommentBody };
 
 /**
- * Цель ответа в композере. Отдельной ветки комментариев Hub не хранит:
- * в текст кладём упоминание `@username`, а снимок цитаты — рядом в том же
- * зашифрованном payload (поле `reply`), поэтому свой клиент рисует блок
- * цитаты, а остальные видят обычное упоминание.
+ * Цель ответа в композере. Hub хранит ветку через `parent_comment_id`
+ * (commentId), а в текст по-прежнему кладём упоминание `@username` и снимок
+ * цитаты рядом в зашифрованном payload (поле `reply`) — так цитату видят
+ * и старые клиенты, а дерево строится по серверной связи.
  */
 export interface ReplyTarget {
   username: string;
   text: string;
+  /** Комментарий-родитель: уходит в parentCommentId при отправке. */
+  commentId?: string;
 }
 
 /** Расшифрованное тело комментария. */

@@ -119,6 +119,20 @@ void HttpGatewayTransport::wifi_tick(uint32_t now_ms) {
     release();
     Serial.println("[gw] wifi lost: mesh stays on the channel");
   }
+  /* Сторож фрагментации кучи: длинная работа шлюза (TLS-рукопожатия вперемешку с
+   * mesh-трафиком) со временем дробит кучу, и mbedTLS молча перестаёт выделять
+   * блок под рукопожатие («SSL - Memory allocation failed») — меш копит очередь
+   * на минуты, хотя радио живое. Три замера подряд ниже порога = ребут;
+   * порог 40 КБ: рукопожатию нужен непрерывный блок ~36 КБ + запас. */
+  if (ESP.getMaxAllocHeap() < 40000u) {
+    if (++heap_low_streak_ >= 3) {
+      Serial.printf("[gw] heap low %u (max block) %us: restart\n", (unsigned)ESP.getMaxAllocHeap(), (unsigned)(now_ms / 1000u));
+      Serial.flush();
+      ESP.restart();
+    }
+  } else {
+    heap_low_streak_ = 0;
+  }
   /* Драйвер иногда «застревает» в отказах (reason=15, а после flap'а connect отвечает
    * ESP_ERR_WIFI_NOT_STARTED) до перезагрузки, хотя роутер исправен. 90 с: дольше без
    * аплинка шлюз всё равно бесполезен для меша, а ребут поднимает драйвер заново. */

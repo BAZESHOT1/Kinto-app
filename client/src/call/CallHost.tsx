@@ -22,14 +22,16 @@ import { CallAudioSheet } from './CallAudioSheet';
 import { callFlag } from './callFlags';
 import { callBitrate } from './meshCodec';
 import { chooseCallChannel, getMeshLinkState, type ChannelChoice } from './meshLinkState';
-import { CallStage, type ScreenShareState } from './CallStage';
+import { CallStage, type CameraState, type ScreenShareState } from './CallStage';
 import { CallPill } from './CallPill';
 import { AudioRouteSheet } from './CallVisuals';
+import { useCallQuality } from './callQuality';
 import {
   joinCallRoom,
   type CallParticipantView,
   type CallPhase,
   type CallRoomHandle,
+  type CallVideoState,
 } from './room';
 
 const ERRORS: Record<string, string> = {
@@ -132,6 +134,14 @@ function ActiveCall({ session }: { session: CallSession }) {
   const [audioOpen, setAudioOpen] = React.useState(false);
   const [chatAvatar, setChatAvatar] = React.useState<AvatarInfo | null>(null);
   const [screenShare, setScreenShare] = React.useState<ScreenShareState>({ supported: false, active: false });
+  // Камера 1:1: живые видеотреки, намерение пользователя и занятость захвата.
+  const [camera, setCamera] = React.useState<CallVideoState>({ local: null, remote: null });
+  const [cameraWanted, setCameraWanted] = React.useState(false);
+  const [cameraBusy, setCameraBusy] = React.useState(false);
+  // Резервный kMesh-канал, когда интернет пропал посреди звонка (и честная строка о сети).
+  const [fallbackChannel, setFallbackChannel] = React.useState<'e-kmesh' | 'l-kmesh' | null>(null);
+  const [netNote, setNetNote] = React.useState('');
+  const link = useCallQuality((s) => s.link);
   // Маршрут вывода звука (динамик/разговорный/Bluetooth/гарнитура) — API комнаты от аудио-слоя.
   const [routeOpen, setRouteOpen] = React.useState(false);
   const [routes, setRoutes] = React.useState<AudioRoute[]>([]);
@@ -153,6 +163,12 @@ function ActiveCall({ session }: { session: CallSession }) {
   const loraCallRef = React.useRef(false);
   const roomRef = React.useRef<CallRoomHandle | null>(null);
   const unbindScreenRef = React.useRef<(() => void) | null>(null);
+  const unbindCameraRef = React.useRef<(() => void) | null>(null);
+  const cameraWantedRef = React.useRef(false);
+  const cameraBusyRef = React.useRef(false);
+  // Звонок ушёл на kMesh из-за потери интернета: не даём обработчику обрыва перезайти в LiveKit.
+  const meshFallbackRef = React.useRef(false);
+  const switchingRef = React.useRef(false);
   const meshRef = React.useRef<MeshVoiceHandle | null>(null);
   const callIdRef = React.useRef('');
   // Постоянный голосовой топик группы: звонок не создаётся, комната принадлежит топику.
@@ -176,10 +192,17 @@ function ActiveCall({ session }: { session: CallSession }) {
       const id = callIdRef.current;
       unbindScreenRef.current?.();
       unbindScreenRef.current = null;
+      unbindCameraRef.current?.();
+      unbindCameraRef.current = null;
+      cameraWantedRef.current = false;
+      setCameraWanted(false);
+      setCamera({ local: null, remote: null });
       await roomRef.current?.disconnect();
       roomRef.current = null;
       meshRef.current?.stop();
       meshRef.current = null;
+      meshFallbackRef.current = false;
+      useCallQuality.getState().reset();
       if (id && meshMode && !silent) void api.callMeshLeave(id).catch(() => undefined);
       setActiveCallId(null);
       if (topicRef.current && !silent) void api.topicVoiceLeave(topicRef.current).catch(() => undefined);
@@ -232,6 +255,13 @@ function ActiveCall({ session }: { session: CallSession }) {
     });
   }, []);
 
+  // Камера: подписка на видеотреки (своё превью и видео собеседника).
+  const bindCamera = React.useCallback((room: CallRoomHandle) => {
+    unbindCameraRef.current?.();
+    unbindCameraRef.current = null;
+    unbindCameraRef.current = room.onVideoTracks(setCamera);
+  }, []);
+
   const joinWith = React.useCallback(
     async (url: string, token: string) => {
       const room = await joinCallRoom({
@@ -252,32 +282,39 @@ function ActiveCall({ session }: { session: CallSession }) {
         },
       });
       bindScreenShare(room);
+      bindCamera(room);
       return room;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [leave, bindScreenShare],
+    [leave, bindScreenShare, bindCamera],
   );
   rejoinRef.current = () => {
-    if (rejoiningRef.current || closedRef.current || meshMode) {
+    if (rejoiningRef.current || closedRef.current || meshMode || meshFallbackRef.current) {
       if (meshMode && !closedRef.current) void leave(false);
       return;
     }
     rejoiningRef.current = true;
     setPhase('reconnecting');
     void (async () => {
+      // Долгий таймаут: кратковременный обрыв (смена Wi-Fi ↔ сотовая) не завершает звонок,
+      // но 60 секунд без восстановления считаем потерей звонка.
+      const deadline = Date.now() + 60_000;
       try {
         await roomRef.current?.disconnect().catch(() => undefined);
         roomRef.current = null;
         for (let i = 0; i < 40 && !closedRef.current; i += 1) {
+          if (meshFallbackRef.current) return; // голос уже ушёл на kMesh
+          if (Date.now() > deadline) break;
           await new Promise((r) => setTimeout(r, i < 3 ? 1500 : 4000));
-          if (closedRef.current) return;
+          if (closedRef.current || meshFallbackRef.current) return;
           try {
             const res = (topicRef.current
               ? await api.topicVoiceJoin(topicRef.current, { sessionKey: session.key })
               : await api.callJoin(callIdRef.current, session.key)) as unknown as { server?: { url: string }; token?: string };
             if (!res.server || !res.token) throw new Error('no_token');
             const room = await joinWith(res.server.url, res.token);
-            if (closedRef.current) { await room.disconnect(); return; }
+            // Пока подключались, голос мог уйти на kMesh: вторую комнату не оставляем.
+            if (closedRef.current || meshFallbackRef.current) { await room.disconnect(); return; }
             roomRef.current = room;
             void room.setSpeaker(speakerRef.current);
             setPhase('connected');
@@ -287,11 +324,236 @@ function ActiveCall({ session }: { session: CallSession }) {
             if (/call_ended|call_forbidden|not_found|call_full/.test(code)) { void leave(false); return; }
           }
         }
-        void leave(false);
+        if (!meshFallbackRef.current) void leave(false);
       } finally {
         rejoiningRef.current = false;
       }
     })();
+  };
+
+  // --- Устойчивость звонка к смене сети ---
+  // NetInfo сообщает о смене Wi-Fi ↔ сотовая и о потере интернета. При смене типа сети LiveKit
+  // переподключается сам (RoomEvent.Reconnecting/Reconnected → «переподключение…»), звонок не
+  // завершается. Если интернет пропал совсем, а носимый модуль доступен, голос автоматически
+  // уходит на kMesh; когда интернет вернётся — возвращаемся в интернет-комнату.
+  const netRef = React.useRef<{ internet: boolean }>({ internet: true });
+  const netLostRef = React.useRef<() => void>(() => undefined);
+  const netBackRef = React.useRef<() => void>(() => undefined);
+  const startMeshFallbackRef = React.useRef<(channel: 'e-kmesh' | 'l-kmesh') => Promise<void>>(async () => undefined);
+  const switchBackRef = React.useRef<() => Promise<void>>(async () => undefined);
+
+  React.useEffect(() => {
+    let alive = true;
+    let unsub: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    // Последнее состояние, о котором уже сообщили обработчику: серия событий об одном обрыве
+    // не должна «съедать» переход (сравниваем с ним, а не с предыдущим сырым событием).
+    let notifiedInternet = true;
+    const apply = (s: { isConnected?: boolean | null; isInternetReachable?: boolean | null }) => {
+      if (!alive) return;
+      // Смена Wi-Fi ↔ сотовая при живом интернете сюда не попадает как «потеря»: LiveKit
+      // переподключается сам, а запасной kMesh-путь включается только при реальном обрыве.
+      const internet = s.isConnected !== false && s.isInternetReachable !== false;
+      netRef.current = { internet };
+      if (timer) clearTimeout(timer);
+      // При переключении сети события приходят пачкой: даём 1.5 с устояться.
+      timer = setTimeout(() => {
+        if (!alive) return;
+        const now = netRef.current;
+        if (now.internet === notifiedInternet) return;
+        notifiedInternet = now.internet;
+        if (now.internet) netBackRef.current();
+        else netLostRef.current();
+      }, 1500);
+    };
+    // Динамический импорт: в старой нативной сборке без линка модуля звонок не должен падать.
+    void import('@react-native-community/netinfo')
+      .then((mod) => {
+        if (!alive) return;
+        const NetInfo = mod.default;
+        unsub = NetInfo.addEventListener(apply);
+        void NetInfo.fetch().then(apply).catch(() => undefined);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+      unsub?.();
+    };
+  }, []);
+
+  // --- Камера 1:1: включается только после ответа собеседника ---
+  const peerHere = participants.some((p) => !p.local);
+  const peerHereRef = React.useRef(false);
+  peerHereRef.current = peerHere;
+  const cameraSupported = isDirect && !meshMode && fallbackChannel === null && phase !== 'ended';
+  const cameraSupportedRef = React.useRef(false);
+  cameraSupportedRef.current = cameraSupported;
+
+  const enableCameraRef = React.useRef<() => Promise<void>>(async () => undefined);
+  enableCameraRef.current = async () => {
+    if (cameraBusyRef.current || closedRef.current) return;
+    const room = roomRef.current;
+    if (!room) return;
+    cameraBusyRef.current = true;
+    setCameraBusy(true);
+    try {
+      await room.setCamera(true);
+    } catch (e) {
+      const code = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      console.warn('[call] camera failed', code);
+      cameraWantedRef.current = false;
+      setCameraWanted(false);
+      // Честно: звонок продолжается без видео.
+      useStore.getState().pushToast({
+        kind: 'info',
+        message: /NotAllowed|Permission|denied/i.test(code) ? 'Нет доступа к камере. Продолжаем аудиозвонок' : 'Камера недоступна. Продолжаем аудиозвонок',
+      });
+    } finally {
+      cameraBusyRef.current = false;
+      setCameraBusy(false);
+    }
+  };
+  const toggleCamera = () => {
+    if (!cameraSupportedRef.current) {
+      useStore.getState().pushToast({ kind: 'info', message: 'Видео доступно только в личном интернет-звонке' });
+      return;
+    }
+    if (cameraWantedRef.current) {
+      cameraWantedRef.current = false;
+      setCameraWanted(false);
+      void roomRef.current?.setCamera(false).catch(() => undefined);
+      return;
+    }
+    cameraWantedRef.current = true;
+    setCameraWanted(true);
+    // Собеседник ещё не принял звонок: камеру включим после ответа (эффект ниже).
+    if (peerHereRef.current) void enableCameraRef.current();
+  };
+  // Ответ собеседника пришёл, а камера была запрошена раньше — включаем сейчас.
+  React.useEffect(() => {
+    if (!cameraWanted || camera.local || cameraBusy || !peerHere) return;
+    void enableCameraRef.current();
+  }, [cameraWanted, camera.local, cameraBusy, peerHere]);
+  const switchCamera = () => {
+    void roomRef.current?.switchCamera().catch(() => {
+      useStore.getState().pushToast({ kind: 'info', message: 'Не удалось переключить камеру' });
+    });
+  };
+
+  // --- Автоматический переход на kMesh при потере интернета и обратно ---
+  netLostRef.current = () => {
+    if (closedRef.current || meshMode || meshFallbackRef.current || switchingRef.current) return;
+    if (!callIdRef.current || topicRef.current) {
+      setNetNote('Нет интернета');
+      return;
+    }
+    const pick = chooseCallChannel(false, false);
+    // Без интернета выбор не может быть «internet», но тип этого не знает.
+    if (!pick.channel || pick.channel === 'internet') {
+      setNetNote('Интернет пропал · шлюз недоступен');
+      return;
+    }
+    void startMeshFallbackRef.current(pick.channel);
+  };
+  netBackRef.current = () => {
+    if (closedRef.current) return;
+    if (!meshFallbackRef.current) {
+      setNetNote('');
+      return;
+    }
+    if (switchingRef.current) return;
+    void switchBackRef.current();
+  };
+
+  startMeshFallbackRef.current = async (channel) => {
+    if (meshFallbackRef.current || switchingRef.current || closedRef.current) return;
+    switchingRef.current = true;
+    const roomBefore = roomRef.current;
+    try {
+      // Пока поднимаем mesh-голос, микрофон LiveKit молчит: иначе два захвата конкурируют.
+      await roomBefore?.setMuted(true).catch(() => undefined);
+      const res = await api.callMeshJoin(callIdRef.current, callBitrate(channel), channel, session.key);
+      // Сначала помечаем переход: обработчик обрыва комнаты не должен начать переподключение.
+      meshFallbackRef.current = true;
+      await roomBefore?.disconnect().catch(() => undefined);
+      roomRef.current = null;
+      const handle = await startMeshVoice({ callId: callIdRef.current, ...res.mesh, channel }, () => showRemoteRef.current());
+      if (closedRef.current) {
+        handle.stop();
+        return;
+      }
+      meshRef.current = handle;
+      // Видео через kMesh не идёт: камеру выключаем и убираем превью.
+      cameraWantedRef.current = false;
+      setCameraWanted(false);
+      unbindCameraRef.current?.();
+      unbindCameraRef.current = null;
+      setCamera({ local: null, remote: null });
+      setFallbackChannel(channel);
+      setPhase('connected');
+      useCallQuality.getState().setLink('mesh');
+      useStore.getState().pushToast({ kind: 'info', message: `Интернет пропал: звонок продолжается через kMesh (${channel === 'l-kmesh' ? 'LoRa' : 'ESP-NOW'})` });
+      // Интернет мог вернуться, пока мы переключались (событие уже было проигнорировано) — догоняем.
+      if (netRef.current.internet) setTimeout(() => netBackRef.current(), 800);
+    } catch (e) {
+      console.warn('[call] mesh fallback failed', e instanceof Error ? e.message : String(e));
+      meshFallbackRef.current = false;
+      setFallbackChannel(null);
+      // Звонок завершён сервером, пока мы были в сети/без неё: дальше держаться не за что.
+      const code = e instanceof Error ? e.message : String(e);
+      if (/call_ended|call_forbidden|not_found|call_full/.test(code)) {
+        void leave(false);
+        return;
+      }
+      setNetNote('Интернет пропал · переподключение…');
+      useCallQuality.getState().setLink('reconnecting');
+      // Комната могла быть уже закрыта: возвращаемся в LiveKit, когда завершится текущая попытка.
+      setTimeout(() => {
+        if (!roomRef.current && !closedRef.current && !meshFallbackRef.current) rejoinRef.current();
+      }, 1500);
+    } finally {
+      switchingRef.current = false;
+    }
+  };
+
+  switchBackRef.current = async () => {
+    if (!meshFallbackRef.current || switchingRef.current || closedRef.current) return;
+    switchingRef.current = true;
+    setNetNote('Интернет вернулся · подключаемся…');
+    try {
+      // Пока подключаемся, mesh-голос глушим: не два источника звука в наушниках.
+      meshRef.current?.setMuted(true);
+      const res = await api.callJoin(callIdRef.current, session.key);
+      const room = await joinWith(res.server.url, res.token);
+      if (closedRef.current) {
+        await room.disconnect();
+        return;
+      }
+      roomRef.current = room;
+      void room.setSpeaker(speakerRef.current);
+      meshRef.current?.stop();
+      meshRef.current = null;
+      void api.callMeshLeave(callIdRef.current).catch(() => undefined);
+      meshFallbackRef.current = false;
+      setFallbackChannel(null);
+      setNetNote('');
+      setPhase('connected');
+      useCallQuality.getState().setLink('online');
+      useStore.getState().pushToast({ kind: 'info', message: 'Интернет вернулся: снова в интернет-звонке' });
+    } catch (e) {
+      console.warn('[call] switch back failed', e instanceof Error ? e.message : String(e));
+      const code = e instanceof Error ? e.message : String(e);
+      if (/call_ended|call_forbidden|not_found|call_full/.test(code)) {
+        void leave(false);
+        return;
+      }
+      meshRef.current?.setMuted(false);
+      setPhase('connected');
+      setNetNote('kMesh · интернет вернулся, повторяем подключение…');
+    } finally {
+      switchingRef.current = false;
+    }
   };
 
   // Запуск: исходящий звонок (start) или вход в чужой (join). Hub возвращает сервер и токен.
@@ -560,6 +822,22 @@ function ActiveCall({ session }: { session: CallSession }) {
           : fmt(seconds)
           : error || 'Звонок завершён';
 
+  // Честная строка о сети: запасной kMesh-канал, переподключение после смены сети.
+  const linkNote =
+    netNote ||
+    (fallbackChannel
+      ? `kMesh · ${fallbackChannel === 'l-kmesh' ? 'LoRa' : 'ESP-NOW'}`
+      : link === 'reconnecting' && phase !== 'reconnecting'
+        ? 'Сеть переключается · переподключение…'
+        : '');
+  const cameraState: CameraState = {
+    supported: cameraSupported,
+    wanted: cameraWanted,
+    busy: cameraBusy,
+    local: camera.local,
+    remote: camera.remote,
+  };
+
   return (
     <>
       {minimized ? (
@@ -594,6 +872,8 @@ function ActiveCall({ session }: { session: CallSession }) {
             isDirect={isDirect}
             connected={phase === 'connected'}
             screenShare={screenShare}
+            camera={cameraState}
+            linkNote={linkNote}
             onMinimize={() => useCallStore.getState().setMinimized(true)}
             onOpenAudio={() => setAudioOpen(true)}
             onToggleMute={() => void toggleMute()}
@@ -602,6 +882,8 @@ function ActiveCall({ session }: { session: CallSession }) {
             onEnd={() => void leave(true)}
             onSelectParticipant={setSelectedId}
             onToggleScreenShare={() => void toggleScreenShare()}
+            onToggleCamera={toggleCamera}
+            onSwitchCamera={switchCamera}
           />
         </View>
       )}

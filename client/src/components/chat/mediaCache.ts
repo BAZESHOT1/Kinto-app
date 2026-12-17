@@ -15,6 +15,11 @@
  * Счётчик записей страхует от десятков мелких картинок: даже если байтовый лимит не выбран,
  * держим только последние 40 (порядок Map = порядок использования).
  * Повторные одновременные загрузки одного файла дедуплицируются (inflight), как loadAvatar.
+ *
+ * Кроме памяти чистится и диск: временные файлы медиа в cacheDirectory старше
+ * срока хранения (7/30/90 дней или «всегда», по умолчанию 30) удаляются
+ * отложенно при запуске и из экрана «Хранилище». In-memory LRU это не трогает:
+ * у него свой байтовый лимит, а файлы на диске пересоздаются при показе.
  */
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { syncKv } from '../../storage/kv';
@@ -32,6 +37,26 @@ export const MEDIA_CACHE_MB_OPTIONS = [32, 128, 512] as const;
 export type MediaCacheMb = (typeof MEDIA_CACHE_MB_OPTIONS)[number];
 export const MEDIA_CACHE_MB_KEY = 'sg:media-cache-mb';
 const DEFAULT_MEDIA_CACHE_MB: MediaCacheMb = 128;
+
+/**
+ * Сколько дней хранить временные файлы медиа в cacheDirectory: 7/30/90 или
+ * «всегда» (0). Ключ syncKv `sg:media-cache-keep-days`, по умолчанию 30.
+ * Настройка не трогает in-memory LRU (он живёт по байтовому лимиту), а чистит
+ * только пересоздаваемые файлы на диске.
+ */
+export const MEDIA_KEEP_DAYS_OPTIONS = [7, 30, 90, 0] as const;
+export type MediaKeepDays = (typeof MEDIA_KEEP_DAYS_OPTIONS)[number];
+export const MEDIA_KEEP_DAYS_KEY = 'sg:media-cache-keep-days';
+const DEFAULT_MEDIA_KEEP_DAYS: MediaKeepDays = 30;
+
+function loadMediaKeepDays(): MediaKeepDays {
+  try {
+    const raw = syncKv.getNumber(MEDIA_KEEP_DAYS_KEY, DEFAULT_MEDIA_KEEP_DAYS);
+    return (MEDIA_KEEP_DAYS_OPTIONS as readonly number[]).includes(raw) ? (raw as MediaKeepDays) : DEFAULT_MEDIA_KEEP_DAYS;
+  } catch {
+    return DEFAULT_MEDIA_KEEP_DAYS;
+  }
+}
 
 function loadMediaCacheMb(): MediaCacheMb {
   try {
@@ -137,6 +162,175 @@ export function clearMediaCache(): void {
  */
 export function trimMediaCache(ratio = 0.5): number {
   return cache.trimTo(ratio);
+}
+
+/* -------------------------------- возрастная очистка файлового кэша (диск) */
+
+/** Сколько дней хранить временные файлы медиа. */
+let mediaKeepDays: MediaKeepDays = loadMediaKeepDays();
+
+export function getMediaCacheKeepDays(): MediaKeepDays {
+  return mediaKeepDays;
+}
+
+/** Установить срок хранения (7/30/90/0 = всегда); значение вне списка → 30. */
+export function setMediaCacheKeepDays(days: number): MediaKeepDays {
+  const next = (MEDIA_KEEP_DAYS_OPTIONS as readonly number[]).includes(days)
+    ? (days as MediaKeepDays)
+    : DEFAULT_MEDIA_KEEP_DAYS;
+  mediaKeepDays = next;
+  try {
+    syncKv.setNumber(MEDIA_KEEP_DAYS_KEY, next);
+  } catch {
+    /* хранилище недоступно — срок живёт до перезапуска */
+  }
+  return next;
+}
+
+export interface MediaAgeCleanupResult {
+  /** Сколько подходящих файлов проверили. */
+  scanned: number;
+  /** Сколько удалили. */
+  removed: number;
+  /** Сколько байт освободили (size из getInfoAsync). */
+  bytes: number;
+  /** Файлов в каталоге больше лимита сканирования — прошли только первые. */
+  truncated: boolean;
+}
+
+/**
+ * Временные файлы в cacheDirectory, которые безопасно удалять по возрасту:
+ * все они пересоздаются при следующем показе/скачивании. Произвольные имена
+ * (сохранённые пользователем файлы, загрузки мини-приложений) под шаблон не
+ * попадают и не трогаются.
+ */
+const AGE_CLEANABLE_PREFIXES = [
+  'stk-',
+  'sg-sticker-src-',
+  'voice-',
+  'voice-transcribe-',
+  'sg-compress-',
+  'blur-',
+  'mini-src-',
+  'viewer-',
+] as const;
+
+/** Никогда не удаляем: неотправленный черновик записи голосового. */
+const AGE_PROTECTED_PREFIXES = ['voice-draft-'] as const;
+
+/** Потолок сканирования: cache-каталог плоский, но тысячи файлов не перебираем. */
+const AGE_SCAN_CAP = 1000;
+
+const MEDIA_CACHE_PINS_KEY = 'sg:media-cache-pins';
+
+function loadPins(): string[] {
+  try {
+    const raw = syncKv.getJSON<unknown>(MEDIA_CACHE_PINS_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(0, 200);
+  } catch {
+    return [];
+  }
+}
+
+/** Закреплённые файлы кэша: возрастная очистка их пропускает. */
+export function getPinnedMediaCacheFiles(): string[] {
+  return loadPins();
+}
+
+export function pinMediaCacheFile(name: string): void {
+  const key = name?.trim();
+  if (!key) return;
+  const pins = loadPins();
+  if (pins.includes(key)) return;
+  try {
+    syncKv.setJSON(MEDIA_CACHE_PINS_KEY, [...pins, key].slice(-200));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function unpinMediaCacheFile(name: string): void {
+  const key = name?.trim();
+  if (!key) return;
+  try {
+    syncKv.setJSON(MEDIA_CACHE_PINS_KEY, loadPins().filter((p) => p !== key));
+  } catch {
+    /* ignore */
+  }
+}
+
+function isAgeCleanableName(name: string): boolean {
+  if (AGE_PROTECTED_PREFIXES.some((prefix) => name.startsWith(prefix))) return false;
+  return AGE_CLEANABLE_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/**
+ * Удалить из cacheDirectory временные файлы медиа старше N дней (по mtime).
+ * Web: файлового кэша нет — пустой результат. Закреплённые и черновики
+ * пропускаются. Возвращает, сколько проверили/удалили/освободили.
+ */
+export async function cleanupMediaCacheByAge(
+  opts: { maxAgeDays?: MediaKeepDays; now?: number } = {},
+): Promise<MediaAgeCleanupResult> {
+  const empty: MediaAgeCleanupResult = { scanned: 0, removed: 0, bytes: 0, truncated: false };
+  const maxAgeDays = opts.maxAgeDays ?? mediaKeepDays;
+  if (!maxAgeDays || maxAgeDays <= 0) return empty;
+  let FS: any;
+  try {
+    FS = await import('expo-file-system');
+  } catch {
+    return empty;
+  }
+  const dir: string | undefined = FS.cacheDirectory;
+  if (!dir || typeof FS.readDirectoryAsync !== 'function') return empty;
+  let names: string[];
+  try {
+    names = await FS.readDirectoryAsync(dir);
+  } catch {
+    return empty;
+  }
+  const cutoff = (opts.now ?? Date.now()) - maxAgeDays * 24 * 60 * 60 * 1000;
+  const pins = new Set(loadPins());
+  let scanned = 0;
+  let removed = 0;
+  let bytes = 0;
+  for (const name of names.slice(0, AGE_SCAN_CAP)) {
+    if (!isAgeCleanableName(name) || pins.has(name)) continue;
+    try {
+      const info = await FS.getInfoAsync(dir + name);
+      if (!info?.exists || info.isDirectory) continue;
+      scanned += 1;
+      // modificationTime у legacy API — секунды Unix. Без времени не удаляем.
+      const mtime = Number(info.modificationTime ?? 0) * 1000;
+      if (!mtime || mtime >= cutoff) continue;
+      await FS.deleteAsync(dir + name, { idempotent: true });
+      removed += 1;
+      bytes += Number(info.size ?? 0);
+    } catch {
+      /* файл занят или уже удалён — пропускаем */
+    }
+  }
+  return { scanned, removed, bytes, truncated: names.length > AGE_SCAN_CAP };
+}
+
+let ageCleanupScheduled = false;
+
+/**
+ * Один отложенный прогон возрастной очистки за запуск: старт приложения не
+ * ждёт файлового сканирования, а кэш чистится через несколько секунд.
+ * Повторные вызовы (экраны, повторный импорт) ничего не делают.
+ */
+export function scheduleMediaCacheAgeCleanup(delayMs = 8000): void {
+  if (ageCleanupScheduled) return;
+  ageCleanupScheduled = true;
+  try {
+    setTimeout(() => {
+      void cleanupMediaCacheByAge().catch(() => undefined);
+    }, Math.max(0, delayMs));
+  } catch {
+    /* таймеры недоступны (тесты/сервер) */
+  }
 }
 
 /** Синхронный хит кэша (мгновенный URI без спиннера); заодно двигает запись в хвост LRU. */

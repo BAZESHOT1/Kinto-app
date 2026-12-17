@@ -3,7 +3,7 @@
  * различия сведены к audioSession.* (маршрутизация вывода на телефонах) и globals.* (WebRTC-глобали).
  */
 import { Platform } from 'react-native';
-import type { Participant, RemoteTrack, ConnectionState as LkConnectionState } from 'livekit-client';
+import type { LocalVideoTrack, Participant, RemoteTrack, RemoteVideoTrack, ConnectionState as LkConnectionState } from 'livekit-client';
 import { createNoiseProcessor } from './noiseSuppression';
 import { effectiveAgc, effectiveNoiseSuppression, getAudioPrefs, onAudioPrefsChanged } from './audioPrefs';
 import { applyAudioRoute, getAudioRoute, listAudioRoutes, onAudioRouteChanged, setAudioRoute, setSpeakerphone, startCallAudioSession, stopCallAudioSession, type AudioRoute } from './audioSession';
@@ -40,6 +40,25 @@ export type ScreenShareTrackInfo = {
   participantName: string;
 };
 
+/** Какая камера снимает: фронтальная (зеркалим превью) или тыловая. */
+export type CameraFacing = 'user' | 'environment';
+
+/** Видеотрек камеры: свой (превью) или удалённый собеседник (основная сцена). */
+export type CallVideoTrackInfo = {
+  /** LiveKit-трек: на web attach/detach к <video>, на телефонах рисуется RTCView. */
+  track: LocalVideoTrack | RemoteVideoTrack;
+  /** URL MediaStream для нативного RTCView (react-native-webrtc); на web пустой. */
+  streamUrl: string;
+  /** Меняется при перезапуске камеры (смена фронт/тыл) — ключ для перерисовки вью. */
+  streamKey: string;
+  local: boolean;
+  participantId: string;
+  participantName: string;
+  facing: CameraFacing;
+};
+
+export type CallVideoState = { local: CallVideoTrackInfo | null; remote: CallVideoTrackInfo | null };
+
 export type CallRoomHandle = {
   setMuted: (muted: boolean) => Promise<void>;
   setSpeaker: (on: boolean) => Promise<void>;
@@ -59,6 +78,16 @@ export type CallRoomHandle = {
    * null, когда показывать больше нечего. Возвращает функцию отписки.
    */
   onScreenShareTrack: (cb: (info: ScreenShareTrackInfo | null) => void) => () => void;
+  /**
+   * Включить/выключить камеру. Включение публикует видеотрек в комнату, выключение снимает
+   * публикацию и останавливает захват. Ошибка захвата (нет разрешения, нет камеры) пробрасывается:
+   * звонок при этом остаётся аудиозвонком.
+   */
+  setCamera: (on: boolean) => Promise<void>;
+  /** Переключить фронтальную/тыловую камеру (на web/ПК может быть нечего переключать). */
+  switchCamera: () => Promise<void>;
+  /** Подписка на видеотреки камеры: своё превью и удалённый видеотрек собеседника. */
+  onVideoTracks: (cb: (state: CallVideoState) => void) => () => void;
   disconnect: () => Promise<void>;
 };
 
@@ -102,7 +131,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   console.log('[call] step globals');
   ensureCallGlobals();
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { ConnectionQuality, ConnectionState, DisconnectReason, Room, RoomEvent, Track } = guarded(() => require('livekit-client') as typeof import('livekit-client'));
+  const { ConnectionQuality, ConnectionState, DisconnectReason, Room, RoomEvent, Track, createLocalVideoTrack } = guarded(() => require('livekit-client') as typeof import('livekit-client'));
   console.log('[call] step audio-session');
   if (!callFlag('nosess')) await startCallAudioSession();
   const prefs = getAudioPrefs();
@@ -167,6 +196,96 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   };
   let localScreenTrack: MediaStreamTrack | null = null;
   let wantScreenShare = false;
+
+  // Камера (видеозвонок 1:1): свой захваченный трек и подписки на камеры собеседников.
+  // Захват и публикация одинаковы на web и на телефонах (LiveKit), различается только отрисовка.
+  const videoListeners = new Set<(state: CallVideoState) => void>();
+  const remoteCameras = new Map<string, { track: RemoteVideoTrack; name: string }>();
+  let localCamera: LocalVideoTrack | null = null;
+  let cameraFacing: CameraFacing = 'user';
+  const cameraResolution = { width: 640, height: 480, frameRate: 24 };
+  /** На телефонах RTCView рисует поток по URL; на web видео привязывается к <video> через track.attach. */
+  const streamUrlOf = (track: LocalVideoTrack | RemoteVideoTrack): string => {
+    if (Platform.OS === 'web') return '';
+    const stream = (track as unknown as { mediaStream?: { toURL?: () => string } }).mediaStream;
+    try {
+      return stream?.toURL?.() ?? '';
+    } catch {
+      return '';
+    }
+  };
+  const videoInfo = (track: LocalVideoTrack | RemoteVideoTrack, local: boolean, id: string, name: string): CallVideoTrackInfo => ({
+    track,
+    streamUrl: streamUrlOf(track),
+    streamKey: `${track.mediaStreamTrack.id}:${local ? cameraFacing : ''}`,
+    local,
+    participantId: id,
+    participantName: name,
+    facing: local ? cameraFacing : 'user',
+  });
+  const currentVideoState = (): CallVideoState => {
+    const remote = Array.from(remoteCameras.entries()).pop();
+    return {
+      local: localCamera
+        ? videoInfo(localCamera, true, room.localParticipant.identity, room.localParticipant.name || room.localParticipant.identity)
+        : null,
+      remote: remote ? videoInfo(remote[1].track, false, remote[0], remote[1].name) : null,
+    };
+  };
+  const emitVideo = () => {
+    const state = currentVideoState();
+    videoListeners.forEach((cb) => cb(state));
+  };
+  const stopCamera = async () => {
+    const track = localCamera;
+    localCamera = null;
+    emitVideo();
+    if (!track) return;
+    await room.localParticipant.unpublishTrack(track, true).catch(() => undefined);
+    try {
+      track.stop();
+    } catch {
+      /* уже остановлен */
+    }
+  };
+  const setCamera = async (on: boolean) => {
+    if (!on) {
+      await stopCamera();
+      return;
+    }
+    if (localCamera) return;
+    // Разрешение и facingMode отдаём WebRTC: на iOS/Android это фронтальная/тыловая камера.
+    const track = await createLocalVideoTrack({ facingMode: cameraFacing, resolution: cameraResolution });
+    localCamera = track;
+    try {
+      await room.localParticipant.publishTrack(track, {
+        source: Track.Source.Camera,
+        simulcast: false,
+        videoEncoding: { maxBitrate: 350_000, maxFramerate: 24 },
+      });
+    } catch (e) {
+      if (localCamera === track) localCamera = null;
+      try {
+        track.stop();
+      } catch {
+        /* уже остановлен */
+      }
+      emitVideo();
+      throw e;
+    }
+    emitVideo();
+  };
+  const switchCamera = async () => {
+    const next: CameraFacing = cameraFacing === 'user' ? 'environment' : 'user';
+    const track = localCamera;
+    if (!track) {
+      cameraFacing = next;
+      return;
+    }
+    await track.restartTrack({ facingMode: next, resolution: cameraResolution });
+    cameraFacing = next;
+    emitVideo();
+  };
 
   // Адаптивный Opus под качество сети: плохо — ниже битрейт и DTX, хорошо — полный битрейт.
   const applyBitrate = (level: CallQualityLevel) => {
@@ -260,8 +379,11 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     .on(RoomEvent.TrackUnmuted, emit)
     .on(RoomEvent.LocalTrackPublished, emit)
     .on(RoomEvent.ConnectionStateChanged, (state: LkConnectionState) => {
-      if (state === ConnectionState.Connected) opts.onPhase('connected');
-      else if (state === ConnectionState.Reconnecting) opts.onPhase('reconnecting');
+      if (state === ConnectionState.Connected) {
+        // В том числе после переподключения/повторного входа: индикатор снова «в сети».
+        useCallQuality.getState().setLink('online');
+        opts.onPhase('connected');
+      } else if (state === ConnectionState.Reconnecting) opts.onPhase('reconnecting');
       else if (state === ConnectionState.Connecting) opts.onPhase('connecting');
     })
     .on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
@@ -279,6 +401,49 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       // Только web: на iOS/Android startAudio() сам снова вызывает это событие — бесконечный цикл блокировал JS-поток
       // (кнопки звонка не нажимались, звонок рвался). Там воспроизведением управляет нативный WebRTC.
       if (Platform.OS === 'web' && !room.canPlaybackAudio) void room.startAudio().catch(() => undefined);
+    });
+
+  // Видеозвонок и устойчивость к смене сети: отдельные слушатели, чтобы не трогать аудио-обработчики выше.
+  room
+    .on(RoomEvent.TrackSubscribed, (track, _pub, p) => {
+      if (track.kind !== Track.Kind.Video || track.source !== Track.Source.Camera) return;
+      remoteCameras.set(p.identity, { track: track as RemoteVideoTrack, name: p.name || p.identity });
+      emitVideo();
+    })
+    .on(RoomEvent.TrackUnsubscribed, (track, _pub, p) => {
+      const cur = remoteCameras.get(p.identity);
+      if (!cur || cur.track !== track) return;
+      remoteCameras.delete(p.identity);
+      emitVideo();
+    })
+    .on(RoomEvent.ParticipantDisconnected, (p) => {
+      if (remoteCameras.delete(p.identity)) emitVideo();
+    })
+    .on(RoomEvent.LocalTrackPublished, (pub) => {
+      if (pub.source !== Track.Source.Camera || !pub.videoTrack) return;
+      localCamera = pub.videoTrack as LocalVideoTrack;
+      emitVideo();
+    })
+    .on(RoomEvent.LocalTrackUnpublished, (pub) => {
+      if (pub.source !== Track.Source.Camera) return;
+      localCamera = null;
+      emitVideo();
+    })
+    .on(RoomEvent.Reconnecting, () => {
+      // Смена Wi-Fi ↔ сотовая или кратковременный обрыв: звонок не завершаем, показываем «переподключение».
+      useCallQuality.getState().setLink('reconnecting');
+    })
+    .on(RoomEvent.Reconnected, () => {
+      useCallQuality.getState().setLink('online');
+      // После переподключения медиа-треки могли быть пересозданы: заново собираем камеры собеседников.
+      remoteCameras.clear();
+      room.remoteParticipants.forEach((p) =>
+        p.trackPublications.forEach((pub) => {
+          const video = pub.videoTrack;
+          if (pub.source === Track.Source.Camera && video) remoteCameras.set(p.identity, { track: video as RemoteVideoTrack, name: p.name || p.identity });
+        }),
+      );
+      emitVideo();
     });
 
   let wantMuted = false;
@@ -434,6 +599,15 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
         screenListeners.delete(cb);
       };
     },
+    setCamera,
+    switchCamera,
+    onVideoTracks: (cb) => {
+      videoListeners.add(cb);
+      cb(currentVideoState());
+      return () => {
+        videoListeners.delete(cb);
+      };
+    },
     disconnect: async () => {
       volumes.clear();
       stopPrefsWatch?.();
@@ -442,6 +616,9 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       await stopLocalScreenShare().catch(() => undefined);
       screenListeners.clear();
       screenTracks.clear();
+      await stopCamera().catch(() => undefined);
+      videoListeners.clear();
+      remoteCameras.clear();
       audioEls.forEach((el) => el.remove());
       audioEls.clear();
       await room.disconnect().catch(() => undefined);

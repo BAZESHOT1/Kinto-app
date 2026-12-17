@@ -130,16 +130,26 @@ const IDLE_QUALITY: CallQuality = {
   updatedAt: 0,
 };
 
+/**
+ * Состояние канала звонка для индикатора: обычный интернет-канал, переподключение после смены
+ * сети/обрыва или голос через kMesh (запасной путь).
+ */
+export type CallLinkState = 'online' | 'reconnecting' | 'mesh';
+
 type QualityState = {
   quality: CallQuality;
+  link: CallLinkState;
   setQuality: (patch: Partial<CallQuality>) => void;
+  setLink: (link: CallLinkState) => void;
   reset: () => void;
 };
 
 export const useCallQuality = create<QualityState>((set) => ({
   quality: IDLE_QUALITY,
+  link: 'online',
   setQuality: (patch) => set((s) => ({ quality: { ...s.quality, ...patch } })),
-  reset: () => set({ quality: IDLE_QUALITY }),
+  setLink: (link) => set({ link }),
+  reset: () => set({ quality: IDLE_QUALITY, link: 'online' }),
 }));
 
 export function codecLabel(bitrate: number | null): string | null {

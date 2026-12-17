@@ -374,6 +374,20 @@ export function useChannels(search: string) {
   });
 }
 
+/** Глобальный поиск каналов для вкладки «Каналы» (GET /v1/channels/search). */
+export function useChannelSearch(search: string) {
+  const me = useStore((s) => s.me);
+  const needle = search.replace(/^@+/, '').trim();
+  return useQuery({
+    queryKey: [CHANNELS_KEY, 'search', needle, me?.username],
+    queryFn: () => api.api.searchChannels(needle),
+    enabled: Boolean(me) && needle.length >= 2,
+    staleTime: STALE.directory,
+    gcTime: 15 * 60_000,
+    placeholderData: (prev) => prev,
+  });
+}
+
 export function useMySubscriptions() {
   const me = useStore((s) => s.me);
   const username = me?.username;

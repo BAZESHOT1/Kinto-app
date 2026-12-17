@@ -18,9 +18,15 @@ import { meshFetchVia } from './meshHttp';
 import { classifyModuleName, parseModuleBleName } from './identity';
 import { createBleTransport, type ScannedModuleInfo } from './transport';
 import { ModuleTransportError, type ModuleConnection, type ModuleInfo } from './types';
+import { DEFAULT_SWITCH_HYSTERESIS, isBetterModule, scoreModule } from './meshScore';
 
 export type PoolMode = 'auto' | 'selected' | 'manual';
 export type ModuleKind = 'own' | 'granted' | 'public';
+
+/* Оценка модуля живёт в чистом meshScore.ts (её можно проверить в node без RN),
+ * но публично доступна отсюда: автовыбор и гистерезис используют одну функцию. */
+export { DEFAULT_SWITCH_HYSTERESIS, isBetterModule, MODULE_SCORE_WEIGHTS, scoreModule } from './meshScore';
+export type { ModuleScoreInput, ModuleScoreKind } from './meshScore';
 /** limit 0 — сколько поддерживает телефон. */
 export interface PoolSettings { mode: PoolMode; limit: number; selected: string[]; reconnect: boolean }
 export interface PoolLink { id: string; mod6: string; kind: ModuleKind; transport: ModuleConnection; info: ModuleInfo }
@@ -186,14 +192,44 @@ export async function connectNearby(device: { id: string; mod6: string }): Promi
   }
 }
 
-/** Модули, к которым можно подключиться автоматически, лучшие первыми: свои, с разрешением, публичные; затем по сигналу. */
+/**
+ * Модули, к которым можно подключиться автоматически, лучшие первыми.
+ * Оценка та же, что у takeBest, но из скана известны только сигнал и тариф
+ * владения; при равной оценке выше тот, у кого сильнее RSSI.
+ */
 export function autoCandidates(list: NearbyModule[], exclude: Set<string> = new Set()): Array<NearbyModule & { kind: ModuleKind }> {
   return list
     .filter((d): d is NearbyModule & { kind: ModuleKind } => d.kind in WEIGHT)
     .filter((d) => settings.mode === 'auto' || (settings.mode === 'selected' && settings.selected.includes(d.mod6)))
     .filter((d) => !exclude.has(d.mod6) && (d.kind === 'own' || !d.adv || d.adv.free > 0))
     .filter((d) => (retryAt.get(d.mod6)?.at ?? 0) <= Date.now())
-    .sort((a, b) => WEIGHT[b.kind] - WEIGHT[a.kind] || b.rssi - a.rssi);
+    .map((d) => ({ d, score: scoreModule({ kind: d.kind, rssi: d.rssi }) }))
+    .sort((a, b) => b.score - a.score || b.d.rssi - a.d.rssi)
+    .map(({ d }) => d);
+}
+
+/** Подсказка тарифа для оценки: цена 1 МБ через чужой модуль (милии KOIN). */
+export interface ModulePriceHint {
+  pricePerMbMilli?: number | null;
+}
+
+/** Оценка живого соединения из пула по INFO (RSSI, батарея, очередь, шлюз, тариф). */
+export function scoreLink(link: Pick<PoolLink, 'kind' | 'info'>, opts: ModulePriceHint = {}): number {
+  return scoreModule({
+    kind: link.kind,
+    rssi: link.info.rssi,
+    battery: link.info.battery,
+    queue: link.info.queue,
+    gateway: linkSeesGateway(link.info),
+    pricePerMbMilli: opts.pricePerMbMilli,
+  });
+}
+
+export interface TakeBestOptions extends ModulePriceHint {
+  /** Оценка текущего рабочего модуля: переключаемся только при выигрыше по гистерезису. */
+  currentScore?: number | null;
+  /** Порог выигрыша; по умолчанию DEFAULT_SWITCH_HYSTERESIS (20%). */
+  hysteresis?: number;
 }
 
 /** Неудача: следующая попытка позже — 30 с, 1, 2, 4 … до 10 минут. Остальным модулям это не мешает. */
@@ -247,12 +283,26 @@ function drop(id: string): PoolLink | null {
   return link;
 }
 
-/** Забрать лучший запасной модуль в работу. needGateway — только тот, что видит шлюз. */
-export function takeBest(needGateway: boolean): PoolLink | null {
+/**
+ * Забрать лучший запасной модуль в работу. needGateway — только тот, что видит шлюз.
+ *
+ * С currentScore включается плавность: запасной должен быть лучше текущего
+ * минимум на гистерезис (20%), иначе оставляем как есть. Так модуль не
+ * «дёргается» между почти равными кандидатами.
+ */
+export function takeBest(needGateway: boolean, opts: TakeBestOptions = {}): PoolLink | null {
   const best = links
     .filter((l) => l.transport.isOpen && (!needGateway || linkSeesGateway(l.info)))
-    .sort((a, b) => Number(linkSeesGateway(b.info)) - Number(linkSeesGateway(a.info)) || WEIGHT[b.kind] - WEIGHT[a.kind])[0];
-  return best ? drop(best.id) : null;
+    .map((link) => ({ link, score: scoreLink(link, opts) }))
+    .sort((a, b) => b.score - a.score)[0];
+  if (!best) return null;
+  if (
+    typeof opts.currentScore === 'number' &&
+    !isBetterModule(best.score, opts.currentScore, opts.hysteresis ?? DEFAULT_SWITCH_HYSTERESIS)
+  ) {
+    return null;
+  }
+  return drop(best.link.id);
 }
 
 export async function disconnectLink(mod6: string): Promise<void> {

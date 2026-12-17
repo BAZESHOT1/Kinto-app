@@ -25,6 +25,11 @@
  * При ошибке бакеты остаются и уйдут следующим flush (at-least-once: окно
  * «Hub принял, а клиент убили до вычитания» даст повторное списание байтов —
  * идемпотентного ключа в протоколе Hub нет, окно узкое).
+ *
+ * Локальная статистика для UI: рядом с pending-очередью `buckets` в том же
+ * состоянии лежит накопительный `usage` (та же форма {день: {MAC: up/down}}),
+ * который НЕ вычитается после успешной отправки. По нему приложение показывает
+ * трафик за 30 дней, сегодня и мини-бары 7 дней; новых запросов к Hub нет.
  */
 
 import { noteBleWrite } from '../perf/metrics';
@@ -45,7 +50,10 @@ export interface TrafficReportInput {
 
 export interface TrafficState {
   v: 1;
+  /** Pending-очередь: уходит на Hub и вычитается после успешного POST. */
   buckets: TrafficBuckets;
+  /** Накопительная статистика для UI: не вычитается при отправке, живёт 31 день. */
+  usage: TrafficBuckets;
   mod6Mac: Record<string, string>;
   unknownUp: number;
   unknownDown: number;
@@ -80,11 +88,20 @@ export const KOIN_TRAFFIC_STORAGE_KEY = 'kl:koin-traffic-v1';
 /** Hub: не больше 500 МБ (up+down) в одном отчёте и 365 отчётов в POST. */
 export const MAX_TRAFFIC_REPORT_BYTES = 500_000_000;
 export const MAX_REPORTS_PER_POST = 365;
-/** Hub принимает дни [сегодня−31, сегодня]; храним короче — 7 дней. */
-export const MAX_STORED_DAYS = 7;
+/**
+ * Hub принимает дни [сегодня−31, сегодня]; храним 31 день — этого хватает
+ * 30-дневной сводке UI и одному дню запаса на рассинхрон часов.
+ * Объём: ~40 MAC × 31 день × 2 счётчика × 2 (pending + usage) ≈ 120 КБ JSON.
+ */
+export const MAX_STORED_DAYS = 31;
 export const MAX_HUB_DAY_LAG_DAYS = 31;
-/** Санитария хранилища: суммарный pending сверх этого режем с самых старых дней. */
+/** Санитария хранилища: суммарные байты сверх этого режем с самых старых дней. */
 export const MAX_STORED_BYTES = 2_000_000_000;
+/** 1 МБ тарификации Hub = 1 000 000 байт (trafficChargeMilli: bytes × price / 1e6). */
+export const TRAFFIC_MB_BYTES = 1_000_000;
+/** Окно сводки в карточке трафика и число дней для мини-баров. */
+export const USAGE_WINDOW_DAYS = 30;
+export const USAGE_BAR_DAYS = 7;
 const MAX_MOD6_ENTRIES = 256;
 const PERSIST_DEBOUNCE_MS = 1000;
 
@@ -157,7 +174,7 @@ function sanitizeCount(value: unknown): number {
 }
 
 export function emptyTrafficState(): TrafficState {
-  return { v: 1, buckets: {}, mod6Mac: {}, unknownUp: 0, unknownDown: 0 };
+  return { v: 1, buckets: {}, usage: {}, mod6Mac: {}, unknownUp: 0, unknownDown: 0 };
 }
 
 /** Разобранное/починенное состояние из kv; любой мусор → пустое состояние. */
@@ -172,12 +189,11 @@ export function parseTrafficState(raw: string | null): TrafficState {
   return sanitizeTrafficState(parsed);
 }
 
-export function sanitizeTrafficState(raw: unknown): TrafficState {
-  const out = emptyTrafficState();
+/** Разобрать {день: {MAC: {up, down}}}: битые дни/MAC/нули отбрасываем, счётчики чиним. */
+function sanitizeBuckets(raw: unknown): TrafficBuckets {
+  const out: TrafficBuckets = {};
   if (!raw || typeof raw !== 'object') return out;
-  const r = raw as Record<string, unknown>;
-  const buckets = r.buckets && typeof r.buckets === 'object' ? (r.buckets as Record<string, unknown>) : {};
-  for (const [day, perMac] of Object.entries(buckets)) {
+  for (const [day, perMac] of Object.entries(raw as Record<string, unknown>)) {
     if (!isValidDayISO(day) || !perMac || typeof perMac !== 'object') continue;
     for (const [macRaw, bucketRaw] of Object.entries(perMac as Record<string, unknown>)) {
       const mac = normalizeTrafficMac(macRaw);
@@ -186,9 +202,29 @@ export function sanitizeTrafficState(raw: unknown): TrafficState {
       const up = sanitizeCount(b.up);
       const down = sanitizeCount(b.down);
       if (!up && !down) continue;
-      (out.buckets[day] ??= {})[mac] = { up, down };
+      (out[day] ??= {})[mac] = { up, down };
     }
   }
+  return out;
+}
+
+function copyBuckets(buckets: TrafficBuckets): TrafficBuckets {
+  const out: TrafficBuckets = {};
+  for (const [day, perMac] of Object.entries(buckets)) {
+    out[day] = {};
+    for (const [mac, b] of Object.entries(perMac)) out[day]![mac] = { ...b };
+  }
+  return out;
+}
+
+export function sanitizeTrafficState(raw: unknown): TrafficState {
+  const out = emptyTrafficState();
+  if (!raw || typeof raw !== 'object') return out;
+  const r = raw as Record<string, unknown>;
+  out.buckets = sanitizeBuckets(r.buckets);
+  // Состояние старой версии: накопительной статистики ещё нет — начинаем её
+  // с pending-бакетов, чтобы карточка не была пустой до первого flush.
+  out.usage = r.usage && typeof r.usage === 'object' ? sanitizeBuckets(r.usage) : copyBuckets(out.buckets);
   const mod6Mac = r.mod6Mac && typeof r.mod6Mac === 'object' ? (r.mod6Mac as Record<string, unknown>) : {};
   for (const [mod6Raw, macRaw] of Object.entries(mod6Mac)) {
     const mod6 = normalizeMod6(mod6Raw);
@@ -201,32 +237,41 @@ export function sanitizeTrafficState(raw: unknown): TrafficState {
 }
 
 /**
- * Обрезка хранилища: дни старше последних MAX_STORED_DAYS выбрасываем
- * (Hub всё равно не примет старше 31 дня, а 7 дней — наш бюджет ожидания
- * следующего foreground-flush), затем — самые старые дни при переполнении
- * суммарного бюджета байтов. Будущие дни (рассинхрон часов) не трогаем.
+ * Обрезка одних бакетов: дни старше последних MAX_STORED_DAYS выбрасываем,
+ * затем — самые старые дни при переполнении суммарного бюджета байтов.
+ * Будущие дни (рассинхрон часов) не трогаем: они не старше cutoff.
  */
-export function pruneTrafficState(state: TrafficState, todayISO: string): TrafficState {
+function pruneBuckets(buckets: TrafficBuckets, todayISO: string): TrafficBuckets {
   const cutoff = addDaysISO(todayISO, -(MAX_STORED_DAYS - 1));
-  const days = Object.keys(state.buckets)
+  const days = Object.keys(buckets)
     .filter((d) => isValidDayISO(d) && d >= cutoff)
     .sort();
   let total = 0;
   for (const d of days) {
-    for (const b of Object.values(state.buckets[d]!)) total += b.up + b.down;
+    for (const b of Object.values(buckets[d]!)) total += b.up + b.down;
   }
-  const buckets: TrafficBuckets = {};
+  const out: TrafficBuckets = {};
   for (const d of days) {
     if (total > MAX_STORED_BYTES) {
-      for (const b of Object.values(state.buckets[d]!)) total -= b.up + b.down;
+      for (const b of Object.values(buckets[d]!)) total -= b.up + b.down;
       continue;
     }
-    buckets[d] = state.buckets[d]!;
+    out[d] = buckets[d]!;
   }
+  return out;
+}
+
+/**
+ * Обрезка хранилища: pending и накопительная статистика живут по одинаковым
+ * правилам (31 день + бюджет байтов), иначе карточка трафика теряла бы дни
+ * раньше, чем очередь успевает уйти на Hub.
+ */
+export function pruneTrafficState(state: TrafficState, todayISO: string): TrafficState {
   const mod6Entries = Object.entries(state.mod6Mac).slice(0, MAX_MOD6_ENTRIES);
   return {
     v: 1,
-    buckets,
+    buckets: pruneBuckets(state.buckets, todayISO),
+    usage: pruneBuckets(state.usage ?? {}, todayISO),
     mod6Mac: Object.fromEntries(mod6Entries),
     unknownUp: state.unknownUp,
     unknownDown: state.unknownDown,
@@ -239,6 +284,96 @@ export function totalTrafficBytes(buckets: TrafficBuckets): number {
     for (const b of Object.values(perMac)) total += b.up + b.down;
   }
   return total;
+}
+
+/* -------------------------------------- локальная сводка для UI ---------- */
+
+export interface TrafficUsageDay {
+  day: string;
+  up: number;
+  down: number;
+}
+
+export interface ModuleTrafficUsage {
+  mac: string;
+  mod6: string;
+  /** Сумма за окно (30 дней, включая сегодня). */
+  up: number;
+  down: number;
+  todayUp: number;
+  todayDown: number;
+  /** Последние USAGE_BAR_DAYS дней по возрастанию; нулевые дни включены. */
+  days: TrafficUsageDay[];
+}
+
+/** Дни окна по возрастанию: [todayISO−days+1 … todayISO]. */
+export function usageDayList(todayISO: string, days: number): string[] {
+  const out: string[] = [];
+  const n = Math.max(1, Math.floor(days));
+  for (let i = n - 1; i >= 0; i -= 1) out.push(addDaysISO(todayISO, -i));
+  return out;
+}
+
+/**
+ * Сводка по модулям из накопительных бакетов: 30 дней, сегодня и 7 дней для
+ * мини-баров. MAC без трафика в окне не попадает; порядок — по убыванию суммы.
+ * Чистая функция: проверяется node-smoke без RN и устройства.
+ */
+export function summarizeTrafficUsage(
+  buckets: TrafficBuckets,
+  todayISO: string,
+  windowDays = USAGE_WINDOW_DAYS,
+  barDays = USAGE_BAR_DAYS,
+): ModuleTrafficUsage[] {
+  if (!isValidDayISO(todayISO)) return [];
+  const window = usageDayList(todayISO, windowDays);
+  const bars = usageDayList(todayISO, Math.min(barDays, windowDays));
+  const rows = new Map<string, ModuleTrafficUsage>();
+  for (const day of window) {
+    const perMac = buckets[day];
+    if (!perMac) continue;
+    for (const [mac, raw] of Object.entries(perMac)) {
+      const up = sanitizeCount(raw.up);
+      const down = sanitizeCount(raw.down);
+      if (!up && !down) continue;
+      let row = rows.get(mac);
+      if (!row) {
+        row = {
+          mac,
+          mod6: mod6OfMac(mac),
+          up: 0,
+          down: 0,
+          todayUp: 0,
+          todayDown: 0,
+          days: bars.map((d) => ({ day: d, up: 0, down: 0 })),
+        };
+        rows.set(mac, row);
+      }
+      row.up += up;
+      row.down += down;
+      if (day === todayISO) {
+        row.todayUp += up;
+        row.todayDown += down;
+      }
+      const bar = row.days.find((b) => b.day === day);
+      if (bar) {
+        bar.up += up;
+        bar.down += down;
+      }
+    }
+  }
+  return [...rows.values()].sort((a, b) => b.up + b.down - (a.up + a.down) || a.mac.localeCompare(b.mac));
+}
+
+/**
+ * Оценка списания KOIN за байты, в милии KOIN: как Hub, ceil(bytes × price / 1 МБ).
+ * null — цена неизвестна (Hub её не сообщил); 0 — трафика нет.
+ */
+export function estimateKoinMilli(bytes: number, pricePerMbMilli: number | null | undefined): number | null {
+  const price = Number(pricePerMbMilli);
+  if (pricePerMbMilli == null || !Number.isFinite(price) || price < 0) return null;
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  return Math.ceil((bytes * price) / TRAFFIC_MB_BYTES);
 }
 
 /**
@@ -363,6 +498,11 @@ export class TrafficReporter {
     const bucket = ((state.buckets[day] ??= {})[mac] ??= { up: 0, down: 0 });
     if (dir === 'up') bucket.up += n;
     else bucket.down += n;
+    // Та же дельта в накопительную статистику: flush вычитает только pending.
+    const usage = (state.usage ??= {});
+    const usageBucket = ((usage[day] ??= {})[mac] ??= { up: 0, down: 0 });
+    if (dir === 'up') usageBucket.up += n;
+    else usageBucket.down += n;
     this.state = pruneTrafficState(state, utcDayISO(this.nowFn()));
     this.schedulePersist();
     return mac;
@@ -488,6 +628,12 @@ export function getTrafficReporter(): TrafficReporter {
     });
   }
   return shared;
+}
+
+/** Сводка по модулям из локального накопительного хранилища (без запросов к Hub). */
+export async function loadTrafficUsage(now = Date.now()): Promise<ModuleTrafficUsage[]> {
+  const state = await getTrafficReporter().load();
+  return summarizeTrafficUsage(state.usage ?? {}, utcDayISO(now));
 }
 
 /** Горячий путь BLE: никогда не бросает и не ждёт хранилище. */

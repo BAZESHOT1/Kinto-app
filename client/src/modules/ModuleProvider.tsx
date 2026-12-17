@@ -22,7 +22,8 @@ import { kv } from '../crypto/storage';
 import { useStore } from '../state/useStore';
 import { getModuleTransport, releaseBleTransport, webBluetoothSupported, webSerialSupported } from './transport';
 import { accessReasonText, refreshAccess } from './access';
-import { addLink, askOwner, autoCandidates, noteFailure, setGrantedHandler, takeLink, classifyNearby, closePool, fillPool, getPool, poolReady, takeBest, type ModuleKind } from './meshPool';
+import { addLink, askOwner, autoCandidates, noteFailure, setGrantedHandler, takeLink, classifyNearby, closePool, fillPool, getPool, poolReady, scoreModule, takeBest, type ModuleKind } from './meshPool';
+import { useCallStore } from '../call/callStore';
 import { prepareBle } from './ble';
 import { rememberIdentity } from '../mesh/MeshIdentityService';
 import { flushRelayQueue, queueRelay } from '../kmesh/v1/relay';
@@ -149,6 +150,12 @@ function isGuest(info: ModuleInfo): boolean {
 
 const kindOf = (info: ModuleInfo): ModuleKind => (!isGuest(info) ? 'own' : info.isPublic ? 'public' : 'granted');
 
+/** Идёт звонок (входящий или активный) — рабочий модуль в это время не меняем. */
+function callActive(): boolean {
+  const call = useCallStore.getState();
+  return Boolean(call.session || call.activeCallId || call.incoming);
+}
+
 /** Сетевой вызов с жёстким пределом: без интернета HTTP висит десятки секунд и держит inFlight («Bluetooth занят»). */
 function bounded<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -232,6 +239,8 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   const inFlightRef = useRef(false);
   const ownedRef = useRef<{ prefix: string | null; mod6: Set<string> }>({ prefix: null, mod6: new Set() });
   const noGatewaySince = useRef(0);
+  /** Есть что передавать прямо сейчас: в этот момент рабочий модуль не меняем. */
+  const meshBusyRef = useRef(false);
   const mountedRef = useRef(true);
   /** adopt объявлен раньше restore: через ref планируем переподключение после разрыва. */
   const restoreRef = useRef<(() => Promise<void>) | null>(null);
@@ -1867,6 +1876,12 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [session?.userId, session]);
 
+  // Активная передача в модуль: в этот момент рабочий канал не меняем.
+  useEffect(
+    () => onMeshQueue((items) => { meshBusyRef.current = items.length > 0; }),
+    [],
+  );
+
   // Периодически обновляем нагрузку mesh для политики трафика.
   useEffect(() => {
     let tick = 0;
@@ -1874,20 +1889,42 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
       const current = connectionRef.current;
       const currentInfo = current?.info;
       if (!current || !currentInfo) return;
+      tick += 1;
       // Рабочий модуль потерял шлюз, а запасной его видит — переключаемся.
       if (currentInfo.gateway) noGatewaySince.current = 0;
       else if (!noGatewaySince.current) noGatewaySince.current = Date.now();
       else if (Date.now() - noGatewaySince.current > 12_000) {
-        const better = takeBest(true);
         noGatewaySince.current = Date.now();
+        if (!inFlightRef.current && !meshBusyRef.current && !callActive()) {
+          const better = takeBest(true);
+          if (better) {
+            void adopt(better.transport, better.info).catch(() => undefined);
+            return;
+          }
+        }
+      }
+      // Лучший запасной заметно сильнее рабочего — мягко меняем канал.
+      // Гистерезис 20% и запрет на время передачи/звонка не дают дёргаться.
+      if (tick % 6 === 0 && !inFlightRef.current && !meshBusyRef.current && !callActive()) {
+        const currentScore = scoreModule({
+          kind: kindOf(currentInfo),
+          rssi: currentInfo.rssi,
+          battery: currentInfo.battery,
+          queue: currentInfo.queue,
+          gateway: Boolean(currentInfo.gateway || currentInfo.role === 'gateway'),
+        });
+        const better = takeBest(Boolean(currentInfo.gateway), { currentScore });
         if (better) {
+          useStore.getState().pushToast({
+            kind: 'info',
+            message: `Подключено к модулю ${better.mod6.toUpperCase()} · лучший сигнал`,
+          });
           void adopt(better.transport, better.info).catch(() => undefined);
           return;
         }
       }
       // HELLO раз в 15 секунд: модуль отвечает INFO, и gateway/queue остаются
       // свежими даже если периодический notify потерялся.
-      tick += 1;
       setMeshCapabilities({
         connected: true,
         gateway: Boolean(currentInfo.gateway),

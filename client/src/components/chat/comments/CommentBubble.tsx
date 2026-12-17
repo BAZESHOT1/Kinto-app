@@ -13,6 +13,7 @@ import { Avatar } from '../../Avatar';
 import { useTheme } from '../../../theme/useTheme';
 import { roleColor } from '../roles';
 import { DateChip, RoleBadge, UnreadDivider } from './Pills';
+import { CommentReactions } from './CommentReactions';
 import { displayCommentText, fmtTime, loadCommentBody, peekCommentBody, type CommentBody, type CommentRow } from './model';
 
 /** Тело комментария с ленивой расшифровкой и общим кэшем по objectId. */
@@ -81,8 +82,10 @@ export const CommentBubble = React.memo(function CommentBubble({
   dateLabel,
   unread,
   searchQuery,
+  depth = 0,
   onDelete,
   onReply,
+  onToggleReaction,
   onDecoded,
 }: {
   comment: CommentRow;
@@ -97,8 +100,11 @@ export const CommentBubble = React.memo(function CommentBubble({
   /** Разделитель «Новые» над первым непрочитанным. */
   unread?: boolean;
   searchQuery?: string;
+  /** Глубина в ветке: отступ для ответов (визуально максимум 3 уровня). */
+  depth?: number;
   onDelete: (comment: CommentRow) => void;
   onReply: (comment: CommentRow, body: string) => void;
+  onToggleReaction?: (comment: CommentRow, emoji: string) => void;
   onDecoded?: (id: string, body: CommentBody) => void;
 }) {
   const theme = useTheme();
@@ -113,8 +119,8 @@ export const CommentBubble = React.memo(function CommentBubble({
     <View>
       {dateLabel ? <DateChip label={dateLabel} /> : null}
       {unread ? <UnreadDivider /> : null}
-      <View style={styles.row}>
-        <Avatar name={comment.username || '?'} size={32} hasModule={false} />
+      <View style={[styles.row, depth > 0 ? { marginLeft: Math.min(depth, 3) * 14 } : null]}>
+        <Avatar name={comment.username || '?'} size={depth > 0 ? 26 : 32} hasModule={false} />
         <View style={styles.column}>
           <Pressable
             onLongPress={() => onReply(comment, body?.text ?? '')}
@@ -182,6 +188,12 @@ export const CommentBubble = React.memo(function CommentBubble({
               ) : null}
             </View>
           </Pressable>
+          {onToggleReaction ? (
+            <CommentReactions
+              reactions={comment.reactions ?? []}
+              onToggle={(emoji) => onToggleReaction(comment, emoji)}
+            />
+          ) : null}
         </View>
       </View>
     </View>

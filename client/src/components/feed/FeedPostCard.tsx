@@ -15,7 +15,7 @@
  * (?msg=), где живёт обсуждение.
  */
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
@@ -23,7 +23,7 @@ import { PressableScale } from '../chat/PressableScale';
 import { FeedMedia } from './FeedMedia';
 import { FeedReactions } from './FeedReactions';
 import { channelMetaLine, formatCount, formatPostDate } from './feedFormat';
-import type { FeedPost } from './feedTypes';
+import type { FeedChannel, FeedPost } from './feedTypes';
 
 export interface FeedPostCardProps {
   post: FeedPost;
@@ -33,6 +33,10 @@ export interface FeedPostCardProps {
   onOpenComments: (post: FeedPost) => void;
   /** Подписаться на канал: сеть и патч кэша живут на экране. */
   onSubscribe: (channelId: string) => Promise<void>;
+  /** «Показать меньше такого»: локальный вес канала и темы. */
+  onShowLess: (channel: FeedChannel) => void;
+  /** «Скрыть канал»: убрать канал из ленты до восстановления. */
+  onHideChannel: (channel: FeedChannel) => void;
 }
 
 export const FeedPostCard = React.memo(function FeedPostCard({
@@ -40,6 +44,8 @@ export const FeedPostCard = React.memo(function FeedPostCard({
   onOpenChannel,
   onOpenComments,
   onSubscribe,
+  onShowLess,
+  onHideChannel,
 }: FeedPostCardProps) {
   const theme = useTheme();
   const { channel } = post;
@@ -47,6 +53,17 @@ export const FeedPostCard = React.memo(function FeedPostCard({
   // «идёт подписка» не должно переехать на чужую карточку.
   const [subscribingId, setSubscribingId] = React.useState<string | null>(null);
   const subscribing = subscribingId === channel.id;
+  // Меню действий канала: открывается из «…» в шапке карточки.
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const closeMenu = React.useCallback(() => setMenuOpen(false), []);
+  const handleShowLess = React.useCallback(() => {
+    setMenuOpen(false);
+    onShowLess(channel);
+  }, [channel, onShowLess]);
+  const handleHideChannel = React.useCallback(() => {
+    setMenuOpen(false);
+    onHideChannel(channel);
+  }, [channel, onHideChannel]);
 
   // Строка канала: подписчики/тема форматируются один раз на пост.
   const meta = React.useMemo(() => channelMetaLine(channel), [channel]);
@@ -106,6 +123,15 @@ export const FeedPostCard = React.memo(function FeedPostCard({
             </Text>
           </PressableScale>
         ) : null}
+        <Pressable
+          onPress={() => setMenuOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`Действия с каналом ${channel.name}`}
+          hitSlop={6}
+          style={({ pressed }) => [styles.menuBtn, { opacity: pressed ? 0.55 : 1 }]}
+        >
+          <Ionicons name="ellipsis-horizontal" size={18} color={theme.textSecondary} />
+        </Pressable>
       </View>
 
       {/* ------------------------------------------------------- содержимое -- */}
@@ -159,6 +185,51 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>{formatPostDate(post.createdAt)}</Text>
         ) : null}
       </View>
+
+      {/* ------------------------------------------------ меню действий канала -- */}
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={closeMenu}>
+        <View style={styles.menuBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={closeMenu}
+            accessibilityRole="button"
+            accessibilityLabel="Закрыть меню"
+          />
+          <View style={[styles.menuCard, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+            <Text numberOfLines={1} style={[styles.menuTitle, { color: theme.textPrimary }]}>
+              {channel.name}
+            </Text>
+            <Pressable
+              onPress={handleShowLess}
+              accessibilityRole="button"
+              accessibilityLabel="Показать меньше такого"
+              style={({ pressed }) => [styles.menuRow, { backgroundColor: pressed ? theme.surfacePressed : 'transparent' }]}
+            >
+              <Ionicons name="remove-circle-outline" size={21} color={theme.accent} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '700' }}>Показать меньше такого</Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 16 }}>
+                  Убрать посты канала и понизить похожие темы
+                </Text>
+              </View>
+            </Pressable>
+            <Pressable
+              onPress={handleHideChannel}
+              accessibilityRole="button"
+              accessibilityLabel="Скрыть канал"
+              style={({ pressed }) => [styles.menuRow, { backgroundColor: pressed ? theme.dangerSoft : 'transparent' }]}
+            >
+              <Ionicons name="eye-off-outline" size={21} color={theme.danger} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: theme.danger, fontSize: 15, fontWeight: '700' }}>Скрыть канал</Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 16 }}>
+                  Убрать все посты «{channel.name}» из ленты
+                </Text>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 });
@@ -199,5 +270,42 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  menuBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuBackdrop: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    padding: 14,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  menuCard: {
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 8,
+    gap: 2,
+  },
+  menuTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+    textTransform: 'uppercase',
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    paddingBottom: 6,
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 14,
+    minHeight: 48,
   },
 });

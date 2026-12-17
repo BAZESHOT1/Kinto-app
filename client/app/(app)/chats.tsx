@@ -35,11 +35,12 @@ import { MotiView } from 'moti';
 import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
 import * as api from '../../src/data/api';
-import type { Chat, ChannelSummary } from '../../src/data/api';
+import type { Chat, ChannelSearchHit } from '../../src/data/api';
 import {
   useArchivedChats,
   useChats,
   useChannels,
+  useChannelSearch,
   useMe,
   useMySubscriptions,
   useSearchUsers,
@@ -1816,7 +1817,9 @@ export function ChatsList() {
   const needle = activeQuery.replace(/^@+/, '');
   const usersQ = useSearchUsers(needle);
   const groupsSafe = useSearchGroupsSafe(needle);
-  const channelsQ = useChannels(needle);
+  // Глобальный поиск каналов на Hub (pg_trgm по названию/описанию): та же
+  // вкладка «Каналы», но с фрагментом совпадения в описании.
+  const channelsQ = useChannelSearch(needle);
   // Без интернета те же запросы поиска идут туннелем через kMesh (несколько секунд) — показываем это.
   const meshSearching = !transportOnline && Boolean(activeQuery) && (usersQ.isFetching || channelsQ.isFetching);
   const messageFiltersQuery = useMemo(
@@ -1888,15 +1891,20 @@ export function ChatsList() {
     groupsSafe.groups
       .filter((g) => g.type === 'channel' && g.title.toLowerCase().includes(q) && !localIds.has(g.id))
       .forEach((g) => map.set(g.id, g));
-    (asArray<ChannelSummary>(channelsQ.data))
-      .filter((c) => c.title.toLowerCase().includes(q) && !localIds.has(c.id) && !map.has(c.id))
+    (asArray<ChannelSearchHit>(channelsQ.data))
+      .filter(
+        (c) =>
+          (c.title.toLowerCase().includes(q) || (c.snippet ?? c.description ?? '').toLowerCase().includes(q)) &&
+          !localIds.has(c.id) &&
+          !map.has(c.id),
+      )
       .forEach((c) =>
         map.set(c.id, {
           id: c.id,
           title: c.title,
           type: 'channel',
           visibility: normalizeVisibility(c.visibility),
-          description: c.description ?? '',
+          description: c.snippet ?? c.description ?? '',
           membersCount: c.subscribers ?? 0,
           joined: Boolean(c.subscribed),
         }),
