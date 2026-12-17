@@ -46,7 +46,7 @@ import {
 import { compressImage, uploadBytesWithProgress, type UploadStage } from './uploader';
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
 import { getCachedMessages, loadCachedMessages } from './cache';
-import { indexMessages, searchIndexHasChat, searchIndexedMessages } from './messageSearchIndex';
+import { indexMessages, matchesSearchFilters, searchIndexHasChat, searchIndexedMessages, type MessageSearchFilters } from './messageSearchIndex';
 import { markNonce } from './seenNonces';
 import { MESH_VOICE_MIME, meshVoiceText, meshVoiceToWav } from './voiceMesh';
 import { ensureLong, LONG_PLACEHOLDER, readLong, type LongRef } from './longText';
@@ -1018,22 +1018,48 @@ function parseHeader(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+/** Шапка пересылки из header (опросы пересылает Hub: у них нет шифруемого payload). */
+function parseForwardMeta(value: unknown): MessagePayload['forward'] | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const fromName = typeof raw.from_name === 'string' ? raw.from_name : '';
+  if (!fromName) return undefined;
+  return {
+    from_name: fromName,
+    ...(typeof raw.from_id === 'string' && raw.from_id ? { from_id: raw.from_id } : {}),
+    ...(raw.hidden === true ? { hidden: true } : {}),
+  };
+}
+
 /** Опрос из header.poll (или топ-левел poll конверта); битые варианты отбрасываем. */
 export function parsePollHeader(header: unknown, topLevel?: unknown): PollHeader | undefined {
-  const raw = (topLevel && typeof topLevel === 'object' ? topLevel : parseHeader(header).poll) as Record<string, unknown> | undefined;
-  if (!raw || typeof raw !== 'object') return undefined;
+  const raw = (topLevel && typeof topLevel === 'object' && !Array.isArray(topLevel)
+    ? topLevel
+    : parseHeader(header).poll) as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const options = Array.isArray(raw.options) ? raw.options.filter((o): o is string => typeof o === 'string' && !!o.trim()).map((o) => o.trim()) : [];
   if (options.length < 2 || options.length > 10) return undefined;
   const question = typeof raw.question === 'string' ? raw.question : '';
   const resultsRaw = raw.results && typeof raw.results === 'object' ? (raw.results as Record<string, unknown>) : undefined;
   const countsRaw = Array.isArray(resultsRaw?.counts) ? resultsRaw.counts : [];
   const myChoicesRaw = resultsRaw?.myChoices;
+  const originRaw = raw.origin && typeof raw.origin === 'object' && !Array.isArray(raw.origin)
+    ? (raw.origin as Record<string, unknown>)
+    : undefined;
+  const origin =
+    originRaw && typeof originRaw.chatId === 'string' && typeof originRaw.messageId === 'string'
+      ? { chatId: originRaw.chatId, messageId: originRaw.messageId }
+      : undefined;
   return {
     question,
     options,
     multiple: raw.multiple === true,
     anonymous: raw.anonymous === true,
     closed: raw.closed === true || resultsRaw?.closed === true,
+    ...(origin ? { origin } : {}),
+    ...(typeof raw.creatorId === 'string' ? { creatorId: raw.creatorId } : {}),
+    ...(raw.canManage === true ? { canManage: true } : {}),
+    ...(raw.canVote === true ? { canVote: true } : {}),
     results: {
       counts: options.map((_, i) => (typeof countsRaw[i] === 'number' ? Number(countsRaw[i]) : 0)),
       voters: typeof resultsRaw?.voters === 'number' ? Number(resultsRaw.voters) : 0,
@@ -1161,6 +1187,8 @@ function pollValueEqual(a: PollHeader | undefined, b: PollHeader | undefined): b
   if (!a || !b) return false;
   if (a.question !== b.question || a.multiple !== b.multiple || a.anonymous !== b.anonymous || a.closed !== b.closed) return false;
   if (a.options.length !== b.options.length || a.options.some((o, i) => o !== b.options[i])) return false;
+  if (a.creatorId !== b.creatorId || a.canManage !== b.canManage || a.canVote !== b.canVote) return false;
+  if (a.origin?.chatId !== b.origin?.chatId || a.origin?.messageId !== b.origin?.messageId) return false;
   const ra = a.results;
   const rb = b.results;
   if (!ra || !rb) return ra === rb;
@@ -1314,7 +1342,9 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
     replyTo: meta.replyTo,
     edited: meta.edited,
     reactions: meta.reactions,
-    ...(env.kind === 'poll' ? { poll: parsePollHeader(envHeader, (env as Envelope).poll) } : {}),
+    ...(env.kind === 'poll'
+      ? { poll: parsePollHeader(envHeader, (env as Envelope).poll), forward: parseForwardMeta(envHeader.forward) }
+      : {}),
     ...(env.kind === 'koin_check' ? { check: api.parseKoinCheckHeader(envHeader, (env as Envelope).check) } : {}),
     ...(env.transcript?.text ? { transcript: env.transcript } : {}),
     ...((() => { const ib = parseInlineButtons(envHeader, (env as Envelope).inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
@@ -1334,6 +1364,12 @@ async function decryptWithKeyUncached(env: Envelope, rawKey: Uint8Array | null, 
     // списка чатов и цитат: сама карточка рисует подпись из check.text.
     const check = api.parseKoinCheckHeader(envHeader, (env as Envelope).check);
     return { ...common, text: check?.text ? `🎟 ${check.text}` : '🎟 Koin-чек', delivered: true, failed: false, pending: false };
+  }
+  if (env.kind === 'poll' && !env.objectId && !env.envelopeB64 && !env.long) {
+    // Пересланный опрос: Hub создаёт копию-ссылку без шифротекста (вопрос и
+    // варианты в header.poll). Не проваливаемся в system-ветку ниже.
+    const question = (common as { poll?: Pick<PollHeader, 'question'> }).poll?.question ?? '';
+    return { ...common, text: question, delivered: true, failed: false, pending: false };
   }
   if (env.kind === 'system' || (!env.objectId && !env.envelopeB64 && !env.long)) {
     const systemText = typeof envHeader.systemText === 'string' ? envHeader.systemText : '';
@@ -1587,6 +1623,7 @@ export async function searchMessagesAcrossChats(
   query: string,
   myUsername: string,
   limitPerChat = 40,
+  filters?: MessageSearchFilters,
 ): Promise<MessageSearchHit[]> {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
@@ -1594,13 +1631,14 @@ export async function searchMessagesAcrossChats(
   const maxResults = 50;
   const limit = Math.max(1, Math.min(200, Math.floor(limitPerChat)));
   const hits: MessageSearchHit[] = [];
+  const scopedChats = filters?.chatId ? chats.filter((chat) => chat.id === filters.chatId) : chats;
 
-  for (const chat of chats) {
+  for (const chat of scopedChats) {
     if (hits.length >= maxResults) break;
     // 1) Индекс: быстрый локальный запрос без сети и без повторной расшифровки.
     try {
       if (await searchIndexHasChat(chat.id)) {
-        const indexed = await searchIndexedMessages([chat.id], needle, maxResults - hits.length);
+        const indexed = await searchIndexedMessages([chat.id], needle, maxResults - hits.length, filters);
         if (indexed.length) {
           const cached = ((await loadCachedMessages(chat.id).catch(() => null)) ??
             getCachedMessages(chat.id) ??
@@ -1613,6 +1651,8 @@ export async function searchMessagesAcrossChats(
           for (const row of indexed) {
             const message = byId.get(row.msgId);
             if (!message) continue;
+            // Точная проверка: старые строки индекса не хранят автора/тип.
+            if (!matchesSearchFilters(message, chat.id, filters)) continue;
             hits.push({ chatId: chat.id, chatTitle: chat.title, message });
             if (hits.length >= maxResults) break;
           }
@@ -1635,6 +1675,7 @@ export async function searchMessagesAcrossChats(
         try {
           const message = await decryptEnvelopeAuto(env, chatStub, myUsername);
           decrypted.push(message);
+          if (!matchesSearchFilters(message, chat.id, filters)) continue;
           const textMatch = (message.text ?? '').toLowerCase().includes(needle);
           const fileMatch = (message.file?.name ?? '').toLowerCase().includes(needle);
           // Серверная расшифровка голосового заходит в тот же поиск (конверт её несёт).
@@ -1704,7 +1745,7 @@ export function envelopeToView(
     ...((() => { const ib = parseInlineButtons(env.header, env.inlineButtons); return ib ? { inlineButtons: ib } : {}; })()),
     file: payload?.file,
     files: payload?.files,
-    forward: payload?.forward,
+    forward: payload?.forward ?? (env.kind === 'poll' ? parseForwardMeta(parseHeader(env.header).forward) : undefined),
     caption: payload?.caption,
     delivered: env.delivered ?? true,
     read: env.read ?? false,

@@ -1,6 +1,6 @@
 import { Plate, plateFill } from './chat/Plate';
 import { useStore } from '../state/useStore';
-import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
+import { KmeshCaption, KmeshFill } from './chat/KmeshSendState';
 import React from 'react';
 import { ActivityIndicator, Alert, Animated, Image as RNImage, Linking, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
 import { router } from 'expo-router';
@@ -18,10 +18,13 @@ import Reanimated, {
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
+  withRepeat,
   withSequence,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated';
 import type { ViewMessage } from '../data/messaging';
+import { deriveSendStatus, type SendStatusView } from '../state/sendQueue';
 import { MediaMessage, isGifFile, type VoiceTransfer } from './chat/MediaMessage';
 import { PollMessage } from './chat/PollMessage';
 import { HeartBurst } from './chat/HeartBurst';
@@ -468,10 +471,15 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
     );
   }
 
-  const acceptedCount = check.acceptedCount ?? check.accepted.length;
+  // accepted[] — источник имён, acceptedCount может отставать (или быть больше
+  // при удалённых аккаунтах): остаток считаем по максимуму обоих.
+  const acceptedCount = Math.max(check.acceptedCount ?? 0, check.accepted.length);
   const remaining = Math.max(0, check.activations - acceptedCount);
   const burned = check.status === 'burned' || remaining === 0;
-  const expired = check.status === 'expired';
+  // Просроченный, но ещё не обработанный джобой Hub чек не должен предлагать «Принять».
+  const timeUp = Boolean(check.expiresAt) && new Date(check.expiresAt as string).getTime() <= Date.now();
+  const refunded = check.status === 'expired';
+  const expired = refunded || (!burned && timeUp);
   const alreadyAccepted = Boolean(myUserId) && check.accepted.some((a) => a.userId === myUserId);
   const canAccept = Boolean(chatId) && !overlay && !item.mine && !burned && !expired && !alreadyAccepted && !busy && !item.pending;
   const primary = item.mine ? theme.onAccent : theme.textPrimary;
@@ -526,7 +534,11 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
 
       <View style={checkStyles.bottomRow}>
         {check.accepted.length ? (
-          <View style={checkStyles.acceptors}>
+          <View
+            style={checkStyles.acceptors}
+            accessible
+            accessibilityLabel={`Активировали: ${check.accepted.map((a) => a.username || 'участник').join(', ')}${acceptedTotal > check.accepted.length ? ` и ещё ${acceptedTotal - check.accepted.length}` : ''}`}
+          >
             {check.accepted.slice(0, 4).map((a, i) => (
               <View key={a.userId} style={[checkStyles.avatarSlot, i > 0 ? { marginLeft: -7 } : null, { borderColor: paper }]}>
                 <Avatar name={a.username || '?'} size={22} radius={11} />
@@ -591,8 +603,10 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
         <Text style={[checkStyles.foot, { color: secondary }]}>Вы активировали чек</Text>
       ) : null}
 
-      {expired ? (
+      {refunded ? (
         <Text style={[checkStyles.foot, { color: secondary }]}>Неактивированный остаток вернулся создателю</Text>
+      ) : expired ? (
+        <Text style={[checkStyles.foot, { color: secondary }]}>Срок чека истёк</Text>
       ) : null}
     </View>
   );
@@ -616,6 +630,152 @@ function KoinCoin({ size, color, fill }: { size: number; color: string; fill?: s
       importantForAccessibility="no-hide-descendants"
     >
       <Text style={{ color, fontSize: size * 0.52, fontWeight: '900', lineHeight: size * 0.62 }}>K</Text>
+    </View>
+  );
+}
+
+/** Иконка этапа отправки: часы → передача → одна галочка → две галочки. */
+type SendIconKind = 'clock' | 'upload' | 'check' | 'check-done' | 'error';
+
+const SEND_ICON_NAME: Record<SendIconKind, React.ComponentProps<typeof Ionicons>['name']> = {
+  clock: 'time-outline',
+  upload: 'cloud-upload-outline',
+  check: 'checkmark',
+  'check-done': 'checkmark-done',
+  error: 'alert-circle',
+};
+
+function sendIconKind(status: SendStatusView): SendIconKind {
+  if (status.failed) return 'error';
+  switch (status.stage) {
+    case 'read':
+      return 'check-done';
+    case 'delivered':
+      return 'check';
+    case 'hub':
+    case 'sending':
+      return 'upload';
+    default:
+      return 'clock';
+  }
+}
+
+/**
+ * Слот статуса отправки ФИКСИРОВАННОГО размера: иконки сменяют друг друга
+ * пружиной (морф без скачка ширины строки меты), а не просто переключаются.
+ * Пока идёт передача — стрелки мягко «дышат» (индетерминированный прогресс,
+ * когда сегментного прогресса нет). Ошибка красная; если есть onRetry,
+ * слот становится кнопкой повтора.
+ */
+function SendStatusIcon({
+  status,
+  color,
+  readColor,
+  size = 14,
+  onRetry,
+}: {
+  status: SendStatusView;
+  color: string;
+  readColor: string;
+  size?: number;
+  onRetry?: () => void;
+}) {
+  const theme = useTheme();
+  const reduced = useEffectiveReduceMotion();
+  const kind = sendIconKind(status);
+  const [shown, setShown] = React.useState<SendIconKind>(kind);
+  const [leaving, setLeaving] = React.useState<SendIconKind | null>(null);
+  const enter = useSharedValue(1);
+  const leave = useSharedValue(0);
+  const pulse = useSharedValue(0);
+
+  React.useEffect(() => {
+    if (kind === shown) return undefined;
+    if (reduced) {
+      setShown(kind);
+      setLeaving(null);
+      return undefined;
+    }
+    setLeaving(shown);
+    setShown(kind);
+    enter.value = 0;
+    leave.value = 0;
+    enter.value = withSpring(1, { damping: 13, stiffness: 240, mass: 0.5 });
+    leave.value = withSpring(1, { damping: 17, stiffness: 260, mass: 0.5 });
+    const timer = setTimeout(() => setLeaving(null), 420);
+    return () => clearTimeout(timer);
+  }, [kind, shown, reduced, enter, leave]);
+
+  React.useEffect(() => {
+    if (reduced || kind !== 'upload') {
+      pulse.value = withTiming(0, { duration: 120 });
+      return undefined;
+    }
+    pulse.value = withRepeat(withTiming(1, { duration: 720 }), -1, true);
+    return () => {
+      pulse.value = withTiming(0, { duration: 120 });
+    };
+  }, [kind, reduced, pulse]);
+
+  const enterStyle = useAnimatedStyle(() => ({
+    opacity: enter.value,
+    transform: [{ translateY: (1 - enter.value) * 5 }, { scale: 0.7 + enter.value * 0.3 }],
+  }));
+  const leaveStyle = useAnimatedStyle(() => ({
+    opacity: Math.max(0, 1 - leave.value),
+    transform: [{ translateY: -4 * leave.value }, { scale: 1 - leave.value * 0.25 }],
+  }));
+  const pulseStyle = useAnimatedStyle(() => ({ opacity: 0.62 + pulse.value * 0.38 }));
+
+  const tint = (k: SendIconKind): string =>
+    k === 'error' ? theme.danger : k === 'check-done' ? readColor : color;
+
+  const content = (
+    <>
+      {leaving ? (
+        <Reanimated.View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFill, styles.statusIconCenter, leaveStyle]}
+        >
+          <Ionicons name={SEND_ICON_NAME[leaving]} size={size} color={tint(leaving)} />
+        </Reanimated.View>
+      ) : null}
+      <Reanimated.View style={kind === 'upload' ? pulseStyle : undefined}>
+        <Reanimated.View style={enterStyle}>
+          <Ionicons name={SEND_ICON_NAME[shown]} size={size} color={tint(shown)} />
+        </Reanimated.View>
+      </Reanimated.View>
+    </>
+  );
+
+  const label = status.failed
+    ? 'Не отправлено'
+    : status.stage === 'read'
+      ? 'Прочитано'
+      : status.stage === 'delivered'
+        ? 'Доставлено'
+        : status.stage === 'hub'
+          ? 'Передано на шлюз, ждём подтверждения Hub'
+          : status.stage === 'sending'
+            ? 'Передаётся по kMesh'
+            : 'В очереди на отправку';
+
+  if (onRetry) {
+    return (
+      <Pressable
+        onPress={onRetry}
+        accessibilityRole="button"
+        accessibilityLabel={`${label}, повторить отправку`}
+        hitSlop={6}
+        style={({ pressed }) => [styles.statusIconSlot, { opacity: pressed ? 0.6 : 1 }]}
+      >
+        {content}
+      </Pressable>
+    );
+  }
+  return (
+    <View accessible accessibilityRole="image" accessibilityLabel={label} style={styles.statusIconSlot}>
+      {content}
     </View>
   );
 }
@@ -827,12 +987,18 @@ function MessageBubbleBase({
 
   const previewUri = localPreview ?? cachedPreview;
   const kmeshTotal = (item as { kmeshTotal?: number }).kmeshTotal;
-  const kmeshSent = (item as { kmeshSent?: number }).kmeshSent;
   const kmeshLabel = (item as { kmeshLabel?: string }).kmeshLabel;
   const unsynced = Boolean((item as { unsynced?: boolean }).unsynced);
   const viaModule = useStore((s) => !s.transportOnline && Boolean(s.transportModule || s.transportDirectPeer));
+  // Единый монотонный статус (sendQueue): поздние события не откатывают этап,
+  // подпись и заливка двигаются только вперёд.
+  const sendStatus = item.mine ? deriveSendStatus(item) : null;
+  // Заливку и подпись показываем только на реальном kMesh-пути: обычная
+  // HTTP-отправка остаётся с одними часиками.
   const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel || viaModule));
-  const mesh = meshSending ? kmeshStage(kmeshLabel, kmeshSent, kmeshTotal) : null;
+  const mesh = meshSending && sendStatus
+    ? { progress: sendStatus.progress, caption: sendStatus.caption ?? 'передаётся' }
+    : null;
   const uploading = item.mine && item.pending && (uploadStage != null || (uploadProgress != null && uploadProgress < 1));
   const progressPct = Math.round(Math.max(0, Math.min(1, uploadProgress ?? 0)) * 100);
   const asChannel = Boolean(ext.asChannel || asChannelTitle);
@@ -1271,15 +1437,20 @@ function MessageBubbleBase({
                 <Text style={[styles.meta, { color: item.mine ? mineSub : theme.textSecondary }]}>· изменено</Text>
               )
             ) : null}
-            {item.pending && !mesh ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
-            {!item.pending && isFailed ? <Ionicons name="close-circle" size={11} color={theme.danger} /> : null}
-            {!item.pending && !isFailed && item.mine ? (
-              <Ionicons
-                name={item.read ? 'checkmark-done' : 'checkmark'}
-                size={14}
-                color={item.read ? tickRead : tickSent}
-                accessibilityLabel={item.read ? 'Прочитано' : 'Доставлено'}
-              />
+            {sendStatus ? (
+              <>
+                {sendStatus.retries > 0 && (item.pending || sendStatus.failed) ? (
+                  <Text style={[styles.meta, { color: item.mine ? mineSub : theme.textSecondary }]}>
+                    повтор {sendStatus.retries}
+                  </Text>
+                ) : null}
+                <SendStatusIcon
+                  status={sendStatus}
+                  color={tickSent}
+                  readColor={tickRead}
+                  onRetry={sendStatus.failed && !item.pending && onRetryUpload ? onRetryUpload : undefined}
+                />
+              </>
             ) : null}
             {secret ? <Ionicons name="lock-closed" size={9} color={item.mine ? mineSub : theme.accent} /> : null}
           </View>
@@ -1383,6 +1554,9 @@ const styles = StyleSheet.create({
   failAction: { fontSize: 11.5, fontWeight: '700', textDecorationLine: 'underline' },
   metaRow: { flexDirection: 'row', gap: 4, marginTop: 3, alignItems: 'center', justifyContent: 'flex-end' },
   meta: { fontSize: 10.5 },
+  // Фиксированный слот статуса: морф иконок не меняет ширину строки меты.
+  statusIconSlot: { width: 17, height: 15, alignItems: 'center', justifyContent: 'center' },
+  statusIconCenter: { alignItems: 'center', justifyContent: 'center' },
   reactRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 3, paddingHorizontal: 2 },
   commentsRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 4, paddingHorizontal: 4, paddingVertical: 2 },
   reaction: {
@@ -1422,8 +1596,8 @@ function ForwardHeader({ name, color }: { name: string; color: string }) {
  * белый текст — читается на любом фоне. У чужих сообщений только время, у своих — ещё галочки.
  */
 function MetaPill({ item, viewsCount, style }: { item: ViewMessage; viewsCount?: number; style?: object }) {
-  const theme = useTheme();
   const white = 'rgba(255,255,255,0.94)';
+  const status = item.mine ? deriveSendStatus(item) : null;
   return (
     <View
       pointerEvents="none"
@@ -1448,16 +1622,7 @@ function MetaPill({ item, viewsCount, style }: { item: ViewMessage; viewsCount?:
         </>
       ) : null}
       <Text style={{ color: white, fontSize: 10.5, fontWeight: '600' }}>{fmtTime(item.createdAt)}</Text>
-      {item.pending ? <Ionicons name="time-outline" size={11} color={white} /> : null}
-      {!item.pending && item.failed ? <Ionicons name="close-circle" size={11} color={theme.danger} /> : null}
-      {!item.pending && !item.failed && item.mine ? (
-        <Ionicons
-          name={item.read ? 'checkmark-done' : 'checkmark'}
-          size={14}
-          color={item.read ? '#7FD1FF' : white}
-          accessibilityLabel={item.read ? 'Прочитано' : 'Доставлено'}
-        />
-      ) : null}
+      {status ? <SendStatusIcon status={status} color={white} readColor="#7FD1FF" size={12} /> : null}
     </View>
   );
 }

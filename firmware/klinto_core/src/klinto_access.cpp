@@ -163,6 +163,7 @@ bool KlintoClientScheduler::push(uint8_t client, bool owner, const kl_packet_t *
   s.owner = owner;
   s.client = client;
   s.order = order_++;
+  s.at_ms = now_ms;
   s.pkt = *pkt;
   return true;
 }
@@ -195,14 +196,38 @@ int KlintoClientScheduler::oldest(int client, int owner, bool voice_only) const 
   return best;
 }
 
+int KlintoClientScheduler::aged(uint32_t now_ms) const {
+  int best = -1;
+  for (int i = 0; i < KL_SCHED_SLOTS; ++i) {
+    const Slot &s = slots_[i];
+    if (!s.used || KL_QOS_IS_VOICE(s.pkt.qos)) continue;
+    if ((uint32_t)(now_ms - s.at_ms) < KL_SCHED_AGE_MS) continue;
+    if (best < 0 || (int32_t)(s.order - slots_[best].order) < 0) best = i;
+  }
+  return best;
+}
+
 bool KlintoClientScheduler::pop(kl_packet_t *out, uint8_t *client, uint32_t now_ms) {
-  (void)now_ms;
   if (!slots_) return false;
-  int pick = oldest(-1, 1, true);          /* голос владельца */
-  if (pick < 0 && owner_run_ < 4) pick = oldest(-1, 1, false);
-  if (pick >= 0) {
-    owner_run_++;
-  } else {
+  /* Старение: залежавшийся не-голосовой пакет важнее нового голоса.
+   * Иначе непрерывный голос (звонок) или большой файловый поток морил бы остальное. */
+  int pick = aged(now_ms);
+  if (pick < 0) {
+    pick = oldest(-1, 1, true);            /* голос владельца */
+    if (pick >= 0) {
+      owner_run_++;
+    } else if (owner_run_ < 4) {
+      /* Владельцы по кругу: у каждого по одному пакету за ход, голос клиента — раньше его же данных. */
+      for (int step = 0; step < KL_CLIENT_SLOTS && pick < 0; ++step) {
+        const uint8_t c = (uint8_t)((next_owner_ + step) % KL_CLIENT_SLOTS);
+        pick = oldest(c, 1, true);
+        if (pick < 0) pick = oldest(c, 1, false);
+        if (pick >= 0) next_owner_ = (uint8_t)((c + 1) % KL_CLIENT_SLOTS);
+      }
+      if (pick >= 0) owner_run_++;
+    }
+  }
+  if (pick < 0) {
     /* Гости по кругу: у каждого по одному пакету за проход, голос гостя — раньше его же данных. */
     for (int step = 0; step < KL_CLIENT_SLOTS && pick < 0; ++step) {
       const uint8_t c = (uint8_t)((next_guest_ + step) % KL_CLIENT_SLOTS);

@@ -10,5 +10,6 @@ export {
   searchIndexChats,
   searchIndexClear,
   searchIndexStats,
+  clearCachedMessages,
 } from './messages.web';
 export type { MessageSearchRow } from './messages.web';

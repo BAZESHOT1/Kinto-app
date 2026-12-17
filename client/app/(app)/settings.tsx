@@ -108,6 +108,14 @@ const SECTION_ROWS: SectionRow[] = [
     keywords: ['хранилище', 'кэш', 'кеш', 'память', 'размер', 'очистить', 'медиа', 'storage', 'cache'],
   },
   {
+    key: 'cluster',
+    icon: 'server-outline',
+    title: 'Сервер и сеть',
+    subtitle: 'Статус Hub, версия, задержка, режим связи',
+    route: '/settings/cluster',
+    keywords: ['сервер', 'сеть', 'hub', 'кластер', 'статус', 'здоровье', 'версия', 'пинг', 'задержка', 'latency', 'подключение'],
+  },
+  {
     key: 'about',
     icon: 'information-circle-outline',
     title: 'О приложении',

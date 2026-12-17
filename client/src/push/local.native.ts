@@ -29,6 +29,7 @@ export async function showMeshLocalNotification(
       id: options.messageId ? `mesh-${options.messageId}` : `mesh-${options.chatId}-${Date.now()}`,
       title: hidden && !system ? 'Kinto' : options.title || 'Kinto',
       body: hidden && !system ? fallbackBody : options.body || fallbackBody,
+      quickReply: !hidden && !system,
       data: {
         ...(options.chatId ? { chatId: options.chatId } : {}),
         ...(options.messageId ? { messageId: options.messageId } : {}),

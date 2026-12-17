@@ -125,6 +125,8 @@ class KlintoRevocations {
 /**
  * Общая очередь отправки клиентов модуля. Порядок: голос, затем пакеты владельца, затем гости по кругу.
  * На каждые 4 пакета владельца уходит один гостевой, чтобы гости не «зависали» совсем.
+ * Внутри класса (владельцы и гости) клиенты идут по кругу: каждый получает ход, а не первый в очереди.
+ * Пакет, ждущий дольше KL_SCHED_AGE_MS, обслуживается раньше голоса: поток голоса не морит остальное.
  * Внутри класса клиента сообщения/ответы идут раньше файловых чанков: файл — фоновый поток.
  */
 #define KL_SCHED_SLOTS 20
@@ -132,6 +134,7 @@ class KlintoRevocations {
 #define KL_SCHED_OWNER_RESERVED 6  /* место, которое гости занять не могут */
 #define KL_SCHED_GUEST_RATE 12     /* пакетов в секунду на гостя */
 #define KL_SCHED_GUEST_BURST 40    /* запас на длинный запрос (сегменты) */
+#define KL_SCHED_AGE_MS 2000u      /* столько ждёт не-голосовой пакет до внеочереди */
 
 class KlintoClientScheduler {
  public:
@@ -147,6 +150,7 @@ class KlintoClientScheduler {
     bool owner;
     uint8_t client;
     uint32_t order;
+    uint32_t at_ms; /* когда пакет встал в очередь: по этому возрасту работает старение */
     kl_packet_t pkt;
   };
   struct Bucket {
@@ -156,11 +160,14 @@ class KlintoClientScheduler {
   };
   bool take_token(uint8_t client, uint32_t now_ms);
   int oldest(int client, int owner, bool voice_only) const;
+  /** Самый старый не-голосовой пакет, прождавший дольше KL_SCHED_AGE_MS; -1 — нет такого. */
+  int aged(uint32_t now_ms) const;
 
   Slot *slots_ = nullptr; /* из кучи: статической памяти ESP32 почти не остаётся */
   Bucket buckets_[KL_CLIENT_SLOTS] = {};
   uint32_t order_ = 1;
   uint8_t next_guest_ = 0;
+  uint8_t next_owner_ = 0;
   uint8_t owner_run_ = 0;
 };
 

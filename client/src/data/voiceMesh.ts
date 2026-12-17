@@ -1,7 +1,10 @@
 /**
- * Голосовые сообщения для kMesh, до 60 секунд, Codec2 1300 (8 кГц, кадр 40 мс, 7 байт = 175 Б/с):
- * минута ≈ 10,5 КБ вместо ≈ 90 КБ у Opus 12. Opus остаётся звонкам. Звук лежит прямо в сообщении
- * (file.data), без загрузки на узлы хранения.
+ * Голосовые сообщения для kMesh, до 60 секунд, кодек по текущему пути до шлюза:
+ *  - чистый ESP-NOW (без прыжков LoRa) — Opus 6 (16 кГц, кадр 40 мс, 30 байт = 750 Б/с): лучшее качество
+ *    там, где эфир широкий; минута ≈ 45 КБ;
+ *  - путь с LoRa (или пока путь неизвестен) — Codec2 1300 (8 кГц, кадр 40 мс, 7 байт = 175 Б/с):
+ *    минута ≈ 10,5 КБ вместо ≈ 90 КБ у Opus 12. Opus 12 остаётся звонкам.
+ * Звук лежит прямо в сообщении (file.data), без загрузки на узлы хранения.
  */
 import { createMeshCodec, MESH_RATE, type MeshCodec } from '../call/meshCodecs';
 import { createVoiceLeveler } from '../call/voiceDsp';
@@ -14,8 +17,6 @@ export const MESH_VOICE_SECONDS = 60;
 /** По LoRa-пути запись короче: минута речи там занимает минуты эфира. */
 export const MESH_VOICE_LORA_SECONDS = 30;
 export const MESH_VOICE_MIME = 'audio/codec2';
-/** Единственный кодек mesh-голосовых: Codec2 1300 (7 байт на кадр 40 мс). */
-export const MESH_VOICE_RATE = 1300;
 
 /**
  * Бюджет сегментов KS для прямой (peer) доставки: поле total — u8 (потолок 255, см. meshHttp),
@@ -24,9 +25,12 @@ export const MESH_VOICE_RATE = 1300;
  * Математика Codec2 1300 (кадр 40 мс, 7 байт):
  *   175 Б/с; 60 с = 10 500 Б → base64url 14 000 симв. →
  *   deflate строки ≈ raw-байты (алфавит 64 символа ≈ 6 бит/символ) ≈ 10,5 КБ → ~58 сегментов ≤ 240.
- * Шлюз (mesh-part) тоже тянет с запасом: 160 частей × 900 Б = 144 КБ deflate (60 с ≈ 12 частей).
- * Старые записи Opus 6/12 и Codec2 3200 по-прежнему декодируются по имени файла, но новые
- * mesh-голосовые пишутся только в Codec2 1300: при той же разборчивости это в 4–8 раз меньше эфира.
+ * Opus 6 (кадр 40 мс, 30 байт): 750 Б/с; 60 с = 45 000 Б → base64url 60 000 симв. → deflate ≈ 45 КБ
+ *   → ~237 сегментов: оценка проходит впритык, но peer-кадр дублирует data в file и files,
+ *   поэтому точная проверка по факту упаковки честно откажет — длинное Opus-голосовое идёт шлюзом.
+ * Шлюз (mesh-part) тянет оба: 160 частей × 900 Б = 144 КБ deflate (Codec2 60 с ≈ 12 частей, Opus 6 60 с ≈ 50).
+ * Старые записи Opus 6/12 и Codec2 3200 по-прежнему декодируются по имени файла: кодек новой записи
+ * выбирается по пути, а не фиксирован.
  *
  * Итоговый страж на прямой доставке — meshPeer (оценка до отправки + проверка по факту упаковки):
  * >240 сегментов без доступного шлюза означает честную ошибку пузыря, а не молчаливую порчу кадра.
@@ -54,6 +58,15 @@ export function meshVoicePath(): MeshVoicePath {
 /** Предел записи mesh-голосового: по LoRa-пути 30 с, по ESP-NOW 60 с. */
 export function meshVoiceMaxSeconds(max = MESH_VOICE_SECONDS): number {
   return meshVoicePath() === 'lora' ? Math.min(max, MESH_VOICE_LORA_SECONDS) : max;
+}
+
+/**
+ * Кодек записи по текущему пути: Opus 6 на чистом ESP-NOW, Codec2 1300 при LoRa-прыжке.
+ * Пока путь неизвестен (нет свежего INFO модуля), берём Codec2 1300: он безопасен для любого
+ * пути, включая LoRa, а Opus 6 в узком эфире занял бы в 4 раза больше времени.
+ */
+export function meshVoiceRate(): 6000 | 1300 {
+  return meshVoicePath() === 'espnow' ? 6000 : 1300;
 }
 
 /**
@@ -115,7 +128,8 @@ export function meshVoiceEngine(onInterrupted?: () => void, maxSeconds = MESH_VO
   let tail = new Int16Array(0);
   let samples = 0;
   const level = createVoiceLeveler();
-  const rate = MESH_VOICE_RATE;
+  // Кодек фиксируется в начале записи: путь до шлюза за минуту может смениться, но кадры уже записаны им.
+  const rate = meshVoiceRate();
   return {
     async start() {
       codec = await createMeshCodec(rate);

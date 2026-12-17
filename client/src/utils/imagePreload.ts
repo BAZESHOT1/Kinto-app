@@ -26,3 +26,12 @@ export function preloadUris(uris: ReadonlyArray<string | null | undefined>): voi
     void dedupe(inflight, uri, () => Image.prefetch(uri, { cachePolicy: 'memory' })).catch(() => false);
   }
 }
+
+/**
+ * Под давлением памяти: отпустить очередь прогрева. Сами нативные prefetch
+ * не отменяются (expo-image не даёт отмены), но JS больше не держит их
+ * промисы, а новые прогревы не дедуплицируются со старыми.
+ */
+export function clearPreloadQueue(): void {
+  inflight.clear();
+}

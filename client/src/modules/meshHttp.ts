@@ -519,6 +519,66 @@ export function meshFetchVia(send: (part: Uint8Array) => boolean, path: string, 
   return sendOnce(path, init, REQUEST_TIMEOUT_MS, false, send);
 }
 
+/**
+ * Общая очередь сегментов всех летящих запросов: один сегмент на запрос за круг.
+ * Длинное голосовое или большой ответ больше не монополизирует канал записи:
+ * сегмент короткого запроса (сообщение, команда звонка) встаёт между сегментами
+ * длинного. Порядок сегментов внутри каждого запроса сохраняется.
+ */
+interface SegmentJob {
+  parts: Uint8Array[];
+  at: number;
+  send: (part: Uint8Array) => boolean | Promise<boolean>;
+  /** Запрос ещё ждёт ответа и не истёк: иначе остаток его сегментов не нужен. */
+  canSend: () => boolean;
+  /** true — все сегменты ушли; false — обрыв/дедлайн (ожидание уже снимает вызывающий). */
+  onDone: (ok: boolean) => void;
+}
+const segmentJobs: SegmentJob[] = [];
+let segmentPumpRunning = false;
+
+function enqueueSegments(job: SegmentJob): void {
+  segmentJobs.push(job);
+  if (!segmentPumpRunning) void pumpSegments();
+}
+
+async function pumpSegments(): Promise<void> {
+  segmentPumpRunning = true;
+  try {
+    while (segmentJobs.length) {
+      const job = segmentJobs.shift()!;
+      if (!job.canSend()) {
+        job.onDone(false);
+        continue;
+      }
+      const part = job.parts[job.at];
+      if (!part) {
+        job.onDone(true);
+        continue;
+      }
+      job.at += 1;
+      const writeStartedAt = Date.now();
+      let ok = false;
+      try {
+        ok = await job.send(part);
+      } catch {
+        ok = false;
+      }
+      // Латентность BLE-записи: по ней видно деградацию канала раньше, чем по таймаутам.
+      recordWriteLatency(Date.now() - writeStartedAt);
+      if (!ok) {
+        job.onDone(false);
+        continue;
+      }
+      // Ещё есть сегменты — в конец круга, чтобы следующий запрос получил свой ход.
+      if (job.at < job.parts.length) segmentJobs.push(job);
+      else job.onDone(true);
+    }
+  } finally {
+    segmentPumpRunning = false;
+  }
+}
+
 async function sendOnce(
   path: string,
   init: RequestInit,
@@ -579,29 +639,21 @@ async function sendOnce(
     // Сегменты уходят по одному, с ожиданием фактической записи в BLE:
     // iOS пишет с подтверждением, и «пачка» из десятков сегментов иначе
     // переполняет очередь модуля (устаревшие кадры отбрасываются).
-    void (async () => {
-      let failed = false;
-      for (const part of parts) {
-        if (!pending.has(reqId) || Date.now() > deadline) {
-          failed = true;
-          break;
-        }
-        const writeStartedAt = Date.now();
-        const ok = await send(part);
-        // Латентность BLE-записи: по ней видно деградацию канала раньше, чем по таймаутам.
-        recordWriteLatency(Date.now() - writeStartedAt);
-        if (!ok) {
-          failed = true;
-          break;
-        }
-      }
-      // Всё ушло — ждём ответ до таймера. Что-то не ушло — снимаем ожидание
-      // сразу, не занимая слот туннеля до конца таймаута.
-      if (!failed || !pending.has(reqId)) return;
-      clearTimeout(timer);
-      pending.delete(reqId);
-      finish(null);
-    })();
+    // Между запросами — честный круг (pumpSegments): короткий не ждёт конца длинного.
+    enqueueSegments({
+      parts,
+      at: 0,
+      send,
+      canSend: () => pending.has(reqId) && Date.now() <= deadline,
+      onDone: (ok) => {
+        // Всё ушло — ждём ответ до таймера. Что-то не ушло (обрыв/дедлайн) — снимаем
+        // ожидание сразу, не занимая слот туннеля до конца таймаута.
+        if (ok || !pending.has(reqId)) return;
+        clearTimeout(timer);
+        pending.delete(reqId);
+        finish(null);
+      },
+    });
   });
 }
 

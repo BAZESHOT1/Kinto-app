@@ -256,6 +256,49 @@ static void test_access(void) {
   CHECK(s.pop(&p, &who, 0) && p.type == KL_TYPE_FILE_CHUNK);
   CHECK(s.depth() == 0);
 
+  /* Честность: большой отправитель не задерживает маленького.
+   * Владельцы идут по кругу: A забил очередь (19 пакетов — больше мест нет), B поставил один —
+   * B уходит за 2 хода, а не после всех 19 пакетов A (как было бы при FIFO по order). */
+  static KlintoClientScheduler fair;
+  int a_accepted = 0;
+  for (int i = 0; i < KL_SCHED_SLOTS - 1; ++i) a_accepted += fair.push(0, true, &p, 0) ? 1 : 0;
+  CHECK(a_accepted == KL_SCHED_SLOTS - 1);
+  CHECK(fair.push(1, true, &p, 0));
+  int turns = 0;
+  bool b_served = false;
+  while (turns < 10 && !b_served) {
+    CHECK(fair.pop(&p, &who, 0));
+    turns += 1;
+    b_served = who == 1;
+  }
+  CHECK(b_served && turns <= 2);
+  fair.drop_client(0);
+  fair.drop_client(1);
+
+  /* Гости тоже по кругу: очередь одного гостя ограничена, второй не ждёт её целиком. */
+  static KlintoClientScheduler fair_guests;
+  for (int i = 0; i < KL_SCHED_GUEST_MAX; ++i) CHECK(fair_guests.push(2, false, &p, 0));
+  CHECK(fair_guests.push(3, false, &p, 0));
+  turns = 0;
+  bool guest3 = false;
+  while (turns < 10 && !guest3) {
+    CHECK(fair_guests.pop(&p, &who, 0));
+    turns += 1;
+    guest3 = who == 3;
+  }
+  CHECK(guest3 && turns <= 2);
+
+  /* Старение: непрерывный голос не морит обычный пакет дольше KL_SCHED_AGE_MS. */
+  static KlintoClientScheduler aging;
+  kl_packet_t voicep;
+  kl_packet_init(&voicep, KL_TYPE_DATA_PAYLOAD, 1, 2, 3, 0);
+  voicep.qos = KL_QOS_VOICE;
+  kl_packet_init(&p, KL_TYPE_DATA_PAYLOAD, 1, 2, 3, 0);
+  p.qos = KL_QOS_NORMAL;
+  for (int i = 0; i < KL_SCHED_SLOTS - 1; ++i) CHECK(aging.push(0, true, &voicep, 0));
+  CHECK(aging.push(1, true, &p, 0));
+  CHECK(aging.pop(&p, &who, KL_SCHED_AGE_MS) && who == 1);
+
   /* Радио занято — пакеты ждут в очереди и уходят позже. */
   a.guests_enabled = true;
   b.set_access(a);

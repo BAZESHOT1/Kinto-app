@@ -14,6 +14,7 @@ import { Platform } from 'react-native';
 import { kv } from '../crypto/storage';
 import { syncKv } from '../storage/kv';
 import {
+  clearCachedMessages,
   getCachedMessagesSync,
   initMessageStore,
   prefetchTopChats,
@@ -446,6 +447,54 @@ function memoryAvatarBytes(): number {
     bytes += uri.length;
   });
   return bytes;
+}
+
+/**
+ * Под давлением памяти: оставить в in-memory LRU аватаров не больше `ratio`
+ * (диск не трогаем — аватарки перечитаются оттуда при следующем показе).
+ * Возвращает число выгруженных записей.
+ */
+export function trimAvatarMemoryCache(ratio = 0.5): number {
+  const keep = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0.5));
+  const target = Math.floor(avatarMemory.size * keep);
+  let removed = 0;
+  while (avatarMemory.size > target) {
+    const oldest = avatarMemory.keys().next().value;
+    if (oldest === undefined) break;
+    avatarMemory.delete(oldest);
+    removed += 1;
+  }
+  return removed;
+}
+
+/**
+ * Под давлением памяти: выбросить кэш архивных чатов — список архива из
+ * памяти и kv, а вместе с ним ленты сообщений архивных чатов (SQLite/IndexedDB
+ * и in-memory слой). Сами чаты и сообщения остаются на сервере: архив
+ * перечитается при следующем открытии, когда память снова доступна.
+ * Возвращает число выброшенных архивных списков.
+ */
+export function dropArchivedChatCaches(): number {
+  let dropped = 0;
+  for (const key of [...memory.keys()]) {
+    if (!key.startsWith('archived:')) continue;
+    const username = key.slice('archived:'.length);
+    const list = memory.get(key);
+    memory.delete(key);
+    void kv.remove(archivedKey(username)).catch(() => undefined);
+    dropped += 1;
+    if (!Array.isArray(list)) continue;
+    for (const chat of list as Chat[]) {
+      const chatId = chat?.id;
+      if (!chatId) continue;
+      memory.delete(`messages:${chatId}`);
+      messageIndex = messageIndex.filter((id) => id !== chatId);
+      void kv.remove(messageKey(chatId)).catch(() => undefined);
+      void clearCachedMessages(chatId).catch(() => undefined);
+    }
+  }
+  if (dropped) saveMessageIndex();
+  return dropped;
 }
 
 function rememberAvatar(objectId: string, uri: string): void {

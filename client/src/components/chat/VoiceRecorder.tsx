@@ -333,7 +333,7 @@ export function VoiceRecorder({
   disabled?: boolean;
   /** Интернет: 60 минут; kMesh: 60 секунд (по LoRa-пути — 30). */
   maxSeconds?: number;
-  /** Без интернета: запись в Codec2 для kMesh, не длиннее минуты. */
+  /** Без интернета: запись для kMesh (Opus 6 по ESP-NOW, Codec2 1300 по LoRa), не длиннее минуты. */
   mesh?: boolean;
 }) {
   const theme = useTheme();

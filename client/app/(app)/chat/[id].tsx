@@ -125,7 +125,7 @@ import { ReactorsSheet } from '../../../src/components/chat/ReactorsSheet';
 import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
 import { MediaViewerHost } from '../../../src/components/media/MediaViewer';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
-import type { PollDraft } from '../../../src/components/chat/PollMessage';
+import { pollErrorText, type PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
 import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage, useUserProfile } from '../../../src/data/queries';
 import { flushSendQueue, hydrateQueuedSends, removeQueuedSend, retryQueuedSend } from '../../../src/state/sendQueue';
@@ -154,7 +154,7 @@ import * as api from '../../../src/data/api';
 import { useStore } from '../../../src/state/useStore';
 import { useSounds } from '../../../src/components/useSounds';
 import { useHaptics } from '../../../src/components/useHaptics';
-import { useConnectionPhase } from '../../../src/components/ConnectionStatus';
+import { useConnectionPhase, type ConnectionPhase } from '../../../src/components/ConnectionStatus';
 import {
   applyFetchedDraft,
   fetchSyncedDraft,
@@ -376,7 +376,8 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
         0,
       ) + Math.max(0, options.length - 1) * 6; // option minHeight 40, gap 6, текст до 3 строк
       const question = (m.poll?.question || m.text) ? estTextLines(m.poll?.question || m.text, 252, 8.4) * 21 + 8 : 0;
-      const closeBtn = m.mine && !closed ? 27 : 0; // closeBtn marginTop 7 + padding 3×2 + строка
+      // Кнопку «Завершить» видит автор и админ чата-оригинала (poll.canManage с Hub).
+      const closeBtn = (m.mine || m.poll?.canManage) && !closed ? 27 : 0; // closeBtn marginTop 7 + padding 3×2 + строка
       // poll: headRow ~19 + question + options + footer ~23 + closeBtn; пузырь padding — bubblePadV выше
       return groupMargin + bubblePadV + who + forwardShown + quote + 19 + question + optH + 23 + closeBtn + meta + reactions + comments + scheduled;
     }
@@ -602,6 +603,37 @@ function shallowEqualView(a: ViewMessage, b: ViewMessage): boolean {
     return false;
   }
   return true;
+}
+
+/** Ранг канала доставки: лучшее состояние не ждёт, худшее подтверждается паузой. */
+const CHANNEL_RANK: Record<ChatChannel, number> = { waiting: 0, kmeshOffline: 1, kmesh: 2, internet: 3 };
+const channelRank = (c: ChatChannel): number => CHANNEL_RANK[c];
+/** Ранг фазы соединения: null (всё хорошо) выше updating/mesh/connecting. */
+const PHASE_RANK: Record<'connecting' | 'updating' | 'mesh' | 'idle', number> = {
+  connecting: 0,
+  mesh: 1,
+  updating: 2,
+  idle: 3,
+};
+const phaseRank = (p: ConnectionPhase): number => PHASE_RANK[p ?? 'idle'];
+
+/**
+ * Придержать «худшее» значение: сеть и модуль дёргаются при реконнекте, и шапка
+ * не должна мигать internet → waiting → kMesh на каждый пакет. Улучшение
+ * применяется сразу, ухудшение — только если продержалось delayMs.
+ */
+function useSettled<T>(value: T, rank: (v: T) => number, delayMs = 1500): T {
+  const [shown, setShown] = React.useState(value);
+  React.useEffect(() => {
+    if (value === shown) return undefined;
+    if (rank(value) >= rank(shown)) {
+      setShown(value);
+      return undefined;
+    }
+    const timer = setTimeout(() => setShown(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, shown, rank, delayMs]);
+  return shown;
 }
 
 const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -1874,6 +1906,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const isE2e = (chat as ChatExt | null)?.encryption === 'e2e';
   /** Канал: под постами доступно обсуждение. */
   const isChannel = chat?.type === 'channel';
+  // Опросы живут только в группах и каналах: в личном чате нет аудитории для них.
+  const pollsAllowed = chat?.type === 'group' || chat?.type === 'channel';
   const secret = isE2e;
   const pinned = (chat as ChatExt | null)?.pinnedMessage ?? null;
   /** Серверный чат не требует локального ключа; E2E — требует. */
@@ -2281,13 +2315,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // «kMesh offline» — через модуль или соседа без выхода к Hub.
   const meshPresent = Boolean(transportModule) || transportDirect || meshGateway;
   const gatewayPath = transportGateway || meshGateway;
-  const channel: ChatChannel = transportOnline
+  const rawChannel: ChatChannel = transportOnline
     ? 'internet'
     : gatewayPath && meshPresent
       ? 'kmesh'
       : meshPresent
         ? 'kmeshOffline'
         : 'waiting';
+  // Шапка не мигает на каждом пакете: ухудшение канала подтверждается 1.5 c,
+  // улучшение показывается сразу.
+  const channel = useSettled(rawChannel, channelRank);
+  const statusPhase = useSettled(connectionPhase, phaseRank);
 
   // Счётчик попыток переподключения больше не нужен: статус показывает
   // ConnectionIndicator («Соединение»/«Обновление») без лишних подробностей.
@@ -4240,6 +4278,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       pushToast({ kind: 'error', message: 'Опросы недоступны в секретных чатах' });
       return;
     }
+    if (!pollsAllowed) {
+      pushToast({ kind: 'error', message: 'Опросы доступны только в группах и каналах' });
+      return;
+    }
     if (!canCompose) {
       pushToast({ kind: 'error', message: 'Чат ещё загружается — попробуйте через мгновение.' });
       return;
@@ -4418,7 +4460,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return void pushToast({ kind: 'error', message: 'Это сообщение ещё не доставлено или не расшифровано — переслать нельзя' });
     }
     if (m.longRef) return void pushToast({ kind: 'error', message: 'Длинное сообщение ещё загружается — переслать нельзя' });
-    if (m.kind !== 'text' && m.kind !== 'media') {
+    // Опрос пересылается ссылкой на оригинал (Hub-эндпоинт), остальные типы — контентом.
+    if (m.kind !== 'text' && m.kind !== 'media' && m.kind !== 'poll') {
       return void pushToast({ kind: 'error', message: 'Этот тип сообщений пересылать нельзя' });
     }
     if (m.kind === 'media' && !(m.file ?? m.files?.[0])) {
@@ -4447,6 +4490,30 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     const m = forwardSource;
     if (!m) return;
     try {
+      // Опрос не копируется контентом: Hub создаёт копию-ссылку на оригинал,
+      // поэтому отправляем сразу в выбранный чат, без черновика ForwardBar.
+      if (m.kind === 'poll') {
+        if (target.kind === 'user') {
+          return void pushToast({ kind: 'error', message: 'Опросы можно пересылать только в группы и каналы' });
+        }
+        const pollTarget = target.chat;
+        if (pollTarget.type !== 'group' && pollTarget.type !== 'channel') {
+          return void pushToast({ kind: 'error', message: 'Опросы можно пересылать только в группы и каналы' });
+        }
+        if (pollTarget.encryption === 'e2e') {
+          return void pushToast({ kind: 'error', message: 'Опросы недоступны в секретных чатах' });
+        }
+        try {
+          await api.api.forwardPoll(chatId, m.id, pollTarget.id, makeClientId());
+        } catch (e: unknown) {
+          return void pushToast({ kind: 'error', message: pollErrorText(e) });
+        }
+        setForwardSource(null);
+        pushToast({ kind: 'success', message: 'Опрос переслан' });
+        if (pollTarget.id !== chatId) router.push(chatHref(pollTarget, myUsername) as never);
+        else await chatQuery.refetch().catch(() => undefined);
+        return;
+      }
       let targetChat: api.Chat;
       if (target.kind === 'chat') targetChat = target.chat;
       else targetChat = await api.api.createChat({ type: 'direct', username: target.user.username } as never);
@@ -5365,7 +5432,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           title={title || 'Диалог'}
           chatId={chatId}
           channel={channel}
-          statusPhase={connectionPhase}
+          statusPhase={statusPhase}
           typingMembers={chat?.members}
           myUsername={myUsername}
           onBack={() => safeBack(router, '/chats')}
@@ -6077,7 +6144,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onClose={() => setAttachOpen(false)}
           onPicked={onAttach}
           onError={(message) => pushToast({ kind: 'error', message })}
-          onPollCreate={(draft) => void sendPoll(draft)}
+          onPollCreate={pollsAllowed ? (draft) => void sendPoll(draft) : undefined}
           pollDisabled={isE2e || !transportOnline}
           pollDisabledHint={isE2e ? 'Опросы недоступны в секретных чатах' : 'Опросы доступны только с интернетом'}
           chatType={chat?.type === 'group' || chat?.type === 'channel' ? chat.type : 'direct'}

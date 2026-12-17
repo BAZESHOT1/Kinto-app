@@ -33,6 +33,24 @@ export interface IndexedSearchHit {
   text: string;
 }
 
+/** Тип сообщения для фильтров поиска (нормализуется из kind/mime). */
+export type SearchMessageKind = 'text' | 'photo' | 'video' | 'file' | 'voice' | 'gif' | 'sticker';
+
+/**
+ * Фильтры поиска поверх текстового запроса. Все поля необязательны и
+ * комбинируются через AND.
+ */
+export interface MessageSearchFilters {
+  /** Ограничить одним чатом (в дополнение к списку chatIds). */
+  chatId?: string;
+  /** @username автора; регистр и ведущая @ не важны. */
+  from?: string;
+  /** Тип сообщения. */
+  kind?: SearchMessageKind;
+  /** ISO-дата: только сообщения не старше. */
+  dateFrom?: string;
+}
+
 const INDEX_DEBOUNCE_MS = 300;
 /** Одна строка индекса не больше 2 КБ: файл/пересылка не должны раздувать БД. */
 const MAX_INDEXED_TEXT = 2_000;
@@ -44,6 +62,10 @@ interface PendingRow {
   msgId: string;
   createdAt: string;
   text: string;
+  /** Нижний регистр автора: фильтр «от». */
+  sender: string;
+  /** Нормализованный тип: фильтр «тип». */
+  kind: string;
 }
 
 const pending = new Map<string, Map<string, PendingRow>>();
@@ -82,6 +104,62 @@ function createdAtOf(item: unknown): string {
   return String(record.createdAt ?? record.created_at ?? record.timestamp ?? '');
 }
 
+function senderOf(item: unknown): string {
+  const record = (item ?? {}) as Record<string, unknown>;
+  return String(record.senderUsername ?? '').trim().toLowerCase();
+}
+
+/**
+ * Нормализовать тип сообщения для фильтра. Один и тот же порядок проверок
+ * используется и при индексации, и при точной проверке уже сопоставленной
+ * ленты, поэтому фото/голос/gif различаются по mime, а не по общему kind
+ * ('media' у всех вложений).
+ */
+export function normalizeSearchKind(item: unknown): SearchMessageKind {
+  const record = (item ?? {}) as Record<string, unknown>;
+  const kind = String(record.kind ?? '').toLowerCase();
+  const file = record.file && typeof record.file === 'object' ? (record.file as Record<string, unknown>) : null;
+  const mime = String(file?.mime ?? '').toLowerCase();
+  if (kind === 'sticker' || mime.includes('sticker')) return 'sticker';
+  if (mime === 'image/gif' || file?.gif === true) return 'gif';
+  if (mime.startsWith('image/')) return 'photo';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'voice';
+  if (kind === 'text' || kind === 'poll' || kind === 'koin_check') return 'text';
+  if (file) return 'file';
+  return kind === 'media' ? 'file' : 'text';
+}
+
+/** @ убираем: пользователь может написать «from:@alice». */
+function normalizeFrom(from: string | undefined): string {
+  return String(from ?? '').trim().replace(/^@+/, '').toLowerCase();
+}
+
+/**
+ * Точная проверка сообщения из ленты под фильтры. Используется и хранилищем
+ * (необязательная предфильтрация), и data-слоем после сопоставления строк
+ * индекса с расшифрованной лентой: так фильтры корректны и для старого
+ * индекса без метаданных.
+ */
+export function matchesSearchFilters(
+  item: unknown,
+  chatId: string,
+  filters?: MessageSearchFilters | null,
+): boolean {
+  if (!filters) return true;
+  if (filters.chatId && filters.chatId !== chatId) return false;
+  const from = normalizeFrom(filters.from);
+  if (from && senderOf(item) !== from) return false;
+  if (filters.kind && normalizeSearchKind(item) !== filters.kind) return false;
+  if (filters.dateFrom) {
+    const at = Date.parse(createdAtOf(item));
+    const min = Date.parse(filters.dateFrom);
+    // Некорректную дату не считаем поводом спрятать сообщение.
+    if (Number.isFinite(at) && Number.isFinite(min) && at < min) return false;
+  }
+  return true;
+}
+
 /** Токены запроса: нижний регистр, без пустых, не больше восьми. */
 export function searchQueryTokens(query: string): string[] {
   return query
@@ -111,7 +189,14 @@ export function indexMessages(chatId: string, messages: unknown[]): void {
       bucket.delete(msgId);
       continue;
     }
-    bucket.set(msgId, { chatId, msgId, createdAt: createdAtOf(item), text });
+    bucket.set(msgId, {
+      chatId,
+      msgId,
+      createdAt: createdAtOf(item),
+      text,
+      sender: senderOf(item),
+      kind: normalizeSearchKind(item),
+    });
   }
   if (!bucket.size) {
     pending.delete(chatId);
@@ -192,11 +277,17 @@ export async function searchIndexedMessages(
   chatIds: string[],
   query: string,
   limit = 50,
+  filters?: MessageSearchFilters,
 ): Promise<IndexedSearchHit[]> {
   const tokens = searchQueryTokens(query);
-  if (!tokens.length || !chatIds.length) return [];
+  const ids = filters?.chatId ? chatIds.filter((id) => id === filters.chatId) : chatIds;
+  if (!tokens.length || !ids.length) return [];
   await flushSearchIndex();
-  return searchIndexQueryRows(tokens, chatIds, limit).catch(() => []);
+  return searchIndexQueryRows(tokens, ids, limit, {
+    from: normalizeFrom(filters?.from),
+    kind: filters?.kind,
+    dateFrom: filters?.dateFrom,
+  }).catch(() => []);
 }
 
 /** Полная очистка индекса (выход из аккаунта) или одного чата. */

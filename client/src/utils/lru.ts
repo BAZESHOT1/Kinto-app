@@ -130,6 +130,32 @@ export class LruCache<K, V> {
     this.trim();
   }
 
+  /**
+   * Под давлением памяти: оставить не больше `ratio` (0..1) текущего числа
+   * записей и текущего суммарного размера, вытесняя самые старые. Лимиты
+   * кэша не меняются — после давления он снова растёт до обычных.
+   * Возвращает число вытесненных записей.
+   */
+  trimTo(ratio: number): number {
+    const keep = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0.5));
+    const maxEntries = Math.floor(this.map.size * keep);
+    const maxBytes = Math.floor(this.totalBytes * keep);
+    // Хотя бы одна запись остаётся: пустой кэш под давлением ничего не экономит,
+    // а следующий рендер всё равно начнёт с самой свежей картинки.
+    const entriesTarget = keep > 0 && this.map.size > 0 ? Math.max(1, maxEntries) : maxEntries;
+    let removed = 0;
+    while (
+      this.map.size > entriesTarget ||
+      (this.map.size > 1 && maxBytes > 0 && this.totalBytes > maxBytes)
+    ) {
+      const oldest = this.map.keys().next().value as K | undefined;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+      removed += 1;
+    }
+    return removed;
+  }
+
   /** Подрезать до текущих лимитов (после внешнего изменения maxBytes и т.п.). */
   trim(): void {
     while (

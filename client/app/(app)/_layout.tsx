@@ -199,6 +199,7 @@ const AppStack = React.memo(function AppStack() {
         <Stack.Screen name="settings/about" options={pushTransition} />
         <Stack.Screen name="settings/logs" options={pushTransition} />
         <Stack.Screen name="settings/storage" options={pushTransition} />
+        <Stack.Screen name="settings/cluster" options={pushTransition} />
         <Stack.Screen name="modules" options={backGesture} />
         <Stack.Screen name="module-manage" options={backGesture} />
         <Stack.Screen name="modules-add" options={backGesture} />

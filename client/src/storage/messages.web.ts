@@ -18,6 +18,17 @@ export interface MessageSearchRow {
   msgId: string;
   createdAt: string;
   text: string;
+  /** Нижний регистр username автора ('' у старых строк). */
+  sender?: string;
+  /** Нормализованный тип: text|photo|video|file|voice|gif|sticker. */
+  kind?: string;
+}
+
+/** Дополнительные фильтры локального поиска по индексу. */
+export interface MessageSearchQueryFilter {
+  from?: string;
+  kind?: string;
+  dateFrom?: string;
 }
 
 interface SearchStoredRow {
@@ -25,6 +36,8 @@ interface SearchStoredRow {
   msg_id: string;
   created_at: string;
   text: string;
+  sender?: string;
+  kind?: string;
 }
 
 const DB_NAME = 'klinto-messages';
@@ -161,6 +174,38 @@ export async function flushPendingMessageWrites(): Promise<void> {
   await writeChain;
 }
 
+/**
+ * Удалить ленту чата из памяти и IndexedDB (давление памяти, архивы).
+ * Сообщения остаются на сервере: при следующем открытии чат перезагрузится.
+ */
+export async function clearCachedMessages(chatId: string): Promise<void> {
+  if (!chatId) return;
+  memory.delete(chatId);
+  pendingWrites.delete(chatId);
+  const timer = writeTimers.get(chatId);
+  if (timer) {
+    clearTimeout(timer);
+    writeTimers.delete(chatId);
+  }
+  await writeChain.catch(() => undefined);
+  const db = await openDb();
+  if (!db) return;
+  try {
+    const keys = await new Promise<IDBValidKey[]>((resolve) => {
+      const request = db.transaction(STORE, 'readonly').objectStore(STORE).getAllKeys();
+      request.onsuccess = () => resolve(request.result ?? []);
+      request.onerror = () => resolve([]);
+    });
+    const mine = keys.filter((key) => Array.isArray(key) && key[0] === chatId);
+    if (!mine.length) return;
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    for (const key of mine) store.delete(key);
+  } catch {
+    /* quota / закрытая БД: лента просто останется на диске */
+  }
+}
+
 export async function prefetchTopChats(chatIds: string[]): Promise<void> {
   const db = await openDb();
   if (!db) return;
@@ -244,6 +289,8 @@ export async function searchIndexUpsertRows(rows: MessageSearchRow[]): Promise<v
         msg_id: row.msgId,
         created_at: row.createdAt,
         text: row.text,
+        sender: row.sender ?? '',
+        kind: row.kind ?? '',
       } satisfies SearchStoredRow);
     }
   } catch {
@@ -255,6 +302,7 @@ export async function searchIndexQueryRows(
   tokens: string[],
   chatIds: string[],
   limit: number,
+  filter: MessageSearchQueryFilter = {},
 ): Promise<MessageSearchRow[]> {
   if (!tokens.length || !chatIds.length) return [];
   const db = await openDb();
@@ -275,11 +323,23 @@ export async function searchIndexQueryRows(
     .filter(
       (row) =>
         wanted.has(row.chat_id) &&
-        tokens.every((token) => row.text.includes(token)),
+        tokens.every((token) => row.text.includes(token)) &&
+        // Пустые метаданные старого индекса пропускаем: точный фильтр
+        // применит вызывающий после сопоставления с лентой.
+        (!filter.from || !row.sender || row.sender === filter.from) &&
+        (!filter.kind || !row.kind || row.kind === filter.kind) &&
+        (!filter.dateFrom || !row.created_at || row.created_at >= filter.dateFrom),
     )
     .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
     .slice(0, max)
-    .map((row) => ({ chatId: row.chat_id, msgId: row.msg_id, createdAt: row.created_at, text: row.text }));
+    .map((row) => ({
+      chatId: row.chat_id,
+      msgId: row.msg_id,
+      createdAt: row.created_at,
+      text: row.text,
+      sender: row.sender ?? '',
+      kind: row.kind ?? '',
+    }));
 }
 
 export async function searchIndexChats(): Promise<string[]> {

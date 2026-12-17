@@ -238,6 +238,29 @@ function useMyBlePrefix(): string | null {
 /* Уведомление о чужом модуле показываем один раз на модуль за запуск приложения. */
 const paidNoticeShown = new Set<string>();
 
+/** Ранг «связности» для антидребезга: чем больше, тем лучше канал. */
+const CAPSULE_RANK: Record<MobileCapsuleKind, number> = { lost: 0, connecting: 1, mesh: 2, updating: 2 };
+
+/**
+ * Антидребезг капсулы: presence и модуль дёргаются при реконнекте, и капсула
+ * мигала «kMesh → подключение… → kMesh». Ухудшение применяется, только если
+ * продержалось 1.5 c; улучшение и уже подтверждённая «потеря сети» — сразу.
+ */
+function useStableCapsuleKind(kind: MobileCapsuleKind | null): MobileCapsuleKind | null {
+  const [shown, setShown] = useState(kind);
+  useEffect(() => {
+    if (kind === shown) return undefined;
+    const rank = (k: MobileCapsuleKind | null) => (k === null ? 3 : CAPSULE_RANK[k]);
+    if (kind === 'lost' || rank(kind) >= rank(shown)) {
+      setShown(kind);
+      return undefined;
+    }
+    const timer = setTimeout(() => setShown(kind), 1500);
+    return () => clearTimeout(timer);
+  }, [kind, shown]);
+  return shown;
+}
+
 /**
  * Состояние капсулы из реальных источников. null — обычная сеть (интернет),
  * центр шапки тогда занят поисковой пилюлей.
@@ -335,25 +358,27 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
       kind = 'connecting';
     }
   }
-  if (!kind) return null;
+  // Короткие обрывы presence/модуля не переключают капсулу туда-обратно.
+  const stableKind = useStableCapsuleKind(kind);
+  if (!stableKind) return null;
 
   const label =
-    kind === 'connecting'
+    stableKind === 'connecting'
       ? 'подключение…'
-      : kind === 'updating'
+      : stableKind === 'updating'
         ? 'обновление…'
-        : kind === 'mesh'
+        : stableKind === 'mesh'
           ? 'kMesh'
           : 'нет сети';
 
   const dotColor =
-    kind === 'mesh'
+    stableKind === 'mesh'
       ? gatewayPath || directPeer
         ? theme.success
         : theme.warning
-      : kind === 'lost'
+      : stableKind === 'lost'
         ? theme.danger
-        : kind === 'updating'
+        : stableKind === 'updating'
           ? theme.accent
           : theme.warning;
 
@@ -368,7 +393,7 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
 
   const modules = info ? [buildModuleView(info, ownership, ownerUsername)] : [];
 
-  return { kind, label, dotColor, modules, rows, pricePerMbMilli };
+  return { kind: stableKind, label, dotColor, modules, rows, pricePerMbMilli };
 }
 
 /* ------------------------------------------------------------- компоненты -- */

@@ -51,6 +51,7 @@ import {
   prefetchChat,
 } from '../../src/data/queries';
 import { loadChatMessages, searchMessagesAcrossChats, type MessageSearchHit } from '../../src/data/messaging';
+import type { MessageSearchFilters, SearchMessageKind } from '../../src/data/messageSearchIndex';
 import { getServerChatKey } from '../../src/data/chatkit';
 import { loadCachedMessages, saveMessages } from '../../src/data/cache';
 import { Avatar } from '../../src/components/Avatar';
@@ -307,7 +308,7 @@ interface SearchUser {
 }
 
 type SearchRow =
-  | { kind: 'section'; title: string; count: number }
+  | { kind: 'section'; title: string; count: number; /** Подзаголовок группы внутри секции. */ sub?: boolean; /** Уникальный ключ, если заголовки могут совпадать (группы сообщений по чатам). */ id?: string }
   | { kind: 'chat'; chat: Chat }
   | { kind: 'user'; user: SearchUser; mutual: number }
   | { kind: 'group'; group: GroupSearchItem }
@@ -354,12 +355,78 @@ const FILTERS: { key: SearchFilter; label: string; icon: keyof typeof Ionicons.g
   { key: 'messages', label: 'Сообщения', icon: 'chatbox-ellipses' },
 ];
 
+/* ------------------------------------------------ фильтры поиска сообщений */
+
+type MessageDateRange = 'any' | 'today' | '7d' | '30d';
+
+/** Локальное состояние панели фильтров сообщений (в запрос не попадает как есть). */
+interface MessageFilterState {
+  from: string;
+  kind: SearchMessageKind | '';
+  date: MessageDateRange;
+  /** Ограничить чатом, который сейчас открыт (на широком экране он рядом). */
+  onlyActiveChat: boolean;
+}
+
+const EMPTY_MESSAGE_FILTERS: MessageFilterState = { from: '', kind: '', date: 'any', onlyActiveChat: false };
+
+const MESSAGE_KIND_OPTIONS: { key: SearchMessageKind | ''; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
+  { key: '', label: 'Любой', icon: 'apps-outline' },
+  { key: 'text', label: 'Текст', icon: 'text-outline' },
+  { key: 'photo', label: 'Фото', icon: 'image-outline' },
+  { key: 'video', label: 'Видео', icon: 'videocam-outline' },
+  { key: 'file', label: 'Файл', icon: 'document-outline' },
+  { key: 'voice', label: 'Голос', icon: 'mic-outline' },
+  { key: 'gif', label: 'GIF', icon: 'film-outline' },
+  { key: 'sticker', label: 'Стикер', icon: 'happy-outline' },
+];
+
+const MESSAGE_DATE_OPTIONS: { key: MessageDateRange; label: string }[] = [
+  { key: 'any', label: 'Любая дата' },
+  { key: 'today', label: 'Сегодня' },
+  { key: '7d', label: '7 дней' },
+  { key: '30d', label: '30 дней' },
+];
+
+function messageDateFrom(range: MessageDateRange): string | undefined {
+  if (range === 'any') return undefined;
+  const now = new Date();
+  if (range === 'today') {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    return start.toISOString();
+  }
+  const days = range === '7d' ? 7 : 30;
+  return new Date(now.getTime() - days * 24 * 3600 * 1000).toISOString();
+}
+
+/** Состояние панели → компактный запрос к слою поиска. */
+function messageFiltersToQuery(filters: MessageFilterState, activeChatId?: string): MessageSearchFilters | undefined {
+  const query: MessageSearchFilters = {};
+  const from = filters.from.trim().replace(/^@+/, '');
+  if (from) query.from = from;
+  if (filters.kind) query.kind = filters.kind;
+  const dateFrom = messageDateFrom(filters.date);
+  if (dateFrom) query.dateFrom = dateFrom;
+  if (filters.onlyActiveChat && activeChatId) query.chatId = activeChatId;
+  return Object.keys(query).length ? query : undefined;
+}
+
+function messageFiltersCount(filters: MessageFilterState): number {
+  let n = 0;
+  if (filters.from.trim()) n += 1;
+  if (filters.kind) n += 1;
+  if (filters.date !== 'any') n += 1;
+  if (filters.onlyActiveChat) n += 1;
+  return n;
+}
+
 /** Стабильный ключ основного списка чатов: секция не зависит от индекса (иначе при вставке закреплённых ключи всех строк ниже менялись и FlashList их перемонтировал). */
 function chatListKey(r: ChatListRow): string {
   return r.kind === 'section' ? `s:${r.title}` : r.chat.id;
 }
 const rowKey = (r: SearchRow): string => {
-  if (r.kind === 'section') return `s:${r.title}`;
+  if (r.kind === 'section') return `s:${r.id ?? r.title}`;
   if (r.kind === 'chat') return `c:${r.chat.id}`;
   if (r.kind === 'user') return `u:${r.user.id}:${r.user.username}`;
   if (r.kind === 'group') return `g:${r.group.id}`;
@@ -373,12 +440,23 @@ const rowKey = (r: SearchRow): string => {
  * обрабатывает один чат за вызов, поэтому вызываем его порциями — так видно,
  * сколько чатов уже проверено, и можно отменить устаревший запрос.
  */
-function useMessageSearch(chats: Chat[], query: string, myUsername: string, enabled = true) {
+function useMessageSearch(
+  chats: Chat[],
+  query: string,
+  myUsername: string,
+  enabled = true,
+  filters?: MessageSearchFilters,
+) {
   const [state, setState] = useState<{ loading: boolean; progress: number; hits: MessageSearchHit[] }>({
     loading: false,
     progress: 0,
     hits: [],
   });
+  // Фильтры участвуют в запросе, но объект новый на каждый рендер: в зависимости
+  // эффекта кладём сериализованный ключ, а актуальное значение читаем из ref.
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const filtersKey = filters ? JSON.stringify(filters) : '';
 
   useEffect(() => {
     const q = query.trim();
@@ -392,13 +470,15 @@ function useMessageSearch(chats: Chat[], query: string, myUsername: string, enab
     setState({ loading: true, progress: 0, hits: [] });
     const timer = setTimeout(() => {
       void (async () => {
+        const activeFilters = filtersRef.current;
+        const scoped = activeFilters?.chatId ? chats.filter((c) => c.id === activeFilters.chatId) : chats;
         // не разрастаемся бесконечно: самые активные чаты уже сверху
-        const list = [...chats].sort((a, b) => activityOf(b) - activityOf(a)).slice(0, 60);
+        const list = [...scoped].sort((a, b) => activityOf(b) - activityOf(a)).slice(0, 60);
         const acc: MessageSearchHit[] = [];
         for (let i = 0; i < list.length; i += 1) {
           if (cancelled) return;
           try {
-            const part = await searchMessagesAcrossChats([list[i]], q, myUsername, 40);
+            const part = await searchMessagesAcrossChats([list[i]], q, myUsername, 40, activeFilters);
             acc.push(...part);
           } catch {
             /* один чат не расшифровался — продолжаем */
@@ -422,7 +502,7 @@ function useMessageSearch(chats: Chat[], query: string, myUsername: string, enab
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [chats, query, myUsername, enabled]);
+  }, [chats, query, myUsername, enabled, filtersKey]);
 
   return state;
 }
@@ -1284,6 +1364,8 @@ export function ChatsList() {
     marginLeft: interpolate(searchProgress.value, [0, 1], [8, 0]),
   }));
   const [filter, setFilter] = useState<SearchFilter>('all');
+  // Фильтры сообщений (от/тип/дата/чат) живут рядом с категорией поиска.
+  const [messageFilters, setMessageFilters] = useState<MessageFilterState>(EMPTY_MESSAGE_FILTERS);
   // Папки чатов: конфигурация в store (локальное зеркало + синхронизация /me),
   // активная пилюля — локальное состояние экрана.
   const chatFolders = useStore((s) => s.chatFolders);
@@ -1406,6 +1488,8 @@ export function ChatsList() {
   // Поле появится в store от параллельного агента — читаем безопасно.
   const storeHistory = useStore((s) => (s as unknown as { searchHistory?: SearchHistoryEntry[] }).searchHistory);
   const myUsername = useStore((s) => s.me?.username) ?? api.getSession()?.username ?? '';
+  /** Открытый сейчас чат: на широком экране список и диалог видны одновременно. */
+  const activeChat = useStore((s) => s.activeChat);
   const connectionPhase = useConnectionPhase();
   const mutedSet = useMemo(() => new Set(mutedChats), [mutedChats]);
 
@@ -1767,7 +1851,21 @@ export function ChatsList() {
   const channelsQ = useChannels(needle);
   // Без интернета те же запросы поиска идут туннелем через kMesh (несколько секунд) — показываем это.
   const meshSearching = !transportOnline && Boolean(activeQuery) && (usersQ.isFetching || channelsQ.isFetching);
-  const messageSearch = useMessageSearch(searchableChats, needle, myUsername, filter === 'messages');
+  const messageFiltersQuery = useMemo(
+    () => messageFiltersToQuery(messageFilters, activeChat?.id),
+    [messageFilters, activeChat?.id],
+  );
+  // Поиск по сообщениям включается вкладкой «Сообщения» или активными
+  // фильтрами (тогда результаты видны и в «Все»).
+  const messageSearchEnabled =
+    filter === 'messages' || (filter === 'all' && messageFiltersCount(messageFilters) > 0);
+  const messageSearch = useMessageSearch(
+    searchableChats,
+    needle,
+    myUsername,
+    messageSearchEnabled,
+    messageFiltersQuery,
+  );
 
   const localIds = useMemo(() => new Set(searchableChats.map((c) => c.id)), [searchableChats]);
 
@@ -1935,7 +2033,24 @@ export function ChatsList() {
     }
     if (allow('messages') && messageHits.length) {
       rows.push({ kind: 'section', title: 'Сообщения', count: messageHits.length });
-      messageHits.forEach((hit) => rows.push({ kind: 'message', hit }));
+      // Группировка по чату: заголовок чата один раз, под ним его сообщения
+      // (порядок чатов = свежесть самого нового совпадения).
+      const groups = new Map<string, MessageSearchHit[]>();
+      for (const hit of messageHits) {
+        const list = groups.get(hit.chatId);
+        if (list) list.push(hit);
+        else groups.set(hit.chatId, [hit]);
+      }
+      for (const [chatId, list] of groups) {
+        rows.push({
+          kind: 'section',
+          id: `msg:${chatId}`,
+          title: list[0]?.chatTitle || 'Чат',
+          count: list.length,
+          sub: true,
+        });
+        list.forEach((hit) => rows.push({ kind: 'message', hit }));
+      }
     }
     return rows;
   }, [filter, localChatHits, people, groupHits, channelHits, messageHits, searchableChats, meshHits]);
@@ -2274,6 +2389,7 @@ export function ChatsList() {
     setDebounced('');
     setSelectedKey(null);
     setFilter('all');
+    setMessageFilters(EMPTY_MESSAGE_FILTERS);
     try {
       const host = document.getElementById('sg-chats-search');
       const input = host?.querySelector('input') as HTMLInputElement | null;
@@ -3171,6 +3287,9 @@ export function ChatsList() {
           counts={counts}
           filter={filter}
           onFilter={setFilter}
+          messageFilters={messageFilters}
+          onMessageFilters={setMessageFilters}
+          activeChatTitle={activeChat ? titleOf(activeChat, myUsername) : ''}
           selectedKey={selectedKey}
           onOpenRow={openSearchRow}
           onOpenChat={(chat) => {
@@ -3577,15 +3696,22 @@ function FilterTabs({
   counts,
   total,
   onFilter,
+  messageFilters,
+  onMessageFilters,
+  activeChatTitle,
 }: {
   theme: ReturnType<typeof useTheme>;
   filter: SearchFilter;
   counts: Record<string, number>;
   total: number;
   onFilter: (f: SearchFilter) => void;
+  messageFilters: MessageFilterState;
+  onMessageFilters: React.Dispatch<React.SetStateAction<MessageFilterState>>;
+  activeChatTitle: string;
 }) {
   const reduced = useEffectiveReduceMotion();
   return (
+    <View>
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
@@ -3645,6 +3771,167 @@ function FilterTabs({
         );
       })}
     </ScrollView>
+    {filter === 'messages' || (filter === 'all' && messageFiltersCount(messageFilters) > 0) ? (
+      <MessageFilterChips
+        theme={theme}
+        filters={messageFilters}
+        onChange={onMessageFilters}
+        activeChatTitle={activeChatTitle}
+      />
+    ) : null}
+    </View>
+  );
+}
+
+/* ------------------------------------------- панель фильтров сообщений --- */
+
+/**
+ * Чипы фильтров поиска сообщений: свёрнутая строка-сводка + раскрывающаяся
+ * панель (от, тип, дата, чат). Все изменения мгновенно перезапускают поиск
+ * через состояние родителя.
+ */
+function MessageFilterChips({
+  theme,
+  filters,
+  onChange,
+  activeChatTitle,
+}: {
+  theme: ReturnType<typeof useTheme>;
+  filters: MessageFilterState;
+  onChange: React.Dispatch<React.SetStateAction<MessageFilterState>>;
+  activeChatTitle: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const count = messageFiltersCount(filters);
+  const kindLabel = MESSAGE_KIND_OPTIONS.find((o) => o.key === filters.kind)?.label ?? 'Любой';
+  const dateLabel = MESSAGE_DATE_OPTIONS.find((o) => o.key === filters.date)?.label ?? 'Любая дата';
+
+  const chip = (
+    key: string,
+    label: string,
+    icon: keyof typeof Ionicons.glyphMap,
+    active: boolean,
+    onPress: () => void,
+    onClear?: () => void,
+  ) => (
+    <Pressable
+      key={key}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: active }}
+      style={({ pressed }) => [
+        styles.messageFilterChip,
+        {
+          borderColor: active ? theme.accent : theme.glassBorder,
+          backgroundColor: active ? theme.accentSoft : pressed ? theme.surfacePressed : 'transparent',
+        },
+      ]}
+    >
+      <Ionicons name={icon} size={12} color={active ? theme.accent : theme.textSecondary} />
+      <Text numberOfLines={1} style={{ color: active ? theme.accent : theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>
+        {label}
+      </Text>
+      {onClear ? (
+        <Pressable onPress={onClear} hitSlop={8} accessibilityRole="button" accessibilityLabel={`Сбросить: ${label}`}>
+          <Ionicons name="close" size={12} color={active ? theme.accent : theme.textDisabled} />
+        </Pressable>
+      ) : null}
+    </Pressable>
+  );
+
+  const optionChip = (
+    key: string,
+    label: string,
+    icon: keyof typeof Ionicons.glyphMap,
+    active: boolean,
+    onPress: () => void,
+  ) => (
+    <Pressable
+      key={key}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: active }}
+      style={({ pressed }) => [
+        styles.messageFilterOption,
+        {
+          borderColor: active ? theme.accent : theme.line,
+          backgroundColor: active ? theme.accentSoft : pressed ? theme.surfacePressed : theme.surface,
+        },
+      ]}
+    >
+      <Ionicons name={icon} size={13} color={active ? theme.accent : theme.textSecondary} />
+      <Text style={{ color: active ? theme.accent : theme.textSecondary, fontSize: 12, fontWeight: '600' }}>{label}</Text>
+    </Pressable>
+  );
+
+  return (
+    <View style={{ paddingBottom: 4 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ flexGrow: 0, flexShrink: 0 }}
+        contentContainerStyle={{ gap: 6, paddingVertical: 4 }}
+        keyboardShouldPersistTaps="handled"
+      >
+        {chip('toggle', count ? `Фильтры · ${count}` : 'Фильтры', 'options-outline', open || count > 0, () => setOpen((v) => !v), count ? () => onChange(EMPTY_MESSAGE_FILTERS) : undefined)}
+        {filters.from.trim() ? chip('from', `От: @${filters.from.trim().replace(/^@+/, '')}`, 'at-outline', true, () => setOpen(true), () => onChange((f) => ({ ...f, from: '' }))) : null}
+        {filters.kind ? chip('kind', `Тип: ${kindLabel}`, 'funnel-outline', true, () => setOpen(true), () => onChange((f) => ({ ...f, kind: '' }))) : null}
+        {filters.date !== 'any' ? chip('date', dateLabel, 'calendar-outline', true, () => setOpen(true), () => onChange((f) => ({ ...f, date: 'any' }))) : null}
+        {filters.onlyActiveChat && activeChatTitle ? chip('chat', 'В этом чате', 'chatbubble-ellipses-outline', true, () => setOpen(true), () => onChange((f) => ({ ...f, onlyActiveChat: false }))) : null}
+      </ScrollView>
+
+      {open ? (
+        <View style={[styles.messageFilterPanel, { borderColor: theme.line, backgroundColor: theme.surface }]}>
+          <View style={[styles.messageFilterFrom, { borderColor: theme.line, backgroundColor: theme.background }]}>
+            <Ionicons name="at-outline" size={14} color={theme.textSecondary} />
+            <TextInput
+              value={filters.from}
+              onChangeText={(from) => onChange((f) => ({ ...f, from }))}
+              placeholder="От: @username"
+              placeholderTextColor={theme.textDisabled}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="Фильтр по отправителю"
+              style={{ flex: 1, color: theme.textPrimary, fontSize: 13, paddingVertical: 6 }}
+            />
+            {filters.from ? (
+              <Pressable onPress={() => onChange((f) => ({ ...f, from: '' }))} hitSlop={8} accessibilityRole="button" accessibilityLabel="Очистить отправителя">
+                <Ionicons name="close-circle" size={15} color={theme.textDisabled} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} style={{ flexGrow: 0 }}>
+            {MESSAGE_KIND_OPTIONS.map((o) =>
+              optionChip(o.key || 'any', o.label, o.icon, filters.kind === o.key, () => onChange((f) => ({ ...f, kind: o.key }))),
+            )}
+          </ScrollView>
+
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} style={{ flexGrow: 0 }}>
+            {MESSAGE_DATE_OPTIONS.map((o) =>
+              optionChip(`date-${o.key}`, o.label, 'calendar-outline', filters.date === o.key, () => onChange((f) => ({ ...f, date: o.key }))),
+            )}
+            {activeChatTitle
+              ? optionChip(
+                  'scope-chat',
+                  filters.onlyActiveChat ? 'Только этот чат' : 'Все чаты',
+                  'chatbubble-ellipses-outline',
+                  filters.onlyActiveChat,
+                  () => onChange((f) => ({ ...f, onlyActiveChat: !f.onlyActiveChat })),
+                )
+              : null}
+          </ScrollView>
+
+          {filters.onlyActiveChat && activeChatTitle ? (
+            <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 11.5 }}>
+              Ищем в: {activeChatTitle}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -3661,6 +3948,9 @@ function SearchResults({
   counts,
   filter,
   onFilter,
+  messageFilters,
+  onMessageFilters,
+  activeChatTitle,
   selectedKey,
   onOpenRow,
   onOpenChat,
@@ -3688,6 +3978,10 @@ function SearchResults({
   counts: Record<string, number>;
   filter: SearchFilter;
   onFilter: (f: SearchFilter) => void;
+  messageFilters: MessageFilterState;
+  onMessageFilters: React.Dispatch<React.SetStateAction<MessageFilterState>>;
+  /** Название открытого чата: чип «в этом чате» показываем только когда он есть. */
+  activeChatTitle: string;
   selectedKey: string | null;
   onOpenRow: (row: SearchRow) => void;
   onOpenChat: (chat: Chat) => void;
@@ -3722,7 +4016,16 @@ function SearchResults({
   if (searching && total === 0) {
     return (
       <View style={{ flex: 1 }}>
-        <FilterTabs theme={theme} filter={filter} counts={counts} total={total} onFilter={onFilter} />
+        <FilterTabs
+          theme={theme}
+          filter={filter}
+          counts={counts}
+          total={total}
+          onFilter={onFilter}
+          messageFilters={messageFilters}
+          onMessageFilters={onMessageFilters}
+          activeChatTitle={activeChatTitle}
+        />
         <SearchSkeleton theme={theme} />
       </View>
     );
@@ -3732,7 +4035,16 @@ function SearchResults({
     const canSearchMessages = filter === 'all';
     return (
       <View style={{ flex: 1 }}>
-        <FilterTabs theme={theme} filter={filter} counts={counts} total={total} onFilter={onFilter} />
+        <FilterTabs
+          theme={theme}
+          filter={filter}
+          counts={counts}
+          total={total}
+          onFilter={onFilter}
+          messageFilters={messageFilters}
+          onMessageFilters={onMessageFilters}
+          activeChatTitle={activeChatTitle}
+        />
         <EmptyState
           icon="search-outline"
           title={canSearchMessages ? 'Среди чатов и людей не найдено' : 'Ничего не найдено'}
@@ -3752,7 +4064,16 @@ function SearchResults({
   if (rows.length === 0) {
     return (
       <View style={{ flex: 1 }}>
-        <FilterTabs theme={theme} filter={filter} counts={counts} total={total} onFilter={onFilter} />
+        <FilterTabs
+          theme={theme}
+          filter={filter}
+          counts={counts}
+          total={total}
+          onFilter={onFilter}
+          messageFilters={messageFilters}
+          onMessageFilters={onMessageFilters}
+          activeChatTitle={activeChatTitle}
+        />
         {searching ? (
           <SearchSkeleton theme={theme} />
         ) : (
@@ -3785,7 +4106,16 @@ function SearchResults({
 
   return (
     <View style={{ flex: 1 }}>
-      <FilterTabs theme={theme} filter={filter} counts={counts} total={total} onFilter={onFilter} />
+      <FilterTabs
+          theme={theme}
+          filter={filter}
+          counts={counts}
+          total={total}
+          onFilter={onFilter}
+          messageFilters={messageFilters}
+          onMessageFilters={onMessageFilters}
+          activeChatTitle={activeChatTitle}
+        />
       {meshSearching ? <MeshLoadingBar theme={theme} label="Поиск через kMesh…" /> : null}
       <FlashList
         data={rows}
@@ -3798,17 +4128,17 @@ function SearchResults({
           if (item.kind === 'section') {
             return (
               <View>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 6 }}>
-                  <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>
-                    {item.title} · {item.count}
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 6, marginLeft: item.sub ? 10 : 0, marginTop: item.sub ? 4 : 0 }}>
+                  <Text style={[styles.sectionTitle, item.sub ? { fontSize: 11, letterSpacing: 0.4 } : null, { color: theme.textSecondary }]}>
+                    {item.sub ? `# ${item.title}` : item.title} · {item.count}
                   </Text>
-                  {item.title === 'Сообщения' && messageLoading ? (
+                  {!item.sub && item.title === 'Сообщения' && messageLoading ? (
                     <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
                       ищем… {Math.round(messageProgress * 100)}%
                     </Text>
                   ) : null}
                 </View>
-                {item.title === 'Сообщения' && messageLoading ? (
+                {!item.sub && item.title === 'Сообщения' && messageLoading ? (
                   <View style={[styles.progressTrack, { backgroundColor: theme.accentSoft }]}>
                     <View
                       style={[
@@ -4860,6 +5190,41 @@ const styles = StyleSheet.create({
     minHeight: 36,
   },
   filterCount: { borderRadius: 999, paddingHorizontal: 4, minWidth: 15, alignItems: 'center' },
+  messageFilterChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    maxWidth: 220,
+  },
+  messageFilterOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  messageFilterPanel: {
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 10,
+    gap: 8,
+    marginTop: 2,
+    marginBottom: 4,
+  },
+  messageFilterFrom: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 9,
+  },
   hintCard: {
     flexDirection: 'row',
     alignItems: 'center',

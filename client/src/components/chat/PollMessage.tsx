@@ -35,6 +35,28 @@ function votesWord(n: number): string {
   return 'голосов';
 }
 
+/** Понятный текст ошибок опроса (Hub отдаёт машинные коды). */
+export function pollErrorText(err: unknown): string {
+  if (err instanceof api.ApiError) {
+    switch (err.code) {
+      case 'poll_closed': return 'Опрос уже завершён.';
+      case 'poll_direct_unsupported': return 'Опросы доступны только в группах и каналах.';
+      case 'poll_e2e_unsupported': return 'Опросы недоступны в секретных чатах.';
+      case 'not_poll_author': return 'Завершить опрос может автор или администратор чата.';
+      case 'poll_origin_gone': return 'Оригинальный опрос больше недоступен.';
+      case 'invalid_choices': return 'Выберите корректный вариант.';
+      case 'not_a_member': return 'Нужно быть участником чата с оригинальным опросом.';
+      case 'no_publish_permission': return 'Нет права публиковать в этом канале.';
+      case 'member_muted': return 'Вы заглушены в этом чате.';
+      case 'slowmode': return 'Слишком часто: подождите немного.';
+      case 'chat_blocked': return 'Чат заблокирован.';
+      case 'forward_kind_unsupported': return 'Этот тип сообщений пересылать нельзя.';
+      default: break;
+    }
+  }
+  return humanError(err);
+}
+
 /**
  * Полосы опросов анимируются 0→pct только при ПЕРВОМ показе за сессию
  * (module Set по ключу poll+option). При ремаунте от рециклинга списка
@@ -99,6 +121,17 @@ export function PollMessage({
   const serverChoices = results?.myChoices ?? null;
   const closed = Boolean(poll?.closed || results?.closed);
   const mine = item.mine;
+  const activeChat = useStore((s) => s.activeChat);
+  // Пересланный опрос живёт статистикой оригинала: свои права зритель
+  // получает с Hub (canManage/canVote) при перечитывании header.poll.
+  const forwarded = Boolean(poll?.origin);
+  const chatAdmin = Boolean(
+    !forwarded && activeChat && activeChat.id === chatId && (activeChat.myRole === 'owner' || activeChat.myRole === 'admin'),
+  );
+  // Автор опроса или админ/владелец чата-оригинала могут завершить опрос.
+  const canManage = mine || Boolean(poll?.canManage) || chatAdmin;
+  // Голосовать в пересланном опросе можно только будучи участником оригинала.
+  const canVote = !forwarded || poll?.canVote === true;
 
   const [localChoices, setLocalChoices] = React.useState<number[] | null>(serverChoices);
   const serverKey = serverChoices ? serverChoices.join(',') : '';
@@ -131,7 +164,7 @@ export function PollMessage({
   );
 
   const toastError = React.useCallback((e: unknown, fallback: string) => {
-    useStore.getState().pushToast({ kind: 'error', message: humanError(e) || fallback });
+    useStore.getState().pushToast({ kind: 'error', message: pollErrorText(e) || fallback });
   }, []);
 
   const enqueueVote = React.useCallback(
@@ -174,8 +207,11 @@ export function PollMessage({
 
   const selected = new Set(localChoices ?? serverChoices ?? []);
   const hasVoted = selected.size > 0;
-  const showResults = closed || hasVoted;
-  const votingDisabled = closed || overlay || !chatId || item.pending || item.id.startsWith('loc-');
+  // Проценты скрыты до голосования, кроме автора/админа. У пересланной
+  // копии без права голоса (зритель вне чата-оригинала) показываем статистику:
+  // проголосовать он всё равно не сможет.
+  const showResults = closed || hasVoted || canManage || (forwarded && !canVote);
+  const votingDisabled = closed || overlay || !chatId || item.pending || item.id.startsWith('loc-') || !canVote;
   const onMineLight = mine && !theme.dark;
   const primary = onMineLight ? theme.onAccent : theme.textPrimary;
   const secondary = onMineLight ? 'rgba(26,18,6,0.68)' : theme.dark ? 'rgba(255,255,255,0.62)' : theme.textSecondary;
@@ -204,6 +240,9 @@ export function PollMessage({
       <View style={styles.headRow}>
         <Ionicons name="stats-chart-outline" size={14} color={accentBar} />
         <Text style={[styles.kicker, { color: accentBar }]}>Опрос</Text>
+        {forwarded ? (
+          <Text style={[styles.closedBadge, { color: secondary }]}>· переслан</Text>
+        ) : null}
         {closed ? (
           <Text style={[styles.closedBadge, { color: secondary }]}>· завершён</Text>
         ) : null}
@@ -246,11 +285,17 @@ export function PollMessage({
         })}
       </View>
       <Text style={[styles.footer, { color: secondary }]}>
-        {closed ? 'Опрос завершён' : voters > 0 ? `${voters} ${votesWord(voters)}` : 'Пока нет голосов'}
+        {closed
+          ? 'Опрос завершён'
+          : showResults
+            ? voters > 0
+              ? `${voters} ${votesWord(voters)}`
+              : 'Пока нет голосов'
+            : 'Результаты появятся после голосования'}
         {hints ? ` · ${hints}` : ''}
         {voting ? ' · …' : ''}
       </Text>
-      {mine && !closed && !overlay && chatId && !item.pending ? (
+      {canManage && !closed && !overlay && chatId && !item.pending ? (
         <Pressable
           onPress={() => void closePoll()}
           disabled={closing}

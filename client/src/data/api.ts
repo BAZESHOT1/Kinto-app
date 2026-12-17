@@ -465,7 +465,12 @@ export interface KoinCheckInfo {
  */
 export function parseKoinCheckHeader(header: unknown, topLevel?: unknown): KoinCheckInfo | undefined {
   const h = header && typeof header === 'object' && !Array.isArray(header) ? (header as Record<string, unknown>) : {};
-  const src = topLevel && typeof topLevel === 'object' ? topLevel : h.check;
+  const top = topLevel && typeof topLevel === 'object' && !Array.isArray(topLevel) ? topLevel : null;
+  const nestedRaw = h.check && typeof h.check === 'object' && !Array.isArray(h.check) ? (h.check as Record<string, unknown>) : null;
+  const nested = nestedRaw && typeof nestedRaw.checkId === 'string' ? nestedRaw : null;
+  // Совместимость: ранние чеки Hub писал полями прямо в header (checkId, amountMilli…).
+  const legacy = typeof h.checkId === 'string' ? h : null;
+  const src = top ?? nested ?? legacy;
   if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
   const raw = src as Record<string, unknown>;
   const checkId = typeof raw.checkId === 'string' ? raw.checkId : '';
@@ -1221,6 +1226,12 @@ export interface PollResults {
   closed: boolean;
 }
 
+/** Ссылка пересланного опроса на оригинал: голоса и закрытие живут там. */
+export interface PollOrigin {
+  chatId: string;
+  messageId: string;
+}
+
 /** Метаданные опроса в header.poll (hub-visible; в E2E-чатах опросы не создаются). */
 export interface PollHeader {
   question: string;
@@ -1229,6 +1240,14 @@ export interface PollHeader {
   anonymous: boolean;
   closed?: boolean;
   results?: PollResults;
+  /** Автор оригинала (для пересланного — автор оригинала, не пересылающий). */
+  creatorId?: string;
+  /** Опрос переслан: статистика читается с оригинального сообщения. */
+  origin?: PollOrigin;
+  /** Зритель может завершить опрос (автор или админ чата-оригинала). */
+  canManage?: boolean;
+  /** Зритель может голосовать (участник чата-оригинала, опрос не закрыт). */
+  canVote?: boolean;
 }
 
 export interface PinnedMessageMeta {
@@ -2432,6 +2451,16 @@ export const api = {
       asChannel?: boolean;
     },
   ) => req<Envelope>(`/v1/chats/${chatId}/messages`, { method: 'POST', body: JSON.stringify(body) }),
+
+  /**
+   * Переслать опрос: Hub создаёт копию-ссылку на оригинал (origin), поэтому
+   * статистика и голоса живут в оригинальном сообщении.
+   */
+  forwardPoll: (chatId: string, messageId: string, toChatId: string, clientId?: string) =>
+    req<{ ok: true; duplicate?: boolean; chatId: string; messageId: string; seq: number; createdAt: string }>(
+      `/v1/chats/${chatId}/messages/${messageId}/forward`,
+      { method: 'POST', body: JSON.stringify({ toChatId, ...(clientId ? { clientId } : {}) }) },
+    ),
 
   postReceipt: (chatId: string, messageId: string) =>
     req(`/v1/chats/${chatId}/messages/${messageId}/receipt`, { method: 'POST', body: JSON.stringify({}) }),

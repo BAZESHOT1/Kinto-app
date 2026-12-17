@@ -23,7 +23,9 @@ import notifee, {
   AndroidImportance,
   AuthorizationStatus as NotifeeAuthorizationStatus,
   EventType,
+  type AndroidAction,
   type Event as NotifeeEvent,
+  type IOSNotificationCategory,
 } from '@notifee/react-native';
 import BackgroundFetch from 'react-native-background-fetch';
 import { router } from 'expo-router';
@@ -36,6 +38,7 @@ import {
 } from './pushPrefs';
 
 import * as api from '../data/api';
+import { markNotificationRead, sendQuickReply } from './quickReply';
 import type { PushCleanup, PushData, PushDisplayOptions, PushSession } from './types';
 
 export const MESSAGES_CHANNEL_ID = 'klinto-messages';
@@ -43,6 +46,13 @@ export const SYSTEM_CHANNEL_ID = 'klinto-system';
 /** LOW importance: постоянное уведомление Android foreground service. */
 export const MESH_CHANNEL_ID = 'klinto-mesh';
 export const BACKGROUND_FETCH_TASK_ID = 'klinto-pending-notifications';
+
+/** Id действий уведомления (Android actions / iOS category actions). */
+export const ACTION_REPLY = 'klinto-reply';
+export const ACTION_MARK_READ = 'klinto-mark-read';
+/** iOS-категории: с ответом и только «Прочитано». */
+const MESSAGE_CATEGORY = 'klinto-message-actions';
+const MESSAGE_READ_CATEGORY = 'klinto-message-read';
 
 const MAX_PENDING_PER_FETCH = 10;
 
@@ -151,6 +161,42 @@ export async function ensurePushChannels(): Promise<void> {
   return channelsPromise;
 }
 
+let categoriesPromise: Promise<void> | null = null;
+
+/**
+ * iOS-категории уведомлений с действиями. Регистрируются один раз; без
+ * категории iOS не покажет кнопки (Android actions едут в самом уведомлении).
+ */
+export function ensureNotificationCategories(): Promise<void> {
+  if (Platform.OS !== 'ios') return Promise.resolve();
+  if (!categoriesPromise) {
+    const categories: IOSNotificationCategory[] = [
+      {
+        id: MESSAGE_CATEGORY,
+        actions: [
+          {
+            id: ACTION_REPLY,
+            title: 'Ответить',
+            input: { buttonText: 'Отправить', placeholderText: 'Сообщение…' },
+          },
+          { id: ACTION_MARK_READ, title: 'Прочитано' },
+        ],
+      },
+      {
+        id: MESSAGE_READ_CATEGORY,
+        actions: [{ id: ACTION_MARK_READ, title: 'Прочитано' }],
+      },
+    ];
+    categoriesPromise = notifee
+      .setNotificationCategories(categories)
+      .catch((error: unknown) => {
+        categoriesPromise = null;
+        warn('Failed to register notification categories', error);
+      });
+  }
+  return categoriesPromise;
+}
+
 /* ------------------------------------------------------------ notification -- */
 
 function normalizeData(input?: Record<string, unknown> | null): PushData {
@@ -215,6 +261,25 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
     const sound = options.sound ?? parsePushFlag(data.sound) ?? (await isPushSoundEnabled());
     const vibration = options.vibration ?? parsePushFlag(data.vibration) ?? (await isPushVibrationEnabled());
     const channelId = pushChannelId(options.channelId ?? channelForData(data), sound, vibration);
+    const kind = (data.kind ?? '').toLowerCase();
+    // Быстрый ответ на входящее сообщение. Для скрытого контента/E2E звонка
+    // поле ввода не показываем (контент секретный), «Прочитано» остаётся.
+    const isMessage = Boolean(chatId) && kind !== 'call' && kind !== 'system';
+    const wantsReply =
+      options.quickReply ??
+      (isMessage && data.hideContent !== '1' && data.encryption !== 'e2e');
+    const androidActions: AndroidAction[] = [];
+    if (isMessage) {
+      if (wantsReply) {
+        androidActions.push({
+          title: 'Ответить',
+          pressAction: { id: ACTION_REPLY },
+          input: { placeholder: 'Сообщение…', allowFreeFormInput: true },
+        });
+      }
+      androidActions.push({ title: 'Прочитано', pressAction: { id: ACTION_MARK_READ } });
+    }
+    if (Platform.OS === 'ios') await ensureNotificationCategories();
 
     await notifee.displayNotification({
       id: options.id,
@@ -228,12 +293,14 @@ export async function displayPushNotification(options: PushDisplayOptions): Prom
         // На Android 8+ per-notification sound не применяется (свойство канала),
         // поле — только для pre-O; вибрацию задаёт канал-вариант выше.
         ...(sound ? { sound: 'default' } : {}),
+        ...(androidActions.length ? { actions: androidActions } : {}),
         pressAction: {
           id: 'default',
           ...(chatId ? { launchActivity: 'default' } : {}),
         },
       },
       ios: {
+        ...(isMessage ? { categoryId: wantsReply ? MESSAGE_CATEGORY : MESSAGE_READ_CATEGORY } : {}),
         foregroundPresentationOptions: {
           alert: true,
           badge: true,
@@ -263,6 +330,7 @@ function notificationFromMessage(message: RemoteMessage, hidden = false): PushDi
         ...(data.vibration !== undefined ? { vibration: data.vibration } : {}),
       },
       channelId: channelForData(data),
+      quickReply: false,
     };
   }
   return {
@@ -300,9 +368,32 @@ function handleChatPress(data: PushData | Record<string, unknown> | null | undef
   }
 }
 
-function handleNotifeeEvent(event: NotifeeEvent, navigate: boolean): void {
+async function handleNotifeeEvent(event: NotifeeEvent, navigate: boolean): Promise<void> {
+  const data = event.detail?.notification?.data as PushData | undefined;
+  const actionId = event.detail?.pressAction?.id;
+  if (
+    event.type === EventType.ACTION_PRESS &&
+    (actionId === ACTION_REPLY || actionId === ACTION_MARK_READ)
+  ) {
+    const chatId = chatIdFromData(data);
+    if (!chatId) return;
+    const messageId = data?.messageId;
+    if (actionId === ACTION_REPLY) {
+      const input = (event.detail as { input?: string }).input ?? '';
+      if (input.trim()) await sendQuickReply(chatId, input, messageId);
+    } else {
+      await markNotificationRead(chatId, messageId);
+    }
+    try {
+      const id = event.detail?.notification?.id;
+      if (id) await notifee.cancelNotification(id);
+    } catch {
+      /* уведомление уже могло исчезнуть */
+    }
+    return;
+  }
   if (event.type !== EventType.PRESS && event.type !== EventType.ACTION_PRESS) return;
-  handleChatPress(event.detail?.notification?.data, navigate);
+  handleChatPress(data, navigate);
 }
 
 /* -------------------------------------------------------------- listeners -- */
@@ -334,8 +425,12 @@ function ensureNotifeeBackgroundHandler(): boolean {
   if (notifeeBackgroundRegistered) return true;
   try {
     notifee.onBackgroundEvent(async (event) => {
-      // No navigation from background: just acknowledge the press.
-      handleNotifeeEvent(event, false);
+      // No navigation from background: только действия/подтверждение нажатия.
+      try {
+        await handleNotifeeEvent(event, false);
+      } catch (error) {
+        warn('Background notification event failed', error);
+      }
     });
     notifeeBackgroundRegistered = true;
     return true;
@@ -367,11 +462,9 @@ function registerForegroundMessageHandler(): PushCleanup {
 function registerForegroundPressHandler(): PushCleanup {
   try {
     return notifee.onForegroundEvent((event) => {
-      try {
-        handleNotifeeEvent(event, true);
-      } catch (error) {
+      void handleNotifeeEvent(event, true).catch((error) => {
         warn('Foreground notification press handler failed', error);
-      }
+      });
     });
   } catch (error) {
     warn('Failed to register notifee foreground handler', error);
@@ -566,6 +659,7 @@ export async function pollPending(): Promise<number> {
         id: `pending-${notificationId}`,
         title: hidden ? 'Kinto' : title,
         body: hidden ? 'Новое сообщение' : body,
+        quickReply: !hidden,
         data: hidden ? { chatId: data.chatId, messageId: data.messageId, kind: data.kind } : data,
       });
 
@@ -657,6 +751,7 @@ export async function initNativePush(session: PushSession | null | undefined): P
   ensureBackgroundMessageHandler();
   ensureNotifeeBackgroundHandler();
   void ensurePushChannels();
+  void ensureNotificationCategories();
 
   const cleanups: PushCleanup[] = [
     registerForegroundMessageHandler(),
@@ -699,4 +794,5 @@ export async function initNativePush(session: PushSession | null | undefined): P
 ensureBackgroundMessageHandler();
 ensureNotifeeBackgroundHandler();
 void ensurePushChannels();
+void ensureNotificationCategories();
 void ensureBackgroundFetch();

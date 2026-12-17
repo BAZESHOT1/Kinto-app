@@ -24,6 +24,20 @@ export interface MessageSearchRow {
   msgId: string;
   createdAt: string;
   text: string;
+  /** Нижний регистр username автора ('' у строк, проиндексированных до метаданных). */
+  sender?: string;
+  /** Нормализованный тип: text|photo|video|file|voice|gif|sticker. */
+  kind?: string;
+}
+
+/** Дополнительные фильтры локального поиска по индексу. */
+export interface MessageSearchQueryFilter {
+  /** Нижний регистр username автора. */
+  from?: string;
+  /** Нормализованный тип сообщения. */
+  kind?: string;
+  /** ISO-дата: только строки не старше. */
+  dateFrom?: string;
 }
 
 let db: ReturnType<typeof open> | null = null;
@@ -75,6 +89,8 @@ export function initMessageStore(): void {
          msg_id TEXT NOT NULL,
          created_at TEXT NOT NULL DEFAULT '',
          text TEXT NOT NULL,
+         sender TEXT NOT NULL DEFAULT '',
+         kind TEXT NOT NULL DEFAULT '',
          PRIMARY KEY (chat_id, msg_id)
        );`,
     );
@@ -82,6 +98,15 @@ export function initMessageStore(): void {
       `CREATE INDEX IF NOT EXISTS message_search_chat_time
          ON message_search (chat_id, created_at DESC, msg_id);`,
     );
+    // Метаданные для фильтров поиска (от, тип). Старые установки получают
+    // пустые значения: точный фильтр применяется после сопоставления с лентой.
+    for (const column of ['sender', 'kind']) {
+      try {
+        db.executeSync(`ALTER TABLE message_search ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+      } catch {
+        /* колонка уже есть */
+      }
+    }
     try {
       // Проверяем фактическую сборку, а не надеемся: в части op-sqlite FTS5 нет.
       const options = db.executeSync('PRAGMA compile_options');
@@ -218,6 +243,34 @@ export async function flushPendingMessageWrites(): Promise<void> {
   await Promise.all([...writeChains.values()]);
 }
 
+/**
+ * Удалить ленту чата из памяти и с диска. Нужно под давлением памяти
+ * (архивные чаты) и при очистке кэша: сами сообщения остаются на сервере
+ * и в поисковом индексе не обязаны жить.
+ */
+export async function clearCachedMessages(chatId: string): Promise<void> {
+  if (!chatId) return;
+  memory.delete(chatId);
+  pendingSaves.delete(chatId);
+  const timer = saveTimers.get(chatId);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(chatId);
+  }
+  try {
+    await writeChains.get(chatId);
+  } catch {
+    /* предыдущая запись не удалась — удаление ниже всё равно выполнится */
+  }
+  const database = db;
+  if (!database) return;
+  try {
+    await database.execute('DELETE FROM messages_cache WHERE chat_id = ?', [chatId]);
+  } catch {
+    /* БД недоступна — после перезапуска лента перезагрузится с сервера */
+  }
+}
+
 async function writeChat(chatId: string, messages: unknown[]): Promise<void> {
   const database = db;
   if (!database) return;
@@ -305,9 +358,10 @@ export async function searchIndexUpsertRows(rows: MessageSearchRow[]): Promise<v
     const commands: SQLBatchTuple[] = [];
     for (const row of chunk) {
       commands.push([
-        `INSERT INTO message_search (chat_id, msg_id, created_at, text) VALUES (?,?,?,?)
-         ON CONFLICT(chat_id, msg_id) DO UPDATE SET created_at = excluded.created_at, text = excluded.text`,
-        [row.chatId, row.msgId, row.createdAt, row.text],
+        `INSERT INTO message_search (chat_id, msg_id, created_at, text, sender, kind) VALUES (?,?,?,?,?,?)
+         ON CONFLICT(chat_id, msg_id) DO UPDATE SET created_at = excluded.created_at, text = excluded.text,
+           sender = excluded.sender, kind = excluded.kind`,
+        [row.chatId, row.msgId, row.createdAt, row.text, row.sender ?? '', row.kind ?? ''],
       ]);
       if (searchFts) {
         commands.push([
@@ -341,6 +395,7 @@ export async function searchIndexQueryRows(
   tokens: string[],
   chatIds: string[],
   limit: number,
+  filter: MessageSearchQueryFilter = {},
 ): Promise<MessageSearchRow[]> {
   if (!tokens.length || !chatIds.length) return [];
   initMessageStore();
@@ -355,8 +410,29 @@ export async function searchIndexQueryRows(
         msgId: String(row.msgId ?? ''),
         createdAt: String(row.createdAt ?? ''),
         text: String(row.text ?? ''),
+        sender: String(row.sender ?? ''),
+        kind: String(row.kind ?? ''),
       }))
       .filter((row) => row.chatId && row.msgId);
+
+  // Метаданные строки. Пустые sender/kind (старый индекс) не отсекаем:
+  // точный фильтр применяется после сопоставления с лентой сообщений.
+  const metaParams: string[] = [];
+  let meta = '';
+  if (filter.from) {
+    meta += ` AND (m.sender = ? OR m.sender = '')`;
+    metaParams.push(filter.from);
+  }
+  if (filter.kind) {
+    meta += ` AND (m.kind = ? OR m.kind = '')`;
+    metaParams.push(filter.kind);
+  }
+  if (filter.dateFrom) {
+    // Пустая дата у старых строк не должна отсекаться: точную проверку
+    // сделает вызывающий по ленте.
+    meta += ` AND (m.created_at >= ? OR m.created_at = '')`;
+    metaParams.push(filter.dateFrom);
+  }
 
   if (searchFts) {
     try {
@@ -367,11 +443,12 @@ export async function searchIndexQueryRows(
         .join(' AND ');
       if (match) {
         const result = await database.execute(
-          `SELECT m.chat_id AS chatId, m.msg_id AS msgId, m.created_at AS createdAt, m.text AS text
+          `SELECT m.chat_id AS chatId, m.msg_id AS msgId, m.created_at AS createdAt, m.text AS text,
+                  m.sender AS sender, m.kind AS kind
              FROM message_search_fts f JOIN message_search m ON m.rowid = f.rowid
-            WHERE message_search_fts MATCH ? AND m.chat_id IN (${placeholders})
+            WHERE message_search_fts MATCH ? AND m.chat_id IN (${placeholders})${meta}
             ORDER BY m.created_at DESC LIMIT ?`,
-          [match, ...chatIds, max],
+          [match, ...chatIds, ...metaParams, max],
         );
         const rows = mapRows((result.rows ?? []) as unknown as Array<Record<string, unknown>>);
         // FTS матчит префиксы токенов, а поиск в UI исторически подстрочный:
@@ -386,13 +463,14 @@ export async function searchIndexQueryRows(
     }
   }
 
-  const like = tokens.map(() => `text LIKE ? ESCAPE '\\'`).join(' AND ');
+  const like = tokens.map(() => `m.text LIKE ? ESCAPE '\\'`).join(' AND ');
   const result = await database.execute(
-    `SELECT chat_id AS chatId, msg_id AS msgId, created_at AS createdAt, text
-       FROM message_search
-      WHERE chat_id IN (${placeholders}) AND ${like}
-      ORDER BY created_at DESC LIMIT ?`,
-    [...chatIds, ...tokens.map((token) => `%${escapeLike(token)}%`), max],
+    `SELECT m.chat_id AS chatId, m.msg_id AS msgId, m.created_at AS createdAt, m.text,
+            m.sender AS sender, m.kind AS kind
+       FROM message_search m
+      WHERE m.chat_id IN (${placeholders}) AND ${like}${meta}
+      ORDER BY m.created_at DESC LIMIT ?`,
+    [...chatIds, ...tokens.map((token) => `%${escapeLike(token)}%`), ...metaParams, max],
   );
   return mapRows((result.rows ?? []) as unknown as Array<Record<string, unknown>>);
 }

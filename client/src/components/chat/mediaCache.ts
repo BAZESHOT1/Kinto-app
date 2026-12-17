@@ -129,6 +129,16 @@ export function clearMediaCache(): void {
   cache.clear();
 }
 
+/**
+ * Под давлением памяти: оставить не больше `ratio` кэша (по записям и байтам),
+ * вытесняя самые старые картинки. Лимит из настроек не меняется. Уже открытые
+ * data-URI в компонентах/lightbox продолжают жить своими ссылками.
+ * Возвращает число вытесненных записей.
+ */
+export function trimMediaCache(ratio = 0.5): number {
+  return cache.trimTo(ratio);
+}
+
 /** Синхронный хит кэша (мгновенный URI без спиннера); заодно двигает запись в хвост LRU. */
 export function getCachedMediaEntry(item: ViewMessage): MediaCacheEntry | null {
   const key = mediaCacheKey(item);

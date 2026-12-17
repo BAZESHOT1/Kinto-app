@@ -70,6 +70,7 @@ import { startNetworkStateMonitor } from '../src/mesh/NetworkStateMonitor';
 import { flushSignedOfflineBatch } from '../src/mesh/OfflineSyncService';
 import { takeHandoffSession } from '../src/utils/secureContext';
 import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartup';
+import { installMemoryPressureWatcher } from '../src/utils/memory';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
 
@@ -1581,6 +1582,12 @@ export default function RootLayout() {
       stop?.();
     };
   }, [ready]);
+
+  useEffect(() => {
+    // Нехватка памяти: подрезка кэшей по memoryWarning (iOS)/фону в «Скорости»
+    // (Android). Дёшево и не нужно первому кадру.
+    return installMemoryPressureWatcher();
+  }, []);
 
   useEffect(() => {
     if (!ready) return;
