@@ -37,6 +37,8 @@ export interface FeedPostCardProps {
   onShowLess: (channel: FeedChannel) => void;
   /** «Скрыть канал»: убрать канал из ленты до восстановления. */
   onHideChannel: (channel: FeedChannel) => void;
+  /** Поставить/снять реакцию поста (оптимистичный патч кэша живёт на экране). */
+  onToggleReaction: (post: FeedPost, emoji: string) => void;
 }
 
 export const FeedPostCard = React.memo(function FeedPostCard({
@@ -46,6 +48,7 @@ export const FeedPostCard = React.memo(function FeedPostCard({
   onSubscribe,
   onShowLess,
   onHideChannel,
+  onToggleReaction,
 }: FeedPostCardProps) {
   const theme = useTheme();
   const { channel } = post;
@@ -75,6 +78,11 @@ export const FeedPostCard = React.memo(function FeedPostCard({
   }, [channel.id, onSubscribe, subscribing]);
 
   const showSubscribe = channel.subscribed !== true;
+  // Реакции доступны только подписчикам: Hub требует членство в канале.
+  const handleToggle = React.useCallback(
+    (emoji: string) => onToggleReaction(post, emoji),
+    [onToggleReaction, post],
+  );
   const commentsLabel =
     post.commentsCount !== undefined
       ? `Комментарии, ${post.commentsCount}`
@@ -94,9 +102,15 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           <Avatar name={channel.name} avatar={channel.avatarRef ?? null} size={38} squircle hasModule={false} />
         </Pressable>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>
-            {channel.name}
-          </Text>
+          <View style={styles.nameRow}>
+            <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800', flexShrink: 1 }}>
+              {channel.name}
+            </Text>
+            {/* Подписка: маленькая полупрозрачная галочка рядом с именем канала. */}
+            {channel.subscribed === true ? (
+              <Ionicons name="checkmark-circle" size={14} color={theme.accent} style={{ opacity: 0.55 }} />
+            ) : null}
+          </View>
           {meta ? (
             <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }}>
               {meta}
@@ -159,7 +173,13 @@ export const FeedPostCard = React.memo(function FeedPostCard({
 
       {/* ----------------------------------------------------------- футер -- */}
       <View style={styles.footer}>
-        {post.reactions.length ? <FeedReactions reactions={post.reactions} total={post.reactionsTotal} /> : null}
+        {post.reactions.length || channel.subscribed === true ? (
+          <FeedReactions
+            reactions={post.reactions}
+            total={post.reactionsTotal}
+            onToggle={channel.subscribed === true ? handleToggle : undefined}
+          />
+        ) : null}
         <View style={{ flex: 1 }} />
         <Pressable
           onPress={() => onOpenComments(post)}
@@ -181,6 +201,14 @@ export const FeedPostCard = React.memo(function FeedPostCard({
             {post.commentsCount ? formatCount(post.commentsCount) : 'Обсудить'}
           </Text>
         </Pressable>
+        {post.views !== undefined ? (
+          <View style={styles.views} accessibilityLabel={`Просмотры: ${post.views}`}>
+            <Ionicons name="eye-outline" size={14} color={theme.textDisabled} />
+            <Text style={{ color: theme.textDisabled, fontSize: 11.5, fontWeight: '600' }}>
+              {formatCount(post.views)}
+            </Text>
+          </View>
+        ) : null}
         {post.createdAt ? (
           <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>{formatPostDate(post.createdAt)}</Text>
         ) : null}
@@ -243,6 +271,8 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   channelRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 4, minWidth: 0 },
+  views: { flexDirection: 'row', alignItems: 'center', gap: 3 },
   subscribe: {
     height: 30,
     paddingHorizontal: 12,

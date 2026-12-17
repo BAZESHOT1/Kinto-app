@@ -12,6 +12,8 @@
  * Режим качества НЕ меняет вариант: «Скорость» убирает только backdrop-размытие
  * (плотная заливка + блики остаются), а число одновременных размытий на экран
  * ограничено бюджетом (priority: high для дока/шапки/меню, low для строк).
+ * Исключение — жидкий вариант: он всегда рисуется полностью (см. LiquidGlass),
+ * потому что «Скорость» превращала стекло в плотную заливку и убивала вид.
  */
 import React from 'react';
 import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
@@ -29,6 +31,19 @@ export const GLASS_FILL_BUTTON = 'rgba(255, 255, 255, 0.08)';
 export const GLASS_FILL_DOCK = 'rgba(255, 255, 255, 0.06)';
 /** Фон закреплённых чатов: 6% белого. */
 export const PINNED_SURFACE = 'rgba(255, 255, 255, 0.06)';
+
+/*
+ * Жидкое стекло: заливка заметно ниже классической (меньше «белой плёнки»),
+ * зато нативная вью переключается на материал .clear, а GlassHighlights
+ * усиливает кромку и верхний блик. Итог: прозрачнее, но с более сильным
+ * преломлением по краю. Тинт слегка притемняет тёмную тему и выбеливает
+ * светлую, чтобы текст оставался читаемым на любом фоне.
+ */
+export const LIQUID_FILL_DARK = 'rgba(255, 255, 255, 0.045)';
+export const LIQUID_FILL_LIGHT = 'rgba(255, 255, 255, 0.48)';
+// Нативный UIColor-проп принимает hex (RRGGBBAA), а не rgba(): 0x2E ≈ 18%, 0x14 ≈ 8%.
+export const LIQUID_TINT_DARK = '#0E10182E';
+export const LIQUID_TINT_LIGHT = '#FFFFFF14';
 
 export type GlassPriority = GlassBlurPriority;
 
@@ -83,8 +98,16 @@ export function Glass({
   const effFill = light ? lightFill(fill) : fill;
   const effBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.06)' : borderColor;
   const effTint = tint ?? (light ? 'light' : 'dark');
+  // Жидкая заливка заменяет только нейтральные «белые» заливки стекла:
+  // семантические цвета (акцент отправки, опасность) остаются как передали.
+  const neutralFill = fill === GLASS_FILL_DOCK || fill === GLASS_FILL_BUTTON || fill === PINNED_SURFACE;
+  const liquidFill = neutralFill ? (light ? LIQUID_FILL_LIGHT : LIQUID_FILL_DARK) : effFill;
+  const liquidTint = light ? LIQUID_TINT_LIGHT : LIQUID_TINT_DARK;
+  // В светлой теме кромку делает тёмная тонкая линия (белые блики только слепили бы).
+  const liquidBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.10)' : effBorder;
 
-  const blurEnabled = !transparent && blur && !perfReduced && (web || NATIVE_BLUR_OK);
+  // Жидкий вариант не слушает «Скорость»: он всегда рисуется полностью.
+  const blurEnabled = !transparent && blur && (liquid || !perfReduced) && (web || NATIVE_BLUR_OK);
   // Слот занимает только классическая ветка: жидкая делегирует отрисовку
   // LiquidGlass, который ведёт собственный бюджет (иначе слот «съедался» бы дважды).
   const blurSlot = useGlassBlurSlot(!liquid && blurEnabled, priority);
@@ -110,10 +133,15 @@ export function Glass({
     return (
       <LiquidGlass
         {...rest}
-        style={[{ borderRadius: radius, borderWidth, borderColor: effBorder, overflow: 'hidden' }, style]}
+        style={[{ borderRadius: radius, borderWidth, borderColor: liquidBorder, overflow: 'hidden' }, style]}
         radius={radius}
         scheme={theme.dark ? 'dark' : 'light'}
-        fill={effFill}
+        fill={liquidFill}
+        // clear-материал: прозрачнее обычного, но с более сильным преломлением.
+        clear
+        tint={liquidTint}
+        // Интерактивное стекло — только на крупных поверхностях (док, шапка, меню).
+        interactive={priority === 'high'}
         intensity={intensity}
         priority={priority}
         blur={blur}

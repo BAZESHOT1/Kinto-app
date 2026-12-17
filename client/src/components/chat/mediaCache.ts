@@ -90,7 +90,7 @@ const cache = new LruCache<string, MediaCacheEntry>({
 const inflight = new Map<string, Promise<string | null>>();
 
 /** Uint8Array → data-URI с нарезкой по 32 КБ (без переполнения стека аргументов). */
-function buildDataUri(bytes: Uint8Array, mime: string): string {
+export function bytesToDataUri(bytes: Uint8Array, mime: string): string {
   let bin = '';
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -371,7 +371,7 @@ export function loadMediaUri(
     return (async () => {
       const opened = await openMessageFile(item, opts);
       if (!opened || !opened.mime.toLowerCase().startsWith('image/')) return null;
-      return buildDataUri(opened.bytes, opened.mime);
+      return bytesToDataUri(opened.bytes, opened.mime);
     })();
   }
   const hit = cache.get(key);
@@ -381,7 +381,7 @@ export function loadMediaUri(
     if (!opened) return null;
     const mime = opened.mime.toLowerCase();
     if (!mime.startsWith('image/')) return null;
-    const uri = buildDataUri(opened.bytes, mime);
+    const uri = bytesToDataUri(opened.bytes, mime);
     const animated = mime === 'image/gif' || (mime.startsWith('image/webp') && isAnimatedWebp(opened.bytes));
     cache.set(key, { uri, bytesLen: opened.bytes.length, lastUsed: Date.now(), mime, animated });
     return uri;
@@ -430,6 +430,31 @@ export function preloadMediaItems(items: readonly ViewMessage[], limit = 6): num
 export function invalidateMedia(item: ViewMessage): void {
   const key = mediaCacheKey(item);
   if (key) cache.delete(key);
+}
+
+/**
+ * Память просмотрщика: оставить в общем LRU только `keep` (текущая страница ±1),
+ * а записи остальных переданных сообщений вытеснить. Строки data-URI неизменяемы:
+ * смонтированные компоненты продолжают показывать свою копию, а кэш не держит
+ * лишние мегабайты после ухода на дальнюю страницу или закрытия просмотра.
+ * Возвращает число вытесненных записей.
+ */
+export function releaseMediaCacheOutside(
+  items: readonly ViewMessage[],
+  keep: readonly ViewMessage[],
+): number {
+  const keepKeys = new Set<string>();
+  for (const item of keep) {
+    const key = mediaCacheKey(item);
+    if (key) keepKeys.add(key);
+  }
+  let removed = 0;
+  for (const item of items) {
+    const key = mediaCacheKey(item);
+    if (!key || keepKeys.has(key)) continue;
+    if (cache.delete(key)) removed += 1;
+  }
+  return removed;
 }
 
 /* ------------------------------------------------ файл целиком: скачивание/сохранение */
@@ -481,7 +506,7 @@ export function cacheOpenedMedia(item: ViewMessage, opened: OpenedMediaFile): st
   if (!key) return null;
   const mime = opened.mime.toLowerCase();
   if (!mime.startsWith('image/')) return null;
-  const uri = buildDataUri(opened.bytes, mime);
+  const uri = bytesToDataUri(opened.bytes, mime);
   const animated = mime === 'image/gif' || (mime.startsWith('image/webp') && isAnimatedWebp(opened.bytes));
   cache.set(key, { uri, bytesLen: opened.bytes.length, lastUsed: Date.now(), mime, animated });
   return uri;

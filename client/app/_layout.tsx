@@ -53,6 +53,7 @@ import { flushKoinTraffic } from '../src/modules/trafficReport';
 import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
+import { noteFeedReaction } from '../src/components/feed/feedQuery';
 import { APP_VERSION_LABEL } from '../src/version';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
@@ -626,6 +627,12 @@ function RealtimeBridge() {
             if (postId) void qc.invalidateQueries({ queryKey: ['comments', postId] });
           } else if (event.type === 'message_reaction' || event.type === 'message_edited') {
             const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+            // «Лента»: тот же пост живёт в кэше feed отдельно от истории чата.
+            // Готовые агрегаты из события патчат одну карточку; без них лента
+            // перечитывается, но только если пост в ней есть (feedQuery).
+            if (event.type === 'message_reaction' && messageId) {
+              noteFeedReaction(qc, messageId, Array.isArray(event.reactions) ? event.reactions : undefined);
+            }
             const patch = (m: any) => ({
               ...m,
               ...(event.message && typeof event.message === 'object' ? event.message : {}),

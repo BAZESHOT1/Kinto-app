@@ -39,7 +39,6 @@ import type { Chat, ChannelSearchHit } from '../../src/data/api';
 import {
   useArchivedChats,
   useChats,
-  useChannels,
   useChannelSearch,
   useMe,
   useMySubscriptions,
@@ -50,7 +49,7 @@ import {
 } from '../../src/data/queries';
 import { loadChatMessages, searchMessagesAcrossChats, type MessageSearchHit } from '../../src/data/messaging';
 import type { MessageSearchFilters, SearchMessageKind } from '../../src/data/messageSearchIndex';
-import { getServerChatKey } from '../../src/data/chatkit';
+import { getServerChatKey, peekServerChatKey } from '../../src/data/chatkit';
 import { loadCachedMessages, saveMessages } from '../../src/data/cache';
 import { Avatar } from '../../src/components/Avatar';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/Glass';
@@ -79,7 +78,8 @@ import { AUDIO_CAPSULE_COLLAPSED_H, AudioCapsule } from '../../src/components/ch
 import { useVoiceCapsuleVisible } from '../../src/components/chat/voicePlayback';
 import { syncKv } from '../../src/storage/kv';
 import { registerAnchorNode, tourAnchorLayout, tourAnchorRef } from '../../src/components/tour/registry';
-import { beginChatOpenTransition, clearChatOpenTransition, useChatOpenTransition } from '../../src/components/chat/chatOpenTransition';
+import { runAfterFirstFrame } from '../../src/utils/deferStartup';
+
 import { getMotionScale, useEffectiveReduceMotion, useMotionScale } from '../../src/theme/perf';
 import { SupportAvatar } from '../../src/components/SupportAvatar';
 import { ChatContextMenu } from '../../src/components/chat/ChatContextMenu';
@@ -453,7 +453,11 @@ function useMessageSearch(
   useEffect(() => {
     const q = query.trim();
     if (!enabled || q.length < 2 || !chats.length) {
-      setState({ loading: false, progress: 0, hits: [] });
+      // Не публикуем новый пустой объект на каждый чат-апдейт: setState с новой
+      // ссылкой перерисовывал весь экран «Чаты» даже без активного поиска.
+      setState((prev) =>
+        prev.loading || prev.progress || prev.hits.length ? { loading: false, progress: 0, hits: [] } : prev,
+      );
       return;
     }
 
@@ -846,9 +850,6 @@ function SwipeChatRow(props: {
   // Длинный тап (контекстное меню) не перехватываем.
   const handleRowPress = () => {
     if (openRef.current || tx.value <= -actionWidth * 0.4) {
-      // ChatRow успевает зарегистрировать FLIP-переход в шапку ДО нашего onOpen;
-      // навигации не будет — снимаем pending, иначе аватарка спрячется до TTL 1.5с.
-      clearChatOpenTransition(chatIdRef.current);
       closeAndNotify();
       return;
     }
@@ -1222,7 +1223,6 @@ export function ChatsList() {
   const chats = useChats();
   const archivedQ = useArchivedChats();
   const subs = useMySubscriptions();
-  const channels = useChannels('');
   const stats = useStats();
   const qc = useQueryClient();
   const haptics = useHaptics();
@@ -1245,14 +1245,24 @@ export function ChatsList() {
   const chatsDataRef = useRef(chats.data);
   chatsDataRef.current = chats.data;
   useEffect(() => {
-    const list = chatsDataRef.current ?? [];
-    for (const chat of list) {
-      if (chat.encryption === 'e2e') continue;
-      void getServerChatKey(chat.id).catch(() => undefined);
-    }
-    // Ключи аккаунтов собеседников: из них выводится ключ пары для KMesh без Hub.
-    const me = useStore.getState().session?.username;
-    if (me && list.length) void cachePeerAccountKeys(list, me).catch(() => undefined);
+    // Тёплый старт ключей не нужен первому кадру: откладываем до конца перехода
+    // (TabSlide/push), иначе сетевые ответы chatKey/userAccountKey и обход kv
+    // конкурируют с монтированием списка и анимацией.
+    return runAfterFirstFrame(() => {
+      const list = chatsDataRef.current ?? [];
+      for (const chat of list) {
+        if (chat.encryption === 'e2e') continue;
+        void (async () => {
+          // Сначала локальный кэш: useChats уже мог запросить эти ключи,
+          // повторный сетевой запрос на каждый чат не нужен.
+          if (await peekServerChatKey(chat.id).catch(() => null)) return;
+          await getServerChatKey(chat.id).catch(() => undefined);
+        })();
+      }
+      // Ключи аккаунтов собеседников: из них выводится ключ пары для KMesh без Hub.
+      const me = useStore.getState().session?.username;
+      if (me && list.length) void cachePeerAccountKeys(list, me).catch(() => undefined);
+    }, 600);
     // transportOnline в зависимостях: после офлайн-старта недокачанные ключи
     // повторяются при появлении сети (reconnect сам по себе меняет только
     // содержимое чатов, а состав списка остаётся прежним).
@@ -1725,17 +1735,25 @@ export function ChatsList() {
     });
   }, [activeChats, subs.data, myUsername]);
 
+  // Стабильный «состав» списка для фоновых эффектов: WS-патч последнего
+  // сообщения/непрочитанных меняет массив на каждое событие, и эффекты ниже
+  // (прогрев лент, черновики, kMesh-подписки) перезапускались без нужды.
+  // Данные читаются через ref, зависимости — только состав списка.
+  const allChatsRef = useRef(allChats);
+  allChatsRef.current = allChats;
+  const allChatsSignature = useMemo(() => allChats.map((c) => c.id).join('\n'), [allChats]);
+
   /* ------------- фоновый прогрев: 8 прочитанных + 8 непрочитанных -------- */
   const preloadedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let cancelled = false;
-    const targets = allChats
-      .filter((chat) => chat.lastMessage && !preloadedRef.current.has(chat.id))
-      .slice(0, Math.min(8, Math.max(4, chatPage)));
-    if (!targets.length) return undefined;
-
     const timer = setTimeout(() => {
       void (async () => {
+        // Список читаем в момент срабатывания: за 5с ожидания могли прийти
+        // новые сообщения, а эффект по составу списка больше не перевзводится.
+        const targets = allChatsRef.current
+          .filter((chat) => chat.lastMessage && !preloadedRef.current.has(chat.id))
+          .slice(0, Math.min(8, Math.max(4, chatPage)));
         for (const chat of targets) {
           if (cancelled) return;
           // Открытый диалог важнее фонового прогрева: его первая страница
@@ -1776,17 +1794,22 @@ export function ChatsList() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [allChats, myUsername, chatPage]);
+    // Состав списка, а не объекты: иначе таймер 5с перевзводился на каждое
+    // WS-событие и прогрев не выполнялся вовсе. Список читаем из ref.
+  }, [allChatsSignature, myUsername, chatPage]);
 
   /* Черновики: залить накопленные pending с этого устройства и подтянуть
    * зашифрованные черновики с других устройств (превью «Черновик: …» в строках;
    * расшифровка — в draft layer chatState, Hub видит только шифротекст). */
   useEffect(() => {
-    if (!allChats.length) return;
-    const list = allChats.map((c) => ({ id: c.id, encryption: c.encryption }));
+    const all = allChatsRef.current;
+    if (!all.length) return;
+    const list = all.map((c) => ({ id: c.id, encryption: c.encryption }));
     void flushAllPendingDrafts(list).catch(() => undefined);
     void refreshMyDrafts(list).catch(() => undefined);
-  }, [allChats, transportOnline]);
+    // Состав списка: обновление последнего сообщения не повод заново обходить
+    // syncKv и перезапрашивать черновики (throttle в chatState всё равно 15с).
+  }, [allChatsSignature, transportOnline]);
 
   const activeIds = useMemo(() => new Set(allChats.map((c) => c.id)), [allChats]);
 
@@ -2059,11 +2082,16 @@ export function ChatsList() {
   }, [haptics]);
 
   const openChat = useCallback((c: Chat) => {
+    // Тёплый старт ДО навигации: метаданные, ключ и первая страница ленты уже
+    // в полёте, когда маршрут диалога монтируется (react-query дедуплицирует
+    // запросы по ключу) — диалог открывается с готовыми данными, а не ждёт сеть
+    // после первого рендера.
+    void prefetchChat(qc, c).catch(() => undefined);
     if (!transportOnline) {
       void requestKmeshHistory(crc16(new TextEncoder().encode(c.id)), 8);
     }
     router.push(chatHref(c, myUsername) as never);
-  }, [transportOnline]);
+  }, [transportOnline, qc, myUsername]);
 
   /** Сохранить историю и продублировать в store (серверная синхронизация). */
   const persistHistory = useCallback((next: SearchHistoryEntry[]) => {
@@ -2256,7 +2284,7 @@ export function ChatsList() {
     });
   }, []);
 
-  const unreadChats = activeChats.filter((c) => (c.unread ?? 0) > 0);
+  const unreadChats = useMemo(() => activeChats.filter((c) => (c.unread ?? 0) > 0), [activeChats]);
 
   const readAll = useCallback(async () => {
     if (!unreadChats.length || readingAll) return;
@@ -2590,6 +2618,12 @@ export function ChatsList() {
     return chatFolders.folders.find((f) => f.id === activeFolderId) ?? null;
   }, [activeFolderId, chatFolders.folders]);
 
+  // Переиспользование объектов строк по ключу: FlashList (RLV DataProvider)
+  // сравнивает строки по ССЫЛКЕ (rowHasChanged r1 !== r2). Новый объект на
+  // каждый пересчёт заставлял перерисовывать все видимые ячейки при любом
+  // обновлении списка (WS-патч, инвалидация, разморозка после диалога).
+  // Кэш возвращает прежний объект, если чат/секция не изменились.
+  const chatRowsCacheRef = useRef<Map<string, ChatListRow>>(new Map());
   const chatRows = useMemo<ChatListRow[]>(() => {
     const filtered =
       activeFolder && activeFolder.id !== ALL_FOLDER_ID
@@ -2604,14 +2638,31 @@ export function ChatsList() {
     const restAll = sorted.filter((c) => !isPinned(c.id));
     // Телеграм-подобная пагинация: сначала 30 строк, остальное по скроллу.
     const rest = restAll.slice(0, Math.max(0, chatPage - pinnedList.length));
-    const rows: ChatListRow[] = [];
+    const raw: ChatListRow[] = [];
     if (pinnedList.length) {
-      rows.push({ kind: 'section', title: 'Закреплённые', count: pinnedList.length });
-      pinnedList.forEach((chat) => rows.push({ kind: 'chat', chat }));
+      raw.push({ kind: 'section', title: 'Закреплённые', count: pinnedList.length });
+      pinnedList.forEach((chat) => raw.push({ kind: 'chat', chat }));
     }
     if (rest.length) {
-      rest.forEach((chat) => rows.push({ kind: 'chat', chat }));
+      rest.forEach((chat) => raw.push({ kind: 'chat', chat }));
     }
+    const prevCache = chatRowsCacheRef.current;
+    const nextCache = new Map<string, ChatListRow>();
+    const rows = raw.map((row): ChatListRow => {
+      const key = chatListKey(row);
+      const prev = prevCache.get(key);
+      let kept: ChatListRow = row;
+      if (prev && prev.kind === row.kind) {
+        if (row.kind === 'section' && prev.kind === 'section') {
+          if (prev.title === row.title && prev.count === row.count) kept = prev;
+        } else if (row.kind === 'chat' && prev.kind === 'chat' && prev.chat === row.chat) {
+          kept = prev;
+        }
+      }
+      nextCache.set(key, kept);
+      return kept;
+    });
+    chatRowsCacheRef.current = nextCache;
     return rows;
   }, [allChats, isPinned, chatPage, activeFolder, folderContextOf]);
 
@@ -2655,7 +2706,7 @@ export function ChatsList() {
     if (transportOnline) return undefined;
     const un = onKmeshFeed((event) => {
       for (const entry of event.entries) {
-        const chat = allChats.find((c) => crc16(new TextEncoder().encode(c.id)) === entry.chatRef);
+        const chat = allChatsRef.current.find((c) => crc16(new TextEncoder().encode(c.id)) === entry.chatRef);
         if (!chat || !entry.timestamp) continue;
         const at = entry.timestamp * 1000;
         const known = useStore.getState().chatPreviews[chat.id];
@@ -2696,12 +2747,14 @@ export function ChatsList() {
       un();
       clearInterval(timer);
     };
-  }, [allChats, transportOnline]);
+    // Список читаем через ref: пересоздание подписки на каждый WS-патч заново
+    // слало requestKmeshFeed (sync() при подписке) — шторм запросов в офлайне.
+  }, [transportOnline, qc]);
 
   useEffect(() => {
     if (transportOnline) return undefined;
     return onKmeshHistory((event) => {
-      const chat = allChats.find((c) => crc16(new TextEncoder().encode(c.id)) === event.chatRef);
+      const chat = allChatsRef.current.find((c) => crc16(new TextEncoder().encode(c.id)) === event.chatRef);
       if (!chat) return;
       // Hub отдаёт по kMesh только метаданные (текст зашифрован и в пакет не влезает).
       // Подставляем текст из уже сохранённой локальной ленты, а пустые заглушки не показываем.
@@ -2750,7 +2803,7 @@ export function ChatsList() {
         );
       });
     });
-  }, [allChats, qc, transportOnline]);
+  }, [qc, transportOnline]);
 
 
   const noChats = allChats.length === 0 && archivedChats.length === 0;
@@ -2803,10 +2856,16 @@ export function ChatsList() {
     () => ({ wide, selecting, selected, openRowId, pinned, mutedSet, myUsername, theme, reduced }),
     [wide, selecting, selected, openRowId, pinned, mutedSet, myUsername, theme, reduced],
   );
+  // Прогрев лент верхних чатов: по составу, а не по объектам — иначе каждый
+  // WS-патч заново читал кэш из IndexedDB на 5 чатов.
+  const topChatIdsSignature = useMemo(
+    () => allChats.slice(0, 5).map((chat) => chat.id).filter(Boolean).join('\n'),
+    [allChats],
+  );
   useEffect(() => {
-    const ids = allChats.slice(0, 5).map((chat) => chat?.id).filter((id) => Boolean(id));
+    const ids = topChatIdsSignature ? topChatIdsSignature.split('\n') : [];
     if (ids.length) void prefetchTopChats(ids);
-  }, [allChats]);
+  }, [topChatIdsSignature]);
 
   const renderChatRowRef = useRef<(info: { item: ChatListRow; index: number }) => React.ReactElement | null>(() => null);
   // Без анимаций появления: строки и секции рисуются сразу (см. выше).
@@ -3142,7 +3201,11 @@ export function ChatsList() {
             onScroll={onChatsListScroll}
             scrollEventThrottle={32}
             estimatedItemSize={86}
-            drawDistance={900}
+            // 600px (~7 строк) упреждающего рендера вместо 900 (~10): каждая
+            // строка — SwipeChatRow с двумя GestureDetector, шестью reanimated-
+            // стилями, Avatar и подпиской на черновики. Стартовый кадр и рециклинг
+            // дешевле; 600 всё ещё 2.4× дефолта FlashList (250).
+            drawDistance={600}
             // Секции и строки чатов переиспользуются в своих пулах: без этого
             // ячейка секции могла переехать в строку чата (и наоборот) и
             // пересобрать всё поддерево вместо смены пропсов.
@@ -4200,12 +4263,15 @@ export function ChatRow({
     if (noWarmUp) return;
     void prefetchChat(qc, chat);
   }, [qc, chat, noWarmUp]);
+  // Стабильная обёртка для ворклета жеста: сам warmUp меняется вместе с чатом,
+  // а жест не должен пересоздаваться на каждый рендер строки.
+  const warmUpRef = useRef(warmUp);
+  warmUpRef.current = warmUp;
+  const warmUpOnPress = React.useCallback(() => {
+    warmUpRef.current();
+  }, []);
   const peer = peerOf(chat, myUsername);
-  // FLIP-переход в шапку диалога: рамка аватарки для measureInWindow и флаг
-  // «переход этого чата в полёте» — аватарка строки прячется, пока шапка не долетит.
-  const avatarRef = React.useRef<View | null>(null);
   const openingRef = React.useRef(false);
-  const openTransitionHidden = useChatOpenTransition((s) => s.pending?.chatId === chat.id);
   const localPreview = useStore((s) => s.chatPreviews[chat.id]);
   // Черновик (> превью последнего сообщения, как в Telegram): локальный pending
   // или синхронизированный с другого устройства; нет ключа — «голое» «Черновик».
@@ -4287,48 +4353,10 @@ export function ChatRow({
     (typeof last?.delivered === 'boolean' || typeof last?.read === 'boolean');
 
   const handleOpen = () => {
-    if (openingRef.current) return;
-    openingRef.current = true;
-    const proceed = () => {
-      openingRef.current = false;
-      onOpen();
-    };
-    // Reduced-motion/облегчённый режим и аватарки-иконки (поддержка/избранное:
-    // в шапке у них другая картинка) — без перехода, как раньше.
-    if (getMotionScale() === 0 || chat.type === 'support' || chat.type === 'saved') {
-      proceed();
-      return;
-    }
-    const node = avatarRef.current;
-    if (!node?.measureInWindow) {
-      proceed();
-      return;
-    }
-    // Рамку снимаем ДО навигации (паттерн captureOrigin в transitionState),
-    // иначе шапка успеет смонтироваться раньше замера. measureInWindow на
-    // RN-web работает (getBoundingClientRect) — переход не гейтим по платформе.
-    let done = false;
-    const finish = (rect?: { x: number; y: number; w: number; h: number }) => {
-      if (done) return;
-      done = true;
-      if (rect && rect.w > 0 && rect.h > 0) {
-        const avatarInfo = peer?.avatar ?? chat.avatar ?? null;
-        beginChatOpenTransition({
-          chatId: chat.id,
-          rect,
-          avatarId: avatarInfo?.objectId ?? `name:${title}`,
-        });
-      }
-      proceed();
-    };
-    try {
-      node.measureInWindow((x, y, w, h) => finish(w > 0 && h > 0 ? { x, y, w, h } : undefined));
-    } catch {
-      proceed();
-      return;
-    }
-    // Замер никогда не пришёл (редкий native-бридж) — всё равно открываем чат.
-    setTimeout(() => finish(undefined), 120);
+    // FLIP-переход аватарки строки в шапку диалога убран: аватарка «прыгала»
+    // при открытии, а двойная анимация (переход экрана + полёт аватарки)
+    // только усиливала ощущение рванья. Открытие чата анимирует стек.
+    onOpen();
   };
 
   const webMenu =
@@ -4386,6 +4414,9 @@ export function ChatRow({
       .shouldCancelWhenOutside(true)
       .onBegin(() => {
         pressSV.value = withTiming(1, { duration: 90 });
+        // Префетч уже на касании, а не после router.push: к монтированию
+        // диалога данные и ключ в полёте (native).
+        runOnJS(warmUpOnPress)();
       })
       .onEnd((_event, success) => {
         if (!success) return;
@@ -4417,7 +4448,7 @@ export function ChatRow({
     const tapExt = swipeGesture ? tap.simultaneousWithExternalGesture(swipeGesture) : tap;
     const longPressExt = swipeGesture ? longPress.simultaneousWithExternalGesture(swipeGesture) : longPress;
     return Gesture.Exclusive(longPressExt, tapExt);
-  }, [pressSV, runRowTap, runRowLongPress, swipeGesture]);
+  }, [pressSV, runRowTap, runRowLongPress, warmUpOnPress, swipeGesture]);
   const pressOverlayStyle = useAnimatedStyle(() => ({ opacity: pressSV.value }));
 
   return (
@@ -4479,11 +4510,7 @@ export function ChatRow({
       ) : null}
 
       <View style={{ width: 54, height: 54 }}>
-        <View
-          ref={avatarRef as never}
-          collapsable={false}
-          style={openTransitionHidden ? { opacity: 0 } : undefined}
-        >
+        <View>
           {chat.type === 'support' ? (
             <SupportAvatar size={54} radius={tileRadius} />
           ) : chat.type === 'saved' ? (

@@ -4,8 +4,9 @@
  * Модель данных: Hub отдаёт `post_comments` под конкретным сообщением канала
  * плоским списком с метаданными ветки (parentCommentId/rootCommentId/depth/
  * repliesCount) и реакциями. Пост показываем карточкой сверху, комментарии
- * расшифровываем тем же серверным ключом чата; дерево (1–3 уровня) собирает UI,
- * длинные ветки сворачиваются в «Ещё N ответов».
+ * расшифровываем тем же серверным ключом чата; дерево любой глубины собирает
+ * UI (показ до 8 уровней, отступ растёт до 4), узлы сворачиваются по одному,
+ * а сортировка «Новые / Топ / Старые» переставляет каждый уровень.
  *
  * Реалтайм: Hub публикует `comment_added`/`comment_deleted`/`comment_reaction`;
  * диспетчер приложения инвалидирует кэш обсуждения, плюс страница обновляется
@@ -48,30 +49,24 @@ import { fromB64u, storage } from '../../crypto/core';
 import { CommentBubble } from './comments/CommentBubble';
 import { CommentsComposer } from './comments/CommentsComposer';
 import { PostCard } from './comments/PostCard';
-import { DateChip, DiscussionStart } from './comments/Pills';
+import { DateChip, DiscussionStart, SortTabs, ThreadToggle } from './comments/Pills';
 import {
   commentSearchText,
   commentsLabel,
   dayKey,
   dayLabel,
+  flattenCommentTree,
   loadCommentBody,
+  MAX_THREAD_INDENT,
   plural,
   type CommentBody,
   type CommentRow,
+  type CommentSort,
+  type CommentThreadItem,
   type ReplyTarget,
 } from './comments/model';
 
 export type { CommentRow } from './comments/model';
-
-/**
- * Строка обсуждения с ветками: корневой комментарий, его ответы (отступ по
- * глубине) и управляющие пилюли «ещё N ответов» / «свернуть». При активном
- * поиске дерево не строим — показываем плоские совпадения.
- */
-type ThreadItem =
-  | { key: string; kind: 'comment'; comment: CommentRow; depth: number }
-  | { key: string; kind: 'more'; rootId: string; hidden: number }
-  | { key: string; kind: 'less'; rootId: string };
 
 /** Один контроллер клавиатуры: KeyboardProvider в корне приложения. */
 const Avoider: React.ComponentType<any> =
@@ -165,6 +160,12 @@ export function CommentsScreen({
     [chat?.members],
   );
 
+  /** Идентичность канала для комментариев админов «от имени канала». */
+  const channelIdentity = React.useMemo(
+    () => ({ title: chat?.title ?? 'Канал', avatar: chat?.avatar ?? null }),
+    [chat?.title, chat?.avatar],
+  );
+
   /* -------------------------------------------------------------- состояние -- */
 
   const [text, setText] = React.useState('');
@@ -177,10 +178,32 @@ export function CommentsScreen({
   const [newCount, setNewCount] = React.useState(0);
   const [unreadId, setUnreadId] = React.useState<string | null>(null);
   const [reactors, setReactors] = React.useState<{ emoji?: string } | null>(null);
-  /** Развёрнутые ветки ответов: rootId → true (по умолчанию свёрнуты после 2). */
-  const [expandedThreads, setExpandedThreads] = React.useState<Record<string, boolean>>({});
+  /** Сортировка каждого уровня дерева: Новые / Топ / Старые. */
+  const [sort, setSort] = React.useState<CommentSort>('old');
+  /** Свёрнутые пользователем узлы: их поддеревья не попадают в плоский список. */
+  const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
+  /** Ветки, развёрнутые дальше лимита глубины («Продолжить ветку»). */
+  const [continued, setContinued] = React.useState<Set<string>>(() => new Set());
 
-  const listRef = React.useRef<FlashList<ThreadItem>>(null);
+  const toggleNode = React.useCallback((id: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const continueThread = React.useCallback((nodeId: string) => {
+    setContinued((prev) => {
+      if (prev.has(nodeId)) return prev;
+      const next = new Set(prev);
+      next.add(nodeId);
+      return next;
+    });
+  }, []);
+
+  const listRef = React.useRef<FlashList<CommentThreadItem>>(null);
   const nearBottomRef = React.useRef(true);
   const newCountRef = React.useRef(0);
   const prevLenRef = React.useRef(0);
@@ -219,60 +242,33 @@ export function CommentsScreen({
   const filtered = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return list;
-    return list.filter(
-      (comment) =>
-        comment.username.toLowerCase().includes(q) ||
-        (bodies[comment.id] ?? comment.text ?? '').toLowerCase().includes(q),
-    );
-  }, [list, searchQuery, bodies]);
+    return list.filter((comment) => {
+      const author = comment.asChannel ? channelIdentity.title : comment.username;
+      return (
+        author.toLowerCase().includes(q) ||
+        (bodies[comment.id] ?? comment.text ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [list, searchQuery, bodies, channelIdentity.title]);
 
-  const threadItems = React.useMemo<ThreadItem[]>(() => {
+  const threadItems = React.useMemo<CommentThreadItem[]>(() => {
+    // При активном поиске дерево не строим: плоские совпадения по всем строкам.
     if (searchQuery.trim()) {
-      return filtered.map((comment) => ({ key: comment.id, kind: 'comment' as const, comment, depth: 0 }));
+      return filtered.map((comment) => ({
+        key: comment.id,
+        kind: 'comment' as const,
+        comment,
+        depth: 0,
+        vdepth: 0,
+        hasChildren: false,
+        collapsed: false,
+        hiddenReplies: 0,
+      }));
     }
-    const roots: CommentRow[] = [];
-    const repliesByRoot = new Map<string, CommentRow[]>();
-    for (const comment of list) {
-      const rootId = comment.rootCommentId ?? comment.id;
-      const isReply = Boolean(comment.parentCommentId) && rootId !== comment.id;
-      if (!isReply) {
-        roots.push(comment);
-        continue;
-      }
-      const bucket = repliesByRoot.get(rootId) ?? [];
-      bucket.push(comment);
-      repliesByRoot.set(rootId, bucket);
-    }
-    const out: ThreadItem[] = [];
-    const used = new Set<string>();
-    for (const root of roots) {
-      out.push({ key: root.id, kind: 'comment', comment: root, depth: 0 });
-      used.add(root.id);
-      const replies = (repliesByRoot.get(root.id) ?? []).filter((c) => !used.has(c.id));
-      const expanded = Boolean(expandedThreads[root.id]);
-      // Свёрнутая ветка: корень + первые два ответа, остальное под «ещё N».
-      const shown = expanded ? replies : replies.slice(0, 2);
-      for (const reply of shown) {
-        out.push({
-          key: reply.id,
-          kind: 'comment',
-          comment: reply,
-          depth: Math.max(1, Math.min(reply.depth ?? 1, 3)),
-        });
-        used.add(reply.id);
-      }
-      const hidden = replies.length - shown.length;
-      if (hidden > 0) out.push({ key: `more:${root.id}`, kind: 'more', rootId: root.id, hidden });
-      else if (expanded && replies.length > 2) out.push({ key: `less:${root.id}`, kind: 'less', rootId: root.id });
-    }
-    // Ответ без корня в выдаче (лимит 500): не теряем строку.
-    for (const comment of list) {
-      if (!used.has(comment.id)) out.push({ key: comment.id, kind: 'comment', comment, depth: 0 });
-    }
-    return out;
-  }, [list, filtered, searchQuery, expandedThreads]);
+    return flattenCommentTree(list, { sort, collapsed, continued });
+  }, [list, filtered, searchQuery, sort, collapsed, continued]);
 
-  const count = comments.data ? list.length : post?.commentsCount ?? 0;
+  const count = comments.data ? Math.max(list.length, list[0]?.totalComments ?? 0) : post?.commentsCount ?? 0;
 
   // Первый непрочитанный: позиция по времени последнего открытия страницы.
   React.useEffect(() => {
@@ -475,9 +471,14 @@ export function CommentsScreen({
     ]);
   }, []);
 
-  const handleReply = React.useCallback((comment: CommentRow, body: string) => {
-    setReply({ username: comment.username, text: body, commentId: comment.id });
-  }, []);
+  const handleReply = React.useCallback(
+    (comment: CommentRow, body: string) => {
+      // Цитата подписывается тем же именем, что видно в строке: у админа — канал.
+      const username = comment.asChannel ? channelIdentity.title : comment.username;
+      setReply({ username, text: body, commentId: comment.id });
+    },
+    [channelIdentity.title],
+  );
 
   const openChatHint = (what: string) =>
     pushToast({
@@ -602,6 +603,11 @@ export function CommentsScreen({
               />
             </View>
             <DiscussionStart />
+            {list.length > 1 ? (
+              <View style={styles.sortRow}>
+                <SortTabs value={sort} onChange={setSort} />
+              </View>
+            ) : null}
           </>
         ) : null}
 
@@ -649,29 +655,33 @@ export function CommentsScreen({
                     estimatedItemSize={92}
                     keyExtractor={(item) => item.key}
                     renderItem={({ item, index }) => {
-                      if (item.kind === 'more' || item.kind === 'less') {
+                      if (item.kind === 'more') {
                         return (
-                          <Pressable
-                            onPress={() =>
-                              setExpandedThreads((prev) => ({ ...prev, [item.rootId]: item.kind === 'more' }))
-                            }
-                            accessibilityRole="button"
-                            accessibilityLabel={
-                              item.kind === 'more' ? `Показать ещё ${item.hidden} ответов` : 'Свернуть ответы'
-                            }
-                            style={({ pressed }) => [styles.threadToggle, { opacity: pressed ? 0.6 : 1 }]}
-                          >
-                            <Ionicons
-                              name={item.kind === 'more' ? 'chevron-down' : 'chevron-up'}
-                              size={13}
-                              color={theme.accent}
-                            />
-                            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
-                              {item.kind === 'more'
-                                ? `Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`
-                                : 'Свернуть ответы'}
-                            </Text>
-                          </Pressable>
+                          <ThreadToggle
+                            label={`Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`}
+                            indent={Math.min(item.depth + 1, MAX_THREAD_INDENT) * 12 + 40}
+                            onPress={() => toggleNode(item.nodeId)}
+                          />
+                        );
+                      }
+                      if (item.kind === 'continue') {
+                        return (
+                          <ThreadToggle
+                            label={`Продолжить ветку · ${item.hidden}`}
+                            icon="arrow-forward"
+                            indent={Math.min(item.depth + 1, MAX_THREAD_INDENT) * 12 + 40}
+                            onPress={() => continueThread(item.nodeId)}
+                          />
+                        );
+                      }
+                      if (item.kind === 'truncated') {
+                        return (
+                          <ThreadToggle
+                            label={`Ещё ${item.hidden} ${plural(item.hidden, 'ответ', 'ответа', 'ответов')}`}
+                            icon="refresh-outline"
+                            indent={16}
+                            onPress={() => void refetch()}
+                          />
                         );
                       }
                       const comment = item.comment;
@@ -691,6 +701,7 @@ export function CommentsScreen({
                         <CommentBubble
                           comment={comment}
                           chatId={chatId}
+                          channel={channelIdentity}
                           role={roles.get(comment.userId)}
                           myUserId={myUserId}
                           myUsername={myUsername}
@@ -699,9 +710,13 @@ export function CommentsScreen({
                           unread={comment.id === unreadId}
                           searchQuery={searchQuery}
                           depth={item.depth}
+                          vdepth={item.vdepth}
+                          hasChildren={item.hasChildren}
+                          collapsed={item.collapsed}
                           onDelete={confirmDelete}
                           onReply={handleReply}
                           onToggleReaction={toggleReaction}
+                          onToggleCollapse={toggleNode}
                           onDecoded={handleDecoded}
                         />
                       );
@@ -791,15 +806,7 @@ const styles = StyleSheet.create({
   empty: { alignItems: 'center', gap: 6, paddingVertical: 30, paddingHorizontal: 18 },
   state: { alignItems: 'center', gap: 8, paddingVertical: 26, paddingHorizontal: 18 },
   retry: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 6 },
-  threadToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    alignSelf: 'flex-start',
-    marginLeft: 42,
-    paddingVertical: 5,
-    paddingHorizontal: 4,
-  },
+  sortRow: { paddingHorizontal: 12, paddingTop: 2, paddingBottom: 4 },
   secret: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 26, paddingHorizontal: 16 },
   newPill: {
     position: 'absolute',

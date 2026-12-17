@@ -14,6 +14,7 @@ import { deflateSync, inflateSync } from 'fflate';
 import { gcm } from '@noble/ciphers/aes';
 import { sha256 } from '@noble/hashes/sha2';
 import { ApiError, getSession } from '../data/api';
+import { getMeshLinkState } from '../call/meshLinkState';
 import { fromB64, toB64, utf8Decode, utf8Encode } from '../crypto/core';
 import { randomBytes } from '../crypto/random';
 import { decodeEnvelope, encodeEnvelope, SCHEME_SESSION } from '../kmesh/v2/envelope';
@@ -425,11 +426,29 @@ export function meshHttpAvailable(): boolean {
 }
 
 /**
+ * Идёт ли текущий путь до шлюза через LoRa-хоп: тот же разбор gi/lp из INFO
+ * модуля, что у voiceMesh.meshVoicePath. 0 без LoRa или 254 (модуль сам шлюз) —
+ * ESP-NOW; первый хоп LoRa (1) или LoRa где-то на пути — LoRa. Нет свежих
+ * данных — считаем, что LoRa нет (обычный путь).
+ */
+export function meshPathUsesLora(): boolean {
+  const state = getMeshLinkState();
+  if (!state) return false;
+  if ((state.gwIface === 0 && !state.loraPath) || state.gwIface === 254) return false;
+  return state.gwIface === 1 || Boolean(state.loraPath);
+}
+
+/**
  * Выполнить API-запрос через mesh. Возвращает null, если туннель недоступен, запрос слишком велик
  * или истёк таймаут — вызывающий покажет обычную сетевую ошибку.
  */
 export async function meshHttpFetch(path: string, init: RequestInit = {}, opts: { voice?: boolean } = {}): Promise<MeshHttpResponse | null> {
   const method = String(init.method || 'GET').toUpperCase();
+  // Лента по LoRa не отправляется: страница до 24 КБ — это минуты эфира в узком
+  // LoRa-канале. Экран показывает сохранённую первую страницу и честное
+  // состояние «Лента по kMesh недоступна на LoRa» (feed.tsx). ESP-NOW и
+  // интернет-путь продолжают работать как раньше.
+  if (method === 'GET' && /^\/v1\/feed(\?|$)/.test(path) && meshPathUsesLora()) return null;
   // Класс срочности: сообщения/чат HIGH, файловые куски LOW, фоновые опросы LOWEST.
   // Голосовые части не должны стоять за bulk-очередью (mesh-part иначе LOW).
   const priority = opts.voice ? MESH_PRIORITY.high : priorityForPath(path, method);

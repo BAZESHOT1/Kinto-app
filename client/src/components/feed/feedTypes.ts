@@ -75,9 +75,38 @@ export interface FeedPost {
   poll?: FeedPoll;
   createdAt?: string;
   commentsCount?: number;
+  /** Просмотры поста (message_views): Hub считает по уникальным зрителям. */
+  views?: number;
   reactions: FeedReaction[];
   /** Всего реакций (Hub отдаёт только топ-3 группы): для честного «+N». */
   reactionsTotal?: number;
+}
+
+/** Совпадение поиска по постам каналов (GET /v1/feed/search). */
+export interface FeedSearchPost {
+  id: string;
+  chatId: string;
+  channel: FeedChannel;
+  /** Окно текста вокруг совпадения (сервер уже обрезал). */
+  snippet: string;
+  createdAt?: string;
+  subscribed?: boolean;
+}
+
+/** Совпадение поиска по самим каналам. */
+export interface FeedSearchChannel {
+  id: string;
+  title: string;
+  username?: string;
+  subscribers?: number;
+  subscribed?: boolean;
+  snippet?: string;
+  avatarRef?: AvatarInfo | null;
+}
+
+export interface FeedSearchResults {
+  posts: FeedSearchPost[];
+  channels: FeedSearchChannel[];
 }
 
 /** Страница ленты: посты + opaque-курсор следующей страницы. */
@@ -334,6 +363,7 @@ export function normalizeFeedPost(value: unknown): FeedPost | null {
   const poll = isObj(pollRaw) || pollRaw === true ? { ...(pollQuestion ? { question: pollQuestion } : {}) } : undefined;
   const reactions = normalizeReactions(value.reactions ?? value.reactionSummary ?? value.reaction_summary);
   const reactionsTotal = firstNumber(value.reactionsTotal, value.reactions_total);
+  const views = firstNumber(value.views, value.viewsCount, value.views_count, value.viewCount, value.view_count);
   // Пустой пост не показываем: карточка без текста, медиа и опроса бесполезна,
   // а полный контент всё равно открывается только переходом в канал.
   if (!text && !caption && !media && !poll) return null;
@@ -348,9 +378,77 @@ export function normalizeFeedPost(value: unknown): FeedPost | null {
     ...(poll ? { poll } : {}),
     ...(createdAt ? { createdAt } : {}),
     ...(commentsCount !== undefined ? { commentsCount } : {}),
+    ...(views !== undefined ? { views } : {}),
     reactions,
     ...(reactionsTotal !== undefined ? { reactionsTotal } : {}),
   };
+}
+
+/**
+ * Результаты поиска ленты: { posts: [...], channels: [...] }.
+ * Как и страница ленты, форма не контрактная: всё лишнее отбрасывается,
+ * пост без id или текста не показывается.
+ */
+export function normalizeFeedSearch(value: unknown): FeedSearchResults {
+  const src = isObj(value) ? value : {};
+  const rawPosts = Array.isArray(src.posts) ? src.posts : Array.isArray(src.items) ? src.items : [];
+  const rawChannels = Array.isArray(src.channels) ? src.channels : [];
+
+  const posts: FeedSearchPost[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawPosts) {
+    if (!isObj(raw)) continue;
+    const id = firstString(raw.id, raw.messageId, raw.message_id, raw.postId, raw.post_id);
+    if (!id || seen.has(id)) continue;
+    const channel = normalizeChannel(raw.channel ?? raw.chat ?? raw.author, raw);
+    const chatId = firstString(raw.chatId, raw.chat_id, raw.channelId, raw.channel_id, channel.id) ?? channel.id;
+    const snippet = firstString(raw.snippet, raw.text, raw.preview, raw.body) ?? '';
+    if (!snippet) continue;
+    seen.add(id);
+    posts.push({
+      id,
+      chatId,
+      channel,
+      snippet,
+      ...(firstString(raw.createdAt, raw.created_at, raw.date) ? { createdAt: firstString(raw.createdAt, raw.created_at, raw.date) } : {}),
+      ...(firstBool(raw.subscribed, raw.isSubscribed, raw.is_subscribed) !== undefined
+        ? { subscribed: firstBool(raw.subscribed, raw.isSubscribed, raw.is_subscribed) }
+        : {}),
+    });
+  }
+
+  const channels: FeedSearchChannel[] = [];
+  const seenChannels = new Set<string>();
+  for (const raw of rawChannels) {
+    if (!isObj(raw)) continue;
+    const id = firstString(raw.id, raw.chatId, raw.chat_id);
+    const title = firstString(raw.title, raw.name, raw.username);
+    if (!id || !title || seenChannels.has(id)) continue;
+    seenChannels.add(id);
+    const usernameRaw = firstString(raw.username, raw.handle)?.replace(/^@+/, '');
+    channels.push({
+      id,
+      title,
+      ...(usernameRaw ? { username: usernameRaw } : {}),
+      ...(firstNumber(raw.subscribers, raw.subscribersCount, raw.subscribers_count, raw.membersCount) !== undefined
+        ? {
+            subscribers: firstNumber(
+              raw.subscribers,
+              raw.subscribersCount,
+              raw.subscribers_count,
+              raw.membersCount,
+            ),
+          }
+        : {}),
+      ...(firstBool(raw.subscribed, raw.isSubscribed, raw.is_subscribed) !== undefined
+        ? { subscribed: firstBool(raw.subscribed, raw.isSubscribed, raw.is_subscribed) }
+        : {}),
+      ...(firstString(raw.snippet, raw.description) ? { snippet: firstString(raw.snippet, raw.description) } : {}),
+      avatarRef: normalizeAvatarRef(raw.avatarRef ?? raw.avatar_ref ?? raw.avatar ?? raw.photo),
+    });
+  }
+
+  return { posts, channels };
 }
 
 /** Страница целиком: массив постов или объект с posts/items/feed/data и курсором. */

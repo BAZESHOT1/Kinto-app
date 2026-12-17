@@ -40,7 +40,7 @@ import {
 } from './mediaCache';
 import { useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
-import { openMediaViewer } from '../media/mediaViewerBus';
+import { openMediaViewer, type MediaViewerRect } from '../media/mediaViewerBus';
 import { MediaViewer, viewerItemIdForMessage, type MediaViewerItem } from '../media/MediaViewer';
 import {
   cacheServerTranscript,
@@ -445,8 +445,9 @@ type MediaImageProps = {
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
-  /** undefined — картинка некликабельна (GIF: тап ничего не делает, действия в hold-меню). */
-  onPress?: (uri: string) => void;
+  /** undefined — картинка некликабельна (GIF: тап ничего не делает, действия в hold-меню).
+   *  rect — кадр миниатюры в координатах окна для анимации открытия/возврата просмотрщика. */
+  onPress?: (uri: string, rect?: MediaViewerRect) => void;
   width?: number;
 };
 
@@ -484,6 +485,8 @@ function MediaImageInner({
   const playSlot = usePlaySlot(animated && visible);
   // Экономия трафика: без нажатия картинку не качаем (из кэша и локальное превью — можно сразу).
   const saverActive = useDataSaverActive();
+  // Кадр миниатюры для анимации возврата из просмотрщика: меряем в момент нажатия.
+  const pressRef = React.useRef<View>(null);
 
   // Локальное превью живёт до готовности серверного файла: после подтверждения
   // отправки previewUri пропадает, а картинка не должна мигать.
@@ -541,7 +544,10 @@ function MediaImageInner({
   const known = item.file?.width && item.file?.height ? item.file.width / item.file.height : null;
   const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / (known ?? aspect)));
 
-  const canDownload = Boolean(item.file?.id) && !uploading;
+  // Готовое медиа уже в кэше/скачано: индикатор загрузки больше не нужен,
+  // остаётся чистая миниатюра (пока грузится/на паузе/ошибка — как раньше).
+  const mediaReady = dl.phase === 'ready' || Boolean(dl.uri) || Boolean(cachedUri);
+  const canDownload = Boolean(item.file?.id) && !uploading && !mediaReady;
   const onDownloadPress = () => {
     if (dl.phase === 'downloading') {
       dl.pause();
@@ -652,7 +658,17 @@ function MediaImageInner({
   return (
     <View style={{ width, height }}>
       <Pressable
-        onPress={() => onPress(uri)}
+        ref={pressRef}
+        onPress={() => {
+          const node = pressRef.current;
+          if (!node) {
+            onPress(uri);
+            return;
+          }
+          node.measureInWindow((x, y, w, h) => {
+            onPress(uri, w > 0 && h > 0 ? { x, y, width: w, height: h } : undefined);
+          });
+        }}
         accessibilityRole="imagebutton"
         accessibilityLabel="Открыть фотографию"
         style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
@@ -685,6 +701,8 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   const posterKey = mediaCacheKey(item) ?? item.id;
   const [poster, setPoster] = React.useState<string | null>(() => getVideoPoster(posterKey));
   const saveOnReadyRef = React.useRef(false);
+  // Кадр карточки для анимации возврата из просмотрщика.
+  const pressRef = React.useRef<View>(null);
 
   const loader: MediaLoader = React.useCallback((o) => loadMediaFile(item, o), [item]);
   const sizeOk = (item.file?.size ?? 0) <= AUTO_VIDEO_MAX_BYTES;
@@ -768,7 +786,9 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
           poster: poster ?? undefined,
           style: { width: '100%', height: 190, display: 'block', backgroundColor: '#000' },
         })}
-        <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+        {dl.phase !== 'ready' ? (
+          <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+        ) : null}
       </View>
     );
   }
@@ -776,19 +796,30 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   return (
     <View style={{ width, height: 190 }}>
       <Pressable
+        ref={pressRef}
         onPress={() => {
-          // В чате с просмотрщиком видео открывается в общей ленте медиа;
-          // без хоста остаётся inline-плеер (web) или сохранение (native).
-          if (openMediaViewer({ id: viewerItemIdForMessage(item) })) return;
-          if (web && sourceUrl) {
-            setPlayRequested(true);
+          const openOrFallback = (rect?: MediaViewerRect) => {
+            // В чате с просмотрщиком видео открывается в общей ленте медиа;
+            // без хоста остаётся inline-плеер (web) или сохранение (native).
+            if (openMediaViewer({ id: viewerItemIdForMessage(item), rect })) return;
+            if (web && sourceUrl) {
+              setPlayRequested(true);
+              return;
+            }
+            if (dl.phase === 'ready') {
+              void dl.save();
+              return;
+            }
+            dl.start();
+          };
+          const node = pressRef.current;
+          if (!node) {
+            openOrFallback();
             return;
           }
-          if (dl.phase === 'ready') {
-            void dl.save();
-            return;
-          }
-          dl.start();
+          node.measureInWindow((x, y, w, h) => {
+            openOrFallback(w > 0 && h > 0 ? { x, y, width: w, height: h } : undefined);
+          });
         }}
         accessibilityRole="button"
         accessibilityLabel={dl.phase === 'ready' ? 'Воспроизвести видео' : 'Загрузить видео'}
@@ -823,7 +854,9 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
           ) : null}
         </View>
       </Pressable>
-      <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+      {dl.phase !== 'ready' ? (
+        <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+      ) : null}
     </View>
   );
 }
@@ -1491,8 +1524,8 @@ export function MediaMessage({
             // живут в hold-меню по долгому нажатию (как у стикеров).
             isGifFile(item.file)
               ? undefined
-              : (uri) => {
-                  if (!openMediaViewer({ id: viewerItemIdForMessage(item), uri })) {
+              : (uri, rect) => {
+                  if (!openMediaViewer({ id: viewerItemIdForMessage(item), uri, rect })) {
                     // Нет хоста просмотрщика (например, вложения в другом контексте) — локальный просмотр.
                     setViewerUri(uri);
                   }

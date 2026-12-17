@@ -21,7 +21,8 @@ import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
-import { meshVoiceEngine, meshVoiceMaxSeconds, meshVoicePath, meshVoiceToWav, MESH_VOICE_MIME } from '../../data/voiceMesh';
+import { meshVoiceEngine, meshVoiceMaxSeconds, meshVoicePath, meshVoiceToWav, MESH_VOICE_MIME, pcm16ToWav } from '../../data/voiceMesh';
+import { MESH_RATE } from '../../call/meshCodecs';
 import { createVoiceLeveler } from '../../call/voiceDsp';
 import { useCallStore } from '../../call/callStore';
 import { useStore } from '../../state/useStore';
@@ -317,7 +318,298 @@ function supported(): boolean {
   return typeof navigator !== 'undefined' && typeof MediaRecorder !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
 }
 
+/* ------------------------------------------- живая расшифровка во время записи --- */
+/**
+ * Пока идёт запись для kMesh (без интернета), уже сказанное расшифровывается
+ * на устройстве и показывается под таймером:
+ *  - web: уже скачанная Whisper-модель по чанкам PCM из самой записи
+ *    (transcribeVoice); если модели нет — SpeechRecognition браузера;
+ *  - native: файловый on-device распознаватель (transcribeVoice по WAV-чанкам),
+ *    без второго захвата микрофона.
+ * Чанки не перекрываются и идут строго по одному: на слабом устройстве лучше
+ * отстать, чем захлебнуться. Нет движка/разрешения/модели — текста нет (честно).
+ */
+const LIVE_CHUNK_SECONDS = 8;
+const LIVE_MIN_CHUNK_SECONDS = 1;
+const LIVE_FINISH_TIMEOUT_MS = 6000;
+
+interface LiveTranscript {
+  pushPcm(pcm: Int16Array): void;
+  /** Дождаться хвоста и отдать весь распознанный текст. */
+  finish(): Promise<string>;
+  cancel(): void;
+}
+
+interface WebSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+function webSpeechCtor(): (new () => WebSpeechRecognition) | null {
+  const g = globalThis as unknown as {
+    SpeechRecognition?: new () => WebSpeechRecognition;
+    webkitSpeechRecognition?: new () => WebSpeechRecognition;
+  };
+  return g.SpeechRecognition ?? g.webkitSpeechRecognition ?? null;
+}
+
+/** Язык распознавателя по локали приложения; пусто — дефолт движка. */
+function liveLang(): string {
+  const l = (useStore.getState().locale ?? '').toLowerCase();
+  if (l.startsWith('ru')) return 'ru-RU';
+  if (l.startsWith('en')) return 'en-US';
+  return '';
+}
+
+/** Нативный модуль распознавания (лениво, под try/catch): нужен только для проверки разрешения. */
+type NativeSpeechModule = { getPermissionsAsync(): Promise<{ granted: boolean }> };
+function nativeSpeechModule(): NativeSpeechModule | null {
+  if (Platform.OS === 'web') return null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('expo-speech-recognition') as { ExpoSpeechRecognitionModule?: NativeSpeechModule };
+    return mod.ExpoSpeechRecognitionModule ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Живое распознавание микрофона браузером (не трогает PCM записи). */
+function liveRecognizer(onText: (text: string) => void): LiveTranscript | null {
+  const Ctor = webSpeechCtor();
+  if (!Ctor) return null;
+  let rec: WebSpeechRecognition | null = null;
+  let finalText = '';
+  let interim = '';
+  let stopped = false;
+  const read = () => `${finalText} ${interim}`.replace(/\s+/g, ' ').trim();
+  try {
+    rec = new Ctor();
+    const lang = liveLang();
+    if (lang) rec.lang = lang;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.onresult = (event) => {
+      // Браузер отдаёт накопительный список: пересчитываем целиком, без двойного счёта.
+      let nextFinal = '';
+      let nextInterim = '';
+      for (let i = 0; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (!result) continue;
+        const piece = result[0]?.transcript ?? '';
+        if (result.isFinal) nextFinal += ` ${piece}`;
+        else nextInterim += ` ${piece}`;
+      }
+      finalText = nextFinal.replace(/\s+/g, ' ').trim();
+      interim = nextInterim.replace(/\s+/g, ' ').trim();
+      onText(read());
+    };
+    rec.onerror = () => {
+      stopped = true;
+    };
+    rec.onend = () => {
+      // continuous браузер рвёт сам по тишине: продолжаем, пока идёт запись.
+      if (stopped) return;
+      try {
+        rec?.start();
+      } catch {
+        stopped = true;
+      }
+    };
+    rec.start();
+  } catch {
+    return null;
+  }
+  return {
+    pushPcm: () => {},
+    finish: () =>
+      new Promise<string>((resolve) => {
+        stopped = true;
+        try {
+          rec?.stop();
+        } catch {
+          /* уже остановлен */
+        }
+        setTimeout(() => resolve(read()), 800);
+      }),
+    cancel: () => {
+      stopped = true;
+      try {
+        rec?.abort();
+      } catch {
+        /* уже остановлен */
+      }
+    },
+  };
+}
+
+/** Чанковая расшифровка PCM записи через transcribeVoice (whisper на web, on-device на native). */
+function liveChunked(onText: (text: string) => void): LiveTranscript {
+  const buffered: Int16Array[] = [];
+  let samples = 0;
+  let text = '';
+  let busy = false;
+  let closed = false;
+  let discarded = false;
+  // Один id на запись: чанки переиспользуют запись кэша расшифровок, а не плодят её.
+  const sessionId = `voice-live-${Date.now().toString(36)}`;
+  const append = (piece: string) => {
+    if (discarded) return;
+    const clean = piece.trim();
+    if (!clean) return;
+    text = `${text} ${clean}`.replace(/\s+/g, ' ').trim();
+    onText(text);
+  };
+  const take = (): Int16Array => {
+    const all = new Int16Array(samples);
+    let off = 0;
+    for (const chunk of buffered) {
+      all.set(chunk, off);
+      off += chunk.length;
+    }
+    buffered.length = 0;
+    samples = 0;
+    return all;
+  };
+  const transcribeChunk = async (pcm: Int16Array): Promise<void> => {
+    const wav = pcm16ToWav(pcm);
+    const item: ViewMessage = {
+      id: sessionId,
+      seq: 0,
+      senderUsername: '',
+      mine: true,
+      createdAt: '',
+      kind: 'media',
+      delivered: false,
+      failed: false,
+      pending: false,
+      file: { id: 'inline', key: '', name: 'voice-live.wav', mime: 'audio/wav', size: wav.length, data: toB64u(wav) },
+    };
+    const result = await transcribeVoice(item);
+    append(result.text);
+  };
+  const run = async (): Promise<void> => {
+    if (busy || closed) return;
+    if (samples < LIVE_MIN_CHUNK_SECONDS * MESH_RATE) return;
+    busy = true;
+    try {
+      await transcribeChunk(take());
+    } catch {
+      /* движок недоступен/сбой чанка: молчим, следующий чанк попробует снова */
+    } finally {
+      busy = false;
+      if (!closed && samples >= LIVE_CHUNK_SECONDS * MESH_RATE) void run();
+    }
+  };
+  return {
+    pushPcm: (pcm) => {
+      if (closed) return;
+      buffered.push(pcm);
+      samples += pcm.length;
+      if (!busy && samples >= LIVE_CHUNK_SECONDS * MESH_RATE) void run();
+    },
+    finish: async () => {
+      closed = true;
+      const deadline = Date.now() + LIVE_FINISH_TIMEOUT_MS;
+      while (busy && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      if (!busy && samples >= LIVE_MIN_CHUNK_SECONDS * MESH_RATE) {
+        busy = true;
+        try {
+          await transcribeChunk(take());
+        } catch {
+          /* хвост не распознался — уже распознанное остаётся */
+        } finally {
+          busy = false;
+        }
+      }
+      return text;
+    },
+    cancel: () => {
+      closed = true;
+      discarded = true;
+      buffered.length = 0;
+      samples = 0;
+    },
+  };
+}
+
+/**
+ * Живая расшифровка записи: решение о движке принимается асинхронно (проба модели/
+ * разрешения), а PCM до этого копится в буфере (≤60 с). Если движка нет — буфер
+ * выбрасывается, текста не появляется.
+ */
+function createLiveTranscript(onText: (text: string) => void): LiveTranscript {
+  const buffered: Int16Array[] = [];
+  let bufferedSamples = 0;
+  let inner: LiveTranscript | null = null;
+  let cancelled = false;
+  /** Движок уже выбран (или признан недоступным): новые PCM больше не копим. */
+  let decided = false;
+  const init = (async () => {
+    try {
+      if (Platform.OS === 'web') {
+        // Сначала уже скачанная Whisper-модель: она гарантированно локальная.
+        // Браузерный SpeechRecognition — запасной вариант: он не обещает
+        // on-device обработку (Chrome может слать звук в облако сервиса),
+        // а у Kinto звук не должен уходить в сеть.
+        if ((await getTranscriptionModelStatus()) === 'ready') {
+          inner = liveChunked(onText);
+          return;
+        }
+        if (webSpeechCtor()) inner = liveRecognizer(onText);
+        return;
+      }
+      const support = await getTranscriptionSupport();
+      if (!support.available) return;
+      // Разрешение проверяем, но НЕ спрашиваем: системный диалог во время записи недопустим.
+      const mod = nativeSpeechModule();
+      if (!mod) return;
+      const perm = await mod.getPermissionsAsync().catch(() => null);
+      if (!perm?.granted) return;
+      inner = liveChunked(onText);
+    } catch {
+      inner = null;
+    } finally {
+      decided = true;
+      if (cancelled) inner?.cancel();
+      else if (inner) for (const pcm of buffered) inner.pushPcm(pcm);
+      buffered.length = 0;
+      bufferedSamples = 0;
+    }
+  })();
+  return {
+    pushPcm: (pcm) => {
+      if (cancelled) return;
+      if (inner) inner.pushPcm(pcm);
+      else if (!decided && bufferedSamples < 60 * MESH_RATE) {
+        // Движок ещё пробуется: держим не больше минуты звука.
+        buffered.push(pcm);
+        bufferedSamples += pcm.length;
+      }
+    },
+    finish: async () => {
+      await init.catch(() => undefined);
+      return inner ? inner.finish() : '';
+    },
+    cancel: () => {
+      cancelled = true;
+      buffered.length = 0;
+      inner?.cancel();
+    },
+  };
+}
+
 /* ------------------------------------------------------------------ кнопка */
+/** Черновик голосового с уже распознанным текстом (живая расшифровка записи по kMesh). */
+export type VoiceDraftFile = PickedFile & { liveTranscript?: string };
+
 export function VoiceRecorder({
   onSend,
   onDraft,
@@ -328,7 +620,7 @@ export function VoiceRecorder({
 }: {
   onSend: (file: PickedFile) => void;
   /** Прерванная (или зафиксированная) запись: черновик у экрана чата — НЕ отправляется сама. */
-  onDraft?: (file: PickedFile) => void;
+  onDraft?: (file: VoiceDraftFile) => void;
   onError?: (message: string) => void;
   disabled?: boolean;
   /** Интернет: 60 минут; kMesh: 60 секунд (по LoRa-пути — 30). */
@@ -343,6 +635,15 @@ export function VoiceRecorder({
   const [seconds, setSeconds] = React.useState(0);
   const [cancelHint, setCancelHint] = React.useState(false);
   const [lockHint, setLockHint] = React.useState(false);
+  /** Живая расшифровка текущей записи (kMesh): показывается под таймером. */
+  const [liveText, setLiveText] = React.useState('');
+  /** Последний живой текст синхронно: finish решает по нему, нужен ли черновик, не дожидаясь чанка. */
+  const liveTextRef = React.useRef('');
+  const setLiveTextTracked = React.useCallback((text: string) => {
+    liveTextRef.current = text;
+    setLiveText(text);
+  }, []);
+  const liveRef = React.useRef<LiveTranscript | null>(null);
   const engineRef = React.useRef<Engine | null>(null);
   const startingRef = React.useRef<Promise<void> | null>(null);
   const phaseRef = React.useRef(phase);
@@ -404,18 +705,34 @@ export function VoiceRecorder({
       setCancelHint(false);
       setLockHint(false);
       if (!engine) {
+        liveRef.current?.cancel();
+        liveRef.current = null;
+        setLiveTextTracked('');
         finishingRef.current = false;
         return;
       }
+      let live: LiveTranscript | null = null;
       try {
         await startingRef.current?.catch(() => undefined);
+        // Живую расшифровку забираем только после старта: движок мог создаться в
+        // его then-колбэке уже после нажатия «стоп» (иначе она осталась бы сиротой).
+        live = liveRef.current;
+        liveRef.current = null;
+        const liveHasText = Boolean(liveTextRef.current.trim());
+        liveTextRef.current = '';
+        setLiveText('');
         const file = await engine.stop(mode === 'cancel');
-        if (mode === 'cancel') return;
+        if (mode === 'cancel') {
+          live?.cancel();
+          return;
+        }
         if (!file) {
+          live?.cancel();
           if (mode === 'send' || mode === 'preview') onError?.('Запись пустая — попробуйте ещё раз');
           return;
         }
         if (elapsed < MIN_SECONDS) {
+          live?.cancel();
           useStore.getState().pushToast({ kind: 'info', message: 'Слишком короткая запись' });
           return;
         }
@@ -426,13 +743,32 @@ export function VoiceRecorder({
         // По LoRa голосовое идёт минуты: не отправляем молча, а показываем черновик
         // с выбором «текстом» (быстро) или «голосовым» (явное согласие).
         const loraDraft = mesh && (mode === 'send' || mode === 'preview') && Boolean(onDraftRef.current) && meshVoicePath() === 'lora';
-        const wantsDraft = mode === 'draft' || loraDraft || ((mode === 'send' || mode === 'preview') && meshOnly && (await transcriptionReady()));
+        // Уже показанный живой текст сам доказывает, что расшифровка работает:
+        // без него решает прежняя проба модели.
+        let wantsDraft = mode === 'draft' || loraDraft || (meshOnly && liveHasText);
+        if (!wantsDraft && (mode === 'draft' || loraDraft || ((mode === 'send' || mode === 'preview') && meshOnly))) {
+          wantsDraft = await transcriptionReady();
+        }
+        // Ждём хвост расшифровки только когда черновик действительно будет:
+        // иначе обычная отправка не должна стоять лишние секунды.
+        let liveFinal = '';
+        if (live) {
+          if (wantsDraft) {
+            liveFinal = await Promise.race([
+              live.finish().catch(() => ''),
+              new Promise<string>((resolve) => setTimeout(() => resolve(''), LIVE_FINISH_TIMEOUT_MS)),
+            ]);
+          } else {
+            live.cancel();
+          }
+        }
+        wantsDraft = wantsDraft || Boolean(liveFinal.trim());
         if (!wantsDraft) {
           onSend(file);
         } else {
           const draft = onDraftRef.current;
           if (draft) {
-            draft(file);
+            draft({ ...file, ...(liveFinal.trim() ? { liveTranscript: liveFinal.trim() } : {}) });
             useStore.getState().pushToast({
               kind: 'info',
               message:
@@ -448,12 +784,13 @@ export function VoiceRecorder({
           }
         }
       } catch {
+        live?.cancel();
         if (mode !== 'cancel') onError?.('Не удалось подготовить голосовое сообщение');
       } finally {
         finishingRef.current = false;
       }
     },
-    [elapsedSec, mesh, onError, onSend, transcriptionReady],
+    [elapsedSec, mesh, onError, onSend, setLiveTextTracked, transcriptionReady],
   );
   finishRef.current = finish;
 
@@ -492,10 +829,23 @@ export function VoiceRecorder({
         message: `По LoRa голосовое идёт минуты: запись до ${meshCap} с. После записи можно отправить текстом`,
       });
     }
-    const engine = mesh ? meshVoiceEngine(onInt, meshCap) : Platform.OS === 'web' ? webEngine(onInt) : nativeEngine(onInt);
+    const engine = mesh
+      ? meshVoiceEngine(
+          onInt,
+          meshCap,
+          // Живая расшифровка только когда отправка точно пойдёт по kMesh (нет интернета):
+          // с интернетом голосовое уходит обычным путём и черновик-текст не предлагается.
+          mesh && !useStore.getState().transportOnline ? (pcm) => liveRef.current?.pushPcm(pcm) : undefined,
+        )
+      : Platform.OS === 'web'
+        ? webEngine(onInt)
+        : nativeEngine(onInt);
     engineRef.current = engine;
     finishingRef.current = false;
     warnedRef.current = { meshCap: false, size: false };
+    liveRef.current?.cancel();
+    liveRef.current = null;
+    setLiveTextTracked('');
     setPhase('holding');
     setSeconds(0);
     setCancelHint(false);
@@ -509,6 +859,9 @@ export function VoiceRecorder({
           return;
         }
         startedAtRef.current = nowMs();
+        // Микрофон уже наш: теперь можно поднимать живое распознавание, не соревнуясь
+        // с записью за разрешение. PCM до этого момента просто пропущен.
+        if (mesh && !useStore.getState().transportOnline) liveRef.current = createLiveTranscript(setLiveTextTracked);
         // Таймер по performance.now, а не по числу тиков: в фоне interval душится,
         // и счётчик расходился бы с реальной длительностью записи.
         timerRef.current = setInterval(() => {
@@ -533,16 +886,21 @@ export function VoiceRecorder({
       },
       () => {
         engineRef.current = null;
+        liveRef.current?.cancel();
+        liveRef.current = null;
+        setLiveTextTracked('');
         setPhase('idle');
         onError?.(Platform.OS === 'web' ? 'Нет доступа к микрофону — разрешите запись звука в браузере' : 'Нет доступа к микрофону — разрешите его в настройках');
       },
     );
-  }, [disabled, elapsedSec, haptic, maxSeconds, mesh, onError]);
+  }, [disabled, elapsedSec, haptic, maxSeconds, mesh, onError, setLiveTextTracked]);
 
   // Размонтирование посреди записи (смена чата и т.п.) — тоже спасти в черновик, а не выбросить.
   React.useEffect(
     () => () => {
       stopTimer();
+      liveRef.current?.cancel();
+      liveRef.current = null;
       const eng = engineRef.current;
       engineRef.current = null;
       if (!eng) return;
@@ -625,6 +983,15 @@ export function VoiceRecorder({
       {mesh ? (
         <Text style={{ color: nearMeshCap ? theme.danger : theme.textSecondary, fontSize: 10, lineHeight: 12, marginTop: 1 }} numberOfLines={1}>
           до {meshCap} с по kMesh
+        </Text>
+      ) : null}
+      {/* Живая расшифровка сказанного (только когда движок реально доступен): под таймером. */}
+      {liveText ? (
+        <Text
+          style={{ color: theme.textSecondary, fontSize: 10, lineHeight: 12, marginTop: 1, maxWidth: 150, textAlign: 'center' }}
+          numberOfLines={2}
+        >
+          {liveText}
         </Text>
       ) : null}
     </View>
@@ -730,7 +1097,7 @@ export function VoiceDraftChip({
   onDelete,
   onSendText,
 }: {
-  file: PickedFile;
+  file: VoiceDraftFile;
   onSend: () => void;
   onDelete: () => void;
   /** kMesh-черновик → текст: расшифровать локально и отправить обычным текстовым путём (быстро по mesh). */
@@ -757,9 +1124,12 @@ export function VoiceDraftChip({
   const isMeshDraft = file.mime === MESH_VOICE_MIME;
   const onSendTextRef = React.useRef(onSendText);
   onSendTextRef.current = onSendText;
+  // Живая расшифровка, пришедшая вместе с черновиком: сразу показываем её текстом
+  // (редактируемым), чтобы человек видел сказанное и мог отправить текстом.
+  const liveTranscript = (file.liveTranscript ?? '').trim();
   const [offerReady, setOfferReady] = React.useState(false);
-  const [textMode, setTextMode] = React.useState(false);
-  const [draftText, setDraftText] = React.useState('');
+  const [textMode, setTextMode] = React.useState(Boolean(liveTranscript) && Boolean(onSendText));
+  const [draftText, setDraftText] = React.useState(liveTranscript);
   const [transcribing, setTranscribing] = React.useState<TranscribeProgress['stage'] | null>(null);
   const [downloadPct, setDownloadPct] = React.useState<number | undefined>(undefined);
   const transcribingRef = React.useRef(false);
@@ -768,8 +1138,9 @@ export function VoiceDraftChip({
   React.useEffect(() => {
     if (prevFileRef.current === file) return;
     prevFileRef.current = file;
-    setTextMode(false);
-    setDraftText('');
+    const live = (file.liveTranscript ?? '').trim();
+    setTextMode(Boolean(live) && Boolean(onSendTextRef.current));
+    setDraftText(live);
     setTranscribing(null);
     setDownloadPct(undefined);
     setOfferReady(false);

@@ -14,8 +14,19 @@ import { toB64 } from '../../../crypto/core';
 /**
  * Строка комментария: data-слой может сразу положить расшифрованный `text`,
  * а оптимистичная отправка — готовое тело `localBody` (с цитатой ответа).
+ * `asChannel`/`isPostAuthor`/`totalComments` Hub отдаёт дополнительно к
+ * базовому контракту ChannelComment, поэтому они объявлены здесь, а не в api.ts.
  */
-export type CommentRow = ChannelComment & { text?: string; localBody?: CommentBody };
+export type CommentRow = ChannelComment & {
+  text?: string;
+  localBody?: CommentBody;
+  /** Автор — владелец/админ канала: подписывается именем и аватаром канала. */
+  asChannel?: boolean;
+  /** Комментарий оставил автор исходного поста (OP). */
+  isPostAuthor?: boolean;
+  /** Сколько всего комментариев в ветке (до серверного лимита 500). */
+  totalComments?: number;
+};
 
 /**
  * Цель ответа в композере. Hub хранит ветку через `parent_comment_id`
@@ -181,4 +192,215 @@ export function plural(n: number, one: string, few: string, many: string): strin
 /** «12 комментариев» для шапки. */
 export function commentsLabel(n: number): string {
   return `${n} ${plural(n, 'комментарий', 'комментария', 'комментариев')}`;
+}
+
+/* --------------------------------------------------- дерево обсуждения -- */
+
+/**
+ * Сортировка веток: `old` — как пришло с Hub (по времени), `new` — свежие
+ * сверху, `top` — по «оценке» (реакции + ответы). Дерево сортируется на
+ * каждом уровне, как в Reddit.
+ */
+export type CommentSort = 'new' | 'top' | 'old';
+
+/** Максимальная логическая глубина показа (дальше «Продолжить ветку»). */
+export const MAX_THREAD_DEPTH = 8;
+/** После четвёртого уровня отступ не растёт: строки остаются читаемыми. */
+export const MAX_THREAD_INDENT = 4;
+
+export interface CommentTreeNode {
+  comment: CommentRow;
+  children: CommentTreeNode[];
+  /** Все потомки без самого узла. */
+  size: number;
+}
+
+/** Сумма всех реакций комментария (реакции и есть «счёт»). */
+export function commentReactionsTotal(comment: CommentRow): number {
+  return (comment.reactions ?? []).reduce((sum, r) => sum + (Number(r.count) || 0), 0);
+}
+
+/** Оценка для сортировки «Топ»: реакции + ответы. */
+export function commentScore(comment: CommentRow): number {
+  return commentReactionsTotal(comment) + (comment.repliesCount ?? 0);
+}
+
+function timeOf(comment: CommentRow): number {
+  const value = Date.parse(comment.createdAt);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function comparator(sort: CommentSort): (a: CommentRow, b: CommentRow) => number {
+  if (sort === 'new') return (a, b) => timeOf(b) - timeOf(a) || a.id.localeCompare(b.id);
+  if (sort === 'top') {
+    return (a, b) =>
+      commentScore(b) - commentScore(a) || timeOf(a) - timeOf(b) || a.id.localeCompare(b.id);
+  }
+  return (a, b) => timeOf(a) - timeOf(b) || a.id.localeCompare(b.id);
+}
+
+/**
+ * Дерево из плоского списка Hub по parentCommentId. Узлы без родителя в
+ * выдаче (лимит 500) становятся корнями, циклы из битых данных не теряются.
+ * `size` каждого узла считается итеративно: глубина дерева не ограничена.
+ */
+export function buildCommentTree(list: CommentRow[], sort: CommentSort = 'old'): CommentTreeNode[] {
+  const nodes = new Map<string, CommentTreeNode>();
+  for (const comment of list) nodes.set(comment.id, { comment, children: [], size: 0 });
+  const roots: CommentTreeNode[] = [];
+  for (const comment of list) {
+    const node = nodes.get(comment.id)!;
+    const parentId = comment.parentCommentId;
+    const parent = parentId && parentId !== comment.id ? nodes.get(parentId) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+
+  const cmp = comparator(sort);
+  roots.sort((a, b) => cmp(a.comment, b.comment));
+  for (const node of nodes.values()) {
+    if (node.children.length > 1) node.children.sort((a, b) => cmp(a.comment, b.comment));
+  }
+
+  // Битые связи/циклы: узел, до которого не дошли от корней, показываем корнем.
+  const reachable = new Set<string>();
+  const queue = [...roots];
+  while (queue.length) {
+    const node = queue.pop()!;
+    if (reachable.has(node.comment.id)) continue;
+    reachable.add(node.comment.id);
+    for (const child of node.children) queue.push(child);
+  }
+  for (const node of nodes.values()) if (!reachable.has(node.comment.id)) roots.push(node);
+
+  // Размеры поддеревьев: итеративный post-order, стек не растёт от глубины.
+  const sized = new Set<string>();
+  for (const root of roots) {
+    const stack: Array<{ node: CommentTreeNode; phase: 0 | 1 }> = [{ node: root, phase: 0 }];
+    while (stack.length) {
+      const top = stack[stack.length - 1]!;
+      if (top.phase === 0) {
+        top.phase = 1;
+        if (sized.has(top.node.comment.id)) {
+          stack.pop();
+          continue;
+        }
+        sized.add(top.node.comment.id);
+        for (const child of top.node.children) stack.push({ node: child, phase: 0 });
+      } else {
+        stack.pop();
+        top.node.size = top.node.children.reduce((n, child) => n + 1 + child.size, 0);
+      }
+    }
+  }
+  return roots;
+}
+
+/**
+ * Плоский список строк для FlashList: комментарии, «Ещё N ответов» у
+ * свёрнутых узлов, «Продолжить ветку» после лимита глубины и общий остаток
+ * за серверным лимитом. Рекурсии по компонентам нет — только чистый обход.
+ */
+export type CommentThreadItem =
+  | {
+      key: string;
+      kind: 'comment';
+      comment: CommentRow;
+      /** Логическая глубина (данные и «Продолжить ветку»). */
+      depth: number;
+      /** Визуальная глубина: отступ и число линий, максимум MAX_THREAD_INDENT. */
+      vdepth: number;
+      hasChildren: boolean;
+      collapsed: boolean;
+      hiddenReplies: number;
+    }
+  | { key: string; kind: 'more'; nodeId: string; depth: number; hidden: number }
+  | { key: string; kind: 'continue'; nodeId: string; depth: number; hidden: number }
+  | { key: string; kind: 'truncated'; hidden: number };
+
+export interface FlattenOptions {
+  sort?: CommentSort;
+  /** Свёрнутые пользователем узлы: их поддеревья не попадают в список. */
+  collapsed?: ReadonlySet<string>;
+  /** Ветки, развёрнутые дальше лимита глубины («Продолжить ветку»). */
+  continued?: ReadonlySet<string>;
+  maxDepth?: number;
+  maxIndent?: number;
+}
+
+export function flattenCommentTree(
+  list: CommentRow[],
+  options: FlattenOptions = {},
+): CommentThreadItem[] {
+  const {
+    sort = 'old',
+    collapsed,
+    continued,
+    maxDepth = MAX_THREAD_DEPTH,
+    maxIndent = MAX_THREAD_INDENT,
+  } = options;
+  const roots = buildCommentTree(list, sort);
+  const out: CommentThreadItem[] = [];
+  const visited = new Set<string>();
+
+  for (const root of roots) {
+    const stack: Array<{ node: CommentTreeNode; depth: number; forced: boolean }> = [
+      { node: root, depth: 0, forced: false },
+    ];
+    while (stack.length) {
+      const entry = stack.pop()!;
+      const { node, depth } = entry;
+      if (visited.has(node.comment.id)) continue;
+      visited.add(node.comment.id);
+      const hasChildren = node.children.length > 0;
+      const isCollapsed = hasChildren && Boolean(collapsed?.has(node.comment.id));
+      const vdepth = Math.min(depth, maxIndent);
+      out.push({
+        key: node.comment.id,
+        kind: 'comment',
+        comment: node.comment,
+        depth,
+        vdepth,
+        hasChildren,
+        collapsed: isCollapsed,
+        hiddenReplies: isCollapsed ? node.size : 0,
+      });
+      if (!hasChildren) continue;
+      if (isCollapsed) {
+        out.push({
+          key: `more:${node.comment.id}`,
+          kind: 'more',
+          nodeId: node.comment.id,
+          depth,
+          hidden: node.size,
+        });
+        continue;
+      }
+      const forced = entry.forced || Boolean(continued?.has(node.comment.id));
+      if (depth >= maxDepth && !forced) {
+        out.push({
+          key: `continue:${node.comment.id}`,
+          kind: 'continue',
+          nodeId: node.comment.id,
+          depth,
+          hidden: node.size,
+        });
+        continue;
+      }
+      // LIFO: кладём детей в обратном порядке, чтобы вышли в порядке сортировки.
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i]!, depth: depth + 1, forced });
+      }
+    }
+  }
+
+  // Строки, не попавшие в дерево, уже подняты корнями в buildCommentTree;
+  // сюда не доходят только потомки свёрнутых/продолженных узлов.
+
+  // Серверный лимит 500: Hub отдал общий счётчик, показываем честный остаток.
+  const total = list.find((c) => typeof c.totalComments === 'number')?.totalComments;
+  if (typeof total === 'number' && total > list.length) {
+    out.push({ key: 'truncated', kind: 'truncated', hidden: total - list.length });
+  }
+  return out;
 }

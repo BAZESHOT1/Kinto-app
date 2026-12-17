@@ -27,6 +27,7 @@ import { openMediaViewer } from '../media/mediaViewerBus';
 import { viewerItemIdForMessage } from '../media/MediaViewer';
 import { roleColor } from './roles';
 import { ReactionRow } from './ReactionRow';
+import { BUBBLE_MEDIA_RADIUS, BUBBLE_RADIUS, bubblePalette } from './bubbleTokens';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -82,6 +83,8 @@ function AlbumTile({
   const dl = useMediaDownload(loader, {
     auto: !message.localPreview && Boolean(message.file?.id) && visible && !saverActive && (!video || sizeOk),
   });
+  // Плитка уже готова (кэш/скачано): индикатор загрузки убираем совсем.
+  const mediaReady = dl.phase === 'ready' || Boolean(dl.uri) || Boolean(cachedUri);
 
   // Постер видео в плитке (только web: <video>+canvas): native без
   // expo-video-thumbnails кадр не достаёт и остаётся иконка + play.
@@ -104,6 +107,7 @@ function AlbumTile({
 
   const uri = message.localPreview ?? dl.uri ?? cachedUri;
   const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
+  const uploadPct = Math.round(Math.max(0, Math.min(1, message.uploadProgress ?? 0)) * 100);
 
   // Сообщаем URI наверх один раз на значение: onLoaded пересоздаётся на каждый рендер.
   const reportedRef = React.useRef<string | null>(null);
@@ -198,11 +202,14 @@ function AlbumTile({
           </View>
         ) : null}
         {uploading ? (
-          <View style={[StyleSheet.absoluteFillObject, styles.tileOverlay]}>
-            <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800' }}>
-              {Math.round(Math.max(0, Math.min(1, message.uploadProgress ?? 0)) * 100)}%
-            </Text>
-          </View>
+          <>
+            <View style={[StyleSheet.absoluteFillObject, styles.tileOverlay]}>
+              <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800' }}>{uploadPct}%</Text>
+            </View>
+            <View style={styles.tileProgressTrack}>
+              <View style={[styles.tileProgressFill, { width: `${Math.max(4, uploadPct)}%` }]} />
+            </View>
+          </>
         ) : null}
         {video ? (
           <View style={styles.playBadge}>
@@ -210,7 +217,7 @@ function AlbumTile({
           </View>
         ) : null}
       </Pressable>
-      {message.file?.id && !uploading ? (
+      {message.file?.id && !uploading && !mediaReady ? (
         <MediaDownloadButton
           phase={dl.phase}
           progress={dl.progress}
@@ -302,15 +309,17 @@ export function MediaAlbum({
     return Array.from(map.values());
   }, [messages]);
 
+  // Та же палитра, что у обычного пузыря: альбом не выпадает из дизайна.
+  const palette = bubblePalette(theme, { mine, post });
   // Длительность видео (если в альбоме есть видео) недоступна без загрузки — показываем только фото.
   return (
     <MotiView
       from={reduced || !animateEnter ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: mine ? 14 : 8 }}
       animate={{ opacity: 1, translateY: 0 }}
       transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.enterSpring}
-      style={[styles.row, mine && !post ? styles.rowMine : null, post && { justifyContent: 'center' as const }]}
+      style={[styles.row, mine && !post ? styles.rowMine : null]}
     >
-      {!mine && !post ? (
+      {!mine ? (
         <View style={styles.albumAvatar}>
           <Avatar
             name={(asChannel ? channelTitle : sender) || '?'}
@@ -320,66 +329,77 @@ export function MediaAlbum({
           />
         </View>
       ) : null}
-      <View
-        style={[
-          styles.content,
-          { maxWidth: post ? '100%' : mine ? '86%' : '76%' },
-          post ? { alignItems: 'center' as const } : mine ? { alignItems: 'flex-end' as const } : { alignItems: 'flex-start' as const },
-        ]}
-      >
-        {(asChannel || sender) && (!mine || post) ? (
-          <View style={styles.whoRow}>
-            {asChannel ? <Ionicons name="megaphone" size={12} color={theme.accent} /> : null}
-            <Text
-              style={{ color: asChannel ? theme.accent : roleColor(theme, role), fontSize: post ? 13 : 12.5, fontWeight: '700' }}
-              numberOfLines={1}
-            >
-              {asChannel ? channelTitle : sender}
-            </Text>
+      <View style={[styles.content, { maxWidth: post ? '100%' : mine ? '86%' : '78%' }]}>
+        <View
+          style={[
+            styles.bubble,
+            { borderRadius: BUBBLE_RADIUS, backgroundColor: palette.background, borderColor: palette.border },
+          ]}
+        >
+          {(asChannel || sender) && (!mine || post) ? (
+            <View style={styles.whoRow}>
+              {asChannel ? <Ionicons name="megaphone" size={12} color={theme.accent} /> : null}
+              <Text
+                style={{ color: asChannel ? theme.accent : roleColor(theme, role), fontSize: post ? 13 : 12.5, fontWeight: '700' }}
+                numberOfLines={1}
+              >
+                {asChannel ? channelTitle : sender}
+              </Text>
+            </View>
+          ) : null}
+
+          <View ref={gridRef} style={[styles.grid, { width: albumW, gap }]}>
+            {messages.map((m) => (
+              <AlbumTile
+                key={`${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`}
+                message={m}
+                size={tile}
+                radius={BUBBLE_MEDIA_RADIUS}
+                onLoaded={(key, uri) =>
+                  setUris((prev) => (prev[key] === uri ? prev : { ...prev, [key]: uri }))
+                }
+                onOpen={(id) => setViewer({ id })}
+                onLongPress={
+                  onOpenMenu
+                    ? () => {
+                        if (gridRef.current) gridRef.current.measureInWindow((x, y, width, height) => onOpenMenu({ x, y, width, height }));
+                        else onOpenMenu({ x: 0, y: 120, width: albumW, height: albumW });
+                      }
+                    : undefined
+                }
+              />
+            ))}
           </View>
-        ) : null}
 
-        <View ref={gridRef} style={[styles.grid, { width: albumW, gap }]}>
-          {messages.map((m) => (
-            <AlbumTile
-              key={`${m.id}:${m.file?.id ?? ''}:${m.file?.key ?? ''}`}
-              message={m}
-              size={tile}
-              radius={10}
-              onLoaded={(key, uri) =>
-                setUris((prev) => (prev[key] === uri ? prev : { ...prev, [key]: uri }))
-              }
-              onOpen={(id) => setViewer({ id })}
-              onLongPress={
-                onOpenMenu
-                  ? () => {
-                      if (gridRef.current) gridRef.current.measureInWindow((x, y, width, height) => onOpenMenu({ x, y, width, height }));
-                      else onOpenMenu({ x: 0, y: 120, width: albumW, height: albumW });
-                    }
-                  : undefined
-              }
-            />
-          ))}
-        </View>
+          {first?.caption ? (
+            <Text style={{ color: palette.text, fontSize: 15, lineHeight: 20, paddingHorizontal: 6, paddingTop: 6 }}>
+              {first.caption}
+            </Text>
+          ) : null}
 
-        <View style={[styles.metaRow, post ? { justifyContent: 'center' } : mine ? { justifyContent: 'flex-end' } : null]}>
-          {viewsCount != null ? (
-            <>
-              <Ionicons name="eye-outline" size={12} color={theme.textSecondary} />
-              <Text style={{ color: theme.textSecondary, fontSize: 11 }}>{viewsCount}</Text>
-            </>
-          ) : null}
-          <Text style={{ color: theme.textSecondary, fontSize: 10.5 }}>
-            {fmtTime(last?.createdAt ?? first?.createdAt ?? '')}
-          </Text>
-          {last?.pending ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
-          {!last?.pending && last?.mine ? (
-            <Ionicons name={last.read ? 'checkmark-done' : 'checkmark'} size={14} color={last.read ? theme.accent : theme.textSecondary} />
-          ) : null}
+          <View style={[styles.metaRow, { justifyContent: 'flex-end' }]}>
+            {viewsCount != null ? (
+              <>
+                <Ionicons name="eye-outline" size={12} color={palette.meta} />
+                <Text style={{ color: palette.meta, fontSize: 11 }}>{viewsCount}</Text>
+              </>
+            ) : null}
+            <Text style={{ color: palette.meta, fontSize: 10.5 }}>
+              {fmtTime(last?.createdAt ?? first?.createdAt ?? '')}
+            </Text>
+            {last?.pending ? <Ionicons name="time-outline" size={11} color={theme.warning} /> : null}
+            {!last?.pending && last?.mine ? (
+              <Ionicons
+                name={last.read ? 'checkmark-done' : 'checkmark'}
+                size={14}
+                color={last.read ? palette.tickRead : palette.tickSent}
+              />
+            ) : null}
+          </View>
         </View>
 
         {reactions.length ? (
-          <ReactionRow reactions={reactions} align={mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress ? (e) => onReactionPress(e, first) : undefined} />
+          <ReactionRow reactions={reactions} align={post || !mine ? 'flex-start' : 'flex-end'} onPress={onReactionPress ? (e) => onReactionPress(e, first) : undefined} />
         ) : null}
 
         {onOpenComments ? (
@@ -390,7 +410,7 @@ export function MediaAlbum({
             hitSlop={6}
             style={({ pressed }) => [
               styles.commentsRow,
-              post ? { justifyContent: 'center' } : mine ? { justifyContent: 'flex-end' } : null,
+              post || !mine ? { justifyContent: 'flex-start' } : { justifyContent: 'flex-end' },
               { opacity: pressed ? 0.65 : 1 },
             ]}
           >
@@ -410,13 +430,17 @@ export function MediaAlbum({
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', paddingHorizontal: 6, marginTop: 8 },
   rowMine: { justifyContent: 'flex-end' },
-  content: { maxWidth: '86%' },
+  content: { maxWidth: '86%', flexShrink: 1 },
   albumAvatar: { marginRight: 6, marginTop: 2, alignSelf: 'flex-start' },
-  whoRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 4, paddingHorizontal: 2 },
+  // Пузырь вокруг сетки: тот же радиус/рамка/паддинг, что у медиа-пузыря.
+  bubble: { padding: 5, borderWidth: 1, minWidth: 0 },
+  whoRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 4, paddingHorizontal: 6, paddingTop: 2 },
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   tileCenter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   tileOverlay: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(5,9,15,0.42)' },
   tileGatedOverlay: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(5,9,15,0.42)', gap: 3, paddingHorizontal: 4 },
+  tileProgressTrack: { position: 'absolute', left: 4, right: 4, bottom: 4, height: 3, borderRadius: 2, backgroundColor: 'rgba(0,0,0,0.4)', overflow: 'hidden' },
+  tileProgressFill: { height: 3, borderRadius: 2, backgroundColor: '#FFFFFF' },
   playBadge: {
     position: 'absolute',
     right: 6,
@@ -428,7 +452,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4, paddingHorizontal: 2 },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4, paddingHorizontal: 6, paddingBottom: 1 },
   reactRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 3, paddingHorizontal: 2 },
   reaction: {
     flexDirection: 'row',

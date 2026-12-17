@@ -25,6 +25,14 @@
  * качества/размера для русского; tiny остаётся автозапасом: если base не
  * загрузилась (сеть/отсутствующие файлы), пайплайн повторяется с tiny.
  *
+ * УСКОРЕНИЕ (GPU): если браузер умеет WebGPU (navigator.gpu + адаптер с
+ * shader-f16), Whisper исполняется на GPU в fp16 через WebGPU-провайдер
+ * onnxruntime-web (encoder 41.3 МиБ + decoder_merged 104.7 МиБ ≈ 149 МиБ первой
+ * загрузки). Иначе и при любой ошибке GPU-сессии остаётся WASM q8 (~76 МиБ) на
+ * CPU. Нейродвижка (NPU) в браузере нет: WebNN не используется, а системный
+ * распознаватель речи есть только на native (transcribe.ts) и сам решает,
+ * какие ускорители устройства задействовать.
+ *
  * КАК ИМЕННО грузится модуль (CSP!): раньше тут был `new Function('u','return import(u)')`
  * — Function-конструктор требует 'unsafe-eval' в CSP, которого в проде нет (nginx отдаёт
  * только 'wasm-unsafe-eval'), и загрузка падала EvalError'ом. Теперь модуль грузит
@@ -86,6 +94,35 @@ let pipelinePromise: Promise<AsrPipeline> | null = null;
 let modelStatus: TranscriptionModelStatus = 'not-downloaded';
 /** Пайплайн уже успешно загружен в этой сессии (modelStatus='ready' может дать и проба кэша). */
 let pipelineReady = false;
+/** Движок этой сессии: WebGPU (fp16, GPU) или WASM (q8, CPU). */
+let activeBackend: 'webgpu' | 'wasm' | null = null;
+/** WebGPU уже подвёл в этой сессии: не пробуем снова, чтобы не качать fp16-модель повторно. */
+let webgpuBlocked = false;
+let webgpuProbe: Promise<boolean> | null = null;
+
+type GpuAdapterLike = { features: { has: (feature: string) => boolean } };
+type GpuLike = { requestAdapter: () => Promise<GpuAdapterLike | null> };
+
+/**
+ * Доступен ли WebGPU-бэкенд для Whisper: navigator.gpu + адаптер + shader-f16.
+ * shader-f16 обязателен: ORT исполняет fp16-активации только с этой фичей, а
+ * fp32-модель (~290 МиБ) для первой загрузки слишком велика. Нет WebGPU —
+ * остаётся прежний WASM q8 (работает везде).
+ */
+async function webgpuUsable(): Promise<boolean> {
+  if (webgpuBlocked) return false;
+  webgpuProbe ??= (async () => {
+    try {
+      const gpu = (navigator as unknown as { gpu?: GpuLike }).gpu;
+      if (!gpu) return false;
+      const adapter = await gpu.requestAdapter();
+      return Boolean(adapter?.features.has('shader-f16'));
+    } catch {
+      return false;
+    }
+  })();
+  return webgpuProbe;
+}
 
 /* ------------------------------------- CSP-дружелюбная загрузка +esm-модуля --- */
 
@@ -218,24 +255,42 @@ function loadPipeline(onProgress?: TranscribeProgressFn): Promise<AsrPipeline> {
       }
     };
 
-    // device: 'wasm' — явный WASM-провайдер ort (не WebGPU/WebGL и не cpu-JS fallback);
-    // dtype 'q8' — квантованные ONNX как в репозиториях Xenova (для wasm это и дефолт
-    // transformers.js: DEFAULT_DEVICE_DTYPE_MAPPING wasm→q8; проставлено явно).
-    const create = (modelId: string) =>
+    // device/dtype: WebGPU исполняет модель на GPU (fp16-веса ONNX), WASM — явный
+    // CPU-провайдер ort с квантованными q8 (для wasm это дефолт transformers.js:
+    // DEFAULT_DEVICE_DTYPE_MAPPING wasm→q8; проставлено явно).
+    const create = (modelId: string, device: 'webgpu' | 'wasm', dtype: 'fp16' | 'q8') =>
       mod.pipeline('automatic-speech-recognition', modelId, {
-        device: 'wasm',
-        dtype: 'q8',
+        device,
+        dtype,
         progress_callback: aggregate,
       });
+
+    // 1) GPU: WebGPU + fp16, только если браузер реально это умеет. Любая ошибка
+    // (недостающая операция в EP, лимиты адаптера, драйвер) откатывает на WASM
+    // ниже: расшифровка не должна ломаться из-за ускорения.
+    if (await webgpuUsable()) {
+      try {
+        const transcriber = await create(MODEL_ID, 'webgpu', 'fp16');
+        activeBackend = 'webgpu';
+        pipelineReady = true;
+        modelStatus = 'ready';
+        return transcriber as unknown as AsrPipeline;
+      } catch {
+        webgpuBlocked = true;
+      }
+    }
+
+    // 2) CPU: прежний WASM q8.
+    activeBackend = 'wasm';
     try {
-      const transcriber = await create(MODEL_ID);
+      const transcriber = await create(MODEL_ID, 'wasm', 'q8');
       pipelineReady = true;
       modelStatus = 'ready';
       return transcriber as unknown as AsrPipeline;
     } catch {
       // Основная модель не загрузилась (сеть/файлы/память) — автомат-повтор меньшей tiny.
       try {
-        const transcriber = await create(FALLBACK_MODEL_ID);
+        const transcriber = await create(FALLBACK_MODEL_ID, 'wasm', 'q8');
         pipelineReady = true;
         modelStatus = 'ready';
         return transcriber as unknown as AsrPipeline;
@@ -259,7 +314,8 @@ function loadPipeline(onProgress?: TranscribeProgressFn): Promise<AsrPipeline> {
 /**
  * Статус модели без загрузки пайплайна (для kMesh-подсказок/UI): сессионное
  * состояние загрузки → проба Cache Storage ('transformers-cache', ключи —
- * remoteURL вида …/Xenova/whisper-base/resolve/main/onnx/…_quantized.onnx).
+ * remoteURL вида …/Xenova/whisper-base/resolve/main/onnx/…_quantized.onnx или
+ * …_fp16.onnx для GPU-пути).
  * Лучшая попытка: нет Cache API — 'unavailable', файлов в кэше нет — 'not-downloaded'.
  */
 export async function getTranscriptionModelStatus(): Promise<TranscriptionModelStatus> {
@@ -270,11 +326,14 @@ export async function getTranscriptionModelStatus(): Promise<TranscriptionModelS
     const cache = await caches.open('transformers-cache');
     const keys = await cache.keys();
     const urls = keys.map((k) => k.url);
-    const has = (model: string, file: string) => urls.some((u) => u.includes(`${model}/`) && u.includes(file));
+    // Файлы одного пайплайна: WASM q8 (_quantized) или WebGPU fp16 (_fp16).
+    const has = (model: string, files: string[]) =>
+      urls.some((u) => u.includes(`${model}/`) && files.some((f) => u.includes(f)));
+    const encoders = ['encoder_model_quantized.onnx', 'encoder_model_fp16.onnx'];
+    const decoders = ['decoder_model_merged_quantized.onnx', 'decoder_model_merged_fp16.onnx'];
     const ready =
-      (has(MODEL_ID, 'encoder_model_quantized.onnx') && has(MODEL_ID, 'decoder_model_merged_quantized.onnx')) ||
-      (has(FALLBACK_MODEL_ID, 'encoder_model_quantized.onnx') &&
-        has(FALLBACK_MODEL_ID, 'decoder_model_merged_quantized.onnx'));
+      (has(MODEL_ID, encoders) && has(MODEL_ID, decoders)) ||
+      (has(FALLBACK_MODEL_ID, encoders) && has(FALLBACK_MODEL_ID, decoders));
     if (ready) {
       modelStatus = 'ready';
       return 'ready';
@@ -362,16 +421,30 @@ export async function transcribeVoice(
   const appLocale = useStore.getState().locale ?? '';
   const forcedLang = appLocale.toLowerCase().startsWith('ru') ? 'ru' : undefined;
   const langOption = forcedLang ? { language: forcedLang, task: 'transcribe' } : {};
+  const run = (engine: AsrPipeline): Promise<unknown> =>
+    durationSec > 32
+      ? engine(samples, { ...langOption, chunk_length_s: 30, stride_length_s: 5, return_timestamps: true })
+      : engine(samples, { ...langOption, return_timestamps: true });
   let output: unknown;
   try {
     // return_timestamps: true всегда — чанки для progressive reveal; длинным записям
     // дополнительно чанкинг по 30 с с перекрытием (стандартный приём transformers.js).
-    output =
-      durationSec > 32
-        ? await transcriber(samples, { ...langOption, chunk_length_s: 30, stride_length_s: 5, return_timestamps: true })
-        : await transcriber(samples, { ...langOption, return_timestamps: true });
+    output = await run(transcriber);
   } catch {
-    throw new TranscribeError('failed', 'Расшифровка не удалась. Попробуйте ещё раз чуть позже.');
+    if (activeBackend !== 'webgpu') {
+      throw new TranscribeError('failed', 'Расшифровка не удалась. Попробуйте ещё раз чуть позже.');
+    }
+    // GPU-сессия могла упасть на конкретной операции (лимит буфера, драйвер):
+    // один раз откатываемся на WASM q8, а не показываем «не удалось».
+    webgpuBlocked = true;
+    activeBackend = null;
+    pipelineReady = false;
+    pipelinePromise = null;
+    try {
+      output = await run(await loadPipeline(onProgress));
+    } catch {
+      throw new TranscribeError('failed', 'Расшифровка не удалась. Попробуйте ещё раз чуть позже.');
+    }
   }
 
   const text = extractText(output);

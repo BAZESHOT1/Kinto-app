@@ -3,11 +3,13 @@
  * Надёжность: watchdog 8 секунд после загрузки (onLoadEnd) без ответа SDK 'ready'
  * -> onLoadError; до первого onLoadEnd действует стартовый grace-период 20 секунд
  * (холодный WebView на слабом устройстве может грузиться дольше 8 секунд — иначе
- * watchdog срабатывал до загрузки страницы); onError/onHttpError(>=400)/
- * onRenderProcessGone до первого успешного init -> onLoadError;
- * вызовы onCall ограничены таймаутом 15 секунд. canGoBack отслеживается через
- * onNavigationStateChange и отдаётся хосту через controls.goBack()/onNavState —
- * так Android hardware back сначала уходит в историю приложения (см. MiniAppHost).
+ * watchdog срабатывал до загрузки страницы). Если onLoadProgress растёт, grace
+ * продлевается, но не дольше 30 секунд от монтирования; onError/onHttpError(>=400,
+ * только главный кадр)/onRenderProcessGone/onContentProcessDidTerminate до первого
+ * успешного init -> onLoadError; вызовы onCall ограничены таймаутом 15 секунд.
+ * canGoBack отслеживается через onNavigationStateChange и отдаётся хосту через
+ * controls.goBack()/onNavState — так Android hardware back сначала уходит в историю
+ * приложения (см. MiniAppHost).
  *
  * Устройство/ссылки/загрузки (react-native-webview 13.12.5 — проверено по типам и нативному коду):
  *  - JS-пропов onPermissionRequest/onDownloadStart в этой версии НЕТ. Android: камера/микрофон —
@@ -42,6 +44,8 @@ const READY_WATCHDOG_MS = 8000;
 /** Grace до первого onLoadEnd: холодный старт WebView на слабом Android-устройстве
  *  (спавн рендерера + TLS + парсинг) может превышать обычные 8 секунд watchdog'а. */
 const INITIAL_WATCHDOG_MS = 20000;
+/** Потолок ожидания: прогресс загрузки продлевает grace, но не бесконечно. */
+const MAX_LOAD_MS = 30000;
 const CALL_TIMEOUT_MS = 15000;
 
 /** Гонка с таймаутом: зависший onCall не должен вешать мини-приложение навсегда. */
@@ -67,10 +71,10 @@ function isExternalHttp(u: string): boolean {
   return u.startsWith('http://') || u.startsWith('https://');
 }
 
-export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onReady, onLoadError, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload }: MiniFrameProps) {
+export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload }: MiniFrameProps) {
   const ref = React.useRef<WebView | null>(null);
-  const live = React.useRef({ onReady, onLoadError, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload });
-  live.current = { onReady, onLoadError, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload };
+  const live = React.useRef({ onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload });
+  live.current = { onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload };
   // Один и тот же переход может прийти дублем (гейт + повторная навигация):
   // второй дубль в пределах секунды хосту не отправляем.
   const lastExternal = React.useRef<{ url: string; at: number }>({ url: '', at: 0 });
@@ -84,6 +88,8 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const failed = React.useRef(false);
   const readyOk = React.useRef(false);
   const canGoBack = React.useRef(false);
+  const startedAt = React.useRef(Date.now());
+  const lastProgress = React.useRef(0);
 
   const clearWatchdog = React.useCallback(() => {
     if (watchdog.current) {
@@ -101,18 +107,30 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     live.current.onLoadError?.(reason);
   }, [clearWatchdog]);
 
-  /** Watchdog «ready»: при монтировании — стартовый grace (INITIAL_WATCHDOG_MS),
-   *  перезапуск по onLoadEnd (READY_WATCHDOG_MS ПОСЛЕ загрузки). */
+  /**
+   * Watchdog «ready»: при монтировании — стартовый grace (INITIAL_WATCHDOG_MS),
+   * перезапуск по onLoadEnd (READY_WATCHDOG_MS ПОСЛЕ загрузки) и по росту
+   * onLoadProgress (страница жива, просто медленная). Общий потолок MAX_LOAD_MS
+   * от монтирования: медленная GrinStore-подобная страница получает до 30с,
+   * а реально оборванная сеть падает быстро по onError.
+   */
   const armWatchdog = React.useCallback((ms: number = READY_WATCHDOG_MS) => {
     clearWatchdog();
     if (failed.current || readyOk.current) return;
-    watchdog.current = setTimeout(() => fail('timeout'), ms);
+    const remaining = MAX_LOAD_MS - (Date.now() - startedAt.current);
+    if (remaining <= 0) {
+      fail('timeout');
+      return;
+    }
+    watchdog.current = setTimeout(() => fail('timeout'), Math.min(ms, remaining));
   }, [clearWatchdog, fail]);
 
   React.useEffect(() => {
     failed.current = false;
     readyOk.current = false;
     canGoBack.current = false;
+    startedAt.current = Date.now();
+    lastProgress.current = 0;
     armWatchdog(INITIAL_WATCHDOG_MS);
     return clearWatchdog;
   }, [url, armWatchdog, clearWatchdog]);
@@ -148,9 +166,11 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     if (d.type === 'close') onClose();
     else if (d.type === 'back-attempt') live.current.onBackAttempt?.(Boolean(d.fromHost));
     else if (d.type === 'ready') {
+      // Страница доказала, что жива: watchdog готовности больше не нужен.
+      // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
+      clearWatchdog();
       try {
         send({ type: 'init', ...(await getInit()), theme });
-        clearWatchdog();
         readyOk.current = true;
         live.current.onReady?.();
       } catch {
@@ -181,14 +201,39 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
         canGoBack.current = s.canGoBack;
         live.current.onNavState?.(s.canGoBack);
       }}
+      onLoadStart={() => { lastProgress.current = 0; }}
       onLoadEnd={() => armWatchdog()}
-      onError={() => fail('load')}
+      // Прогресс доказывает, что загрузка жива (медленный TLS, тяжёлая страница):
+      // продлеваем grace до потолка MAX_LOAD_MS вместо жёстких 8с.
+      onLoadProgress={(e) => {
+        const p = e.nativeEvent.progress;
+        live.current.onLoadProgress?.(p);
+        if (readyOk.current || failed.current) return;
+        if (p > lastProgress.current + 0.01) {
+          lastProgress.current = p;
+          armWatchdog();
+        }
+      }}
+      onError={(e) => {
+        // Ошибка не главного документа (заблокированная внешняя навигация,
+        // подресурс) приложение не закрывает: важен только адрес приложения.
+        const u = e.nativeEvent.url;
+        if (u && !isAppUrl(u, origin)) return;
+        fail('load');
+      }}
       // Рендерер убит системой (нехватка памяти): страница мертва, но без этого
       // обработчика кадр молча ждал бы watchdog; fail сразу показывает «Повторить»
       // (retry перемонтирует WebView с новым рендерером).
       onRenderProcessGone={() => fail('render_gone')}
+      // iOS: тот же смысл для WKWebView (процесс контента завершился).
+      onContentProcessDidTerminate={() => fail('render_gone')}
+      // onHttpError библиотека шлёт только для главного кадра (Android:
+      // request.isForMainFrame() в RNCWebViewClient; iOS: navigationResponse.forMainFrame),
+      // ошибки картинок/скриптов сюда не попадают и приложение не роняют.
       onHttpError={(e) => {
         const status = e.nativeEvent.statusCode;
+        const u = e.nativeEvent.url;
+        if (u && !isAppUrl(u, origin)) return;
         if (status >= 400) fail(`http_${status}`);
       }}
       onShouldStartLoadWithRequest={(req) => {
@@ -224,6 +269,13 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       // iOS 15+: каждый медиа-запрос — системный промпт пользователю (значение по умолчанию,
       // записано явно: модель «контейнер разрешает, гейтит промпт», scopes — намерение).
       mediaCapturePermissionGrantType="prompt"
+      // GPU: на Android принудительно держим WebView на аппаратном слое (LayerType.HARDWARE):
+      // страница и видео композитятся GPU, а не программным слоем. iOS WKWebView
+      // GPU-композитится по умолчанию, веб-iframe рисует браузерный композитор.
+      // NPU странице недоступен (WebNN в WKWebView не проброшен, в Android WebView
+      // экспериментален); WebGPU работает через navigator.gpu, если его даёт версия
+      // WebView/браузера — мы его не блокируем и ничего для него не полифилим.
+      androidLayerType="hardware"
       style={{ flex: 1, backgroundColor: '#000' }}
     />
   );

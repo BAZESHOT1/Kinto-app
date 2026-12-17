@@ -7,8 +7,9 @@
  *                       | {type:'back'}
  * Сообщения принимаются только от окна нашего iframe и только с адреса приложения; сессия Kinto приложению недоступна.
  *
- * Надёжность: watchdog 8 секунд после загрузки iframe без ответа SDK 'ready'
- * (или ошибка загрузки / неудачный launch) -> onLoadError; вызовы onCall
+ * Надёжность: watchdog после загрузки iframe без ответа SDK 'ready' (8с; до первой
+ * загрузки действует стартовый grace 20с, общий потолок 30с) или ошибка загрузки /
+ * неудачный launch -> onLoadError; вызовы onCall
  * ограничены таймаутом 15 секунд, чтобы зависший хост-обработчик не вешал приложение.
  * Веб не видит историю iframe (sandbox), поэтому controls.goBack() только шлёт
  * приложению {type:'back'} и возвращает true («поручено приложению»); если
@@ -60,6 +61,8 @@ export interface MiniFrameProps {
   onReady?: () => void;
   /** Загрузка не удалась: 'load' | 'launch_failed' | 'timeout' (watchdog). */
   onLoadError?: (reason: string) => void;
+  /** Прогресс загрузки страницы 0..1 (native onLoadProgress; на вебе события нет). */
+  onLoadProgress?: (progress: number) => void;
   /** Приложение просит «назад» (SDK back()); fromHost — приложение не поглотило переданный ему 'back'. */
   onBackAttempt?: (fromHost: boolean) => void;
   /** Native: WebView может идти назад. Web всегда false/не вызывается (история iframe невидима). */
@@ -82,6 +85,10 @@ export interface MiniFrameProps {
 }
 
 const READY_WATCHDOG_MS = 8000;
+/** Стартовый grace: холодный iframe (TLS, парсинг, большой бандл) может грузиться дольше 8с. */
+const INITIAL_WATCHDOG_MS = 20000;
+/** Потолок ожидания: медленная загрузка не продлевает watchdog бесконечно. */
+const MAX_LOAD_MS = 30000;
 const CALL_TIMEOUT_MS = 15000;
 
 /** Гонка с таймаутом: зависший onCall не должен вешать мини-приложение навсегда. */
@@ -107,6 +114,7 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const watchdog = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const failed = React.useRef(false);
   const readyOk = React.useRef(false);
+  const startedAt = React.useRef(Date.now());
 
   const clearWatchdog = React.useCallback(() => {
     if (watchdog.current) {
@@ -124,17 +132,28 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     live.current.onLoadError?.(reason);
   }, [clearWatchdog]);
 
-  /** Watchdog «ready»: 8с с монтирования, перезапуск по onLoad iframe (8с ПОСЛЕ загрузки). */
-  const armWatchdog = React.useCallback(() => {
+  /**
+   * Watchdog «ready»: при монтировании — стартовый grace, по onLoad iframe — 8с
+   * ПОСЛЕ загрузки. Общий потолок MAX_LOAD_MS от монтирования: медленная страница
+   * получает больше времени, но не бесконечно. На вебе onLoadProgress нет,
+   * поэтому адаптивное продление по прогрессу доступно только native-кадру.
+   */
+  const armWatchdog = React.useCallback((ms: number = READY_WATCHDOG_MS) => {
     clearWatchdog();
-    if (failed.current) return;
-    watchdog.current = setTimeout(() => fail('timeout'), READY_WATCHDOG_MS);
+    if (failed.current || readyOk.current) return;
+    const remaining = MAX_LOAD_MS - (Date.now() - startedAt.current);
+    if (remaining <= 0) {
+      fail('timeout');
+      return;
+    }
+    watchdog.current = setTimeout(() => fail('timeout'), Math.min(ms, remaining));
   }, [clearWatchdog, fail]);
 
   React.useEffect(() => {
     failed.current = false;
     readyOk.current = false;
-    armWatchdog();
+    startedAt.current = Date.now();
+    armWatchdog(INITIAL_WATCHDOG_MS);
     return clearWatchdog;
   }, [url, armWatchdog, clearWatchdog]);
 
@@ -159,9 +178,11 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       if (d.type === 'close') onClose();
       else if (d.type === 'back-attempt') live.current.onBackAttempt?.(Boolean(d.fromHost));
       else if (d.type === 'ready') {
+        // Страница доказала, что жива: watchdog готовности больше не нужен.
+        // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
+        clearWatchdog();
         try {
           send({ type: 'init', ...(await getInit()), theme });
-          clearWatchdog();
           readyOk.current = true;
           live.current.onReady?.();
         } catch {

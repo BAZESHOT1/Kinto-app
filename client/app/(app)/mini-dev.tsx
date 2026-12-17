@@ -4,7 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../src/data/api';
-import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type MiniApp } from '../../src/data/api';
+import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type BotScenario, type BotScenarioInput, type Chat, type MiniApp } from '../../src/data/api';
 import { copyText } from '../../src/utils/clipboard';
 import { prepareMiniImage } from '../../src/data/miniImage';
 import { pickImage, uploadImage } from '../../src/data/imageUpload';
@@ -276,6 +276,9 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
   const theme = useTheme();
   const qc = useQueryClient();
   const bots = useQuery({ queryKey: ['bots', 'my'], queryFn: () => api.api.botsMy(), retry: false });
+  // Чаты для выбора получателя сценария автопостинга (группы/каналы, где бот участник;
+  // серверную проверку членства делает Hub при создании сценария).
+  const chats = useQuery({ queryKey: ['chats', 'bot-cabinet'], queryFn: () => api.api.listChats(), retry: false });
   const [chatError, setChatError] = React.useState('');
   const refresh = React.useCallback(() => void qc.invalidateQueries({ queryKey: ['bots', 'my'] }), [qc]);
 
@@ -325,7 +328,7 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
       ) : null}
 
       {(bots.data ?? []).map((b) => (
-        <BotCard key={b.id} bot={b} apps={apps} onChanged={refresh} onRotateRequest={onRotateRequest} />
+        <BotCard key={b.id} bot={b} apps={apps} chats={chats.data ?? []} onChanged={refresh} onRotateRequest={onRotateRequest} />
       ))}
     </View>
   );
@@ -334,11 +337,13 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
 function BotCard({
   bot,
   apps,
+  chats,
   onChanged,
   onRotateRequest,
 }: {
   bot: BotInfo;
   apps: MiniApp[];
+  chats: Chat[];
   onChanged: () => void;
   onRotateRequest: (b: BotInfo) => void;
 }) {
@@ -619,8 +624,285 @@ function BotCard({
         })}
       </View>
 
+      <ScenariosEditor bot={bot} chats={chats} />
+
       {error ? <Text style={{ color: theme.danger, fontSize: 12.5 }}>{error}</Text> : null}
       {done ? <Text style={{ color: theme.success, fontSize: 12.5 }}>{done}</Text> : null}
+    </View>
+  );
+}
+
+/* --------------------------------------------------- автопостинг бота -- */
+
+const SCENARIO_LABEL: Record<BotScenario['type'], string> = {
+  schedule: 'Расписание',
+  command: 'Команда',
+  moderation: 'Модерация',
+  giveaway: 'Розыгрыш',
+};
+
+/**
+ * Сценарии автопостинга бота (боты в группах/каналах): список с вкл/выкл и
+ * удалением + простая форма создания. Все проверки (бот в чате, права в
+ * канале, лимиты) делает Hub — UI только собирает понятное тело.
+ */
+function ScenariosEditor({ bot, chats }: { bot: BotInfo; chats: Chat[] }) {
+  const theme = useTheme();
+  const qc = useQueryClient();
+  const input = {
+    backgroundColor: theme.background,
+    color: theme.textPrimary,
+    borderColor: theme.line,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    height: 46,
+    fontSize: 15,
+  } as const;
+  const list = useQuery({ queryKey: ['bot-scenarios', bot.id], queryFn: () => api.api.botScenarios(bot.id), retry: false });
+  const [open, setOpen] = React.useState(false);
+  const [type, setType] = React.useState<BotScenario['type']>('schedule');
+  const [chatId, setChatId] = React.useState('');
+  const [template, setTemplate] = React.useState('');
+  const [scheduleMode, setScheduleMode] = React.useState<'interval' | 'cron'>('interval');
+  const [intervalMinutes, setIntervalMinutes] = React.useState('60');
+  const [cron, setCron] = React.useState('*/30 * * * *');
+  const [command, setCommand] = React.useState('post');
+  const [words, setWords] = React.useState('');
+  const [blockLinks, setBlockLinks] = React.useState(false);
+  const [endsHours, setEndsHours] = React.useState('24');
+  const [winnerCount, setWinnerCount] = React.useState('1');
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [notice, setNotice] = React.useState('');
+
+  const eligible = chats.filter((c) => c.type === 'group' || c.type === 'channel');
+  const selectedChat = chatId || eligible[0]?.id || '';
+  const selectedChatObj = chats.find((c) => c.id === selectedChat);
+  // Бот уже участник выбранного чата? (members списка чатов может быть неполным у
+  // больших каналов — повторный invite безопасен: Hub вернёт added:false.)
+  const botInChat = Boolean(selectedChatObj?.members?.some((m) => m.userId === bot.id || m.username === bot.username));
+  const chatTitle = (id: string) => chats.find((c) => c.id === id)?.title ?? `${id.slice(0, 8)}…`;
+  const refresh = React.useCallback(() => void qc.invalidateQueries({ queryKey: ['bot-scenarios', bot.id] }), [qc, bot.id]);
+
+  const addToChat = async () => {
+    if (!selectedChat) return;
+    setError('');
+    setNotice('');
+    try {
+      const r = await api.api.directInvite(selectedChat, bot.username);
+      setNotice(r.added ? `@${bot.username} добавлен в «${chatTitle(selectedChat)}»` : `@${bot.username} уже в этом чате`);
+      void qc.invalidateQueries({ queryKey: ['chats', 'bot-cabinet'] });
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось добавить бота в чат'));
+    }
+  };
+
+  const create = async () => {
+    setError('');
+    if (!selectedChat) {
+      setError('Сначала добавьте бота в группу или канал');
+      return;
+    }
+    const body: BotScenarioInput = { type, chatId: selectedChat };
+    if (template.trim()) body.template = template.trim();
+    if (type === 'schedule') {
+      if (scheduleMode === 'interval') body.intervalMinutes = Number(intervalMinutes) || 60;
+      else body.cron = cron.trim();
+    }
+    if (type === 'command') {
+      body.command = command.trim().replace(/^\//, '');
+      if (!body.template) body.template = '{args}';
+    }
+    if (type === 'moderation') {
+      body.bannedWords = words.split(',').map((w) => w.trim()).filter(Boolean);
+      body.blockLinks = blockLinks;
+    }
+    if (type === 'giveaway') {
+      body.endsAt = new Date(Date.now() + Math.max(1, Number(endsHours) || 24) * 3_600_000).toISOString();
+      body.winnerCount = Math.max(1, Number(winnerCount) || 1);
+    }
+    setBusy(true);
+    try {
+      await api.api.botScenarioCreate(bot.id, body);
+      refresh();
+      setOpen(false);
+      setTemplate('');
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось создать сценарий'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = async (s: BotScenario) => {
+    setError('');
+    try {
+      await api.api.botScenarioUpdate(bot.id, s.id, { enabled: !s.enabled });
+      refresh();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось изменить сценарий'));
+    }
+  };
+
+  const remove = async (s: BotScenario) => {
+    setError('');
+    try {
+      await api.api.botScenarioDelete(bot.id, s.id);
+      refresh();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? 'Не удалось удалить сценарий'));
+    }
+  };
+
+  const chip = (label: string, active: boolean, onPress: () => void) => (
+    <Pressable
+      key={label}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ selected: active }}
+      style={{
+        paddingHorizontal: 12,
+        height: 32,
+        borderRadius: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: active ? theme.accent : theme.background,
+        borderWidth: 1,
+        borderColor: active ? theme.accent : theme.line,
+      }}
+    >
+      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '700', fontSize: 12.5 }}>{label}</Text>
+    </Pressable>
+  );
+
+  return (
+    <View style={{ gap: 8, marginTop: 8 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <Text style={{ color: theme.textPrimary, fontWeight: '700', flex: 1 }}>Автопостинг и сценарии</Text>
+        <Pressable onPress={() => setOpen(!open)} accessibilityRole="button">
+          <Text style={{ color: theme.accent, fontWeight: '700' }}>{open ? 'Свернуть' : 'Добавить'}</Text>
+        </Pressable>
+      </View>
+      <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+        Расписание публикует посты, команда отвечает на /команду, модерация удаляет сообщения по правилам, розыгрыш выбирает победителя.
+        В группе бот пишет от своего имени, в канале — от имени канала, если он администратор с правом публикации. Модерации нужно право удалять сообщения.
+      </Text>
+
+      {list.isLoading ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загружаем сценарии…</Text> : null}
+      {list.isError ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Сценарии недоступны: нет соединения с Hub.</Text> : null}
+      {!list.isLoading && !list.isError && (list.data ?? []).length === 0 ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Сценариев пока нет.</Text>
+      ) : null}
+
+      {(list.data ?? []).map((s) => (
+        <View key={s.id} style={{ padding: 10, borderRadius: 12, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.background, gap: 4 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 13 }}>{SCENARIO_LABEL[s.type]}</Text>
+            <Text style={{ color: theme.textSecondary, fontSize: 12, flex: 1 }} numberOfLines={1}>
+              {chatTitle(s.chatId)}
+            </Text>
+            <Text style={{ color: s.enabled ? theme.success : theme.textDisabled, fontSize: 11, fontWeight: '700' }}>{s.enabled ? 'вкл' : 'выкл'}</Text>
+          </View>
+          {s.template ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }} numberOfLines={2}>{s.template}</Text> : null}
+          {s.type === 'command' && s.command ? <Text style={{ color: theme.accent, fontSize: 12 }}>/{s.command}</Text> : null}
+          {s.nextRunAt ? (
+            <Text style={{ color: theme.textDisabled, fontSize: 11 }}>
+              Следующий запуск: {new Date(s.nextRunAt).toLocaleString('ru-RU')}
+            </Text>
+          ) : null}
+          {s.lastError ? <Text style={{ color: theme.danger, fontSize: 11 }}>Ошибка: {s.lastError}</Text> : null}
+          <View style={{ flexDirection: 'row', gap: 16 }}>
+            <Pressable onPress={() => void toggle(s)} accessibilityRole="button">
+              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12.5 }}>{s.enabled ? 'Выключить' : 'Включить'}</Text>
+            </Pressable>
+            <Pressable onPress={() => void remove(s)} accessibilityRole="button">
+              <Text style={{ color: theme.danger, fontWeight: '700', fontSize: 12.5 }}>Удалить</Text>
+            </Pressable>
+          </View>
+        </View>
+      ))}
+
+      {open ? (
+        <View style={{ gap: 8, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.background }}>
+          <Text style={{ color: theme.textPrimary, fontWeight: '700', fontSize: 13 }}>Новый сценарий</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            {(Object.keys(SCENARIO_LABEL) as BotScenario['type'][]).map((t) => chip(SCENARIO_LABEL[t], type === t, () => setType(t)))}
+          </View>
+          {eligible.length === 0 ? (
+            <Text style={{ color: theme.warning, fontSize: 12 }}>
+              У вас нет групп или каналов. Добавьте бота в чат через «Добавить участников» в настройках чата.
+            </Text>
+          ) : (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {eligible.map((c) => chip(`${c.type === 'channel' ? '#' : '@'}${c.title}`, selectedChat === c.id, () => setChatId(c.id)))}
+            </View>
+          )}
+          {selectedChat && !botInChat ? (
+            <Pressable onPress={() => void addToChat()} accessibilityRole="button">
+              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12.5 }}>Добавить @{bot.username} в выбранный чат</Text>
+            </Pressable>
+          ) : null}
+          {notice ? <Text style={{ color: theme.success, fontSize: 12 }}>{notice}</Text> : null}
+          {type === 'schedule' ? (
+            <>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                {chip('Интервал', scheduleMode === 'interval', () => setScheduleMode('interval'))}
+                {chip('Cron (UTC)', scheduleMode === 'cron', () => setScheduleMode('cron'))}
+              </View>
+              {scheduleMode === 'interval' ? (
+                <TextInput value={intervalMinutes} onChangeText={setIntervalMinutes} keyboardType="number-pad" placeholder="Минуты между постами (мин. 5)" placeholderTextColor={theme.textSecondary} style={input} />
+              ) : (
+                <TextInput value={cron} onChangeText={setCron} autoCapitalize="none" autoCorrect={false} placeholder="*/30 * * * *" placeholderTextColor={theme.textSecondary} style={input} />
+              )}
+            </>
+          ) : null}
+          {type === 'command' ? (
+            <TextInput value={command} onChangeText={setCommand} autoCapitalize="none" autoCorrect={false} placeholder="Команда без /, например post" placeholderTextColor={theme.textSecondary} style={input} />
+          ) : null}
+          {type === 'moderation' ? (
+            <>
+              <TextInput value={words} onChangeText={setWords} placeholder="Запрещённые слова через запятую" placeholderTextColor={theme.textSecondary} style={input} />
+              <Pressable onPress={() => setBlockLinks(!blockLinks)} accessibilityRole="checkbox" accessibilityState={{ checked: blockLinks }} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons name={blockLinks ? 'checkbox' : 'square-outline'} size={20} color={blockLinks ? theme.accent : theme.textSecondary} />
+                <Text style={{ color: theme.textPrimary, fontSize: 13 }}>Удалять сообщения со ссылками</Text>
+              </Pressable>
+            </>
+          ) : null}
+          {type === 'giveaway' ? (
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TextInput value={endsHours} onChangeText={setEndsHours} keyboardType="number-pad" placeholder="Часов до итогов" placeholderTextColor={theme.textSecondary} style={[input, { flex: 1 }]} />
+              <TextInput value={winnerCount} onChangeText={setWinnerCount} keyboardType="number-pad" placeholder="Победителей" placeholderTextColor={theme.textSecondary} style={[input, { flex: 1 }]} />
+            </View>
+          ) : null}
+          <TextInput
+            value={template}
+            onChangeText={setTemplate}
+            multiline
+            maxLength={2000}
+            placeholder={
+              type === 'moderation'
+                ? 'Текст предупреждения (необязательно): {user}'
+                : type === 'giveaway'
+                  ? 'Текст розыгрыша и кнопки «Участвовать»'
+                  : 'Текст поста: {args}, {user}, {chat}'
+            }
+            placeholderTextColor={theme.textSecondary}
+            style={[input, { height: 84, paddingVertical: 10, textAlignVertical: 'top' }]}
+          />
+          {error ? <Text style={{ color: theme.danger, fontSize: 12 }}>{error}</Text> : null}
+          <Pressable
+            onPress={() => void create()}
+            disabled={busy}
+            accessibilityRole="button"
+            style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
+          >
+            <Text style={{ color: theme.onAccent, fontWeight: '800' }}>{busy ? 'Сохраняем…' : 'Создать сценарий'}</Text>
+          </Pressable>
+        </View>
+      ) : error ? (
+        <Text style={{ color: theme.danger, fontSize: 12 }}>{error}</Text>
+      ) : null}
     </View>
   );
 }

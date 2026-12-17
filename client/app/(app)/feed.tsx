@@ -23,22 +23,36 @@ import React from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FlashList } from '@shopify/flash-list';
 import * as api from '../../src/data/api';
+import { getCachedMe } from '../../src/data/cache';
 import { humanError } from '../../src/data/queries';
+import { getMeshLinkState } from '../../src/call/meshLinkState';
 import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
-import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
-import { PressableScale } from '../../src/components/chat/PressableScale';
+import { FeedHeader } from '../../src/components/feed/FeedHeader';
 import { FeedPostCard } from '../../src/components/feed/FeedPostCard';
+import { FeedSearchResults } from '../../src/components/feed/FeedSearchResults';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { getCachedFeedPage, saveFeedPage } from '../../src/components/feed/feedCache';
-import { FEED_QUERY_KEY, patchFeedChannel } from '../../src/components/feed/feedQuery';
-import { normalizeFeedPage, type FeedChannel, type FeedPost } from '../../src/components/feed/feedTypes';
+import {
+  FEED_QUERY_KEY,
+  optimisticToggleReaction,
+  patchFeedChannel,
+  patchFeedReactions,
+  patchFeedViews,
+} from '../../src/components/feed/feedQuery';
+import {
+  normalizeFeedPage,
+  normalizeFeedSearch,
+  type FeedChannel,
+  type FeedPost,
+  type FeedSearchPost,
+} from '../../src/components/feed/feedTypes';
 import { useStore } from '../../src/state/useStore';
 import {
   applyFeedPrefs,
@@ -58,6 +72,22 @@ const LIST_ESTIMATED_ROW = 280;
 
 const keyPost = (post: FeedPost) => post.id;
 
+/**
+ * Идёт ли текущий путь до шлюза через LoRa-хоп (gi/lp из служебного INFO
+ * модуля). Правило то же, что у voiceMesh.meshVoicePath: 0 без LoRa или 254
+ * (модуль сам шлюз) — ESP-NOW; первый хоп LoRa (1) или LoRa где-то на пути —
+ * LoRa. Нет свежих данных — считаем, что LoRa нет (обычный путь).
+ *
+ * Та же проверка стоит в modules/meshHttp.ts: тяжёлые GET-страницы ленты по
+ * LoRa не отправляются, экран показывает сохранённую первую страницу.
+ */
+function meshPathUsesLora(): boolean {
+  const state = getMeshLinkState();
+  if (!state) return false;
+  if ((state.gwIface === 0 && !state.loraPath) || state.gwIface === 254) return false;
+  return state.gwIface === 1 || Boolean(state.loraPath);
+}
+
 function FeedScreen() {
   const theme = useTheme();
   const wide = useIsWide();
@@ -66,6 +96,34 @@ function FeedScreen() {
   const prefs = useFeedPrefs();
   const prefsCount = feedPrefsActiveCount(prefs);
   const [manageOpen, setManageOpen] = React.useState(false);
+  /** Высота шапки-оверлея: список начинается под ней, но прокручивается и сквозь неё. */
+  const [headerHeight, setHeaderHeight] = React.useState(0);
+  const myUsername = useStore((s) => s.session?.username ?? '');
+  const transportOnline = useStore((s) => s.transportOnline);
+  const me = React.useMemo(() => getCachedMe(), []);
+  /** Путь через LoRa: лента по kMesh не отправляется (см. modules/meshHttp.ts). */
+  const loraPath = !transportOnline && meshPathUsesLora();
+
+  // Поиск по постам/каналам: запрос уходит через 300 мс после ввода.
+  const [search, setSearch] = React.useState('');
+  const [debouncedSearch, setDebouncedSearch] = React.useState('');
+  React.useEffect(() => {
+    const q = search.trim();
+    if (q.length < 2) {
+      setDebouncedSearch('');
+      return undefined;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(q), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const searchActive = debouncedSearch.length >= 2;
+  const feedSearch = useQuery({
+    queryKey: ['feed-search', debouncedSearch],
+    queryFn: async () => normalizeFeedSearch(await api.api.feedSearch(debouncedSearch)),
+    enabled: searchActive,
+    staleTime: 20_000,
+  });
+  const clearSearch = React.useCallback(() => setSearch(''), []);
 
   // Снимок первой страницы читается один раз на монтирование: синхронно из
   // syncKv (web — Map поверх localStorage, native — MMKV), без ожидания сети.
@@ -170,12 +228,57 @@ function FeedScreen() {
     if (chatId) router.push(`/chat/${chatId}` as never);
   }, []);
 
-  const openComments = React.useCallback((post: FeedPost) => {
-    if (!post.chatId) return;
-    // Своя страница обсуждения в «Ленте» (feed/comments.tsx): пост = messageId,
-    // chat = канал, в котором лежат и пост, и post_comments.
-    router.push(`/feed/comments?post=${encodeURIComponent(post.id)}&chat=${encodeURIComponent(post.chatId)}` as never);
+  const openProfile = React.useCallback(() => {
+    if (myUsername) router.push(`/user/${encodeURIComponent(myUsername)}` as never);
+    else router.push('/settings' as never);
+  }, [myUsername]);
+
+  const openComments = React.useCallback(
+    (post: FeedPost) => {
+      if (!post.chatId) return;
+      // Просмотр отмечается при открытии обсуждения (idempotent на Hub), а не
+      // при показе карточки в ленте: иначе счётчик накручивался бы скроллом.
+      if (post.channel.subscribed === true) {
+        void api.api
+          .markMessageView(post.chatId, post.id)
+          .then((res) => patchFeedViews(qc, post.id, res.views))
+          .catch(() => undefined);
+      }
+      // Своя страница обсуждения в «Ленте» (feed/comments.tsx): пост = messageId,
+      // chat = канал, в котором лежат и пост, и post_comments.
+      router.push(`/feed/comments?post=${encodeURIComponent(post.id)}&chat=${encodeURIComponent(post.chatId)}` as never);
+    },
+    [qc],
+  );
+
+  const openSearchPost = React.useCallback((hit: FeedSearchPost) => {
+    if (!hit.chatId) return;
+    router.push(`/feed/comments?post=${encodeURIComponent(hit.id)}&chat=${encodeURIComponent(hit.chatId)}` as never);
   }, []);
+
+  /**
+   * Реакция на пост: оптимистичный патч одной карточки, затем сверка с Hub.
+   * PUT /reactions — toggle: повторный вызов снимает мою отметку.
+   */
+  const toggleReaction = React.useCallback(
+    (post: FeedPost, emoji: string) => {
+      const mine = post.reactions.some((r) => r.emoji === emoji && r.mine);
+      const optimistic = optimisticToggleReaction(post.reactions, emoji, mine);
+      patchFeedReactions(qc, post.id, optimistic.reactions, optimistic.total);
+      void api.api
+        .setReaction(post.chatId, post.id, emoji)
+        .then((reactions) => {
+          const total = reactions.reduce((sum, r) => sum + r.count, 0);
+          patchFeedReactions(qc, post.id, reactions, total);
+        })
+        .catch((e) => {
+          // Откат: перечитываем ленту, тост объясняет причину (нет членства и т.п.).
+          void qc.invalidateQueries({ queryKey: FEED_QUERY_KEY });
+          useStore.getState().pushToast({ kind: 'error', message: humanError(e) });
+        });
+    },
+    [qc],
+  );
 
   /**
    * Действие с каналом + snackbar с отменой: снимок настроек до изменения
@@ -222,9 +325,10 @@ function FeedScreen() {
         onSubscribe={subscribe}
         onShowLess={showLess}
         onHideChannel={hideChannel}
+        onToggleReaction={toggleReaction}
       />
     ),
-    [hideChannel, openChannel, openComments, showLess, subscribe],
+    [hideChannel, openChannel, openComments, showLess, subscribe, toggleReaction],
   );
 
   // Пул рециклинга по типу контента: медиа-карточки и текстовые не мешают
@@ -237,8 +341,12 @@ function FeedScreen() {
       return (
         <View style={{ minHeight: 320 }}>
           <EmptyState
-            title="Не удалось загрузить ленту"
-            subtitle="Проверьте соединение и попробуйте ещё раз"
+            title={loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось загрузить ленту'}
+            subtitle={
+              loraPath
+                ? 'Узкий LoRa-канал не тянет страницу ленты. Показанные посты сохранены на устройстве; они обновятся при интернете или ESP-NOW.'
+                : 'Проверьте соединение и попробуйте ещё раз'
+            }
             actionLabel="Повторить"
             onAction={() => void onRefresh()}
             icon="cloud-offline-outline"
@@ -264,7 +372,7 @@ function FeedScreen() {
         <EmptyState title="В ленте пока пусто" subtitle="Посты каналов появятся здесь" icon="newspaper-outline" />
       </View>
     );
-  }, [feed.isLoading, feed.isError, onRefresh, posts.length, visiblePosts.length]);
+  }, [feed.isLoading, feed.isError, onRefresh, posts.length, visiblePosts.length, loraPath]);
 
   const footer = feed.isFetchingNextPage ? (
     <View style={styles.footerSpinner}>
@@ -287,53 +395,39 @@ function FeedScreen() {
   return (
     <View style={styles.screen}>
       <View style={styles.column}>
-        {/* ----------------------------------------------------------- шапка -- */}
-        <View style={styles.header}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={{ color: theme.textPrimary, fontSize: wide ? 34 : 30, fontWeight: '800', letterSpacing: -0.8 }}>
-              Лента
-            </Text>
-            <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>Посты каналов</Text>
-          </View>
-          {prefsCount ? (
-            <PressableScale
-              pressedScale={0.92}
-              onPress={() => setManageOpen(true)}
-              accessibilityRole="button"
-              accessibilityLabel={`Скрытые каналы: ${prefsCount}. Настроить ленту`}
-            >
-              <Glass radius={21} fill={GLASS_FILL_BUTTON} style={styles.refreshBtn}>
-                <Ionicons name="eye-off-outline" size={19} color={theme.textPrimary} />
-                <View style={[styles.prefsBadge, { backgroundColor: theme.accent }]}>
-                  <Text style={{ color: theme.onAccent, fontSize: 9.5, fontWeight: '800' }}>
-                    {prefsCount > 99 ? '99+' : prefsCount}
-                  </Text>
-                </View>
-              </Glass>
-            </PressableScale>
-          ) : null}
-          <PressableScale
-            pressedScale={0.92}
-            onPress={() => void onRefresh()}
-            accessibilityRole="button"
-            accessibilityLabel="Обновить ленту"
-          >
-            <Glass radius={21} fill={GLASS_FILL_BUTTON} style={styles.refreshBtn}>
-              {refreshing ? (
-                <ActivityIndicator size="small" color={theme.accent} />
-              ) : (
-                <Ionicons name="refresh-outline" size={19} color={theme.textPrimary} />
-              )}
-            </Glass>
-          </PressableScale>
+        {/* ------------------------------------------- шапка в стиле «Чатов» --
+            Прозрачный оверлей: список живёт под ней (paddingTop по замеру),
+            поэтому строки уезжают под шапку при скролле, как в «Чатах». */}
+        <View
+          style={styles.headerOverlay}
+          onLayout={(e) => {
+            const h = e.nativeEvent.layout.height;
+            setHeaderHeight((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
+          }}
+        >
+          <FeedHeader
+            search={search}
+            onSearchChange={setSearch}
+            onSearchClear={clearSearch}
+            refreshing={refreshing}
+            onRefresh={() => void onRefresh()}
+            prefsCount={prefsCount}
+            onOpenPrefs={() => setManageOpen(true)}
+            username={myUsername}
+            avatar={me?.avatar ?? null}
+            onOpenProfile={openProfile}
+            wide={wide}
+          />
         </View>
 
+        <View style={{ flex: 1, paddingTop: headerHeight }}>
+
         {/* Ошибка обновления при уже показанных постах: лента остаётся, сверху retry. */}
-        {feed.isError && posts.length ? (
+        {!searchActive && feed.isError && posts.length ? (
           <Pressable
             onPress={() => void onRefresh()}
             accessibilityRole="button"
-            accessibilityLabel="Не удалось обновить ленту. Повторить"
+            accessibilityLabel={`${loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}. Повторить`}
             style={({ pressed }) => [
               styles.errorBanner,
               { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
@@ -341,7 +435,7 @@ function FeedScreen() {
           >
             <Ionicons name="cloud-offline-outline" size={17} color={theme.warning} />
             <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 13 }}>
-              Не удалось обновить ленту
+              {loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}
             </Text>
             <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Повторить</Text>
           </Pressable>
@@ -366,22 +460,34 @@ function FeedScreen() {
           </Pressable>
         ) : null}
 
-        <FlashList
-          data={visiblePosts}
-          renderItem={renderPost}
-          keyExtractor={keyPost}
-          getItemType={getItemType}
-          estimatedItemSize={LIST_ESTIMATED_ROW}
-          onEndReached={loadMore}
-          onEndReachedThreshold={0.6}
-          onRefresh={onRefresh}
-          refreshing={refreshing}
-          ListEmptyComponent={empty}
-          ListFooterComponent={posts.length ? footer : null}
-          contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: 2 }}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-        />
+        {searchActive ? (
+          <FeedSearchResults
+            query={debouncedSearch}
+            data={feedSearch.data}
+            loading={feedSearch.isLoading}
+            error={feedSearch.isError ? humanError(feedSearch.error) : null}
+            onOpenPost={openSearchPost}
+            onOpenChannel={openChannel}
+          />
+        ) : (
+          <FlashList
+            data={visiblePosts}
+            renderItem={renderPost}
+            keyExtractor={keyPost}
+            getItemType={getItemType}
+            estimatedItemSize={LIST_ESTIMATED_ROW}
+            onEndReached={loadMore}
+            onEndReachedThreshold={0.6}
+            onRefresh={onRefresh}
+            refreshing={refreshing}
+            ListEmptyComponent={empty}
+            ListFooterComponent={posts.length ? footer : null}
+            contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: 2 }}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          />
+        )}
+        </View>
         <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
       </View>
     </View>
@@ -480,19 +586,7 @@ export default function FeedRoute() {
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   column: { flex: 1, width: '100%', maxWidth: FEED_MAX_WIDTH, alignSelf: 'center' },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 2, paddingBottom: 12 },
-  refreshBtn: { width: 42, height: 42, alignItems: 'center', justifyContent: 'center' },
-  prefsBadge: {
-    position: 'absolute',
-    top: 5,
-    right: 5,
-    minWidth: 15,
-    height: 15,
-    borderRadius: 999,
-    paddingHorizontal: 3,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20 },
   filterBanner: {
     flexDirection: 'row',
     alignItems: 'center',

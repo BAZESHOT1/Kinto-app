@@ -11,7 +11,8 @@ import { createVoiceLeveler } from '../call/voiceDsp';
 import { getMeshLinkState } from '../call/meshLinkState';
 import { createMeshAudioIO } from '../call/meshAudioIO';
 import type { PickedFile } from '../components/file';
-import { fromB64u } from '../crypto/core';
+import { fromB64u, toB64u } from '../crypto/core';
+import { syncKv } from '../storage/kv';
 
 export const MESH_VOICE_SECONDS = 60;
 /** По LoRa-пути запись короче: минута речи там занимает минуты эфира. */
@@ -120,7 +121,12 @@ function finalizePeaks(raw: number[]): number[] | undefined {
 }
 
 /** Движок записи с тем же интерфейсом, что у обычного: звук с микрофона сразу кодируется. */
-export function meshVoiceEngine(onInterrupted?: () => void, maxSeconds = MESH_VOICE_SECONDS): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
+export function meshVoiceEngine(
+  onInterrupted?: () => void,
+  maxSeconds = MESH_VOICE_SECONDS,
+  /** Живой PCM 16 кГц (после левеллера) для расшифровки во время записи; ничего не хранит. */
+  onPcm?: (pcm: Int16Array) => void,
+): { start(): Promise<void>; stop(cancel: boolean): Promise<PickedFile | null> } {
   const io = createMeshAudioIO();
   const frames: Uint8Array[] = [];
   const peaksRaw: number[] = [];
@@ -145,6 +151,7 @@ export function meshVoiceEngine(onInterrupted?: () => void, maxSeconds = MESH_VO
         while (merged.length - off >= c.samplesPerFrame && samples < maxSeconds * MESH_RATE) {
           const frame = merged.slice(off, off + c.samplesPerFrame);
           level(frame);
+          onPcm?.(frame);
           for (let i = 0; i < frame.length; i += 1) bucketSq += frame[i]! * frame[i]!;
           bucketN += frame.length;
           if (bucketN >= PEAK_BUCKET) {
@@ -182,6 +189,29 @@ export function meshVoiceEngine(onInterrupted?: () => void, maxSeconds = MESH_VO
   };
 }
 
+/** PCM 16 бит моно → WAV (44-байтовый заголовок + отсчёты): ест и системный распознаватель, и браузер. */
+export function pcm16ToWav(pcm: Int16Array, sampleRate = MESH_RATE): Uint8Array {
+  const wav = new Uint8Array(44 + pcm.length * 2);
+  const view = new DataView(wav.buffer);
+  const tag = (at: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) wav[at + i] = text.charCodeAt(i);
+  };
+  tag(0, 'RIFF');
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  tag(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  tag(36, 'data');
+  view.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i += 1) view.setInt16(44 + i * 2, pcm[i]!, true);
+  return wav;
+}
+
 /** Голос kMesh → WAV 16 кГц: такой файл играет любой плеер. */
 export async function meshVoiceToWav(data: string, name?: string): Promise<Uint8Array> {
   const bits = fromB64u(data);
@@ -195,26 +225,197 @@ export async function meshVoiceToWav(data: string, name?: string): Promise<Uint8
         i * codec.samplesPerFrame,
       );
     }
-    const wav = new Uint8Array(44 + pcm.length * 2);
-    const view = new DataView(wav.buffer);
-    const tag = (at: number, text: string) => {
-      for (let i = 0; i < text.length; i += 1) wav[at + i] = text.charCodeAt(i);
-    };
-    tag(0, 'RIFF');
-    view.setUint32(4, 36 + pcm.length * 2, true);
-    tag(8, 'WAVEfmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, MESH_RATE, true);
-    view.setUint32(28, MESH_RATE * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    tag(36, 'data');
-    view.setUint32(40, pcm.length * 2, true);
-    for (let i = 0; i < pcm.length; i += 1) view.setInt16(44 + i * 2, pcm[i], true);
-    return wav;
+    return pcm16ToWav(pcm);
   } finally {
     codec.destroy();
   }
+}
+
+/* ------------------------------------------- локальный кэш своих голосовых --- */
+/**
+ * Почему это здесь: после отправки голосового его байты ещё нужны самому
+ * отправителю (проиграть, расшифровать), но объект на Hub уже есть. Если такой
+ * объект открывать обычным путём, офлайн-устройство честно пытается дотянуть
+ * его по kMesh у самого себя. Поэтому закодированные байты отправленной записи
+ * остаются в kv под id объекта (или clientId, пока объекта нет), и открытие
+ * своего голосового сначала смотрит сюда и никогда не идёт за ним в сеть.
+ *
+ * Лимит маленький (12 записей / 2 МБ): это страховка от повторной докачки,
+ * а не архив. Codec2-минута ≈ 10 КБ, m4a-минута ≈ 180 КБ.
+ */
+export interface CachedSelfVoice {
+  bytes: Uint8Array;
+  mime: string;
+  name: string;
+  duration?: number;
+}
+
+/** Ссылка на файл/сообщение: из неё строятся ключи локального кэша. */
+export type SelfVoiceRef = { id?: string; clientId?: string; file?: { id?: string } | null };
+
+const SELF_VOICE_INDEX_KEY = 'sg:self-voice-v1:i';
+const SELF_VOICE_ENTRY_PREFIX = 'sg:self-voice-v1:e:';
+const SELF_VOICE_MAX_ENTRIES = 12;
+const SELF_VOICE_MAX_BYTES = 2 * 1024 * 1024;
+/** Одна запись тоже ограничена: часовое голосовое (десятки МБ) в kv не кладём. */
+const SELF_VOICE_MAX_ENTRY_BYTES = 1024 * 1024;
+
+interface SelfVoiceIndex {
+  order: string[];
+  sizes: Record<string, number>;
+}
+
+/**
+ * Ключи локального кэша для сообщения, в порядке приоритета: id объекта файла,
+ * затем clientId (он переживает смену id на сервере), затем id сообщения.
+ */
+export function selfVoiceKeys(vm: SelfVoiceRef): string[] {
+  const out: string[] = [];
+  const fileId = vm.file?.id;
+  if (fileId && fileId !== 'inline' && fileId !== 'pending') out.push(`f:${fileId}`);
+  if (vm.clientId) out.push(`m:${vm.clientId}`);
+  if (vm.id) out.push(`m:${vm.id}`);
+  return [...new Set(out)];
+}
+
+function readSelfVoiceIndex(): SelfVoiceIndex {
+  try {
+    const raw = syncKv.getJSON<SelfVoiceIndex>(SELF_VOICE_INDEX_KEY);
+    if (raw && Array.isArray(raw.order) && raw.sizes && typeof raw.sizes === 'object') return raw;
+  } catch {
+    /* хранилище недоступно */
+  }
+  return { order: [], sizes: {} };
+}
+
+function writeSelfVoiceIndex(index: SelfVoiceIndex): void {
+  try {
+    syncKv.setJSON(SELF_VOICE_INDEX_KEY, index);
+  } catch {
+    /* квота/недоступно: кэш живёт до перезапуска в памяти хранилища */
+  }
+}
+
+function evictSelfVoice(index: SelfVoiceIndex, key: string): void {
+  try {
+    syncKv.delete(SELF_VOICE_ENTRY_PREFIX + key);
+  } catch {
+    /* уже удалено */
+  }
+  delete index.sizes[key];
+  index.order = index.order.filter((k) => k !== key);
+}
+
+/** Запомнить отправленную запись под ключом (f:<objectId> или m:<clientId>). */
+export function rememberSelfVoice(key: string, voice: CachedSelfVoice): void {
+  if (!key || !voice.bytes.length) return;
+  if (voice.bytes.length > SELF_VOICE_MAX_ENTRY_BYTES) return;
+  try {
+    syncKv.setJSON(SELF_VOICE_ENTRY_PREFIX + key, {
+      d: toB64u(voice.bytes),
+      m: voice.mime,
+      n: voice.name,
+      ...(typeof voice.duration === 'number' ? { s: voice.duration } : {}),
+    });
+  } catch {
+    return;
+  }
+  const index = readSelfVoiceIndex();
+  index.order = [...index.order.filter((k) => k !== key), key];
+  index.sizes[key] = voice.bytes.length;
+  let total = index.order.reduce((n, k) => n + (index.sizes[k] ?? 0), 0);
+  while ((index.order.length > SELF_VOICE_MAX_ENTRIES || total > SELF_VOICE_MAX_BYTES) && index.order.length > 1) {
+    const oldest = index.order.find((k) => k !== key);
+    if (!oldest) break;
+    total -= index.sizes[oldest] ?? 0;
+    evictSelfVoice(index, oldest);
+  }
+  writeSelfVoiceIndex(index);
+}
+
+/** Локальная копия по одному ключу; null — нет/не читается. */
+export function getSelfVoice(key: string): CachedSelfVoice | null {
+  if (!key) return null;
+  try {
+    const raw = syncKv.getJSON<{ d?: string; m?: string; n?: string; s?: number }>(SELF_VOICE_ENTRY_PREFIX + key);
+    if (!raw?.d) return null;
+    const bytes = fromB64u(raw.d);
+    if (!bytes.length) return null;
+    return {
+      bytes,
+      mime: raw.m || 'audio/wav',
+      name: raw.n || 'voice',
+      ...(typeof raw.s === 'number' ? { duration: raw.s } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Первая локальная копия из набора ключей (см. selfVoiceKeys). */
+export function getSelfVoiceFor(keys: readonly string[]): CachedSelfVoice | null {
+  for (const key of keys) {
+    const hit = getSelfVoice(key);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** Голосовое вложение (не музыка): mesh-mime, voice-имя, .c2 или аудио с длительностью. */
+export function isVoiceAttachment(f: { mime?: string; name?: string; duration?: number }): boolean {
+  const mime = (f.mime ?? '').toLowerCase();
+  if (mime === MESH_VOICE_MIME) return true;
+  if (!mime.startsWith('audio/')) return false;
+  return /^voice-/i.test(f.name ?? '') || /\.c2$/i.test(f.name ?? '') || typeof f.duration === 'number';
+}
+
+/* ------------------------------- отложенное сохранение универсальной версии --- */
+/**
+ * Универсальная (не mesh) версия голосового сохраняется локально ТОЛЬКО при
+ * интернете: офлайн её нельзя тянуть по kMesh (это та же повторная докачка).
+ * Очередь в kv: objectId+key+mime; воркер в messaging.ts при transportOnline
+ * скачивает объект один раз, заменяет локальную копию и удаляет запись.
+ */
+export interface VoiceRecacheEntry {
+  objectId: string;
+  key: string;
+  mime: string;
+  name?: string;
+  at: number;
+}
+
+const VOICE_RECACHE_KEY = 'sg:voice-recache-v1';
+const VOICE_RECACHE_MAX = 30;
+
+export function listVoiceRecache(): VoiceRecacheEntry[] {
+  try {
+    const raw = syncKv.getJSON<VoiceRecacheEntry[]>(VOICE_RECACHE_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (e): e is VoiceRecacheEntry =>
+        Boolean(e && typeof e.objectId === 'string' && e.objectId && typeof e.key === 'string' && e.key && typeof e.mime === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeVoiceRecache(list: VoiceRecacheEntry[]): void {
+  try {
+    syncKv.setJSON(VOICE_RECACHE_KEY, list.slice(-VOICE_RECACHE_MAX));
+  } catch {
+    /* квота/недоступно */
+  }
+}
+
+/** Поставить универсальную версию в очередь на сохранение при интернете (дедуп по objectId). */
+export function queueVoiceRecache(entry: Omit<VoiceRecacheEntry, 'at'>): void {
+  if (!entry.objectId || !entry.key) return;
+  const list = listVoiceRecache().filter((e) => e.objectId !== entry.objectId);
+  list.push({ ...entry, at: Date.now() });
+  writeVoiceRecache(list);
+}
+
+export function dropVoiceRecache(objectId: string): void {
+  writeVoiceRecache(listVoiceRecache().filter((e) => e.objectId !== objectId));
 }

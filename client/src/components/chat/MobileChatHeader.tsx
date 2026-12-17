@@ -82,6 +82,12 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
     if (props.searchOpen) setDetailsOpen(false);
   }, [props.searchOpen]);
 
+  // Модуль отключился и капсула исчезла: не оставляем панель «раскрытой» на будущее.
+  const hasCapsule = Boolean(capsule);
+  useEffect(() => {
+    if (!hasCapsule) setDetailsOpen(false);
+  }, [hasCapsule]);
+
   // Ctrl/Cmd+K на узком web: chats.tsx фокусирует смонтированный ввод через DOM,
   // здесь дополнительно раскрываем состояние шапки на то же событие.
   useEffect(() => {

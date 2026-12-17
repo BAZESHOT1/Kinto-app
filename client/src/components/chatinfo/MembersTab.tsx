@@ -17,6 +17,8 @@ export interface ChatMemberRow {
   role: string;
   /** Персональное разрешение/запрет приглашать (null — по политике чата). */
   inviteOverride?: 'allow' | 'deny' | null;
+  /** Участник — бот (в группах/каналах ботов добавляет администрация). */
+  isBot?: boolean;
   /** Онлайн-модуль участника (зелёная обводка). */
   moduleOnline?: boolean;
   /** Активное заглушение (ISO until); сервер отдаёт модераторам и самому участнику. */
@@ -79,6 +81,7 @@ const MemberRow = React.memo(function MemberRow({
         </View>
         <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
           @{member.username}
+          {member.isBot ? ' · бот' : ''}
           {isMuted(member)
             ? ` · заглушен до ${new Date(member.mutedUntil as string).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
             : ''}

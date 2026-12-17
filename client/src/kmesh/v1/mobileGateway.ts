@@ -8,10 +8,15 @@
  *
  * Прошивка узнаёт о доступности интернета через INET_STATUS и начинает слать
  * uplink-пакеты в BLE-клиент вместо ожидания ESP32-шлюза.
+ *
+ * Пересланные байты учитываются в trafficReport (роль 'phone-gateway'):
+ * дневные бакеты уходят на Hub отдельным отчётом, чтобы владелец телефона
+ * получал награду за раздачу. Пользователю модуля это ничего не стоит.
  */
 import { api } from '../../data/api';
 import { useStore } from '../../state/useStore';
 import { setMeshCapabilities } from '../../modules/meshLink';
+import { recordPhoneGatewayBytes } from '../../modules/trafficReport';
 import { b64ToBytes, bytesToB64 } from './crypto';
 import {
   decodeMeshPacket,
@@ -24,6 +29,8 @@ interface UplinkItem {
   gatewayId: number;
   msgUuid: string;
   packetB64: string;
+  /** Размер исходного mesh-пакета: счётчик раздачи телефоном. */
+  bytes: number;
   srcId: number;
   packetId: number;
   rssi: number;
@@ -134,6 +141,8 @@ export function startMobileGateway(client: KMeshV1Client): MobileGatewayHandle {
           // Hub уже сохранил сообщение в этом же запросе (archive + роутинг).
           // Не ждём ACK по радио: телефон сам снимает ожидание и подтверждает модулю.
           client.confirmRelayed(item.msgUuid, item.packetId);
+          // Учёт раздачи: байты реально ушли с телефона в Hub.
+          recordPhoneGatewayBytes('up', item.bytes);
           queue.shift();
         } catch {
           // сеть пропала/401 — повторим на следующем heartbeat
@@ -164,9 +173,16 @@ export function startMobileGateway(client: KMeshV1Client): MobileGatewayHandle {
           continue;
         }
         if (!item.packet_b64) continue;
-        const packet = decodeMeshPacket(b64ToBytes(item.packet_b64));
+        const raw = b64ToBytes(item.packet_b64);
+        const packet = decodeMeshPacket(raw);
         if (!packet) continue;
-        await client.proxyDownlink(packet).catch(() => undefined);
+        // Учёт раздачи только после успешной передачи пакета модулю.
+        try {
+          await client.proxyDownlink(packet);
+          recordPhoneGatewayBytes('down', raw.length);
+        } catch {
+          /* модуль не принял — повторим позже, байты не считаем */
+        }
       }
     } catch {
       /* повторим позже */
@@ -201,6 +217,7 @@ export function startMobileGateway(client: KMeshV1Client): MobileGatewayHandle {
           battery_pct: packet.payload.length >= 15 ? packet.payload[14] : battery,
           ...presenceExtras(packet.payload),
         })
+        .then(() => recordPhoneGatewayBytes('up', raw.length))
         .catch(() => undefined);
       return;
     }
@@ -208,6 +225,7 @@ export function startMobileGateway(client: KMeshV1Client): MobileGatewayHandle {
       gatewayId: id,
       msgUuid: msgUuidHex(packet.msgUuid),
       packetB64: bytesToB64(raw),
+      bytes: raw.length,
       srcId: packet.srcId,
       packetId: packet.packetId,
       rssi: 0,

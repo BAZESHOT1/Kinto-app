@@ -51,7 +51,12 @@ export function InviteMembersModal({ visible, chatId, title, onClose }: { visibl
     if (!c.invitable) {
       pushToast({
         kind: 'info',
-        message: c.reason === 'already_member' ? `@${c.username} уже в чате` : `@${c.username} запретил приглашать себя в группы и каналы`,
+        message:
+          c.reason === 'already_member'
+            ? `@${c.username} уже в чате`
+            : c.reason === 'bot_admins_only'
+              ? `Ботов добавляет только администрация чата`
+              : `@${c.username} запретил приглашать себя в группы и каналы`,
       });
       return;
     }
@@ -130,7 +135,14 @@ export function InviteMembersModal({ visible, chatId, title, onClose }: { visibl
                     </Text>
                     <Text style={{ color: theme.textSecondary, fontSize: 12.5 }} numberOfLines={1}>
                       @{c.username}
-                      {blocked ? ' · запретил приглашения' : done ? ' · уже в чате' : ''}
+                      {c.isBot ? ' · бот' : ''}
+                      {blocked
+                        ? c.reason === 'bot_admins_only'
+                          ? ' · добавляет администрация'
+                          : ' · запретил приглашения'
+                        : done
+                          ? ' · уже в чате'
+                          : ''}
                     </Text>
                   </View>
                   {busy === c.userId ? (

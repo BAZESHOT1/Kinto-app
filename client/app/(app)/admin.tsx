@@ -45,8 +45,11 @@ import { MiniPanel } from '../../src/components/admin/MiniPanel';
 import { StickersPanel } from '../../src/components/admin/StickersPanel';
 import { SupportPanel } from '../../src/components/admin/SupportPanel';
 import { OverviewPanel } from '../../src/components/admin/OverviewPanel';
+import { KoinAdminPanel } from '../../src/components/admin/koin/KoinAdminPanel';
+import { KMeshFleetPanel } from '../../src/components/admin/kmesh/KMeshFleetPanel';
+import { KMeshOtaBroadcast } from '../../src/components/admin/kmesh/KMeshOtaBroadcast';
 
-type Tab = 'overview' | 'audit' | 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs' | 'mini' | 'stickers' | 'support';
+type Tab = 'overview' | 'audit' | 'users' | 'nodes' | 'modules' | 'chats' | 'reports' | 'debug' | 'ota' | 'docs' | 'mini' | 'stickers' | 'support' | 'koin' | 'fleet';
 
 type PendingAction = {
   title: string;
@@ -59,6 +62,8 @@ type PendingAction = {
 const TABS: { id: Tab; label: string; icon: keyof typeof Ionicons.glyphMap; group: string }[] = [
   { id: 'overview', label: 'Обзор', icon: 'speedometer-outline', group: 'Главное' },
   { id: 'users', label: 'Аккаунты', icon: 'people-outline', group: 'Модерация' },
+  { id: 'koin', label: 'Koin', icon: 'cash-outline', group: 'Экономика' },
+  { id: 'fleet', label: 'kMesh-флот', icon: 'radio-outline', group: 'kMesh' },
   { id: 'nodes', label: 'Узлы', icon: 'server-outline', group: 'kMesh' },
   { id: 'modules', label: 'Модули', icon: 'hardware-chip-outline', group: 'kMesh' },
   { id: 'chats', label: 'Чаты', icon: 'chatbubbles-outline', group: 'Модерация' },
@@ -626,13 +631,22 @@ export default function AdminScreen() {
 
       {tab === 'overview' ? <OverviewPanel onOpen={(t) => setTab(t as Tab)} /> : null}
 
+      {tab === 'koin' ? <KoinAdminPanel /> : null}
+
+      {tab === 'fleet' ? <KMeshFleetPanel /> : null}
+
       {tab === 'audit' ? <AuditTab /> : null}
 
       {tab === 'reports' ? <ReportsTab /> : null}
 
       {tab === 'debug' ? <ModuleDebugPanel /> : null}
 
-      {tab === 'ota' ? <OtaPanel /> : null}
+      {tab === 'ota' ? (
+        <>
+          <OtaPanel />
+          <KMeshOtaBroadcast />
+        </>
+      ) : null}
 
       {tab === 'mini' ? <MiniPanel /> : null}
 

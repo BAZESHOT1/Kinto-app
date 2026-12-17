@@ -70,6 +70,7 @@ export function MessageActionSheet({
   canDeleteAll = false,
   onDeleteMe,
   onDeleteAll,
+  canPin = false,
 }: {
   message: ViewMessage | null;
   pinned: boolean;
@@ -107,6 +108,8 @@ export function MessageActionSheet({
   onDeleteMe?: () => void;
   /** Удалить у всех. */
   onDeleteAll?: () => void;
+  /** Есть право закреплять/откреплять: пункт доступен и для чужих сообщений. */
+  canPin?: boolean;
 }) {
   const theme = useTheme();
   const perfReduced = usePerfReduced();
@@ -134,8 +137,8 @@ export function MessageActionSheet({
   const editExpired = canEditBase && editWindowExpired(message?.createdAt);
   const canEdit = canEditBase && !editExpired;
   const canCopy = allowCopy && Boolean(message?.text);
-  // Закрепление оставляем там же, где было: только для своего текстового сообщения.
-  const pinnableBase = Boolean(message?.mine) && message?.kind === 'text' && !failed && Boolean(message?.id);
+  // Закрепление доступно при праве pinMessages (в личном чате право есть у всех).
+  const pinnableBase = Boolean(message?.id) && message?.kind !== 'system' && !failed && !message?.pending && canPin;
 
   type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string };
   const items: Item[] = [];

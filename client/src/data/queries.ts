@@ -3,11 +3,12 @@ import * as React from 'react';
 /**
  * Серверные данные (react-query). Все вызовы — реальные, без кеширования моков.
  */
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import * as api from './api';
 import type { Chat, Envelope, MiniApp, MiniStore, UserProfile } from './api';
 import { syncKv } from '../storage/kv';
+import { runAfterFirstFrame } from '../utils/deferStartup';
 import { loadChatMessages, type ViewMessage } from './messaging';
 import { kmeshV1List } from './db';
 import { storage } from '../crypto/core';
@@ -160,8 +161,21 @@ export function useChats() {
   const data = query.data;
   useEffect(() => {
     if (username && data) saveChats(username, data);
-    if (data) void prefetchChatKeys(data);
   }, [username, data]);
+  // Ключи не нужны первому кадру списка: прогреваем после перехода, чтобы
+  // сетевые ответы chatKey не конкурировали с монтированием строк и анимацией.
+  // Планируем один раз на появление данных (список читаем из ref), иначе
+  // поток WS-обновлений бесконечно отменял бы отложенную задачу.
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const hasChats = Boolean(data?.length);
+  useEffect(() => {
+    if (!hasChats) return undefined;
+    return runAfterFirstFrame(() => {
+      const list = dataRef.current;
+      if (list?.length) void prefetchChatKeys(list);
+    }, 800);
+  }, [hasChats]);
 
   return query;
 }
@@ -205,8 +219,33 @@ export function useArchivedChats() {
 }
 
 /**
+ * Первая страница ленты чата с теми же побочными эффектами, что у экрана
+ * диалога: снятие подтверждённых намерений очереди, возврат неотправленных
+ * пузырей и запись в кэш. Общий путь для useChatMessages и prefetchChat —
+ * префетч не должен оставлять кэш/очередь в состоянии, отличном от открытия.
+ */
+async function fetchChatMessagesPage(chat: Chat): Promise<ViewMessage[]> {
+  const me = useStore.getState().me;
+  const messages = await loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
+  // «Часики» снимает только подтверждение: копия того же сообщения от Hub. Отсутствие в какой-либо очереди
+  // доставкой не является — так неотправленное по kMesh показывалось как дошедшее.
+  const confirmed = new Set(messages.filter((m) => !m.pending && m.clientId).map((m) => m.clientId));
+  const reconciled = messages.filter((m) => !(m.pending && m.clientId && confirmed.has(m.clientId)));
+  // Сервер уже знает эти сообщения: снимаем их намерения с очереди отправки.
+  pruneQueuedSends(chat.id, reconciled);
+  // Ещё не отправленные намерения возвращаем в ленту: рефетч не должен
+  // выкидывать оптимистичный пузырь, пока сеть досылает.
+  const withQueued = mergeQueuedSends(chat.id, reconciled);
+  saveMessages(chat.id, withQueued);
+  return withQueued;
+}
+
+/**
  * Тёплый старт чата: пока пользователь ведёт курсор/палец к строке,
- * заранее подтягиваем метаданные и историю сообщений. Уже загруженное не трогаем.
+ * заранее подтягиваем метаданные, ключ и историю сообщений. Уже загруженное
+ * не трогаем. Вызывается ДО router.push: к моменту монтирования экрана
+ * запросы уже в полёте (react-query их дедуплицирует), а не стартуют после
+ * первого рендера диалога.
  */
 export async function prefetchChat(qc: QueryClient, chat: Chat): Promise<void> {
   if (!chat?.id) return;
@@ -220,14 +259,21 @@ export async function prefetchChat(qc: QueryClient, chat: Chat): Promise<void> {
       }),
     );
   }
+  // Ключ серверного чата: без него первая расшифровка/отправка ждёт сеть.
+  // Сначала локальный кэш (peek), сеть — только если ключа нет.
+  if (chat.encryption !== 'e2e') {
+    jobs.push(
+      (async () => {
+        if (await peekServerChatKey(chat.id).catch(() => null)) return;
+        await getServerChatKey(chat.id);
+      })(),
+    );
+  }
   if (qc.getQueryData(['messages', chat.id]) === undefined) {
     jobs.push(
       qc.prefetchQuery<ViewMessage[]>({
         queryKey: ['messages', chat.id],
-        queryFn: () => {
-          const me = useStore.getState().me;
-          return loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
-        },
+        queryFn: () => fetchChatMessagesPage(chat),
         staleTime: STALE.messages,
       }),
     );
@@ -269,23 +315,11 @@ export function useChatMessages(chat: Chat | null) {
     enabled: Boolean(chat),
     queryFn: async () => {
       if (!chat) return [];
-      const me = useStore.getState().me;
       // Уступаем кадр: reveal ленты (rAF из settle) должен отработать раньше
       // расшифровки/сохранения первой страницы, иначе открытие замечает паузу.
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       try {
-        const messages = await loadChatMessages(chat, me?.username ?? api.getSession()?.username ?? '');
-        // «Часики» снимает только подтверждение: копия того же сообщения от Hub. Отсутствие в какой-либо очереди
-        // доставкой не является — так неотправленное по kMesh показывалось как дошедшее.
-        const confirmed = new Set(messages.filter((m) => !m.pending && m.clientId).map((m) => m.clientId));
-        const reconciled = messages.filter((m) => !(m.pending && m.clientId && confirmed.has(m.clientId)));
-        // Сервер уже знает эти сообщения: снимаем их намерения с очереди отправки.
-        pruneQueuedSends(chat.id, reconciled);
-        // Ещё не отправленные намерения возвращаем в ленту: рефетч не должен
-        // выкидывать оптимистичный пузырь, пока сеть досылает.
-        const withQueued = mergeQueuedSends(chat.id, reconciled);
-        saveMessages(chat.id, withQueued);
-        return withQueued;
+        return await fetchChatMessagesPage(chat);
       } catch (error) {
         // Без интернета показываем последние сохранённые сообщения чата.
         const cached = await loadCachedMessages(chat.id);

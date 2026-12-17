@@ -6,17 +6,21 @@ import { PressableScale } from './PressableScale';
 
 /**
  * Плашка над композером: превью пересылаемого сообщения с отменой.
- * Долгое нажатие открывает настройку отображения отправителя.
+ * Иконка глаза переключает показ отправителя, долгое нажатие открывает
+ * тот же выбор отдельным меню (как раньше).
  */
 export function ForwardBar({
   fromName,
   preview,
+  kind = 'text',
   hidden,
   onSetHidden,
   onClose,
 }: {
   fromName: string;
   preview: string;
+  /** Тип содержимого: медиа-пересылка получает иконку вложения. */
+  kind?: 'text' | 'media';
   hidden: boolean;
   onSetHidden: (hidden: boolean) => void;
   onClose: () => void;
@@ -30,11 +34,13 @@ export function ForwardBar({
         delayLongPress={350}
         accessibilityRole="button"
         accessibilityLabel="Пересылаемое сообщение, долгое нажатие — настройки отправителя"
-        style={[styles.wrap, { borderColor: theme.line }]}
+        style={[styles.wrap, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}
       >
-        <View style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, backgroundColor: theme.accent }} />
-        <Ionicons name="arrow-redo-outline" size={16} color={theme.accent} />
-        <View style={{ flex: 1 }}>
+        <View style={[styles.stripe, { backgroundColor: theme.accent }]} />
+        <View style={[styles.iconChip, { backgroundColor: theme.accentSoft }]}>
+          <Ionicons name={kind === 'media' ? 'image-outline' : 'arrow-redo-outline'} size={15} color={theme.accent} />
+        </View>
+        <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
             {hidden ? 'Пересылка · отправитель скрыт' : `Пересылка от ${fromName}`}
           </Text>
@@ -43,12 +49,22 @@ export function ForwardBar({
           </Text>
         </View>
         <PressableScale
+          onPress={() => onSetHidden(!hidden)}
+          pressedScale={0.85}
+          accessibilityRole="button"
+          accessibilityLabel={hidden ? 'Показывать отправителя' : 'Скрыть отправителя'}
+          hitSlop={6}
+          style={styles.action}
+        >
+          <Ionicons name={hidden ? 'eye-off-outline' : 'eye-outline'} size={17} color={theme.textSecondary} />
+        </PressableScale>
+        <PressableScale
           onPress={onClose}
           pressedScale={0.85}
           accessibilityRole="button"
           accessibilityLabel="Отменить пересылку"
           hitSlop={8}
-          style={styles.close}
+          style={styles.action}
         >
           <Ionicons name="close" size={18} color={theme.textSecondary} />
         </PressableScale>
@@ -105,15 +121,17 @@ const styles = StyleSheet.create({
   wrap: {
     marginHorizontal: 10,
     marginBottom: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderRadius: 14,
     borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  close: { width: 30, height: 30, alignItems: 'center', justifyContent: 'center' },
+  stripe: { width: 3, alignSelf: 'stretch', borderRadius: 2 },
+  iconChip: { width: 28, height: 28, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  action: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.5)',

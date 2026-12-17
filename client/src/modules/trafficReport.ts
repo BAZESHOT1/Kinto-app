@@ -13,6 +13,11 @@
  * - Свои модули тоже репортим: Hub сам исключает их из списания (own free),
  *   а фильтрация на клиенте не нужна и была бы источником расхождений.
  *
+ * Роль 'phone-gateway' (мобильный шлюз): байты, пересланные телефоном между
+ * кластером kMesh и Hub, копятся отдельными дневными бакетами и уходят на Hub
+ * для награды владельцу телефона (recordPhoneRelay). Это не списание с
+ * пользователя модуля и не смешивается с MAC-атрибуцией BLE-трафика.
+ *
  * Атрибуция: канонический MAC Hub выводит из hardwareId (`esp32-<12 hex>` →
  * `aa:bb:cc:dd:ee:ff`), поэтому именно он первичен. Резерв — bleMod6 из INFO
  * через карту mod6→MAC (учим из hardwareId и сеем из списка модулей Hub).
@@ -48,12 +53,42 @@ export interface TrafficReportInput {
   day: string;
 }
 
+/**
+ * Роль 'phone-gateway': телефон пересылает kMesh-пакеты между модулем и Hub,
+ * когда у него есть интернет. Бакеты без MAC — это трафик самой раздачи,
+ * его оплачивает не пользователь модуля, а Hub награждает владельца телефона.
+ */
+export interface PhoneRelayBucket {
+  up: number;
+  down: number;
+}
+
+export type PhoneRelayBuckets = Record<string, PhoneRelayBucket>;
+
+export interface PhoneRelayReportInput {
+  day: string;
+  bytesUp: number;
+  bytesDown: number;
+}
+
+/** Живые счётчики раздачи для капсулы: сеанс приложения + накопленное за сегодня. */
+export interface PhoneGatewayStats {
+  sessionUp: number;
+  sessionDown: number;
+  todayUp: number;
+  todayDown: number;
+}
+
 export interface TrafficState {
   v: 1;
   /** Pending-очередь: уходит на Hub и вычитается после успешного POST. */
   buckets: TrafficBuckets;
   /** Накопительная статистика для UI: не вычитается при отправке, живёт 31 день. */
   usage: TrafficBuckets;
+  /** Роль 'phone-gateway': pending-очередь награды за раздачу интернета кластеру. */
+  phoneRelay: PhoneRelayBuckets;
+  /** Роль 'phone-gateway': накопительная статистика для капсулы (не вычитается). */
+  phoneRelayUsage: PhoneRelayBuckets;
   mod6Mac: Record<string, string>;
   unknownUp: number;
   unknownDown: number;
@@ -74,6 +109,8 @@ export interface TrafficStorage {
 export interface TrafficReporterDeps {
   storage: TrafficStorage;
   post: (reports: TrafficReportInput[]) => Promise<unknown>;
+  /** Отчёт о раздаче интернета телефоном (роль 'phone-gateway'); без него такие байты только копятся локально. */
+  postPhone?: (reports: PhoneRelayReportInput[]) => Promise<unknown>;
   now?: () => number;
   storageKey?: string;
 }
@@ -82,6 +119,9 @@ export interface KoinTrafficFlushResult {
   sent: number;
   failed: number;
   pendingBytes: number;
+  /** Отчёты о раздаче телефоном: отправлено/не отправлено за этот flush. */
+  phoneSent?: number;
+  phoneFailed?: number;
 }
 
 export const KOIN_TRAFFIC_STORAGE_KEY = 'kl:koin-traffic-v1';
@@ -174,7 +214,16 @@ function sanitizeCount(value: unknown): number {
 }
 
 export function emptyTrafficState(): TrafficState {
-  return { v: 1, buckets: {}, usage: {}, mod6Mac: {}, unknownUp: 0, unknownDown: 0 };
+  return {
+    v: 1,
+    buckets: {},
+    usage: {},
+    phoneRelay: {},
+    phoneRelayUsage: {},
+    mod6Mac: {},
+    unknownUp: 0,
+    unknownDown: 0,
+  };
 }
 
 /** Разобранное/починенное состояние из kv; любой мусор → пустое состояние. */
@@ -217,6 +266,21 @@ function copyBuckets(buckets: TrafficBuckets): TrafficBuckets {
   return out;
 }
 
+/** Разобрать {день: {up, down}} роли 'phone-gateway': битые дни и нули отбрасываем. */
+export function sanitizePhoneRelayBuckets(raw: unknown): PhoneRelayBuckets {
+  const out: PhoneRelayBuckets = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [day, bucketRaw] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidDayISO(day) || !bucketRaw || typeof bucketRaw !== 'object') continue;
+    const b = bucketRaw as Record<string, unknown>;
+    const up = sanitizeCount(b.up);
+    const down = sanitizeCount(b.down);
+    if (!up && !down) continue;
+    out[day] = { up, down };
+  }
+  return out;
+}
+
 export function sanitizeTrafficState(raw: unknown): TrafficState {
   const out = emptyTrafficState();
   if (!raw || typeof raw !== 'object') return out;
@@ -225,6 +289,11 @@ export function sanitizeTrafficState(raw: unknown): TrafficState {
   // Состояние старой версии: накопительной статистики ещё нет — начинаем её
   // с pending-бакетов, чтобы карточка не была пустой до первого flush.
   out.usage = r.usage && typeof r.usage === 'object' ? sanitizeBuckets(r.usage) : copyBuckets(out.buckets);
+  // Старые состояния без роли 'phone-gateway' читаются как пустые бакеты.
+  out.phoneRelay = sanitizePhoneRelayBuckets(r.phoneRelay);
+  out.phoneRelayUsage = r.phoneRelayUsage && typeof r.phoneRelayUsage === 'object'
+    ? sanitizePhoneRelayBuckets(r.phoneRelayUsage)
+    : Object.fromEntries(Object.entries(out.phoneRelay).map(([day, b]) => [day, { ...b }]));
   const mod6Mac = r.mod6Mac && typeof r.mod6Mac === 'object' ? (r.mod6Mac as Record<string, unknown>) : {};
   for (const [mod6Raw, macRaw] of Object.entries(mod6Mac)) {
     const mod6 = normalizeMod6(mod6Raw);
@@ -266,12 +335,32 @@ function pruneBuckets(buckets: TrafficBuckets, todayISO: string): TrafficBuckets
  * правилам (31 день + бюджет байтов), иначе карточка трафика теряла бы дни
  * раньше, чем очередь успевает уйти на Hub.
  */
+function prunePhoneBuckets(buckets: PhoneRelayBuckets, todayISO: string): PhoneRelayBuckets {
+  const cutoff = addDaysISO(todayISO, -(MAX_STORED_DAYS - 1));
+  const days = Object.keys(buckets)
+    .filter((d) => isValidDayISO(d) && d >= cutoff)
+    .sort();
+  let total = 0;
+  for (const d of days) total += buckets[d]!.up + buckets[d]!.down;
+  const out: PhoneRelayBuckets = {};
+  for (const d of days) {
+    if (total > MAX_STORED_BYTES) {
+      total -= buckets[d]!.up + buckets[d]!.down;
+      continue;
+    }
+    out[d] = buckets[d]!;
+  }
+  return out;
+}
+
 export function pruneTrafficState(state: TrafficState, todayISO: string): TrafficState {
   const mod6Entries = Object.entries(state.mod6Mac).slice(0, MAX_MOD6_ENTRIES);
   return {
     v: 1,
     buckets: pruneBuckets(state.buckets, todayISO),
     usage: pruneBuckets(state.usage ?? {}, todayISO),
+    phoneRelay: prunePhoneBuckets(state.phoneRelay ?? {}, todayISO),
+    phoneRelayUsage: prunePhoneBuckets(state.phoneRelayUsage ?? {}, todayISO),
     mod6Mac: Object.fromEntries(mod6Entries),
     unknownUp: state.unknownUp,
     unknownDown: state.unknownDown,
@@ -283,6 +372,12 @@ export function totalTrafficBytes(buckets: TrafficBuckets): number {
   for (const perMac of Object.values(buckets)) {
     for (const b of Object.values(perMac)) total += b.up + b.down;
   }
+  return total;
+}
+
+export function totalPhoneRelayBytes(buckets: PhoneRelayBuckets): number {
+  let total = 0;
+  for (const b of Object.values(buckets)) total += b.up + b.down;
   return total;
 }
 
@@ -401,6 +496,46 @@ export function buildTrafficReports(buckets: TrafficBuckets, todayISO: string): 
   return reports;
 }
 
+/**
+ * Phone-gateway бакеты → отчёты Hub: дни [сегодня−31, сегодня], день режется на
+ * куски ≤500 МБ (up+down). MAC нет: награда идёт владельцу телефона-шлюза.
+ */
+export function buildPhoneRelayReports(buckets: PhoneRelayBuckets, todayISO: string): PhoneRelayReportInput[] {
+  const earliest = addDaysISO(todayISO, -MAX_HUB_DAY_LAG_DAYS);
+  const reports: PhoneRelayReportInput[] = [];
+  for (const day of Object.keys(buckets).sort()) {
+    if (!isValidDayISO(day) || day > todayISO || day < earliest) continue;
+    const b = buckets[day]!;
+    let up = Math.max(0, Math.floor(b.up));
+    let down = Math.max(0, Math.floor(b.down));
+    while (up > 0 || down > 0) {
+      const takeUp = Math.min(up, MAX_TRAFFIC_REPORT_BYTES);
+      const takeDown = Math.min(down, MAX_TRAFFIC_REPORT_BYTES - takeUp);
+      reports.push({ day, bytesUp: takeUp, bytesDown: takeDown });
+      up -= takeUp;
+      down -= takeDown;
+    }
+  }
+  return reports;
+}
+
+/** Вычитание отправленных phone-gateway отчётов (по дню, как их суммирует Hub). */
+export function subtractPhoneRelayReports(
+  buckets: PhoneRelayBuckets,
+  reports: PhoneRelayReportInput[],
+): PhoneRelayBuckets {
+  const out: PhoneRelayBuckets = {};
+  for (const [day, b] of Object.entries(buckets)) out[day] = { ...b };
+  for (const r of reports) {
+    const bucket = out[r.day];
+    if (!bucket) continue;
+    bucket.up = Math.max(0, bucket.up - r.bytesUp);
+    bucket.down = Math.max(0, bucket.down - r.bytesDown);
+    if (!bucket.up && !bucket.down) delete out[r.day];
+  }
+  return out;
+}
+
 /** Вычитание отправленного снимка: новый трафик поверх снимка сохраняется. */
 export function subtractTrafficReports(
   buckets: TrafficBuckets,
@@ -434,6 +569,8 @@ export class TrafficReporter {
   private dirty = false;
   private readonly nowFn: () => number;
   private readonly storageKey: string;
+  /** Счётчики раздачи за сеанс приложения (не переживают перезапуск). */
+  private readonly phoneSession = { up: 0, down: 0 };
 
   constructor(private readonly deps: TrafficReporterDeps) {
     this.nowFn = deps.now ?? Date.now;
@@ -462,8 +599,9 @@ export class TrafficReporter {
     return this.state ? (JSON.parse(JSON.stringify(this.state)) as TrafficState) : null;
   }
 
+  /** Всё, что ещё не ушло на Hub: BLE-трафик модулей + раздача телефоном. */
   pendingBytes(): number {
-    return this.state ? totalTrafficBytes(this.state.buckets) : 0;
+    return this.state ? totalTrafficBytes(this.state.buckets) + totalPhoneRelayBytes(this.state.phoneRelay) : 0;
   }
 
   /**
@@ -506,6 +644,50 @@ export class TrafficReporter {
     this.state = pruneTrafficState(state, utcDayISO(this.nowFn()));
     this.schedulePersist();
     return mac;
+  }
+
+  /** Сеанс + сегодняшние накопленные байты раздачи (синхронно, для капсулы). */
+  getPhoneStats(now = this.nowFn()): PhoneGatewayStats {
+    const today = this.state?.phoneRelayUsage?.[utcDayISO(now)];
+    return {
+      sessionUp: this.phoneSession.up,
+      sessionDown: this.phoneSession.down,
+      todayUp: today?.up ?? 0,
+      todayDown: today?.down ?? 0,
+    };
+  }
+
+  /**
+   * Байты раздачи интернета кластеру (роль 'phone-gateway'), отдельно от
+   * BLE-трафика модуля: это не трафик пользователя модуля и не списание.
+   * Дневные бакеты копятся для награды владельцу телефона, сеансные счётчики
+   * живут до перезапуска приложения.
+   */
+  recordPhoneRelay(dir: 'up' | 'down', bytes: number, atMs?: number): void {
+    void this.recordPhoneRelayAsync(dir, bytes, atMs).catch(() => undefined);
+  }
+
+  async recordPhoneRelayAsync(dir: 'up' | 'down', bytes: number, atMs?: number): Promise<void> {
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    const n = Math.floor(bytes);
+    if (n <= 0) return;
+    const at = atMs ?? this.nowFn();
+    if (!Number.isFinite(at)) return;
+    // Сеансный счётчик обновляем сразу: капсула не ждёт загрузки хранилища.
+    if (dir === 'up') this.phoneSession.up += n;
+    else this.phoneSession.down += n;
+    emitPhoneStats(this.getPhoneStats(at));
+    const state = await this.load();
+    const day = utcDayISO(at);
+    const pending = (state.phoneRelay[day] ??= { up: 0, down: 0 });
+    if (dir === 'up') pending.up += n;
+    else pending.down += n;
+    const usage = (state.phoneRelayUsage[day] ??= { up: 0, down: 0 });
+    if (dir === 'up') usage.up += n;
+    else usage.down += n;
+    this.state = pruneTrafficState(state, utcDayISO(this.nowFn()));
+    this.schedulePersist();
+    emitPhoneStats(this.getPhoneStats(at));
   }
 
   /** Подсеять карту mod6→MAC (например, из GET /v1/kmesh/v1/modules). */
@@ -560,9 +742,10 @@ export class TrafficReporter {
     this.state = pruneTrafficState(loaded, today);
     this.dirty = true;
     const reports = buildTrafficReports(this.state.buckets, today);
-    if (!reports.length) {
+    const phoneReports = buildPhoneRelayReports(this.state.phoneRelay, today);
+    if (!reports.length && !phoneReports.length) {
       await this.persistNow(true).catch(() => undefined);
-      return { sent: 0, failed: 0, pendingBytes: 0 };
+      return { sent: 0, failed: 0, pendingBytes: 0, phoneSent: 0, phoneFailed: 0 };
     }
     // Снимок должен пережить kill приложения до POST (бакеты ещё pending).
     await this.persistNow(true).catch(() => undefined);
@@ -608,8 +791,39 @@ export class TrafficReporter {
         }
       }
     }
+
+    // Раздача интернета телефоном: отдельный лёгкий отчёт, награда владельцу
+    // телефона (не списание с пользователя модуля).
+    let phoneSent = 0;
+    let phoneFailed = 0;
+    if (this.deps.postPhone) {
+      for (let off = 0; off < phoneReports.length; off += MAX_REPORTS_PER_POST) {
+        const chunk = phoneReports.slice(off, off + MAX_REPORTS_PER_POST);
+        try {
+          await this.deps.postPhone(chunk);
+          this.state = {
+            ...this.state!,
+            phoneRelay: subtractPhoneRelayReports(this.state!.phoneRelay, chunk),
+          };
+          this.dirty = true;
+          phoneSent += chunk.length;
+        } catch {
+          phoneFailed += chunk.length;
+          // Сеть/5xx/400: остальные куски того же flush не отправляем.
+          break;
+        }
+      }
+    } else {
+      phoneFailed += phoneReports.length;
+    }
     await this.persistNow(true).catch(() => undefined);
-    return { sent, failed, pendingBytes: totalTrafficBytes(this.state.buckets) };
+    return {
+      sent,
+      failed,
+      pendingBytes: totalTrafficBytes(this.state.buckets),
+      phoneSent,
+      phoneFailed,
+    };
   }
 }
 
@@ -625,9 +839,58 @@ export function getTrafficReporter(): TrafficReporter {
         set: async (key, value) => (await import('../crypto/storage')).kv.set(key, value),
       },
       post: async (reports) => (await import('../data/api')).api.koinReportTraffic(reports),
+      postPhone: async (reports) => (await import('../data/api')).api.koinReportPhoneRelay(reports),
     });
   }
   return shared;
+}
+
+/* ------------------------------- счётчики раздачи для капсулы ---------- */
+
+const phoneStatsListeners = new Set<(stats: PhoneGatewayStats) => void>();
+let lastPhoneStats: PhoneGatewayStats = { sessionUp: 0, sessionDown: 0, todayUp: 0, todayDown: 0 };
+
+function emitPhoneStats(stats: PhoneGatewayStats): void {
+  lastPhoneStats = stats;
+  for (const listener of phoneStatsListeners) {
+    try {
+      listener(stats);
+    } catch {
+      /* один слушатель не должен ломать остальные */
+    }
+  }
+}
+
+/** Последние известные счётчики раздачи (синхронно, для первого кадра капсулы). */
+export function getPhoneGatewayStats(): PhoneGatewayStats {
+  return lastPhoneStats;
+}
+
+/** Подписка на счётчики раздачи: капсула обновляется на каждом пересланном пакете. */
+export function onPhoneGatewayStats(listener: (stats: PhoneGatewayStats) => void): () => void {
+  phoneStatsListeners.add(listener);
+  return () => phoneStatsListeners.delete(listener);
+}
+
+/** Подтянуть сегодняшние накопленные байты из хранилища (при раскрытии капсулы). */
+export async function refreshPhoneGatewayStats(now = Date.now()): Promise<PhoneGatewayStats> {
+  const reporter = getTrafficReporter();
+  await reporter.load();
+  const stats = reporter.getPhoneStats(now);
+  emitPhoneStats(stats);
+  return stats;
+}
+
+/**
+ * Горячий путь мобильного шлюза: переслали пакет через телефон — учли байты.
+ * Никогда не бросает и не ждёт хранилище.
+ */
+export function recordPhoneGatewayBytes(dir: 'up' | 'down', bytes: number, atMs?: number): void {
+  try {
+    getTrafficReporter().recordPhoneRelay(dir, bytes, atMs);
+  } catch {
+    /* счётчик не должен ломать пересылку */
+  }
 }
 
 /** Сводка по модулям из локального накопительного хранилища (без запросов к Hub). */

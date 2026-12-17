@@ -4,16 +4,20 @@
  * Android (размытие + блики, см. GlassLayers).
  */
 import React from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 import { useStore } from '../state/useStore';
-import { usePerfReduced } from '../theme/perf';
+import { useTheme } from '../theme/useTheme';
 import {
+  GlassHighlights,
   UniversalGlassSurface,
   type UniversalGlassSurfaceProps,
 } from './GlassLayers';
 
 const native = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlass');
+// Контейнер «капель» живёт в отдельном нативном модуле: Expo Modules держит
+// только одну View-дефиницию на модуль.
+const nativeContainer = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlassContainer');
 const iosMajor = (() => {
   const raw = String(Platform.Version ?? '');
   const major = Number.parseInt(raw.split('.')[0] ?? '', 10);
@@ -43,6 +47,13 @@ export const LIQUID_GLASS_SUPPORTED = Boolean(
  * лучше нативное размытие, чем пустая/плоская заливка.
  */
 export const LIQUID_GLASS_RENDER = Boolean(NATIVE_GLASS_VIEW && ios26);
+/**
+ * UIGlassContainerEffect доступен: несколько стеклянных элементов могут
+ * сливаться в одну «каплю» (нативная анимация дока навигации).
+ */
+export const NATIVE_GLASS_CONTAINER_VIEW = Boolean(
+  NATIVE_GLASS_VIEW && nativeContainer?.isAvailable === true,
+);
 
 /** Диагностика гейта (для отчёта/логов, не влияет на рендер). */
 export interface LiquidGlassDiagnostics {
@@ -50,6 +61,7 @@ export interface LiquidGlassDiagnostics {
   iosMajor: number;
   nativeModule: boolean;
   nativeIsAvailable: boolean | undefined;
+  nativeContainer: boolean | undefined;
   supported: boolean;
   renderNative: boolean;
 }
@@ -60,12 +72,16 @@ export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
     iosMajor,
     nativeModule: NATIVE_GLASS_VIEW,
     nativeIsAvailable: native?.isAvailable,
+    nativeContainer: nativeContainer?.isAvailable,
     supported: LIQUID_GLASS_SUPPORTED,
     renderNative: LIQUID_GLASS_RENDER,
   };
 }
 
-export interface LiquidGlassProps extends UniversalGlassSurfaceProps {}
+export interface LiquidGlassProps extends UniversalGlassSurfaceProps {
+  /** Интерактивное нативное стекло: реагирует на касание (кнопки, вкладки). */
+  interactive?: boolean;
+}
 
 const NativeGlass: React.ComponentType<{
   radius?: number;
@@ -74,6 +90,7 @@ const NativeGlass: React.ComponentType<{
   scheme?: 'light' | 'dark';
   fade?: 'top' | 'bottom' | 'left' | 'right';
   material?: 'glass' | 'blur';
+  interactive?: boolean;
   style?: unknown;
   pointerEvents?: string;
 }> | null = NATIVE_GLASS_VIEW ? requireNativeViewManager('KlintoGlass') : null;
@@ -90,6 +107,10 @@ export function useLiquidGlass(): boolean {
 /**
  * Стекло — фон контейнера: размеры, отступы и касания остаются у обычного View.
  * На iOS 26 с нативной вью рисуется UIGlassEffect; иначе — универсальные слои.
+ *
+ * В жидком варианте режим качества НЕ применяется: «Скорость» оставляла бы
+ * плотную заливку вместо стекла, а пользователь выбирает именно жидкий вид.
+ * Настройка качества продолжает работать только для классического варианта.
  */
 export function LiquidGlass({
   children,
@@ -102,12 +123,12 @@ export function LiquidGlass({
   scheme,
   fade,
   material,
+  interactive,
+  priority = 'normal',
   ...rest
 }: LiquidGlassProps) {
-  // «Скорость»: нативное стекло не ставим — остаются плотная заливка, блики и
-  // кромка (вид варианта сохраняется, backdrop-эффектов нет).
-  const perfReduced = usePerfReduced();
-  if (!NativeGlass || perfReduced) {
+  const theme = useTheme();
+  if (!NativeGlass) {
     return (
       <UniversalGlassSurface
         style={style}
@@ -117,13 +138,15 @@ export function LiquidGlass({
         scheme={scheme}
         fade={fade}
         material={material}
+        priority={priority}
         {...rest}
       >
         {children}
       </UniversalGlassSurface>
     );
   }
-  const { intensity: _intensity, priority: _priority, blur: _blur, ...viewProps } = rest;
+  const { intensity: _intensity, blur: _blur, ...viewProps } = rest;
+  const dark = scheme ? scheme === 'dark' : theme.dark;
   return (
     <View {...viewProps} style={style} pointerEvents={pointerEvents}>
       <NativeGlass
@@ -133,11 +156,112 @@ export function LiquidGlass({
         scheme={scheme}
         fade={fade}
         material={material}
+        interactive={interactive}
         style={StyleSheet.absoluteFill}
         pointerEvents="none"
       />
       {fill ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: fill }]} /> : null}
+      {/* Усиленная спекулярная кромка и верхний блик: нативное преломление
+          остаётся у UIGlassEffect, а читаемость грани добавляем сами. Только
+          тёмная тема: в светлой белые градиенты снова «выбеливали» поверхность.
+          Строки длинных списков (low) блики не получают — важен бюджет кадров. */}
+      {radius > 0 && priority !== 'low' && dark ? (
+        <GlassHighlights radius={radius} dark intensity={0.95} />
+      ) : null}
       {children}
     </View>
   );
+}
+
+/** Геометрия дока для нативного контейнера «капель». */
+export interface LiquidGlassDockProps {
+  /** Число вкладок в доке. */
+  count: number;
+  /** Индекс активной вкладки (-1 — нет активной). */
+  activeIndex: number;
+  /** Ширина слота вкладки; 0 — поровну из ширины контейнера. */
+  itemWidth?: number;
+  itemHeight?: number;
+  gap?: number;
+  padding?: number;
+  radius?: number;
+  /** Дистанция слияния капель (UIGlassContainerEffect.spacing). */
+  spacing?: number;
+  scheme?: 'light' | 'dark';
+  tint?: string;
+  interactive?: boolean;
+  /** Пружинная анимация капли; false при системном «Уменьшить движение». */
+  animated?: boolean;
+  style?: StyleProp<ViewStyle>;
+  children?: React.ReactNode;
+}
+
+const NativeGlassContainer: React.ComponentType<{
+  count?: number;
+  activeIndex?: number;
+  itemWidth?: number;
+  itemHeight?: number;
+  gap?: number;
+  padding?: number;
+  radius?: number;
+  spacing?: number;
+  scheme?: 'light' | 'dark';
+  tint?: string;
+  interactive?: boolean;
+  animated?: boolean;
+  style?: unknown;
+  pointerEvents?: string;
+}> | null = NATIVE_GLASS_CONTAINER_VIEW ? requireNativeViewManager('KlintoGlassContainer') : null;
+
+/**
+ * Док навигации на нативном стекле с морфингом капли: Swift-контейнер держит
+ * UIGlassContainerEffect, по стеклянному элементу на вкладку и активную каплю,
+ * которая переезжает пружиной между слотами. Дети (кнопки вкладок) остаются
+ * обычными React-вью поверх стекла.
+ */
+export function LiquidGlassDock({
+  children,
+  style,
+  count,
+  activeIndex,
+  itemWidth = 0,
+  itemHeight = 0,
+  gap = 0,
+  padding = 0,
+  radius = 0,
+  spacing = 20,
+  scheme,
+  tint,
+  interactive = true,
+  animated = true,
+}: LiquidGlassDockProps) {
+  return (
+    <View style={style} pointerEvents="box-none">
+      {NativeGlassContainer ? (
+        <NativeGlassContainer
+          count={count}
+          activeIndex={activeIndex}
+          itemWidth={itemWidth}
+          itemHeight={itemHeight}
+          gap={gap}
+          padding={padding}
+          radius={radius}
+          spacing={spacing}
+          scheme={scheme}
+          tint={tint}
+          interactive={interactive}
+          animated={animated}
+          style={StyleSheet.absoluteFill}
+          pointerEvents="none"
+        />
+      ) : null}
+      {children}
+    </View>
+  );
+}
+
+/** Есть ли нативный контейнер для дока и включён ли жидкий вариант. */
+export function useNativeGlassDock(): boolean {
+  const variant = useStore((s) => s.uiVariant);
+  return variant === 'liquid' && LIQUID_GLASS_RENDER && NATIVE_GLASS_CONTAINER_VIEW;
 }

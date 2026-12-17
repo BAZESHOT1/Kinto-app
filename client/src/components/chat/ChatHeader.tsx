@@ -11,7 +11,6 @@ import { PressableScale } from './PressableScale';
 import { motion } from '../../theme/motion';
 import { getMotionScale } from '../../theme/perf';
 import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
-import { clearChatOpenTransition, peekChatOpenTransition, type ChatOpenRect } from './chatOpenTransition';
 import { SCREEN_TRANSITION_ENTER_MS } from '../transitions/ScreenTransition';
 import { plural } from './roles';
 import { BotBadge } from './BotBadge';
@@ -373,7 +372,6 @@ export function ChatHeader({
   onBotAppPress,
 }: {
   title: string;
-  /** Id чата — по нему шапка берёт pending FLIP-переход из строки списка (chatOpenTransition). Без него берётся любой свежий pending. */
   chatId?: string;
   channel: ChatChannel;
   /** Участники чата — по ним подпись «печатает» показывает displayName (сам тик живёт в TypingSubtitle). */
@@ -433,144 +431,6 @@ export function ChatHeader({
 
   // Появления шапки больше нет: экран уже въезжает переходом стека, второй
   // fade+сдвиг шапки (RN Animated на JS-потоке) был лишней анимацией на навигацию.
-  /* FLIP-переход аватарки из строки списка: строка перед навигацией кладёт в
-   * chatOpenTransition рамку своей аватарки. Совпавший по chatId pending
-   * прячет аватарку шапки, замер ждёт стабилизации рамки (въезд экрана и
-   * enter-анимация шапки ещё двигают её), затем пружина доводит transform
-   * из рамки строки в финальную на UI-потоке. Нет pending (прямой вход,
-   * диплинк) или motion scale 0 — обычное появление, как раньше. */
-  const flipTx = useSharedValue(0);
-  const flipTy = useSharedValue(0);
-  const flipScale = useSharedValue(1);
-  const flipTitle = useSharedValue(1);
-  const [flipActive, setFlipActive] = React.useState(false);
-  const claimedForRef = React.useRef<string | null>(null);
-  const claimedRef = React.useRef<{ chatId: string; startedAt: number } | null>(null);
-  const avatarFlipStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: flipTx.value }, { translateY: flipTy.value }, { scale: flipScale.value }],
-  }));
-  const titleFlipStyle = useAnimatedStyle(() => ({
-    opacity: 0.35 + flipTitle.value * 0.65,
-    transform: [{ translateY: (1 - flipTitle.value) * 4 }],
-  }));
-
-  // Зависимость — только chatId: аватар/название берутся снимком на монтировании
-  // (позже подгруженные данные не должны ни отменять, ни перезапускать полёт).
-  React.useEffect(() => {
-    const claimKey = chatId ?? '__any__';
-    if (claimedForRef.current === claimKey) return undefined;
-    claimedForRef.current = claimKey;
-
-    if (getMotionScale() === 0 || reduced || hideAvatar) {
-      const stale = peekChatOpenTransition();
-      if (stale && (!chatId || stale.chatId === chatId)) clearChatOpenTransition(stale.chatId, stale.startedAt);
-      return undefined;
-    }
-    const pending = peekChatOpenTransition();
-    if (!pending || (chatId && pending.chatId !== chatId)) return undefined;
-    const expectedAvatarId =
-      avatar?.objectId ??
-      (chatType === 'support' ? 'support' : chatType === 'saved' ? 'saved' : title ? `name:${title}` : null);
-    if (expectedAvatarId && pending.avatarId && expectedAvatarId !== pending.avatarId) {
-      clearChatOpenTransition(pending.chatId, pending.startedAt);
-      return undefined;
-    }
-
-    claimedRef.current = { chatId: pending.chatId, startedAt: pending.startedAt };
-    setFlipActive(true);
-    let cancelled = false;
-    let raf = 0;
-    let safety: ReturnType<typeof setTimeout> | null = null;
-    const done = () => {
-      if (safety) {
-        clearTimeout(safety);
-        safety = null;
-      }
-      claimedRef.current = null;
-      setFlipActive(false);
-      clearChatOpenTransition(pending.chatId, pending.startedAt);
-    };
-    let lastRect: ChatOpenRect | null = null;
-    let stable = 0;
-    const pollStartedAt = Date.now();
-    // Потолок поллинга 350мс (был 650): пружина стартует на ~60% въезда экрана
-    // (web — SCREEN_TRANSITION_ENTER_MS.slide, native — animationDuration стека
-    // 240мс из _layout), даже если рамка ещё едет; цель пружины (layout-рамка)
-    // при этом неподвижно завершает въезд, и аватарка доезжает точно в финал
-    // без позднего попа. Стабильность 2 кадра по-прежнему выигрывает гонку,
-    // если въезд кончился раньше.
-    const FLIP_POLL_CAP_MS = 350;
-    const slideMs = Platform.OS === 'web' ? SCREEN_TRANSITION_ENTER_MS.slide : 240;
-    const earlyStartAt = pollStartedAt + Math.round(slideMs * 0.6);
-    const poll = () => {
-      if (cancelled) return;
-      const node = avatarRef.current as unknown as
-        | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
-        | null;
-      if (!node?.measureInWindow) {
-        if (Date.now() - pollStartedAt > FLIP_POLL_CAP_MS) {
-          done();
-          return;
-        }
-        raf = requestAnimationFrame(poll);
-        return;
-      }
-      node.measureInWindow((x, y, w, h) => {
-        if (cancelled) return;
-        if (w <= 0 || h <= 0) {
-          if (Date.now() - pollStartedAt > FLIP_POLL_CAP_MS) done();
-          else raf = requestAnimationFrame(poll);
-          return;
-        }
-        const rect: ChatOpenRect = { x, y, w, h };
-        stable =
-          lastRect && Math.abs(x - lastRect.x) <= 1.5 && Math.abs(y - lastRect.y) <= 1.5 && Math.abs(w - lastRect.w) <= 1
-            ? stable + 1
-            : 0;
-        lastRect = rect;
-        if (stable < 1 && Date.now() - pollStartedAt <= FLIP_POLL_CAP_MS && Date.now() < earlyStartAt) {
-          raf = requestAnimationFrame(poll);
-          return;
-        }
-        // Финальная рамка за пределами окна — замер ещё едет с въездом экрана.
-        const cx = rect.x + rect.w / 2;
-        if (cx < -80 || cx > width + 80) {
-          done();
-          return;
-        }
-        const src = pending.rect;
-        flipTx.value = src.x + src.w / 2 - (rect.x + rect.w / 2);
-        flipTy.value = src.y + src.h / 2 - (rect.y + rect.h / 2);
-        flipScale.value = Math.max(0.2, (src.w + src.h) / 2 / ((rect.w + rect.h) / 2));
-        flipTitle.value = 0;
-        setFlipActive(false);
-        const cfg = {
-          damping: motion.spring.damping,
-          stiffness: motion.spring.stiffness,
-          mass: motion.spring.mass,
-          overshootClamping: true,
-        };
-        flipTx.value = withSpring(0, cfg, (finished) => {
-          if (finished) runOnJS(done)();
-        });
-        flipTy.value = withSpring(0, cfg);
-        flipScale.value = withSpring(1, cfg);
-        flipTitle.value = withSpring(1, cfg);
-        safety = setTimeout(done, 900);
-      });
-    };
-    raf = requestAnimationFrame(poll);
-    return () => {
-      cancelled = true;
-      if (raf) cancelAnimationFrame(raf);
-      if (safety) clearTimeout(safety);
-      if (claimedRef.current) {
-        clearChatOpenTransition(claimedRef.current.chatId, claimedRef.current.startedAt);
-        claimedRef.current = null;
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatId]);
 
   const dotColor =
     channel === 'internet' ? theme.success : channel === 'kmesh' ? theme.accent : theme.warning;
@@ -638,7 +498,7 @@ export function ChatHeader({
         </PressableScale>
         )}
 
-        <Reanimated.View ref={titleRef as never} collapsable={false} style={[titleFlipStyle, { flex: 1, minWidth: 0 }]}>
+        <Reanimated.View ref={titleRef as never} collapsable={false} style={{ flex: 1, minWidth: 0 }}>
         <PressableScale
           pressedScale={0.97}
           onPress={onOpenInfo}
@@ -704,12 +564,11 @@ export function ChatHeader({
           accessibilityLabel={chatType === 'direct' ? 'Профиль собеседника' : 'Информация о чате'}
           accessibilityHint="Долгое нажатие — меню чата"
         >
-          <Reanimated.View style={avatarFlipStyle}>
-            <View ref={avatarRef as never} style={{ opacity: hideAvatar || flipActive ? 0 : 1 }}>
+          <Reanimated.View>
+            <View ref={avatarRef as never} style={{ opacity: hideAvatar ? 0 : 1 }}>
               {/* Геометрия как в строке списка (54px; мобильный squircle r≈18,
-                  широкий r14): FLIP-scale стартует с ~1 и радиус не «прыгает»
-                  в момент settle. Раньше было 58/48 r13 — пружина масштабировала
-                  картинку, а радиус доводился скачком в конце. */}
+                  широкий r14): аватарка шапки совпадает с аватаркой строки списка,
+                  поэтому при открытии чата нет скачка размера/радиуса. */}
               <Avatar
                 name={title || 'Диалог'}
                 size={54}

@@ -1,4 +1,5 @@
-import { Plate, plateFill } from './chat/Plate';
+import { Plate } from './chat/Plate';
+import { BUBBLE_PAD_H, BUBBLE_RADIUS, BUBBLE_RADIUS_JOINED, bubblePalette } from './chat/bubbleTokens';
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill } from './chat/KmeshSendState';
 import React from 'react';
@@ -199,7 +200,7 @@ function richText(text: string, query: string, baseColor: string, accent: string
                 <React.Fragment key={i}>
                   <Text
                     style={{
-                      color: mine ? '#FFFFFF' : accent,
+                      color: accent,
                       fontWeight: '700',
                     }}
                   >
@@ -215,8 +216,8 @@ function richText(text: string, query: string, baseColor: string, accent: string
               <Text
                 key={i}
                 style={{
-                  color: mine ? '#FFFFFF' : accent,
-                  backgroundColor: mine ? 'rgba(255,255,255,0.2)' : accentSoft,
+                  color: accent,
+                  backgroundColor: accentSoft,
                   fontWeight: '700',
                 }}
               >
@@ -838,14 +839,18 @@ function MessageBubbleBase({
   viewsCount,
   post = false,
   overlay = false,
-  plate = false,
   onDoubleTap,
   chatId,
   animateEnter = false,
+  onForwardOriginPress,
 }: {
   item: ViewMessage;
   group?: BubbleGroup;
-  /** Личный чат: свои сообщения на размытой затемнённой (светлой) подложке — читаются на любом кастомном фоне. */
+  /**
+   * Устарело: раньше включало размытую подложку для своих сообщений в личных
+   * чатах. Теперь палитра пузыря одна во всех чатах (bubbleTokens), проп
+   * принимается ради совместимости вызовов и ни на что не влияет.
+   */
   plate?: boolean;
   onCopy: (text: string) => void;
   onReply: () => void;
@@ -908,6 +913,11 @@ function MessageBubbleBase({
    * Копия в HoldOverlay флаг не получает: там анимирует сам оверлей.
    */
   animateEnter?: boolean;
+  /**
+   * Тап по шапке «Переслано от…»: переход к источнику, если экран умеет
+   * его разрешить (from_id может быть и чатом, и пользователем).
+   */
+  onForwardOriginPress?: (fromId: string) => void;
 }) {
   const theme = useTheme();
   // Effective: системный reduced-motion ИЛИ облегчённый режим (perf). Один
@@ -1052,23 +1062,15 @@ function MessageBubbleBase({
     Alert.alert('Сообщение', undefined, buttons);
   };
 
-  const glassBubbles = theme.dark;
-  // Web: backdrop-filter на каждом пузыре убран (он пересчитывался на каждый кадр скролла) —
-  // вместо «стеклянного» блюра пузыря плотные заливки токенов, см. webBubbleColor ниже.
-  // Единственный случай, где это меняет схему текста: своё сообщение в тёмной web-теме без plate —
-  // заливка bubbleMine (акцент), текст/галочки на ней — theme.onAccent, а не белый/акцентный.
-  const webSolid = Platform.OS === 'web';
-  const webSolidMine = webSolid && theme.dark && item.mine && !(plate && item.mine);
-  const onMine = glassBubbles && !webSolidMine ? '#FFFFFF' : theme.onAccent;
-  const mineSub = glassBubbles && !webSolidMine ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)';
-  // Галочки должны читаться на любом пузыре: тёмном стекле, светлой подложке и цветной заливке.
-  const lightPlate = plate && !theme.dark;
-  const tickSent = lightPlate ? theme.textSecondary : mineSub;
-  const tickRead = webSolidMine ? theme.onAccent : theme.dark || lightPlate ? theme.accent : theme.onAccent;
-  // Тёмная тема (native): полупрозрачные «стеклянные» пузыри поверх фона чата (как на макете);
-  // на web блюр у пузырей отключён полностью — там плотные токены bubbleMine/bubbleOther/glassStrong
-  // (bubbleColor ниже остаётся native-схемой, web берёт webBubbleColor). В оверлее пузыря блюр тоже
-  // не нужен: под копией уже размытие HoldOverlay.
+  // Единая палитра пузыря для всех типов чатов (bubbleTokens): свои сообщения —
+  // мягкий акцентный оттенок поверхности, чужие и посты каналов — нейтральная
+  // поверхность. Отдельных «стеклянных» схем по платформам больше нет.
+  const palette = bubblePalette(theme, { mine: item.mine, post });
+  // Псевдонимы прежних имён: текст на своём пузыре теперь обычного цвета темы.
+  const onMine = palette.text;
+  const mineSub = palette.meta;
+  const tickSent = palette.tickSent;
+  const tickRead = palette.tickRead;
   // GIF без подписи: без фона и обводки (как стикер).
   // Без пузыря рисуются ТОЛЬКО GIF-файлы (явный признак gif или настоящий image/gif), а не любое одиночное фото.
   const gifFile = item.kind === 'media' ? item.file ?? item.files?.[0] : null;
@@ -1076,22 +1078,12 @@ function MessageBubbleBase({
   const bare = Boolean(
     item.kind === 'media' && !item.text && !item.caption && !forwardShown && gifFile && isGifFile(gifFile) && (item.files?.length ?? 1) <= 1,
   );
-  const bubbleColor = plate && item.mine
-    ? plateFill(theme.dark)
-    : theme.dark
-    ? item.mine
-      ? 'rgba(255,255,255,0.12)'
-      : 'rgba(10,10,12,0.90)'
-    : item.mine
-      ? theme.bubbleMine
-      : theme.bubbleOther;
-  // Web-заливка без backdrop-filter: свои в direct-чатах — плотное стекло plate, прочие — токены пузырей.
-  const webBubbleColor = plate && item.mine ? theme.glassStrong : item.mine ? theme.bubbleMine : theme.bubbleOther;
+  const bubbleColor = palette.background;
   const first = group === 'single' || group === 'first';
   const last = group === 'single' || group === 'last';
-  // Крупные скругления без «хвостиков»: 20 снаружи, 8 между сообщениями группы.
-  const R = 18;
-  const r = 7;
+  // Скругления: свободные углы 16, стыки группы 6 (Telegram-style «хвост»).
+  const R = BUBBLE_RADIUS;
+  const r = BUBBLE_RADIUS_JOINED;
 
   const radii = post
     ? {
@@ -1180,7 +1172,6 @@ function MessageBubbleBase({
       style={[
         styles.row,
         item.mine && !post && styles.rowMine,
-        post && { justifyContent: 'center' as const },
         { marginTop: first ? BUBBLE_ROW_MARGIN_FIRST : BUBBLE_ROW_MARGIN_NEXT },
       ]}
     >
@@ -1213,6 +1204,8 @@ function MessageBubbleBase({
       <Animated.View
         style={{
           maxWidth: post ? '100%' : showAvatar ? '78%' : '86%',
+          // В посте с аватаром ширина строки делится: пузырь не должен вылезать за панель.
+          flexShrink: 1,
           transform: [{ scale: pressScale }, { translateY: holdY }],
         }}
       >
@@ -1254,8 +1247,8 @@ function MessageBubbleBase({
             Platform.OS === 'web' && !overlay ? styles.webNoSelect : null,
             radii,
             {
-              backgroundColor: bare ? 'transparent' : pressed ? theme.surfacePressed : webSolid ? webBubbleColor : bubbleColor,
-              borderColor: highlightActive ? theme.accent : theme.dark ? 'rgba(255,255,255,0.07)' : item.mine ? 'transparent' : theme.line,
+              backgroundColor: bare ? 'transparent' : pressed ? palette.pressed : bubbleColor,
+              borderColor: highlightActive ? theme.accent : palette.border,
               borderWidth: highlightActive ? 1.5 : bare ? 0 : 1,
               // Пришло или ушло напрямую по kMesh: сервер ещё не видел — пунктирная рамка.
               ...(unsynced && !highlightActive ? { borderStyle: 'dashed' as const, borderColor: theme.warning, borderWidth: 1.5 } : null),
@@ -1294,19 +1287,33 @@ function MessageBubbleBase({
             </View>
           ) : null}
 
-          {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={item.mine ? onMine : theme.accent} /> : null}
+          {forwardShown ? (
+            <ForwardHeader
+              name={forwardShown.from_name}
+              fromId={forwardShown.from_id}
+              onPress={onForwardOriginPress}
+              color={palette.link}
+            />
+          ) : null}
 
           {quoted || ext.replyTo ? (
             <Pressable
               onPress={onQuotePress}
               accessibilityRole="button"
               accessibilityLabel="Перейти к сообщению, на которое ответили"
-              style={[styles.quote, { borderLeftColor: theme.accent, backgroundColor: item.mine ? 'rgba(0,0,0,0.16)' : theme.surfacePressed }]}
+              style={({ pressed }) => [
+                styles.quote,
+                {
+                  borderLeftColor: theme.accent,
+                  backgroundColor: palette.quote,
+                  opacity: pressed && onQuotePress ? 0.7 : 1,
+                },
+              ]}
             >
-              <Text style={{ color: item.mine ? onMine : theme.accent, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>
+              <Text style={[styles.quoteName, { color: palette.link }]} numberOfLines={1}>
                 {quoted?.username ?? 'Ответ'}
               </Text>
-              <Text style={{ color: item.mine ? mineSub : theme.textSecondary, fontSize: 12.5 }} numberOfLines={1}>
+              <Text style={[styles.quoteText, { color: palette.meta }]} numberOfLines={2}>
                 {quoted?.text || 'Сообщение'}
               </Text>
             </Pressable>
@@ -1316,23 +1323,13 @@ function MessageBubbleBase({
             <PollMessage item={item} chatId={chatId} overlay={overlay} />
           ) : item.kind === 'koin_check' ? (
             <KoinCheckCard item={item} chatId={chatId} overlay={overlay} />
-          ) : item.kind === 'media' ? (
-            item.text && !(item.longRef && !item.file) ? richText(
-              item.text,
-              highlight,
-              item.mine ? onMine : theme.textPrimary,
-              item.mine ? onMine : theme.accent,
-              item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
-              item.mine,
-              overlay && !secret,
-            ) : null
-          ) : item.text ? (
+          ) : item.kind === 'media' ? null : item.text ? (
             richText(
               item.text,
               highlight,
               item.mine ? onMine : theme.textPrimary,
-              item.mine ? onMine : theme.accent,
-              item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
+              theme.accent,
+              theme.accentSoft,
               item.mine,
               overlay && !secret,
             )
@@ -1372,20 +1369,34 @@ function MessageBubbleBase({
 
           <GestureDetector gesture={doubleTapBottomGesture}>
           <View>
+          {/* Подпись медиа: под вложением, как в Telegram (текст медиа-сообщения). */}
+          {item.kind === 'media' && item.text && !(item.longRef && !item.file) ? (
+            <View style={{ marginTop: 5, paddingHorizontal: 7 }}>
+              {richText(
+                item.text,
+                highlight,
+                item.mine ? onMine : theme.textPrimary,
+                theme.accent,
+                theme.accentSoft,
+                item.mine,
+                overlay && !secret,
+              )}
+            </View>
+          ) : null}
           {/* Подпись пользователя к пересылке: отдельным блоком под содержимым оригинала (его текстом/подписью). */}
           {item.caption ? (
             <View
               style={{
                 marginTop: 6,
-                ...(item.text ? { paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: item.mine ? 'rgba(255,255,255,0.3)' : theme.line } : null),
+                ...(item.text ? { paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line } : null),
               }}
             >
               {richText(
                 item.caption,
                 highlight,
                 item.mine ? onMine : theme.textPrimary,
-                item.mine ? onMine : theme.accent,
-                item.mine ? 'rgba(255,255,255,0.3)' : theme.accentSoft,
+                theme.accent,
+                theme.accentSoft,
                 item.mine,
                 overlay && !secret,
               )}
@@ -1398,7 +1409,7 @@ function MessageBubbleBase({
               <View
                 style={[
                   styles.progressFill,
-                  { width: `${Math.max(4, progressPct)}%`, backgroundColor: item.mine ? onMine : theme.accent },
+                  { width: `${Math.max(4, progressPct)}%`, backgroundColor: theme.accent },
                 ]}
               />
             </View>
@@ -1492,7 +1503,7 @@ function MessageBubbleBase({
         {inlineRows.length && !overlay ? <InlineButtons rows={inlineRows} chatId={chatId} messageId={item.id} /> : null}
 
         {reactions.length ? (
-          <ReactionRow reactions={reactions} align={item.mine ? 'flex-end' : 'flex-start'} onPress={onReactionPress} />
+          <ReactionRow reactions={reactions} align={post || !item.mine ? 'flex-start' : 'flex-end'} onPress={onReactionPress} />
         ) : null}
 
         {/* Пост канала: строка обсуждения под пузырём */}
@@ -1506,7 +1517,7 @@ function MessageBubbleBase({
             hitSlop={6}
             style={({ pressed }) => [
               styles.commentsRow,
-              item.mine ? { justifyContent: 'flex-end' } : { justifyContent: 'flex-start' },
+              post || !item.mine ? { justifyContent: 'flex-start' } : { justifyContent: 'flex-end' },
               { opacity: pressed ? 0.65 : 1 },
             ]}
           >
@@ -1555,7 +1566,7 @@ const styles = StyleSheet.create({
   },
   bubble: {
     paddingVertical: BUBBLE_PAD_V,
-    paddingHorizontal: 12,
+    paddingHorizontal: BUBBLE_PAD_H,
     minWidth: 64,
     borderWidth: 1,
   },
@@ -1564,15 +1575,19 @@ const styles = StyleSheet.create({
   whoRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
   who: { fontSize: 12.5, fontWeight: '700' },
   text: { fontSize: 15.5, lineHeight: 21 },
+  forwardRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
+  forwardText: { fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
   quote: {
     borderLeftWidth: 3,
-    borderRadius: 8,
-    paddingLeft: 7,
-    paddingRight: 6,
-    paddingVertical: 3,
-    marginBottom: 5,
-    minWidth: 140,
+    borderRadius: 10,
+    paddingLeft: 8,
+    paddingRight: 7,
+    paddingVertical: 5,
+    marginBottom: 6,
+    maxWidth: '100%',
   },
+  quoteName: { fontSize: 12, fontWeight: '700' },
+  quoteText: { fontSize: 12.5, lineHeight: 16 },
   progressTrack: { height: 3, borderRadius: 2, overflow: 'hidden', marginTop: 6 },
   progressFill: { height: 3, borderRadius: 2 },
   cancelRow: { alignSelf: 'flex-end', marginTop: 4, paddingHorizontal: 2, paddingVertical: 1 },
@@ -1606,15 +1621,36 @@ const styles = StyleSheet.create({
 
 type BubbleProps = React.ComponentProps<typeof MessageBubbleBase>;
 
-/** Шапка пересланного сообщения: «Переслано от <имя>». */
-function ForwardHeader({ name, color }: { name: string; color: string }) {
+/** Шапка пересланного сообщения: «Переслано от <имя>» с переходом к источнику. */
+function ForwardHeader({
+  name,
+  fromId,
+  onPress,
+  color,
+}: {
+  name: string;
+  fromId?: string;
+  onPress?: (fromId: string) => void;
+  color: string;
+}) {
+  const canOpen = Boolean(fromId && onPress);
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 }}>
+    <Pressable
+      disabled={!canOpen}
+      onPress={() => {
+        if (fromId && onPress) onPress(fromId);
+      }}
+      accessibilityRole={canOpen ? 'link' : undefined}
+      accessibilityLabel={canOpen ? `Перейти к источнику пересылки: ${name}` : undefined}
+      hitSlop={4}
+      style={({ pressed }) => [styles.forwardRow, { opacity: pressed && canOpen ? 0.6 : 1 }]}
+    >
       <Ionicons name="arrow-redo" size={12} color={color} />
-      <Text style={{ color, fontSize: 12.5, fontWeight: '600', flexShrink: 1 }} numberOfLines={1}>
+      <Text style={[styles.forwardText, { color }]} numberOfLines={1}>
         Переслано от <Text style={{ fontWeight: '800' }}>{name}</Text>
       </Text>
-    </View>
+      {canOpen ? <Ionicons name="chevron-forward" size={11} color={color} /> : null}
+    </Pressable>
   );
 }
 
@@ -1689,7 +1725,14 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
       transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : motion.enterSpring}
       style={{ paddingHorizontal: 12, marginTop: BUBBLE_STICKER_MARGIN_TOP, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
     >
-      {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}
+      {forwardShown ? (
+        <ForwardHeader
+          name={forwardShown.from_name}
+          fromId={forwardShown.from_id}
+          onPress={props.onForwardOriginPress}
+          color={theme.accent}
+        />
+      ) : null}
       {/* Тап по стикеру ничего не делает (как в Telegram): «Посмотреть» живёт
           в hold-меню по долгому нажатию. */}
       <Pressable
@@ -1711,8 +1754,8 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
       </Pressable>
       {/* Подпись к пересланному стикеру: небольшой пузырь под стикером. */}
       {item.caption ? (
-        <View style={{ marginTop: 4, maxWidth: 260, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: item.mine ? theme.bubbleMine : theme.bubbleOther }}>
-          <Text style={{ color: item.mine ? theme.onAccent : theme.textPrimary, fontSize: 15 }}>{item.caption}</Text>
+        <View style={{ marginTop: 4, maxWidth: 260, paddingHorizontal: 12, paddingVertical: 7, borderRadius: BUBBLE_RADIUS, backgroundColor: bubblePalette(theme, { mine: item.mine }).background }}>
+          <Text style={{ color: theme.textPrimary, fontSize: 15 }}>{item.caption}</Text>
         </View>
       ) : null}
     </MotiView>

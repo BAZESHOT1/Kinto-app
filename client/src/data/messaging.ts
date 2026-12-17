@@ -48,7 +48,19 @@ import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '.
 import { getCachedMessages, loadCachedMessages } from './cache';
 import { indexMessages, matchesSearchFilters, searchIndexHasChat, searchIndexedMessages, type MessageSearchFilters } from './messageSearchIndex';
 import { markNonce } from './seenNonces';
-import { MESH_VOICE_MIME, meshVoiceText, meshVoiceToWav } from './voiceMesh';
+import {
+  dropVoiceRecache,
+  getSelfVoice,
+  getSelfVoiceFor,
+  isVoiceAttachment,
+  listVoiceRecache,
+  MESH_VOICE_MIME,
+  meshVoiceText,
+  meshVoiceToWav,
+  queueVoiceRecache,
+  rememberSelfVoice,
+  selfVoiceKeys,
+} from './voiceMesh';
 import { ensureLong, LONG_PLACEHOLDER, readLong, type LongRef } from './longText';
 import { useStore } from '../state/useStore';
 
@@ -1865,6 +1877,9 @@ export async function attachManyAndSendWithProgress(
       }
       if (file.mime === MESH_VOICE_MIME) {
         // Голосовое kMesh не загружается на узлы: оно целиком внутри сообщения.
+        // Локальную копию держим под clientId: даже если тело сообщения позже
+        // потеряет data, своё голосовое откроется с диска, а не по kMesh.
+        rememberSelfVoice(`m:${clientId}`, { bytes: file.bytes, mime: file.mime, name: file.name, duration: file.duration });
         prepared.push({ id: 'inline', key: '', name: file.name, mime: file.mime, size: file.bytes.length, duration: file.duration, ...(file.peaks?.length ? { peaks: file.peaks } : {}), data: toB64u(file.bytes) });
         continue;
       }
@@ -1910,6 +1925,16 @@ export async function attachManyAndSendWithProgress(
         ...(file.gif ? { gif: true } : {}),
         ...sketch,
       });
+      // Своё голосовое: байты записи остаются локально под id объекта, чтобы
+      // проигрывание/расшифровка не тянули его у себя же по kMesh.
+      if (isVoiceAttachment(file)) {
+        rememberSelfVoice(`f:${uploaded.objectId}`, {
+          bytes: compressed.bytes,
+          mime: compressed.mime,
+          name: file.name,
+          duration: file.duration,
+        });
+      }
     }
     const payload: MessagePayload = { text, file: prepared[0], files: prepared };
     const message = opts.scheduledAt
@@ -2018,6 +2043,15 @@ export async function attachAndSendWithProgressLegacy(
         duration: file.duration,
       },
     };
+    // Своё голосовое остаётся локально под id объекта (см. rememberSelfVoice).
+    if (isVoiceAttachment(file)) {
+      rememberSelfVoice(`f:${uploaded.objectId}`, {
+        bytes: compressed.bytes,
+        mime: compressed.mime,
+        name: file.name,
+        duration: file.duration,
+      });
+    }
     const message = await sendMessage(chatId, payload, 'media', myUsername, {
       replyTo: opts.replyTo,
       clientId,
@@ -2186,31 +2220,83 @@ export async function openMessageFile(
   opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
 ): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
+  const mime = (vm.file.mime ?? '').toLowerCase();
+  const isVoice = isVoiceAttachment(vm.file) || mime.startsWith('audio/');
+
+  // Своё голосовое: сначала локальная копия отправленной записи (kv под id объекта/
+  // clientId). Она есть, пока устройство её не вытеснило, и тогда никакой сети.
+  if (vm.mine && isVoice) {
+    const local = getSelfVoiceFor(selfVoiceKeys(vm));
+    if (local) {
+      const objectId = vm.file.id;
+      const universalId = objectId && objectId !== 'inline' && objectId !== 'pending' ? objectId : '';
+      // Универсальная версия (не Codec2) есть на Hub, но локально лежит только mesh-копия:
+      // откладываем её сохранение до интернета (никогда по kMesh) и играем mesh-копию.
+      if (
+        universalId &&
+        vm.file.key &&
+        mime !== MESH_VOICE_MIME &&
+        !getSelfVoice(`f:${universalId}`) &&
+        useStore.getState().transportOnline
+      ) {
+        queueVoiceRecache({ objectId: universalId, key: vm.file.key, mime: vm.file.mime, name: vm.file.name });
+        ensureVoiceRecacheWorker();
+      }
+      if (local.mime === MESH_VOICE_MIME) {
+        // Локально хранится закодированная mesh-запись: плееру и распознавателю нужен WAV.
+        const bytes = await meshVoiceToWav(toB64u(local.bytes), local.name);
+        opts.onProgress?.(1);
+        return { bytes, mime: 'audio/wav', name: local.name };
+      }
+      opts.onProgress?.(1);
+      return { bytes: local.bytes, mime: local.mime, name: local.name };
+    }
+  }
+
   if (vm.file.mime === MESH_VOICE_MIME) {
     // Голосовое ещё докачивается по kMesh (заглушка без data) или data потеряна:
     // честный null. Раньше отсюда уходил сетевой запрос за несуществующим объектом
     // 'pending' и карточка становилась «битой» ещё до прихода тела.
     if (!vm.file.data) {
-      if (!vm.file.id || vm.file.id === 'pending') return null;
+      if (!vm.file.id || vm.file.id === 'pending' || vm.file.id === 'inline') return null;
       // Объектное вложение с mesh-mime (старые записи): идём обычным сетевым путём ниже.
     } else {
       const bytes = await meshVoiceToWav(vm.file.data, vm.file.name);
       opts.onProgress?.(1);
       return { bytes, mime: 'audio/wav', name: vm.file.name };
     }
+  } else if (vm.file.data && mime.startsWith('audio/')) {
+    // Inline-аудио в самом сообщении (живые WAV-чанки расшифровки, бот-голосовые):
+    // data и есть файл, сеть не нужна.
+    const bytes = fromB64u(vm.file.data);
+    if (!bytes.length) return null;
+    opts.onProgress?.(1);
+    return { bytes, mime: vm.file.mime, name: vm.file.name };
   }
+
+  const objectId = vm.file.id;
+  if (!objectId || objectId === 'inline' || objectId === 'pending') return null;
+
+  // Своё голосовое без локальной копии: офлайн НЕ качаем его у самого себя по kMesh.
+  // Универсальную версию сохранит фоновый воркер, когда появится интернет.
+  if (vm.mine && isVoice && !useStore.getState().transportOnline) {
+    queueVoiceRecache({ objectId, key: vm.file.key, mime: vm.file.mime, name: vm.file.name });
+    ensureVoiceRecacheWorker();
+    return null;
+  }
+
   const report = opts.onProgress;
   // Сетевой путь даёт 0…0.9, расшифровка и mesh-докачка добирают остаток.
   // С signal идём через XHR-путь: он умеет прогресс и настоящую отмену.
   let bytes = opts.signal
-    ? await downloadObjectAbortable(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined, signal: opts.signal })
-    : await downloadObject(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined });
-  if (!bytes && !opts.signal?.aborted) {
+    ? await downloadObjectAbortable(objectId, { onProgress: report ? (p) => report(p * 0.9) : undefined, signal: opts.signal })
+    : await downloadObject(objectId, { onProgress: report ? (p) => report(p * 0.9) : undefined });
+  if (!bytes && !opts.signal?.aborted && !(vm.mine && isVoice)) {
     // Офлайн-получатель: объект на Hub, телефон дотягивается только по kMesh —
     // тянем кусками mesh-part (resume по кускам в kv, сверка sha256 в конце).
     try {
       const { downloadObjectViaMesh } = await import('../modules/meshFile');
-      bytes = await downloadObjectViaMesh(vm.file.id, {
+      bytes = await downloadObjectViaMesh(objectId, {
         onProgress: report ? (p) => report(0.9 + Math.max(0, Math.min(1, p.fraction)) * 0.1) : undefined,
       });
     } catch {
@@ -2220,8 +2306,59 @@ export async function openMessageFile(
   if (!bytes) return null;
   if (opts.signal?.aborted) throw abortError();
   const plain = decryptFileBytes(fromB64u(vm.file.key), bytes);
+  // Своё голосовое, дотянутое при интернете: кладём в локальный кэш, чтобы
+  // следующее офлайн-открытие не ходило в сеть вообще.
+  if (vm.mine && isVoice) {
+    for (const key of selfVoiceKeys(vm)) rememberSelfVoice(key, { bytes: plain, mime: vm.file.mime, name: vm.file.name, duration: vm.file.duration });
+  }
   report?.(1);
   return { bytes: plain, mime: vm.file.mime, name: vm.file.name };
+}
+
+/* ---------------- фоновая докладка универсальной версии своих голосовых --- */
+
+let voiceRecacheBusy = false;
+let voiceRecacheWorkerInstalled = false;
+
+/**
+ * Сохранить отложенные универсальные версии голосовых, когда есть интернет.
+ * Только HTTP-загрузка объекта (downloadObject): по kMesh этот воркер не ходит
+ * никогда. Одна запись за раз, максимум 4 за проход; ошибка оставляет запись
+ * в очереди до следующего появления связи.
+ */
+async function flushVoiceRecache(): Promise<void> {
+  if (voiceRecacheBusy || !useStore.getState().transportOnline) return;
+  voiceRecacheBusy = true;
+  try {
+    for (const entry of listVoiceRecache().slice(0, 4)) {
+      if (!useStore.getState().transportOnline) break;
+      const raw = await downloadObject(entry.objectId).catch(() => null);
+      if (!raw) break;
+      try {
+        const plain = decryptFileBytes(fromB64u(entry.key), raw);
+        rememberSelfVoice(`f:${entry.objectId}`, { bytes: plain, mime: entry.mime, name: entry.name ?? 'voice' });
+      } catch {
+        /* битый объект/чужой ключ: запись бесполезна, не держим очередь вечно */
+      }
+      dropVoiceRecache(entry.objectId);
+    }
+  } finally {
+    voiceRecacheBusy = false;
+  }
+}
+
+/** Ленивая подписка на появление интернета для очереди пере-кэша (один раз за сессию). */
+function ensureVoiceRecacheWorker(): void {
+  if (voiceRecacheWorkerInstalled) return;
+  voiceRecacheWorkerInstalled = true;
+  try {
+    useStore.subscribe((s, prev) => {
+      if (s.transportOnline && !prev.transportOnline) void flushVoiceRecache();
+    });
+  } catch {
+    /* подписка недоступна — сработает проверка ниже */
+  }
+  if (useStore.getState().transportOnline) void flushVoiceRecache();
 }
 
 export const dbHelpers = { dbGet, dbSet };

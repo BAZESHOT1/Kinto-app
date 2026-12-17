@@ -15,11 +15,23 @@
  * отсутствие ключа не ломает сетку.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  LayoutAnimation,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  UIManager,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { formatBytes, formatDuration } from './feedFormat';
+import { clampMediaAspect, feedMediaLayout } from './feedMediaLayout';
 import {
   isVisualMedia,
   normalizeMediaKind,
@@ -62,6 +74,18 @@ function fileIcon(kind: string): keyof typeof Ionicons.glyphMap {
 
 function itemKind(media: FeedMediaData, item: FeedMediaItem): string {
   return normalizeMediaKind(item.kind ?? media.kind, item.mime);
+}
+
+/** Плавно меняем высоту карточки, когда картинка сообщила свои размеры. */
+function animateFeedLayout(): void {
+  try {
+    if (Platform.OS === 'android') {
+      UIManager.setLayoutAnimationEnabledExperimental?.(true);
+    }
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+  } catch {
+    /* старый/новый движок без LayoutAnimation: высота просто сменится */
+  }
 }
 
 function mimeFor(media: FeedMediaData, item: FeedMediaItem): string {
@@ -214,17 +238,24 @@ function MediaTile({
   media,
   item,
   index,
-  size,
+  style,
   onOpen,
   onUri,
+  onAspect,
+  overlayCount,
 }: {
   postId: string;
   media: FeedMediaData;
   item: FeedMediaItem;
   index: number;
-  size: { width: '100%' | '49.4%'; height: number };
+  /** Размер плитки задаёт раскладка: aspectRatio для одиночной, flex для коллажа. */
+  style?: StyleProp<ViewStyle>;
   onOpen: (id: string) => void;
   onUri: (id: string, uri: string) => void;
+  /** Одиночная картинка сообщает свои пропорции, чтобы высота карточки была честной. */
+  onAspect?: (index: number, aspect: number) => void;
+  /** Затемнение «+N» на последней плитке коллажа. */
+  overlayCount?: number;
 }) {
   const theme = useTheme();
   const kind = itemKind(media, item);
@@ -264,7 +295,7 @@ function MediaTile({
   const blur = item.blurhash;
 
   return (
-    <View style={[styles.tile, size]}>
+    <View style={[styles.tile, style]}>
       <Pressable
         onPress={press}
         accessibilityRole="imagebutton"
@@ -282,6 +313,14 @@ function MediaTile({
             contentFit="cover"
             transition={120}
             autoplay={kind === 'gif' ? true : undefined}
+            onLoad={
+              onAspect
+                ? (event) => {
+                    const { width, height } = event.source ?? { width: 0, height: 0 };
+                    if (width > 0 && height > 0) onAspect(index, width / height);
+                  }
+                : undefined
+            }
             style={StyleSheet.absoluteFill as never}
           />
         ) : blur ? (
@@ -317,6 +356,11 @@ function MediaTile({
           <Ionicons name={fileIcon(kind)} size={13} color="#FFFFFF" />
           <Text style={styles.kindBadgeText}>{label}</Text>
         </View>
+        {overlayCount ? (
+          <View style={styles.moreOverlay} pointerEvents="none">
+            <Text style={styles.moreOverlayText}>+{overlayCount}</Text>
+          </View>
+        ) : null}
       </Pressable>
       {file.message ? (
         <MediaDownloadButton
@@ -463,6 +507,17 @@ export const FeedMedia = React.memo(function FeedMedia({
   const reportUri = React.useCallback((id: string, uri: string) => {
     setUris((prev) => (prev[id] === uri ? prev : { ...prev, [id]: uri }));
   }, []);
+  // Пропорции одиночной картинки: приходят из onLoad expo-image, поэтому
+  // карточка растёт под фото, а не режет его фиксированной высотой.
+  const [aspects, setAspects] = React.useState<Record<number, number>>({});
+  const aspectsRef = React.useRef(aspects);
+  aspectsRef.current = aspects;
+  const reportAspect = React.useCallback((index: number, aspect: number) => {
+    const next = clampMediaAspect(aspect);
+    if (aspectsRef.current[index] === next) return;
+    animateFeedLayout();
+    setAspects((prev) => ({ ...prev, [index]: next }));
+  }, []);
 
   const entries = media.items.slice(0, 4);
   // Hub может прислать только kind без файла: рисуем один плейсхолдер.
@@ -504,23 +559,94 @@ export const FeedMedia = React.memo(function FeedMedia({
   return (
     <View style={{ gap: 6 }}>
       {visual ? (
-        <View style={styles.grid}>
-          {tiles.map((item, index) => {
-            const single = tiles.length === 1;
+        (() => {
+          const layout = feedMediaLayout(tiles.length);
+          const tileKey = (item: FeedMediaItem, index: number) =>
+            `${item.objectId ?? item.key ?? item.kind ?? 'item'}-${index}`;
+          if (layout === 'single') {
+            const item = tiles[0]!;
+            const video = itemKind(media, item) === 'video';
             return (
               <MediaTile
-                key={`${item.objectId ?? item.key ?? item.kind ?? 'item'}-${index}`}
+                key={tileKey(item, 0)}
                 postId={postId}
                 media={media}
                 item={item}
-                index={index}
-                size={{ width: single ? '100%' : '49.4%', height: single ? 220 : 120 }}
+                index={0}
+                style={{ width: '100%', aspectRatio: aspects[0] ?? (video ? 16 / 9 : 4 / 3) }}
                 onOpen={open}
                 onUri={reportUri}
+                onAspect={video ? undefined : reportAspect}
               />
             );
-          })}
-        </View>
+          }
+          if (layout === 'pair') {
+            return (
+              <View style={styles.row}>
+                {tiles.map((item, index) => (
+                  <MediaTile
+                    key={tileKey(item, index)}
+                    postId={postId}
+                    media={media}
+                    item={item}
+                    index={index}
+                    style={{ flex: 1, aspectRatio: 1 }}
+                    onOpen={open}
+                    onUri={reportUri}
+                  />
+                ))}
+              </View>
+            );
+          }
+          if (layout === 'trio') {
+            return (
+              <View style={[styles.row, styles.trio]}>
+                <MediaTile
+                  key={tileKey(tiles[0]!, 0)}
+                  postId={postId}
+                  media={media}
+                  item={tiles[0]!}
+                  index={0}
+                  style={{ flex: 2 }}
+                  onOpen={open}
+                  onUri={reportUri}
+                />
+                <View style={styles.trioColumn}>
+                  {tiles.slice(1, 3).map((item, offset) => (
+                    <MediaTile
+                      key={tileKey(item, offset + 1)}
+                      postId={postId}
+                      media={media}
+                      item={item}
+                      index={offset + 1}
+                      style={{ flex: 1 }}
+                      onOpen={open}
+                      onUri={reportUri}
+                    />
+                  ))}
+                </View>
+              </View>
+            );
+          }
+          const hidden = Math.max(0, media.items.length - 4);
+          return (
+            <View style={styles.grid}>
+              {tiles.map((item, index) => (
+                <MediaTile
+                  key={tileKey(item, index)}
+                  postId={postId}
+                  media={media}
+                  item={item}
+                  index={index}
+                  style={styles.gridTile}
+                  onOpen={open}
+                  onUri={reportUri}
+                  overlayCount={index === tiles.length - 1 && hidden > 0 ? hidden : undefined}
+                />
+              ))}
+            </View>
+          );
+        })()
       ) : media.kind === 'video' ? (
         <VideoTile postId={postId} media={media} item={tiles[0]!} index={0} onOpen={open} />
       ) : (
@@ -543,6 +669,17 @@ export const FeedMedia = React.memo(function FeedMedia({
 
 const styles = StyleSheet.create({
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
+  gridTile: { width: '49.4%', aspectRatio: 1 },
+  row: { flexDirection: 'row', gap: 3 },
+  trio: { height: 220 },
+  trioColumn: { flex: 1, gap: 3 },
+  moreOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+  },
+  moreOverlayText: { color: '#FFFFFF', fontSize: 22, fontWeight: '800' },
   tile: { borderRadius: 12, overflow: 'hidden' },
   tileFill: { flex: 1 },
   tileEmpty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 },

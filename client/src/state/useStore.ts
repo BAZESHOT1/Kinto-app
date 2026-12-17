@@ -380,7 +380,10 @@ export const useStore = create<AppState>((set, get) => ({
   dismissAllInApp: () => set({ inApp: [] }),
   chatPreviews: {},
   hydrateChatPreviews: (chatPreviews) => set({ chatPreviews }),
-  moduleNotify: 'all',
+  // Дефолт «только запросы»: о подключении/отключении модулей не шумим,
+  // показываем лишь запросы доступа. Явный выбор пользователя (в т.ч. 'all')
+  // лежит в kv и применяется ниже поверх дефолта.
+  moduleNotify: 'requests',
   setModuleNotify: (moduleNotify) => {
     set({ moduleNotify });
     void kv.set('sg:module-notify', moduleNotify).catch(() => undefined);

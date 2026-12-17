@@ -21,7 +21,8 @@ import { useIsWide } from '../theme/useIsWide';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { useMotionScale } from '../theme/perf';
 import { spacing } from '../theme/layout';
-import { Glass, GLASS_FILL_DOCK } from './Glass';
+import { Glass, GLASS_FILL_DOCK, LIQUID_TINT_DARK, LIQUID_TINT_LIGHT } from './Glass';
+import { LiquidGlassDock, useNativeGlassDock } from './liquidGlass';
 import { useChatSearchActive } from '../state/chatSearchState';
 import { PCMenuDropdown } from './PCMenuDropdown';
 import { PressableScale } from './chat/PressableScale';
@@ -280,6 +281,8 @@ function MobileDock({
   const { height: windowHeight } = useWindowDimensions();
   const searchActive = useChatSearchActive();
   const motionScale = useMotionScale();
+  // На iOS 26 в жидком варианте док рисует нативный контейнер капель.
+  const nativeDock = useNativeGlassDock();
   const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
   const animReduced = reduced || motionScale === 0;
 
@@ -447,6 +450,57 @@ function MobileDock({
   const marginLeft = Math.max(MOBILE_CAPSULE_MARGIN, insets.left || 0);
   const marginRight = Math.max(MOBILE_CAPSULE_MARGIN, insets.right || 0);
 
+  const tabs = tiles.map((tile) => {
+    const active = tile.id === activeId;
+    const color = active ? theme.accent : theme.textSecondary;
+    return (
+      <PressableScale
+        key={tile.id}
+        // Лёгкий «отклик» нажатия: тайл чуть сжимается (PressableScale),
+        // а под пальцем проявляется мягкая подсветка поверхности.
+        pressedScale={0.92}
+        onPress={() => {
+          haptics.tap();
+          navigateTo(tile.href);
+        }}
+        onLongPress={tile.id === 'chats' ? () => {
+          haptics.tap();
+          setChatsMenuOpen(true);
+        } : undefined}
+        delayLongPress={350}
+        accessibilityRole="tab"
+        accessibilityLabel={`${tile.label}${tile.badge ? `, непрочитанных ${tile.badge}` : ''}`}
+        accessibilityHint={tile.id === 'chats' ? 'Долгое нажатие — прочитать все сообщения' : undefined}
+        accessibilityState={{ selected: active }}
+        containerStyle={{ flex: 1 }}
+        style={({ pressed }) => [
+          styles.mobileTile,
+          pressed ? { backgroundColor: theme.surfacePressed } : null,
+        ]}
+      >
+        <View style={styles.mobileTileInner}>
+          <View>
+            <Ionicons name={tile.icon} size={22} color={color} />
+            {tile.badge ? (
+              <View style={styles.mobileBadge}>
+                <Text style={styles.mobileBadgeText}>{tile.badge > 99 ? '99+' : tile.badge}</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.8}
+            maxFontSizeMultiplier={1.3}
+            style={{ color, fontSize: 11, fontWeight: active ? '700' : '500', maxWidth: '100%' }}
+          >
+            {tile.label}
+          </Text>
+        </View>
+      </PressableScale>
+    );
+  });
+
   return (
     <Animated.View
       pointerEvents={hidden ? 'none' : 'box-none'}
@@ -456,75 +510,52 @@ function MobileDock({
       ]}
     >
       <View onLayout={(e) => setCapsuleWidth(e.nativeEvent.layout.width)} style={[styles.mobileCapsuleShadow, theme.shadow]}>
-        <Glass
-          radius={MOBILE_CAPSULE_RADIUS}
-          intensity={58}
-          fill={GLASS_FILL_DOCK}
-          borderColor={theme.line}
-          priority="high"
-          style={styles.mobileCapsule}
-        >
-          {tileWidth > 0 && activeIndex >= 0 ? (
-            <Reanimated.View
-              pointerEvents="none"
-              style={[
-                styles.mobileIndicator,
-                { width: tileWidth, backgroundColor: theme.accentSoft, borderColor: theme.glassBorder },
-                indicatorStyle,
-              ]}
-            />
-          ) : null}
-          {tiles.map((tile) => {
-            const active = tile.id === activeId;
-            const color = active ? theme.accent : theme.textSecondary;
-            return (
-              <PressableScale
-                key={tile.id}
-                // Лёгкий «отклик» нажатия: тайл чуть сжимается (PressableScale),
-                // а под пальцем проявляется мягкая подсветка поверхности.
-                pressedScale={0.92}
-                onPress={() => {
-                  haptics.tap();
-                  navigateTo(tile.href);
-                }}
-                onLongPress={tile.id === 'chats' ? () => {
-                  haptics.tap();
-                  setChatsMenuOpen(true);
-                } : undefined}
-                delayLongPress={350}
-                accessibilityRole="tab"
-                accessibilityLabel={`${tile.label}${tile.badge ? `, непрочитанных ${tile.badge}` : ''}`}
-                accessibilityHint={tile.id === 'chats' ? 'Долгое нажатие — прочитать все сообщения' : undefined}
-                accessibilityState={{ selected: active }}
-                containerStyle={{ flex: 1 }}
-                style={({ pressed }) => [
-                  styles.mobileTile,
-                  pressed ? { backgroundColor: theme.surfacePressed } : null,
+        {nativeDock ? (
+          /* iOS 26, жидкий вариант: нативный UIGlassContainerEffect держит
+             стеклянные элементы вкладок и каплю активной вкладки. Капля
+             переезжает пружиной между слотами и по пути сливается с соседями
+             (нативный морфинг), поэтому Reanimated-индикатор здесь не нужен. */
+          <LiquidGlassDock
+            count={tiles.length}
+            activeIndex={activeIndex}
+            itemWidth={tileWidth}
+            itemHeight={MOBILE_TAB_HEIGHT}
+            gap={MOBILE_TAB_GAP}
+            padding={MOBILE_CAPSULE_PADDING}
+            radius={MOBILE_CAPSULE_RADIUS}
+            // Дистанция слияния капель: вкладки в доке почти вплотную, а
+            // переезжающая капля успевает оторваться и слиться заново.
+            spacing={16}
+            scheme={theme.dark ? 'dark' : 'light'}
+            tint={theme.dark ? LIQUID_TINT_DARK : LIQUID_TINT_LIGHT}
+            // «Уменьшить движение» уважаем: капля меняет место без перелёта.
+            animated={!reduced}
+            style={styles.mobileCapsule}
+          >
+            {tabs}
+          </LiquidGlassDock>
+        ) : (
+          <Glass
+            radius={MOBILE_CAPSULE_RADIUS}
+            intensity={58}
+            fill={GLASS_FILL_DOCK}
+            borderColor={theme.line}
+            priority="high"
+            style={styles.mobileCapsule}
+          >
+            {tileWidth > 0 && activeIndex >= 0 ? (
+              <Reanimated.View
+                pointerEvents="none"
+                style={[
+                  styles.mobileIndicator,
+                  { width: tileWidth, backgroundColor: theme.accentSoft, borderColor: theme.glassBorder },
+                  indicatorStyle,
                 ]}
-              >
-                <View style={styles.mobileTileInner}>
-                  <View>
-                    <Ionicons name={tile.icon} size={22} color={color} />
-                    {tile.badge ? (
-                      <View style={styles.mobileBadge}>
-                        <Text style={styles.mobileBadgeText}>{tile.badge > 99 ? '99+' : tile.badge}</Text>
-                      </View>
-                    ) : null}
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.8}
-                    maxFontSizeMultiplier={1.3}
-                    style={{ color, fontSize: 11, fontWeight: active ? '700' : '500', maxWidth: '100%' }}
-                  >
-                    {tile.label}
-                  </Text>
-                </View>
-              </PressableScale>
-            );
-          })}
-        </Glass>
+              />
+            ) : null}
+            {tabs}
+          </Glass>
+        )}
       </View>
 
       <Modal visible={chatsMenuOpen} transparent animationType="fade" onRequestClose={() => setChatsMenuOpen(false)}>

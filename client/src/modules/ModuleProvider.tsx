@@ -1798,8 +1798,16 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const timer = setInterval(() => {
       if (AppState.currentState !== 'active') return;
-      if (!getTrafficReporter().pendingBytes()) return;
-      void flushKoinTraffic().catch(() => undefined);
+      // Сначала грузим сохранённое состояние: pending мог остаться с прошлого
+      // запуска (в том числе раздача телефоном), даже если новых байтов в
+      // этом сеансе ещё не было.
+      void getTrafficReporter()
+        .load()
+        .then(() => {
+          if (!getTrafficReporter().pendingBytes()) return;
+          return flushKoinTraffic();
+        })
+        .catch(() => undefined);
     }, 15 * 60_000);
     return () => clearInterval(timer);
   }, []);

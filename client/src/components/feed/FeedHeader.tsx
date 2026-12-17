@@ -1,0 +1,165 @@
+/**
+ * Шапка «Ленты» в визуальном языке списка чатов:
+ *
+ *  - прозрачная поверх списка: строки постов уезжают под неё при скролле;
+ *  - крупный заголовок «Лента» и подпись;
+ *  - стеклянная поисковая пилюля (поиск по постам каналов и самим каналам);
+ *  - круглые стеклянные кнопки действий: аватар (профиль), обновление,
+ *    настройки ленты со счётчиком скрытых каналов.
+ *
+ * Логика поиска живёт на экране (feed.tsx): компонент только рисует поле и
+ * отдаёт текст наверх, поэтому он дешёвый и не тянет состояние ленты.
+ */
+import React from 'react';
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import type { AvatarInfo } from '../../data/api';
+import { useTheme } from '../../theme/useTheme';
+import { Avatar } from '../Avatar';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
+
+export interface FeedHeaderProps {
+  search: string;
+  onSearchChange: (text: string) => void;
+  onSearchClear: () => void;
+  refreshing: boolean;
+  onRefresh: () => void;
+  prefsCount: number;
+  onOpenPrefs: () => void;
+  username: string;
+  avatar?: AvatarInfo | null;
+  onOpenProfile: () => void;
+  wide: boolean;
+}
+
+export function FeedHeader({
+  search,
+  onSearchChange,
+  onSearchClear,
+  refreshing,
+  onRefresh,
+  prefsCount,
+  onOpenPrefs,
+  username,
+  avatar,
+  onOpenProfile,
+  wide,
+}: FeedHeaderProps) {
+  const theme = useTheme();
+  return (
+    <View style={styles.wrap}>
+      <View style={styles.titleRow}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.textPrimary, fontSize: wide ? 34 : 30, fontWeight: '800', letterSpacing: -0.8 }}
+          >
+            Лента
+          </Text>
+          <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>
+            Посты каналов
+          </Text>
+        </View>
+        <Pressable
+          onPress={onOpenProfile}
+          accessibilityRole="button"
+          accessibilityLabel={`Профиль ${username || 'пользователя'}`}
+          hitSlop={4}
+          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+          <Avatar name={username || 'Я'} avatar={avatar ?? null} size={30} hasModule={false} />
+        </Pressable>
+        {prefsCount ? (
+          <Pressable
+            onPress={onOpenPrefs}
+            accessibilityRole="button"
+            accessibilityLabel={`Скрытые каналы: ${prefsCount}. Настроить ленту`}
+            hitSlop={4}
+            style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
+          >
+            <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+            <Ionicons name="eye-off-outline" size={19} color={theme.textPrimary} />
+            <View style={[styles.badge, { backgroundColor: theme.accent }]}>
+              <Text style={{ color: theme.onAccent, fontSize: 9.5, fontWeight: '800' }}>
+                {prefsCount > 99 ? '99+' : prefsCount}
+              </Text>
+            </View>
+          </Pressable>
+        ) : null}
+        <Pressable
+          onPress={onRefresh}
+          accessibilityRole="button"
+          accessibilityLabel="Обновить ленту"
+          hitSlop={4}
+          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+          {refreshing ? (
+            <ActivityIndicator size="small" color={theme.accent} />
+          ) : (
+            <Ionicons name="refresh-outline" size={19} color={theme.textPrimary} />
+          )}
+        </Pressable>
+      </View>
+
+      {/* Поисковая пилюля: тот же стеклянный язык, что у поиска в «Чатах». */}
+      <Glass radius={21} fill={GLASS_FILL_BUTTON} style={styles.searchPill}>
+        <Ionicons name="search" size={18} color={theme.textSecondary} />
+        <TextInput
+          value={search}
+          onChangeText={onSearchChange}
+          placeholder="Поиск по постам и каналам"
+          placeholderTextColor={theme.textDisabled}
+          accessibilityLabel="Поиск по постам каналов и каналам"
+          returnKeyType="search"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={[styles.searchInput, { color: theme.textPrimary }]}
+        />
+        {search ? (
+          <Pressable
+            onPress={onSearchClear}
+            accessibilityRole="button"
+            accessibilityLabel="Очистить поиск"
+            hitSlop={8}
+            style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
+          >
+            <Ionicons name="close-circle" size={18} color={theme.textDisabled} />
+          </Pressable>
+        ) : null}
+      </Glass>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: { paddingTop: 2, paddingBottom: 10, gap: 10 },
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  action: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badge: {
+    position: 'absolute',
+    top: 5,
+    right: 5,
+    minWidth: 15,
+    height: 15,
+    borderRadius: 999,
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchPill: {
+    height: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+  },
+  searchInput: { flex: 1, paddingVertical: 0, fontSize: 15 },
+});

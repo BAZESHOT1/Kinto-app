@@ -59,6 +59,9 @@ export default function AppearanceScreen() {
   const qualityMode = useQualityMode();
   const setQualityMode = usePerfStore((s) => s.setQualityMode);
   const osReduceMotion = useOsReduceMotion();
+  // «Жидкое стекло» всегда рисуется полностью: пресет «Скорость» в нём не
+  // применяется и только портит вид, поэтому селектор качества скрыт.
+  const liquidActive = uiVariant === 'liquid' && LIQUID_GLASS_SUPPORTED;
 
   return (
     <SettingsPage title="Внешний вид" subtitle="Тема, акцентный цвет и язык интерфейса">
@@ -98,49 +101,62 @@ export default function AppearanceScreen() {
       {/* -------------------------------------------------------- качество ---- */}
       <SettingsSection title="Качество графики" delay={15}>
         <GlassCard>
-          <View style={styles.qualityWrap}>
-            <View style={[styles.segment, { borderColor: theme.line, backgroundColor: theme.dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)' }]}>
-              {QUALITY_OPTIONS.map((option) => {
-                const selected = qualityMode === option.value;
-                return (
-                  <View key={option.value} style={{ flex: 1 }}>
-                    <PressableScale
-                      onPress={() => setQualityMode(option.value)}
-                      scaleTo={0.97}
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected }}
-                      accessibilityLabel={`Качество графики: ${option.label}`}
-                      style={[
-                        styles.segmentItem,
-                        selected
-                          ? { backgroundColor: theme.accentSoft, borderColor: theme.accent }
-                          : { borderColor: 'transparent' },
-                      ]}
-                    >
-                      <Ionicons name={option.icon} size={16} color={selected ? theme.accent : theme.textSecondary} />
-                      <Text
-                        style={{
-                          color: selected ? theme.accent : theme.textSecondary,
-                          fontSize: 13.5,
-                          fontWeight: selected ? '700' : '500',
-                        }}
-                      >
-                        {option.label}
-                      </Text>
-                    </PressableScale>
-                  </View>
-                );
-              })}
+          {liquidActive ? (
+            <View style={styles.qualityWrap}>
+              <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
+                Все эффекты включены
+              </Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 4 }}>
+                В «Жидком стекле» пресет «Скорость» не применяется: стекло всегда полное.
+              </Text>
             </View>
-            <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 10, paddingHorizontal: 4 }}>
-              {QUALITY_OPTIONS.find((o) => o.value === qualityMode)?.hint ?? ''}
-            </Text>
-          </View>
+          ) : (
+            <View style={styles.qualityWrap}>
+              <View style={[styles.segment, { borderColor: theme.line, backgroundColor: theme.dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)' }]}>
+                {QUALITY_OPTIONS.map((option) => {
+                  const selected = qualityMode === option.value;
+                  return (
+                    <View key={option.value} style={{ flex: 1 }}>
+                      <PressableScale
+                        onPress={() => setQualityMode(option.value)}
+                        scaleTo={0.97}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected }}
+                        accessibilityLabel={`Качество графики: ${option.label}`}
+                        style={[
+                          styles.segmentItem,
+                          selected
+                            ? { backgroundColor: theme.accentSoft, borderColor: theme.accent }
+                            : { borderColor: 'transparent' },
+                        ]}
+                      >
+                        <Ionicons name={option.icon} size={16} color={selected ? theme.accent : theme.textSecondary} />
+                        <Text
+                          style={{
+                            color: selected ? theme.accent : theme.textSecondary,
+                            fontSize: 13.5,
+                            fontWeight: selected ? '700' : '500',
+                          }}
+                        >
+                          {option.label}
+                        </Text>
+                      </PressableScale>
+                    </View>
+                  );
+                })}
+              </View>
+              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 10, paddingHorizontal: 4 }}>
+                {QUALITY_OPTIONS.find((o) => o.value === qualityMode)?.hint ?? ''}
+              </Text>
+            </View>
+          )}
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
-          {osReduceMotion
-            ? 'Анимации сокращены из-за системной настройки «Уменьшить движение».'
-            : '«Скорость» отключает размытие и тяжёлые анимации; «Красота» включает все эффекты. Автобаланса по FPS больше нет.'}
+          {liquidActive
+            ? 'Пресеты качества относятся только к классическому виду. Переключитесь на «Классический», чтобы выбрать «Красоту» или «Скорость».'
+            : osReduceMotion
+              ? 'Анимации сокращены из-за системной настройки «Уменьшить движение».'
+              : '«Скорость» отключает размытие и тяжёлые анимации; «Красота» включает все эффекты. Автобаланса по FPS больше нет.'}
         </Text>
       </SettingsSection>
 
@@ -157,7 +173,11 @@ export default function AppearanceScreen() {
                   icon={icon}
                   title={label}
                   subtitle={value === 'liquid' ? 'Нативный материал iOS 26 с бликами' : 'Плоское матовое стекло Kinto'}
-                  onPress={() => setUiVariant(value)}
+                  onPress={() => {
+                    setUiVariant(value);
+                    // «Скорость» несовместима с жидким стеклом: сразу включаем «Красоту».
+                    if (value === 'liquid' && qualityMode === 'speed') setQualityMode('beauty');
+                  }}
                   right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
                 />
               );

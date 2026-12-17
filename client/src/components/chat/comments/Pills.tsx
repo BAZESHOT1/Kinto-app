@@ -1,12 +1,16 @@
 /**
  * Мелкие элементы обсуждения: пилюля даты, подпись «Начало обсуждения»,
- * бейдж роли автора и разделитель непрочитанных. Стекло и токены темы
+ * бейдж роли автора, метка OP, линии ветки, переключатель сортировки,
+ * «Ещё N ответов» и разделитель непрочитанных. Стекло и токены темы
  * берём те же, что у шапки чата.
  */
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { Glass, GLASS_FILL_BUTTON } from '../../Glass';
 import { useTheme } from '../../../theme/useTheme';
+import type { Theme } from '../../../theme/theme';
+import type { CommentSort } from './model';
 
 export function DateChip({ label }: { label: string }) {
   const theme = useTheme();
@@ -47,6 +51,120 @@ export function RoleBadge({ role }: { role?: string | null }) {
   );
 }
 
+/** Метка «автор» у комментариев автора исходного поста (OP). */
+export function OpBadge() {
+  const theme = useTheme();
+  return (
+    <View style={[styles.badge, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
+      <Text style={[styles.badgeText, { color: theme.accent }]}>автор</Text>
+    </View>
+  );
+}
+
+/**
+ * Вертикальные линии ветки слева от комментария (Reddit-style): по одной на
+ * уровень, цвет меняется с глубиной. После MAX_THREAD_INDENT новые не
+ * добавляются - отступ перестаёт расти, но строка остаётся в ветке.
+ */
+export function ThreadLines({ depth, max = 4 }: { depth: number; max?: number }) {
+  const theme = useTheme();
+  const count = Math.max(0, Math.min(depth, max));
+  if (!count) return null;
+  return (
+    <View style={styles.lines} pointerEvents="none">
+      {Array.from({ length: count }, (_, level) => (
+        <View key={level} style={styles.lineCol}>
+          <View style={[styles.threadLine, { backgroundColor: threadLineColor(theme, level) }]} />
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** Цвет линии по уровню: повторяющаяся палитра темы, не новый набор цветов. */
+function threadLineColor(theme: Theme, level: number): string {
+  const palette = [theme.accent, theme.success, theme.warning, '#A78BFA', '#F472B6'];
+  return palette[level % palette.length] ?? theme.accent;
+}
+
+const SORT_OPTIONS: Array<{ value: CommentSort; label: string }> = [
+  { value: 'new', label: 'Новые' },
+  { value: 'top', label: 'Топ' },
+  { value: 'old', label: 'Старые' },
+];
+
+/** Сегментированный переключатель сортировки веток: Новые / Топ / Старые. */
+export function SortTabs({
+  value,
+  onChange,
+}: {
+  value: CommentSort;
+  onChange: (value: CommentSort) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.sortWrap, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+      {SORT_OPTIONS.map((option) => {
+        const active = option.value === value;
+        return (
+          <Pressable
+            key={option.value}
+            onPress={() => onChange(option.value)}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`Сортировка: ${option.label}`}
+            style={({ pressed }) => [
+              styles.sortOption,
+              active ? { backgroundColor: theme.accent } : null,
+              { opacity: pressed && !active ? 0.6 : 1 },
+            ]}
+          >
+            <Text
+              style={{
+                color: active ? theme.onAccent : theme.textSecondary,
+                fontSize: 11.5,
+                fontWeight: '800',
+              }}
+            >
+              {option.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/** Пилюля-переключатель ветки: «Ещё N ответов», «Продолжить ветку», остаток лимита. */
+export function ThreadToggle({
+  label,
+  icon = 'chevron-down',
+  indent = 0,
+  onPress,
+}: {
+  label: string;
+  icon?: React.ComponentProps<typeof Ionicons>['name'];
+  indent?: number;
+  onPress?: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={!onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      style={({ pressed }) => [
+        styles.threadToggle,
+        { marginLeft: indent, opacity: pressed ? 0.6 : 1 },
+      ]}
+    >
+      <Ionicons name={icon} size={13} color={theme.accent} />
+      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>{label}</Text>
+    </Pressable>
+  );
+}
+
 /** Разделитель «Новые» над первым непрочитанным комментарием. */
 export function UnreadDivider() {
   const theme = useTheme();
@@ -70,6 +188,27 @@ const styles = StyleSheet.create({
   discussionText: { fontSize: 12, fontWeight: '600' },
   badge: { borderRadius: 7, borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1 },
   badgeText: { fontSize: 9.5, fontWeight: '800', textTransform: 'lowercase' },
+  lines: { flexDirection: 'row', alignSelf: 'stretch' },
+  lineCol: { width: 12, alignItems: 'center', alignSelf: 'stretch' },
+  threadLine: { width: 1.5, flex: 1, opacity: 0.55, borderRadius: 1 },
+  sortWrap: {
+    flexDirection: 'row',
+    alignSelf: 'flex-start',
+    alignItems: 'center',
+    gap: 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    padding: 2,
+  },
+  sortOption: { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
+  threadToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+    paddingVertical: 5,
+    paddingHorizontal: 4,
+  },
   unread: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6, paddingHorizontal: 2 },
   unreadLine: { flex: 1, height: StyleSheet.hairlineWidth, opacity: 0.6 },
   unreadPill: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 },

@@ -5,10 +5,20 @@
  * SharedMedia, галерея вложений), вызывающий откатывается на локальный просмотр.
  */
 
+/** Кадр миниатюры в координатах окна: из него просмотрщик раскрывается и в него возвращается. */
+export interface MediaViewerRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface MediaViewerOpen {
   id: string;
   /** Уже расшифрованный URI, если он есть у вызывающего: просмотр откроется без ожидания. */
   uri?: string;
+  /** Кадр пузыря-источника на момент открытия (measureInWindow); без него закрытие просто гаснет. */
+  rect?: MediaViewerRect;
 }
 
 interface MediaViewerHost {

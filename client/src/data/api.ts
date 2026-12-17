@@ -424,6 +424,78 @@ export interface KoinBuyResult {
   sellerUsername?: string | null;
 }
 
+/* ---- админка экономики и kMesh-флота (только для роли admin) ---- */
+
+/** Экономический конфиг Hub (PATCH /v1/admin/koin/config). Суммы в милии KOIN. */
+export interface AdminKoinConfigView {
+  pricePerMbMilli: number;
+  /** Комиссия Kinto, базисные пункты: 200 = 2%. */
+  serviceFeePercent: number;
+  welcomeBonusMilli: number;
+  installBonusMilli: number;
+  uptimeMonthlyMilli: number;
+  creditLimitMilli: number;
+  moduleCreationRewardMilli: number;
+  gatewayCreationRewardMilli: number;
+  phoneRelayRewardPerMbMilli: number;
+}
+
+export interface AdminKoinLedgerEntry {
+  id: number;
+  deltaMilli: number;
+  balanceAfter: number;
+  kind: string;
+  note: string | null;
+  refType: string | null;
+  refId: string | null;
+  createdAt: string;
+}
+
+export interface AdminKoinEscrow extends KoinEscrow {
+  buyer?: { id: string; username: string };
+  seller?: { id: string; username: string };
+}
+
+export interface AdminKoinCheck {
+  id: string;
+  amountMilli: number;
+  activations: number;
+  acceptedCount: number;
+  remaining: number;
+  status: string;
+  chatId: string | null;
+  text: string | null;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/** Строка kMesh-флота: реестр владения + радио-телеметрия. */
+export interface AdminFleetModule {
+  moduleMac: string;
+  mod6: string;
+  customName: string;
+  ownerId: string;
+  ownerUsername: string;
+  ownerStatus: string;
+  moduleId: string | null;
+  publicId: string;
+  status: 'online' | 'offline' | 'blocked';
+  bucket: string;
+  blocked: boolean;
+  blockReason: string | null;
+  lastSeenAt: string | null;
+  online: boolean;
+  batteryPct: number | null;
+  firmwareVersion: string;
+  firmwareBuild: number | null;
+  chip: string;
+  role: string;
+  gatewayId: number | null;
+  hopsToGw: number | null;
+  rssi: number | null;
+  otaState: number;
+}
+
 /** Один отчёт о BLE-трафике через модуль за день (POST /v1/koin/traffic). */
 export interface KoinTrafficReport {
   moduleMac: string;
@@ -431,6 +503,18 @@ export interface KoinTrafficReport {
   bytesDown: number;
   /** UTC-день потока в формате YYYY-MM-DD. */
   day: string;
+}
+
+/**
+ * Один отчёт роли 'phone-gateway': сколько байтов телефон переслал между kMesh
+ * и Hub за день (POST /v1/koin/phone-relay). Владелец телефона получает награду
+ * по ставке Hub; с пользователя модуля ничего не списывается.
+ */
+export interface KoinPhoneRelayReport {
+  /** UTC-день потока в формате YYYY-MM-DD. */
+  day: string;
+  bytesUp: number;
+  bytesDown: number;
 }
 
 /** Участник, активировавший Koin-чек (header.accepted[]). */
@@ -1825,6 +1909,52 @@ export interface BotInfo {
   isBot?: boolean;
 }
 
+/**
+ * Сценарий автопостинга бота (GET /v1/bots/:id/scenarios; движок на Hub —
+ * botAutopost.ts). Поля зависят от type: schedule (cron/intervalMinutes),
+ * command (command), moderation (bannedWords/blockLinks), giveaway
+ * (endsAt/winnerCount/buttonText/phase).
+ */
+export interface BotScenario {
+  id: string;
+  type: 'schedule' | 'command' | 'moderation' | 'giveaway';
+  chatId: string;
+  enabled: boolean;
+  template?: string;
+  cron?: string;
+  intervalMinutes?: number;
+  nextRunAt?: string | null;
+  command?: string;
+  bannedWords?: string[];
+  blockLinks?: boolean;
+  buttonText?: string;
+  endsAt?: string | null;
+  winnerCount?: number;
+  resultTemplate?: string;
+  phase?: 'pending' | 'open' | 'done';
+  lastRunAt?: string | null;
+  lastError?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** Тело создания/редактирования сценария (Hub валидирует поля по type). */
+export interface BotScenarioInput {
+  type: BotScenario['type'];
+  chatId: string;
+  enabled?: boolean;
+  template?: string;
+  cron?: string;
+  intervalMinutes?: number;
+  command?: string;
+  bannedWords?: string[];
+  blockLinks?: boolean;
+  buttonText?: string;
+  endsAt?: string;
+  winnerCount?: number;
+  resultTemplate?: string;
+}
+
 /** Приветствие бота из payload любого вида (chatInfo.botWelcomeText / BotInfo.welcomeText). */
 export function botWelcomeTextOf(x: unknown): string | null {
   if (!x || typeof x !== 'object') return null;
@@ -2400,6 +2530,8 @@ export const api = {
         username: string;
         displayName: string;
         avatar: AvatarInfo | null;
+        /** Кандидат — бот (добавлять ботов в чат может только администрация). */
+        isBot?: boolean;
         invitable: boolean;
         reason: string;
       }>
@@ -2568,6 +2700,11 @@ export const api = {
   feed: (cursor?: string) =>
     req<{ items?: unknown[]; posts?: unknown[]; nextCursor?: string | null; cursor?: string | null }>(
       `/v1/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`,
+    ),
+  /** Поиск по тексту постов каналов и по каналам: форма нормализуется в feedTypes. */
+  feedSearch: (q: string, limit = 20) =>
+    req<{ posts?: unknown[]; channels?: unknown[] }>(
+      `/v1/feed/search?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
 
   /* ---- esp32 модули ---- */
@@ -2982,6 +3119,22 @@ export const api = {
     if (typeof token !== 'string' || !token) throw new Error('Hub не вернул новый токен');
     return token;
   },
+  /* ------------------------------ сценарии автопостинга бота --------------- */
+  /** Сценарии бота (GET /v1/bots/:id/scenarios): schedule/command/moderation/giveaway. */
+  botScenarios: async (id: string): Promise<BotScenario[]> => {
+    const raw = await req<unknown>(`/v1/bots/${encodeURIComponent(id)}/scenarios`);
+    const list = (raw as { scenarios?: unknown })?.scenarios;
+    return Array.isArray(list) ? (list as BotScenario[]) : [];
+  },
+  botScenarioCreate: (id: string, body: BotScenarioInput) =>
+    req<BotScenario>(`/v1/bots/${encodeURIComponent(id)}/scenarios`, { method: 'POST', body: JSON.stringify(body) }),
+  botScenarioUpdate: (id: string, scenarioId: string, body: Partial<BotScenarioInput> & { enabled?: boolean }) =>
+    req<BotScenario>(`/v1/bots/${encodeURIComponent(id)}/scenarios/${encodeURIComponent(scenarioId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  botScenarioDelete: (id: string, scenarioId: string) =>
+    req<{ ok: true }>(`/v1/bots/${encodeURIComponent(id)}/scenarios/${encodeURIComponent(scenarioId)}`, { method: 'DELETE' }),
   /** Нажатие callback-кнопки бота (POST /v1/chats/:id/messages/:mid/callback; Hub читает row/column или buttonPath). */
   messageCallback: (chatId: string, messageId: string, row: number, col: number) =>
     req<{ callbackId?: string; text?: string; ok?: boolean }>(`/v1/chats/${chatId}/messages/${messageId}/callback`, {
@@ -3425,6 +3578,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reports }),
     }),
+  /** Раздача интернета кластеру телефоном: отдельно от трафика модулей, без списания. */
+  koinReportPhoneRelay: (reports: KoinPhoneRelayReport[]) =>
+    req<{ ok: true; accepted: number }>('/v1/koin/phone-relay', {
+      method: 'POST',
+      body: JSON.stringify({ reports }),
+    }),
   koinConfirmHandover: (escrowId: string) =>
     req<{ ok: true; status?: string }>(`/v1/koin/escrows/${encodeURIComponent(escrowId)}/confirm-handover`, { method: 'POST' }),
   koinAppealEscrow: (escrowId: string, reason: string) =>
@@ -3716,6 +3875,151 @@ export const api = {
     }),
   adminOtaStopRollout: (id: string) =>
     req<{ ok: true }>(`/v1/kmesh/v1/admin/ota/rollouts/${encodeURIComponent(id)}/stop`, { method: 'POST', body: '{}' }),
+
+  /* ---- админ: Koin-экономика ---- */
+  adminUserBalances: (opts: { q?: string; limit?: number; offset?: number; sort?: string; status?: string; positive?: boolean } = {}) =>
+    req<{
+      users: Array<{
+        id: string; username: string; displayName: string; email: string; status: string; role: string;
+        isBot: boolean; createdAt: string; lastSeenAt: string;
+        balanceMilli: number; escrowHeldMilli: number; checkHeldMilli: number; modulesCount: number;
+      }>;
+      total: number; limit: number; offset: number;
+    }>(
+      `/v1/admin/users/balances?q=${encodeURIComponent(opts.q ?? '')}&limit=${opts.limit ?? 50}&offset=${opts.offset ?? 0}` +
+        `&sort=${encodeURIComponent(opts.sort ?? 'balance_desc')}&status=${encodeURIComponent(opts.status ?? '')}` +
+        `&positive=${opts.positive ? 'true' : 'false'}`,
+    ),
+  adminKoinConfig: () =>
+    req<{
+      ok: true;
+      config: AdminKoinConfigView;
+      defaults: Record<string, string>;
+      feeUnit: 'basis_points';
+      maxServiceFeePercent: number;
+    }>('/v1/admin/koin/config'),
+  adminKoinSetConfig: (patch: Partial<Record<keyof AdminKoinConfigView, number>>) =>
+    req<{ ok: true; config: AdminKoinConfigView }>('/v1/admin/koin/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  adminKoinStats: () =>
+    req<{
+      totalSupplyMilli: number; balancesMilli: number; escrowHeldMilli: number; checkEscrowMilli: number;
+      accountsCount: number; salesCount: number; trafficChargedTodayMilli: number; config: AdminKoinConfigView;
+    }>('/v1/admin/koin/stats'),
+  adminKoinUser: (id: string) =>
+    req<{
+      ok: true;
+      user: {
+        id: string; username: string; displayName: string; email: string; status: string; role: string;
+        isBot: boolean; createdAt: string; lastSeenAt: string; balanceMilli: number; creditLimitMilli: number;
+      };
+      held: { escrowMilli: number; checkMilli: number; totalMilli: number };
+      config: AdminKoinConfigView;
+      ledger: AdminKoinLedgerEntry[];
+      escrows: AdminKoinEscrow[];
+      checks: AdminKoinCheck[];
+      modules: Array<{ moduleMac: string; mod6: string; customName: string; salePriceMilli: number | null }>;
+    }>(`/v1/admin/koin/users/${encodeURIComponent(id)}`),
+  adminKoinUserLedger: (id: string, beforeId?: number, limit = 50) =>
+    req<{ ok: true; entries: AdminKoinLedgerEntry[] }>(
+      `/v1/admin/koin/users/${encodeURIComponent(id)}/ledger?limit=${limit}${beforeId ? `&beforeId=${beforeId}` : ''}`,
+    ),
+  adminKoinAdjust: (userId: string, amountMilli: number, note: string) =>
+    req<{ ok: true; balanceMilli: number; entryId: number | null }>('/v1/admin/koin/adjust', {
+      method: 'POST',
+      body: JSON.stringify({ userId, amountMilli, note }),
+    }),
+  adminKoinEscrowResolve: (escrowId: string, action: 'release' | 'refund') =>
+    req<{ ok: true; escrowId: string; status: string; duplicate: boolean; feeMilli?: number; ownershipReversed?: boolean }>(
+      `/v1/admin/koin/escrows/${encodeURIComponent(escrowId)}/resolve`,
+      { method: 'POST', body: JSON.stringify({ action }) },
+    ),
+
+  /* ---- админ: kMesh-флот ---- */
+  adminKmeshFleet: (opts: { q?: string; status?: string; limit?: number; offset?: number; sort?: string } = {}) =>
+    req<{
+      ok: true;
+      total: number; limit: number; offset: number;
+      modules: AdminFleetModule[];
+    }>(
+      `/v1/admin/kmesh/fleet?q=${encodeURIComponent(opts.q ?? '')}&status=${encodeURIComponent(opts.status ?? '')}` +
+        `&limit=${opts.limit ?? 50}&offset=${opts.offset ?? 0}&sort=${encodeURIComponent(opts.sort ?? '')}`,
+    ),
+  adminKmeshMap: () =>
+    req<{
+      ok: true;
+      gateways: { total: number; online: number };
+      presence: { total: number; online: number };
+      clusters: Array<{ gatewayId: number; nodes: number; lastSeenAt: string }>;
+      fleet: { total: number; online: number; blocked: number };
+      chips: Array<{ chip: string; count: number }>;
+      ota: { activeRollouts: number; targetBuild: number | null };
+      generatedAt: string;
+    }>('/v1/admin/kmesh/map'),
+  adminKmeshProblems: (opts: { offlineMinutes?: number; batteryMax?: number; limit?: number } = {}) =>
+    req<{
+      ok: true;
+      thresholds: { offlineMinutes: number; batteryMax: number };
+      scanned: number;
+      totalProblems: number;
+      counts: { offline: number; lowBattery: number; outdated: number; otaFailed: number; blocked: number };
+      modules: Array<AdminFleetModule & { reasons: Array<{ code: string; label: string; severity: 'high' | 'medium' | 'low' }> }>;
+    }>(
+      `/v1/admin/kmesh/problems?offlineMinutes=${opts.offlineMinutes ?? 60}&batteryMax=${opts.batteryMax ?? 20}&limit=${opts.limit ?? 100}`,
+    ),
+  adminKmeshOtaBuilds: () =>
+    req<{
+      ok: true;
+      builds: Array<{ id: string; version: string; board: string; status: string; appSizeBytes: number; createdAt: string; ownerUsername: string | null }>;
+      networkReleases: Array<{ chip: string; variant: number; buildNumber: number; version: string; fullSize: number; createdAt: string }>;
+    }>('/v1/admin/kmesh/ota/builds'),
+  adminKmeshOtaPush: (input: { moduleIds?: string[]; all?: boolean; buildId?: string; reason?: string }) =>
+    req<{ ok: true; buildId: string; version: string; requested: number; queued: number; skipped: string[] }>(
+      '/v1/admin/kmesh/ota/push',
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  adminKmeshModuleNotify: (id: string, title: string, text: string) =>
+    req<{ ok: true }>(`/v1/admin/kmesh/modules/${encodeURIComponent(id)}/notify`, {
+      method: 'POST',
+      body: JSON.stringify({ title, text }),
+    }),
+  adminKmeshBulkNotify: (moduleIds: string[], title: string, text: string) =>
+    req<{ ok: true; modules: number; owners: number }>('/v1/admin/kmesh/modules/bulk/notify', {
+      method: 'POST',
+      body: JSON.stringify({ moduleIds, title, text }),
+    }),
+  adminKmeshModuleRekey: (id: string) =>
+    req<{ ok: true; nodeId: number; gatewayIds: number[] }>(`/v1/admin/kmesh/modules/${encodeURIComponent(id)}/rekey`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  adminKmeshModuleDrain: (id: string, reason: string) =>
+    req<{ ok: true; drained: boolean }>(`/v1/admin/kmesh/modules/${encodeURIComponent(id)}/drain`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  adminKmeshModuleRestore: (id: string) =>
+    req<{ ok: true; blocked: boolean }>(`/v1/admin/kmesh/modules/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  adminFirmwareOtaReleases: () =>
+    req<{
+      ok: true;
+      releases: Array<{ chip: string; variant: number; buildNumber: number; version: string; fullSize: number; createdAt: string }>;
+      patches: Array<{ chip: string; variant: number; baseBuild: number; targetBuild: number; patchSize: number; version: string; createdAt: string }>;
+      rollouts: Array<{ id: string; gateways: number[] | null; ifcMask: number; targetBuild: number; status: string; createdAt: string; stoppedAt: string | null; chips: string[] | null }>;
+      signingAvailable: boolean;
+    }>('/v1/admin/firmware/ota/releases'),
+  adminFirmwareOtaAnnounce: (input: { targetBuild?: number; chips?: string[]; gateways?: number[]; moduleId?: string; ifcMask?: number; reason?: string }) =>
+    req<{ ok: true; id: string; targetBuild: number; chips: string[]; gateways: number[]; ifcMask: number }>(
+      '/v1/admin/firmware/ota/announce',
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  adminFirmwareOtaStop: (id: string) =>
+    req<{ ok: true }>(`/v1/admin/firmware/ota/rollouts/${encodeURIComponent(id)}/stop`, { method: 'POST', body: '{}' }),
 
   adminDocs: () => req<Array<{ name: string; title: string; size: number; updatedAt: string }>>('/v1/admin/docs'),
   adminDoc: (name: string) => req<{ name: string; content: string }>(`/v1/admin/docs/${encodeURIComponent(name)}`),

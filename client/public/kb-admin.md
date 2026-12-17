@@ -937,7 +937,7 @@ kMesh - радиосеть из ESP32-модулей. Прошивка унив�
 - **Uplink**: `POST /v1/kmesh/v1/relay` (+ `presence`, `archive`), заголовки `x-kmesh-key`, `x-gateway-id`, `Authorization: Bearer <module_token>`.
 - **Downlink**: `GET /v1/kmesh/v1/downlink?gateway_id=` по умолчанию раз в **1.8 с**, до 8 записей. Hub может вернуть `poll_ms` (250–5000): во время E-kMesh-звонка 300 мс.
 - **v2**: `POST /v1/kmesh/v2/relay` (слепой конверт в `kmesh_v2_payloads`), `GET /v1/kmesh/v2/downlink`.
-- **Мобильный шлюз** (телефон с интернетом): `/kmesh/v1/mobile/{relay,archive,downlink,presence}`.
+- **Мобильный шлюз** (телефон с интернетом): `/kmesh/v1/mobile/{relay,archive,downlink,presence}`. Пересланные байты клиент считает отдельно от трафика модуля и отправляет `POST /v1/koin/phone-relay` (таблица `koin_phone_relay_reports`); джоб `settlePendingPhoneRelay` начисляет владельцу телефона награду по ставке `koin_phone_relay_reward_per_mb_milli` (milli за 1 МБ, 0 - выключено) записью ledger `phone_relay_earning`; награда считается не более чем за 5 ГБ в день на пользователя (защита от накрутки клиентских счётчиков). С пользователя модуля ничего не списывается.
 - **Клиентские API**: `/kmesh/v1/{search,feed,history,sync,messages,topology,modules,...}`; привязка узла `/kmesh/v1/node/bind`; OTA `/kmesh/v1/ota/*`.
 - **Таблицы**: `kmesh_v1_archive`, `_downlink`, `_presence`, `_links`, `_node_bindings`, `ota_*`, `kmesh_v2_payloads`.
 

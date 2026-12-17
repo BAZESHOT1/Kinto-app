@@ -22,12 +22,21 @@
  * дольше 6 с (прецедент — settling в ModuleStatusPill) и без идущего
  * подключения модуля; до этого — «подключение…».
  *
- * Капсула показывается, только когда соединение примечательно:
- * подключение/обновление, потеря сети или mesh-only транспорт.
- * При обычном интернете хук возвращает null — центр шапки занимает поиск.
+ * Капсула показывается, когда соединение примечательно: подключение/обновление,
+ * потеря сети, mesh-only транспорт или обычный интернет ПРИ подключённом модуле
+ * (тогда телефон работает мобильным шлюзом кластера, а поиск остаётся лупой).
+ * Без модуля и при обычном интернете хук возвращает null — центр шапки занимает поиск.
  */
 import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type LayoutChangeEvent,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import Reanimated, {
   Easing,
@@ -45,6 +54,12 @@ import { useStore } from '../../state/useStore';
 import { useModuleConnection } from '../../modules/ModuleProvider';
 import { loadCachedIdentity } from '../../kmesh/v1/identity';
 import { api, formatKoin, koinMacParts, koinPerMbPriceMilli } from '../../data/api';
+import {
+  getPhoneGatewayStats,
+  onPhoneGatewayStats,
+  refreshPhoneGatewayStats,
+  type PhoneGatewayStats,
+} from '../../modules/trafficReport';
 import type { ModuleInfo } from '../../modules/types';
 import type { ConnectionPhase } from '../ConnectionStatus';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
@@ -357,6 +372,10 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
     } else {
       kind = 'connecting';
     }
+  } else if (modulePresent) {
+    // Интернет есть, но телефон подключён к модулю: капсула живёт рядом с
+    // поиском (лупа остаётся отдельной кнопкой), а не прячется до офлайна.
+    kind = 'mesh';
   }
   // Короткие обрывы presence/модуля не переключают капсулу туда-обратно.
   const stableKind = useStableCapsuleKind(kind);
@@ -373,7 +392,7 @@ export function useMobileConnectionCapsule(phase: ConnectionPhase): MobileCapsul
 
   const dotColor =
     stableKind === 'mesh'
-      ? gatewayPath || directPeer
+      ? online || gatewayPath || directPeer
         ? theme.success
         : theme.warning
       : stableKind === 'lost'
@@ -490,7 +509,7 @@ function ModuleDetailsRow({ module: m }: { module: MobileCapsuleModule }) {
     <View style={styles.metric} key={label}>
       <Text style={[styles.metricLabel, { color: theme.textSecondary }]}>{label}</Text>
       {typeof value === 'string' || typeof value === 'number' ? (
-        <Text style={[styles.metricValue, { color: theme.textPrimary }]}>{value}</Text>
+        <Text numberOfLines={1} style={[styles.metricValue, { color: theme.textPrimary }]}>{value}</Text>
       ) : (
         value
       )}
@@ -500,7 +519,9 @@ function ModuleDetailsRow({ module: m }: { module: MobileCapsuleModule }) {
   return (
     <View style={styles.moduleRow}>
       <View style={styles.moduleHead}>
-        <Ionicons name="hardware-chip-outline" size={16} color={theme.accent} />
+        <View style={[styles.moduleIcon, { backgroundColor: theme.accentSoft }]}>
+          <Ionicons name="hardware-chip-outline" size={15} color={theme.accent} />
+        </View>
         <Text numberOfLines={1} style={[styles.moduleTitle, { color: theme.textPrimary }]}>
           {m.title}
         </Text>
@@ -514,17 +535,69 @@ function ModuleDetailsRow({ module: m }: { module: MobileCapsuleModule }) {
         </View>
       </View>
 
+      <View style={[styles.moduleDivider, { backgroundColor: theme.line }]} />
+
       <View style={styles.metricsGrid}>
         {metric('Сигнал', <SignalMeter bars={m.rssiBars} dbm={m.rssi} color={rssiColor(m.rssiBars, theme)} />)}
-        {metric('LoRa', <Text style={[styles.metricValue, { color: toneColor(m.loraTone, theme) }]}>{m.loraLabel}</Text>)}
+        {metric('LoRa', <Text numberOfLines={1} style={[styles.metricValue, { color: toneColor(m.loraTone, theme) }]}>{m.loraLabel}</Text>)}
         {metric('Кластер', `${m.clusterLabel} · ${m.channelLabel}`)}
         {metric('Роль', m.gateway ? 'шлюз' : m.relay ? 'ретранслятор' : m.roleLabel)}
         {m.neighbors != null ? metric('Соседи', String(m.neighbors)) : null}
         {m.battery != null && m.battery > 0 ? metric('Батарея', `${Math.round(m.battery)}%`) : null}
       </View>
 
-      <Text style={[styles.ownerLine, { color: foreign ? theme.warning : own ? theme.success : theme.textSecondary }]}>
-        {ownerText}
+      <View style={styles.ownerLine}>
+        <Ionicons
+          name={foreign ? 'alert-circle-outline' : own ? 'shield-checkmark-outline' : 'help-circle-outline'}
+          size={13}
+          color={foreign ? theme.warning : own ? theme.success : theme.textSecondary}
+        />
+        <Text style={[styles.ownerText, { color: foreign ? theme.warning : own ? theme.success : theme.textSecondary }]}>
+          {ownerText}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+/** Байты раздачи → короткая подпись капсулы: Б / КБ / МБ. */
+function formatMeshBytes(bytes: number): string {
+  const n = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (n < 1000) return `${Math.floor(n)} Б`;
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1).replace('.', ',')} КБ`;
+  return `${(n / 1_000_000).toFixed(1).replace('.', ',')} МБ`;
+}
+
+/** Живые счётчики раздачи интернета телефоном; daily подтягивается при раскрытии. */
+function usePhoneGatewayStats(active: boolean): PhoneGatewayStats {
+  const [stats, setStats] = useState<PhoneGatewayStats>(getPhoneGatewayStats);
+  useEffect(() => onPhoneGatewayStats(setStats), []);
+  useEffect(() => {
+    if (!active) return;
+    void refreshPhoneGatewayStats().catch(() => undefined);
+  }, [active]);
+  return stats;
+}
+
+/** Строка «Через телефон: X МБ ↑ / Y МБ ↓» с иконкой телефона. */
+function PhoneRelayBlock({ stats }: { stats: PhoneGatewayStats }) {
+  const theme = useTheme();
+  return (
+    <View style={styles.phoneBlock}>
+      <View style={styles.phoneHead}>
+        <Ionicons name="phone-portrait-outline" size={13} color={theme.accent} />
+        <Text style={[styles.phoneTitle, { color: theme.textSecondary }]}>ЧЕРЕЗ ТЕЛЕФОН</Text>
+      </View>
+      <Text style={[styles.phoneValue, { color: theme.textPrimary }]}>
+        {formatMeshBytes(stats.sessionUp)} ↑ / {formatMeshBytes(stats.sessionDown)} ↓
+      </Text>
+      {stats.todayUp > stats.sessionUp || stats.todayDown > stats.sessionDown ? (
+        <Text style={[styles.phoneHint, { color: theme.textSecondary }]}>
+          Сегодня всего: {formatMeshBytes(stats.todayUp)} ↑ / {formatMeshBytes(stats.todayDown)} ↓
+        </Text>
+      ) : null}
+      <Text style={[styles.phoneHint, { color: theme.textSecondary }]}>
+        Вы раздаёте интернет кластеру: награда KOIN начисляется вам как владельцу телефона.
       </Text>
     </View>
   );
@@ -543,12 +616,17 @@ export function ConnectionDetails({
 }) {
   const theme = useTheme();
   const wide = useIsWide();
+  const { height: windowHeight } = useWindowDimensions();
+  // На низком экране панель не должна занимать пол-чата: скролл внутри карточки.
+  const scrollMax = Math.max(180, Math.min(340, Math.round(windowHeight * 0.42)));
   const collapsible = useCollapsibleHeight(expanded);
   const userId = useStore((s) => s.session?.userId ?? '');
+  const online = useStore((s) => s.transportOnline);
+  const phone = usePhoneGatewayStats(expanded && state.modules.length > 0);
   const koinQuery = useQuery({
     queryKey: ['koin', 'me', userId],
     queryFn: () => api.koinMe(),
-    enabled: expanded && Boolean(userId),
+    enabled: expanded && Boolean(userId) && state.modules.length > 0,
     staleTime: 60_000,
     retry: false,
   });
@@ -573,6 +651,17 @@ export function ConnectionDetails({
         : 'тарифицируется владельцем модуля'
       : 'не определена';
 
+  const phoneRelayed = phone.sessionUp + phone.sessionDown > 0;
+  // Гостю раздавать интернет кластеру нельзя (модуль принимает шлюз только от владельца).
+  const canRelay = state.modules.some((m) => m.ownership !== 'foreign');
+  const showPhone = state.modules.length > 0 && canRelay && (online || phoneRelayed);
+  const hasSide = showPhone || state.modules.length > 0;
+
+  const detailIcon: Record<string, keyof typeof Ionicons.glyphMap> = {
+    server: 'cloud-outline',
+    transport: 'git-network-outline',
+  };
+
   return (
     <Reanimated.View
       style={[styles.detailsClip, collapsible.style]}
@@ -582,14 +671,31 @@ export function ConnectionDetails({
     >
       <View onLayout={collapsible.onContentLayout} style={styles.detailsMeasure}>
         <Glass radius={18} fill={GLASS_FILL_DOCK} priority="high" style={styles.detailsCard}>
-          <View style={[styles.detailsBody, wide && styles.detailsBodyWide]}>
+          <ScrollView
+            style={[styles.detailsScroll, { maxHeight: scrollMax }]}
+            contentContainerStyle={[styles.detailsBody, wide && styles.detailsBodyWide]}
+            showsVerticalScrollIndicator={false}
+            nestedScrollEnabled
+            bounces={false}
+          >
             <View style={styles.detailsMain}>
               {state.modules.map((m) => (
                 <ModuleDetailsRow key={m.key} module={m} />
               ))}
               {state.modules.length === 0
-                ? state.rows.map((row) => (
-                    <View key={row.key} style={styles.detailRow}>
+                ? state.rows.map((row, index) => (
+                    <View
+                      key={row.key}
+                      style={[
+                        styles.detailRow,
+                        index > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line },
+                      ]}
+                    >
+                      <Ionicons
+                        name={detailIcon[row.key] ?? 'information-circle-outline'}
+                        size={15}
+                        color={theme.textSecondary}
+                      />
                       <Text numberOfLines={1} style={[styles.detailLabel, { color: theme.textSecondary }]}>
                         {row.label}
                       </Text>
@@ -603,19 +709,27 @@ export function ConnectionDetails({
                 : null}
             </View>
 
-            {state.modules.length > 0 ? (
-              <View style={[styles.tariffBlock, { borderColor: theme.line }, wide && styles.tariffBlockWide]}>
-                <Text style={[styles.tariffLabel, { color: theme.textSecondary }]}>ТАРИФИКАЦИЯ</Text>
-                <Text style={[styles.tariffValue, { color: foreign ? theme.warning : theme.textPrimary }]}>{tariffText}</Text>
-                <View style={styles.balanceRow}>
-                  <Ionicons name="wallet-outline" size={14} color={theme.textSecondary} />
-                  <Text style={[styles.balanceLabel, { color: theme.textSecondary }]}>Баланс</Text>
-                  <Text style={[styles.balanceValue, { color: theme.textPrimary }]}>{balanceText}</Text>
-                </View>
-                <Text style={[styles.freeHint, { color: theme.textSecondary }]}>Ваши модули бесплатны.</Text>
+            {hasSide ? (
+              <View style={[styles.sideBlock, { borderColor: theme.line }, wide && styles.sideBlockWide]}>
+                {showPhone ? <PhoneRelayBlock stats={phone} /> : null}
+                {showPhone && state.modules.length > 0 ? (
+                  <View style={[styles.sideDivider, { backgroundColor: theme.line }]} />
+                ) : null}
+                {state.modules.length > 0 ? (
+                  <View style={styles.tariffBlock}>
+                    <Text style={[styles.tariffLabel, { color: theme.textSecondary }]}>ТАРИФИКАЦИЯ</Text>
+                    <Text style={[styles.tariffValue, { color: foreign ? theme.warning : theme.textPrimary }]}>{tariffText}</Text>
+                    <View style={styles.balanceRow}>
+                      <Ionicons name="wallet-outline" size={14} color={theme.textSecondary} />
+                      <Text style={[styles.balanceLabel, { color: theme.textSecondary }]}>Баланс</Text>
+                      <Text style={[styles.balanceValue, { color: theme.textPrimary }]}>{balanceText}</Text>
+                    </View>
+                    <Text style={[styles.freeHint, { color: theme.textSecondary }]}>Ваши модули бесплатны.</Text>
+                  </View>
+                ) : null}
               </View>
             ) : null}
-          </View>
+          </ScrollView>
         </Glass>
       </View>
     </Reanimated.View>
@@ -638,27 +752,39 @@ const styles = StyleSheet.create({
   stateLabel: { fontSize: 12.5, fontWeight: '600', flexShrink: 1, minWidth: 0 },
   detailsClip: { overflow: 'hidden' },
   detailsMeasure: { paddingTop: 8 },
-  detailsCard: { width: '100%', paddingHorizontal: 12, paddingVertical: 10 },
-  detailsBody: { gap: 10 },
-  detailsBodyWide: { flexDirection: 'row', alignItems: 'flex-start', gap: 16 },
-  detailsMain: { flex: 1, minWidth: 0 },
-  moduleRow: { gap: 7 },
-  moduleHead: { flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 },
-  moduleTitle: { fontSize: 14, fontWeight: '700', flexShrink: 1, minWidth: 0 },
-  mod6Chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 6, paddingHorizontal: 5, paddingVertical: 1 },
+  detailsCard: { width: '100%', paddingHorizontal: 14, paddingVertical: 12 },
+  // Высота панели считается по окну в ConnectionDetails (maxHeight), см. scrollMax.
+  detailsScroll: {},
+  detailsBody: { gap: 12 },
+  detailsBodyWide: { flexDirection: 'row', alignItems: 'flex-start', gap: 18 },
+  detailsMain: { flex: 1, minWidth: 0, gap: 14 },
+  moduleRow: { gap: 8 },
+  moduleHead: { flexDirection: 'row', alignItems: 'center', gap: 7, minWidth: 0 },
+  moduleIcon: { width: 26, height: 26, borderRadius: 8, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  moduleTitle: { fontSize: 14.5, fontWeight: '700', flexShrink: 1, minWidth: 0 },
+  mod6Chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 6, paddingHorizontal: 5, paddingVertical: 1, flexShrink: 0 },
   mod6Text: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.4 },
-  roleBadge: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  roleBadge: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, flexShrink: 0 },
   roleBadgeText: { fontSize: 10.5, fontWeight: '700' },
-  metricsGrid: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, rowGap: 7 },
-  metric: { minWidth: 92, gap: 2 },
+  moduleDivider: { height: StyleSheet.hairlineWidth, width: '100%' },
+  metricsGrid: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 9 },
+  metric: { minWidth: 86, flexBasis: '28%', flexGrow: 1, gap: 2 },
   metricLabel: { fontSize: 10.5, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.3 },
   metricValue: { fontSize: 12.5, fontWeight: '600' },
   signal: { flexDirection: 'row', alignItems: 'flex-end', gap: 6 },
   signalBars: { flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 14 },
   signalBar: { width: 3, borderRadius: 1.5 },
-  ownerLine: { fontSize: 11.5, fontWeight: '600' },
-  tariffBlock: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 9, gap: 5 },
-  tariffBlockWide: { width: 230, borderTopWidth: 0, borderLeftWidth: StyleSheet.hairlineWidth, paddingTop: 0, paddingLeft: 16 },
+  ownerLine: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  ownerText: { fontSize: 11.5, fontWeight: '600', flexShrink: 1 },
+  sideBlock: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 11, gap: 10 },
+  sideBlockWide: { width: 236, borderTopWidth: 0, borderLeftWidth: StyleSheet.hairlineWidth, paddingTop: 0, paddingLeft: 16 },
+  sideDivider: { height: StyleSheet.hairlineWidth, width: '100%' },
+  phoneBlock: { gap: 4 },
+  phoneHead: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  phoneTitle: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.5 },
+  phoneValue: { fontSize: 15, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  phoneHint: { fontSize: 11, lineHeight: 15 },
+  tariffBlock: { gap: 5 },
   tariffLabel: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.5 },
   tariffValue: { fontSize: 13.5, fontWeight: '700' },
   balanceRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
@@ -668,9 +794,9 @@ const styles = StyleSheet.create({
   detailRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 4,
-    paddingVertical: 5,
+    gap: 8,
+    paddingHorizontal: 2,
+    paddingVertical: 8,
     minWidth: 0,
   },
   detailLabel: { fontSize: 12.5, flexShrink: 0 },

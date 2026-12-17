@@ -11,6 +11,12 @@
  * Пул не больше MAX_POOLED приложений (LRU, самый старый вытесняется и его кадр
  * размонтируется). Три WebView/iframe в памяти — плата за keep-alive.
  *
+ * Свёрнутые приложения (кнопка «свернуть» в правом верхнем углу кадра) остаются
+ * в пуле и показываются строками в нижнем доке на главных страницах: тап возвращает
+ * тот же кадр без перезагрузки, × в строке выгружает его. Явный крестик в окне
+ * приложения тоже выгружает кадр, а системный «назад»/жест оставляет его скрытым
+ * в пуле (keep-alive).
+ *
  * Честные ограничения: билет (ticket) в уже работающем приложении не обновляется —
  * приложение обменивает его на свою сессию на своём сервере обычно сразу после ready();
  * если приложение держит билет дольше 2 минут и пользуется им позже, после переоткрытия
@@ -43,9 +49,9 @@
  * спросит заново, как и любой первый запуск на устройстве.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, BackHandler, Linking, Modal, Platform, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, BackHandler, Keyboard, Linking, Modal, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, usePathname } from 'expo-router';
 import * as api from '../../data/api';
 import { ApiError, MINI_SCOPE_LABELS } from '../../data/api';
 import { useTheme } from '../../theme/useTheme';
@@ -59,6 +65,11 @@ import { recordMiniLaunch } from '../../state/miniHome';
 import { getMiniLaunchCacheEntry, recordMiniLaunchCache } from '../../state/miniLaunchCache';
 import { getMiniConsentRecord, miniConsentGateSatisfied, recordMiniConsentAllow } from '../../state/miniConsentGate';
 import { ErrorBoundary } from '../ErrorBoundary';
+import { useIsWide } from '../../theme/useIsWide';
+import { useReducedMotion } from '../useReducedMotion';
+import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
+import { MOBILE_CAPSULE_HEIGHT } from '../AppNavbar';
+import { useChatSearchActive } from '../../state/chatSearchState';
 
 export interface MiniAppDesc {
   id: string;
@@ -79,22 +90,69 @@ function poolKeyOf(e: MiniAppDesc): string {
   return e.offline ? `${e.id}:offline` : e.id;
 }
 
+/**
+ * Живых кадров не больше трёх: каждый WebView/iframe держит свой рендерер и память
+ * страницы, на слабом устройстве четыре уже приводят к убийству процессов.
+ * Три одновременно свёрнутых в доке помещаются целиком; открытие четвёртого
+ * вытесняет самый старый кадр (LRU), и если он был в доке — пользователь видит тост.
+ */
 const MAX_POOLED = 3;
+/** Сколько свёрнутых приложений показывает док. */
+const MAX_DOCKED = 3;
 
 interface PoolState {
   entries: MiniAppDesc[];
   activeId: string | null;
+  /** Ключи свёрнутых в док приложений, самые свежие первыми. */
+  minimized: string[];
 }
 
-let poolState: PoolState = { entries: [], activeId: null };
+let poolState: PoolState = { entries: [], activeId: null, minimized: [] };
 const listeners = new Set<() => void>();
 const emit = () => { listeners.forEach((l) => l()); };
-const setPool = (s: PoolState) => { poolState = s; emit(); };
+
+/** В доке только живые записи пула, без дублей и не больше MAX_DOCKED. */
+function normalizeMinimized(minimized: string[], entries: MiniAppDesc[]): string[] {
+  const alive = new Set(entries.map(poolKeyOf));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const key of minimized) {
+    if (!alive.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+    if (out.length >= MAX_DOCKED) break;
+  }
+  return out;
+}
+const setPool = (s: PoolState) => {
+  poolState = { ...s, minimized: normalizeMinimized(s.minimized, s.entries) };
+  emit();
+};
 const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => { listeners.delete(l); };
 };
 const getSnapshot = () => poolState;
+
+/**
+ * Обрезать список кадров до MAX_POOLED. Вытесненный кадр, который был в доке,
+ * исчезает у пользователя из-под пальца — об этом честно сообщаем тостом.
+ */
+function capEntries(all: MiniAppDesc[]): MiniAppDesc[] {
+  const entries = all.slice(0, MAX_POOLED);
+  const evicted = all.slice(MAX_POOLED);
+  const evictedFromDock = evicted.filter((e) => poolState.minimized.includes(poolKeyOf(e)));
+  if (evictedFromDock.length) {
+    const name = evictedFromDock.map((e) => e.name).find(Boolean);
+    useStore.getState().pushToast({
+      kind: 'info',
+      message: name
+        ? `Не больше ${MAX_POOLED} приложений: «${name}» выгружено из памяти`
+        : `Не больше ${MAX_POOLED} приложений одновременно`,
+    });
+  }
+  return entries;
+}
 
 /** Экран /mini-app смонтирован: показать/ создать кадр приложения (LRU вверх). */
 export function activateMiniApp(desc: MiniAppDesc) {
@@ -109,7 +167,8 @@ export function activateMiniApp(desc: MiniAppDesc) {
   };
   const rest = poolState.entries.filter((e) => poolKeyOf(e) !== key);
   // Активная запись всегда первая — slice() вытесняет только самый старый неактивный хвост.
-  setPool({ entries: [merged, ...rest].slice(0, MAX_POOLED), activeId: key });
+  const entries = capEntries([merged, ...rest]);
+  setPool({ entries, activeId: key, minimized: poolState.minimized.filter((k) => k !== key) });
 }
 
 /** Экран /mini-app размонтирован: кадр остаётся в пуле скрытым, но неактивным. */
@@ -135,7 +194,7 @@ function activateOfflineMiniApp(desc: MiniAppDesc) {
     startParam: desc.startParam,
   };
   const rest = poolState.entries.filter((e) => poolKeyOf(e) !== key);
-  setPool({ entries: [merged, ...rest].slice(0, MAX_POOLED), activeId: key });
+  setPool({ entries: capEntries([merged, ...rest]), activeId: key, minimized: poolState.minimized.filter((k) => k !== key) });
 }
 
 /**
@@ -146,20 +205,93 @@ function reactivateOnlineMiniApp(id: string) {
   const rest = poolState.entries.filter((e) => poolKeyOf(e) !== `${id}:offline`);
   const online = rest.find((e) => poolKeyOf(e) === id);
   const entries = online ? [online, ...rest.filter((e) => e !== online)] : [{ id }, ...rest];
-  setPool({ entries: entries.slice(0, MAX_POOLED), activeId: id });
+  setPool({ entries: capEntries(entries), activeId: id, minimized: poolState.minimized.filter((k) => k !== id) });
+}
+
+/** Свернуть активное приложение в нижний док: кадр остаётся смонтированным и работает. */
+function minimizeMiniApp(key: string) {
+  if (!poolState.entries.some((e) => poolKeyOf(e) === key)) return;
+  setPool({
+    entries: poolState.entries,
+    activeId: poolState.activeId === key ? null : poolState.activeId,
+    minimized: [key, ...poolState.minimized.filter((k) => k !== key)],
+  });
+}
+
+/** Открыть приложение из дока: тот же кадр (без перезагрузки), только снова активный. */
+function resumeMiniApp(key: string): MiniAppDesc | null {
+  const entry = poolState.entries.find((e) => poolKeyOf(e) === key);
+  if (!entry) return null;
+  // Возвращённое приложение снова самое свежее: иначе следующее открытие
+  // вытеснило бы именно его как «самое старое» по LRU.
+  const rest = poolState.entries.filter((e) => e !== entry);
+  setPool({ entries: [entry, ...rest], activeId: key, minimized: poolState.minimized.filter((k) => k !== key) });
+  return entry;
+}
+
+/** Полностью выгрузить кадр из пула: WebView/iframe размонтируется, память освобождается. */
+function removeMiniKey(key: string) {
+  const entries = poolState.entries.filter((e) => poolKeyOf(e) !== key);
+  setPool({
+    entries,
+    activeId: poolState.activeId === key ? null : poolState.activeId,
+    minimized: poolState.minimized.filter((k) => k !== key),
+  });
 }
 
 /**
- * Убрать онлайн-запись приложения из пула (отказ гейта первого запуска):
- * полусозданный кадр не должен остаться скрытым «как будто запущено» —
- * следующий явный вход создаст запись заново и снова покажет гейт.
+ * Полностью закрыть приложение: обе возможные записи (онлайн и офлайн-фолбэк)
+ * одного id. Явный крестик пользователя означает «закрыть приложение», а не
+ * «оставить его вторую копию скрытой в пуле».
  */
-function removeMiniAppFromPool(id: string) {
-  if (!poolState.entries.some((e) => poolKeyOf(e) === id)) return;
+function removeMiniAppById(id: string) {
+  const removed = new Set(poolState.entries.filter((e) => e.id === id).map(poolKeyOf));
   setPool({
-    entries: poolState.entries.filter((e) => poolKeyOf(e) !== id),
-    activeId: poolState.activeId === id ? null : poolState.activeId,
+    entries: poolState.entries.filter((e) => e.id !== id),
+    activeId: poolState.activeId && removed.has(poolState.activeId) ? null : poolState.activeId,
+    minimized: poolState.minimized.filter((k) => !removed.has(k)),
   });
+}
+
+/**
+ * Уйти с полноэкранного мини-приложения: назад, а по прямой ссылке — в магазин Mini.
+ * Дебаунс 400 мс: двойной тап по «свернуть»/«закрыть» не должен снять два экрана.
+ */
+let lastLeaveAt = 0;
+function leaveMiniScreen() {
+  const now = Date.now();
+  if (now - lastLeaveAt < 400) return;
+  lastLeaveAt = now;
+  try {
+    if (router.canGoBack()) {
+      router.back();
+      return;
+    }
+  } catch {
+    /* падаем на запасной маршрут */
+  }
+  router.replace('/mini' as never);
+}
+
+/** Параметры маршрута /mini-app для повторного открытия кадра из дока. */
+function miniRouteParams(e: MiniAppDesc): { id: string; name?: string; iconUrl?: string } {
+  return { id: e.id, ...(e.name ? { name: e.name } : {}), ...(e.iconUrl ? { iconUrl: e.iconUrl } : {}) };
+}
+
+/** Человеческий текст ошибки кадра по технической причине из MiniFrame. */
+function frameErrorText(reason: string | null): string {
+  if (!reason) return 'Не удалось загрузить приложение';
+  if (reason === 'timeout') return 'Приложение не ответило вовремя. Проверьте соединение и попробуйте снова.';
+  if (reason === 'load') return 'Нет соединения с приложением. Проверьте интернет и повторите.';
+  if (reason === 'render_gone') return 'Системе не хватило памяти для приложения. Закройте лишние приложения и повторите.';
+  if (reason === 'launch_failed') return 'Приложение не подтвердило запуск. Повторите попытку.';
+  if (reason.startsWith('http_')) {
+    const code = reason.slice(5);
+    if (code === '404') return 'Приложение не найдено на своём сервере (404).';
+    if (code.startsWith('5')) return `Сайт приложения временно недоступен (ошибка ${code}).`;
+    return `Сайт приложения ответил ошибкой ${code}.`;
+  }
+  return 'Не удалось загрузить приложение';
 }
 
 /** Web: браузер сам говорит, что сети нет (тот же сигнал, что использует api.req). На native navigator.onLine недоступен. */
@@ -205,7 +337,9 @@ function bridgeLooksOffline(): boolean {
 
 /** Хост размонтирован (logout): пул умирает вместе с кадрами и тикетами. */
 export function clearMiniPool() {
-  if (poolState.entries.length || poolState.activeId) setPool({ entries: [], activeId: null });
+  if (poolState.entries.length || poolState.activeId || poolState.minimized.length) {
+    setPool({ entries: [], activeId: null, minimized: [] });
+  }
 }
 
 /**
@@ -224,15 +358,16 @@ export function clearMiniPool() {
  * течёт, зато контент читаем (осознанный трейдофф). Страница внутри уже
  * ужатого кадра видит его viewport: её env(safe-area) относительно кадра
  * внутри паддированного бокса ≈ 0, двойного отступа нет. Оверлеи хоста и
- * кнопка закрытия — вне паддированного бокса (см. MiniEntry).
- * Хост существует только при непустом пуле (absolutely
- * positioned) — на раскладку AppShell и позицию скролла чатов не влияет.
+ * кнопки сворачивания/закрытия — вне паддированного бокса (см. MiniEntry).
+ *
+ * Контейнер живёт всегда (absolute, pointerEvents box-none) — на раскладку AppShell
+ * и позицию скролла чатов не влияет, зато док свёрнутых приложений успевает
+ * проиграть анимацию исчезновения, когда пул опустел.
  */
 export function MiniAppHost() {
   const s = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const shell = useShellMetrics();
   React.useEffect(() => () => clearMiniPool(), []);
-  if (!s.entries.length) return null;
   return (
     <View
       pointerEvents="box-none"
@@ -255,7 +390,165 @@ export function MiniAppHost() {
           </View>
         );
       })}
+      <MiniDock state={s} />
     </View>
+  );
+}
+
+/** Док на главных страницах не показываем: полноэкранное мини, диалог/звонок, композер, вход. */
+function dockAllowed(pathname: string): boolean {
+  if (!pathname) return false;
+  if (pathname.startsWith('/mini-app')) return false;
+  if (pathname.startsWith('/chat/')) return false;
+  if (pathname.startsWith('/compose')) return false;
+  if (pathname.startsWith('/call')) return false;
+  if (pathname === '/' || pathname.startsWith('/login') || pathname.startsWith('/register') || pathname.startsWith('/verify')) return false;
+  return true;
+}
+
+/**
+ * Нижний док свёрнутых мини-приложений: капсула над навбаром на главных страницах.
+ * Каждая строка — иконка, имя, кнопка × (полная выгрузка). Тап по строке возвращает
+ * тот же смонтированный кадр (без перезагрузки). Максимум MAX_DOCKED строк;
+ * четвёртое приложение вытесняет самое старое с тостом (см. activateMiniApp).
+ */
+function MiniDock({ state }: { state: PoolState }) {
+  const theme = useTheme();
+  const shell = useShellMetrics();
+  const pathname = usePathname() ?? '';
+  const wide = useIsWide();
+  const reduced = useReducedMotion();
+  const { width: windowWidth } = useWindowDimensions();
+  const insets = shell.insets;
+  const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
+  const searchActive = useChatSearchActive();
+  const [keyboardOpen, setKeyboardOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => setKeyboardOpen(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardOpen(false));
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  const seenIds = new Set<string>();
+  const items = state.minimized
+    .map((key) => state.entries.find((e) => poolKeyOf(e) === key))
+    .filter((e): e is MiniAppDesc => {
+      if (!e || seenIds.has(e.id)) return false;
+      seenIds.add(e.id);
+      return true;
+    });
+  const visible = items.length > 0 && state.activeId === null && dockAllowed(pathname) && !keyboardOpen && !searchActive;
+
+  const anim = React.useRef(new Animated.Value(0)).current;
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => {
+    if (visible) setMounted(true);
+    const animation = Animated.timing(anim, {
+      toValue: visible ? 1 : 0,
+      duration: reduced ? 0 : 180,
+      useNativeDriver: Platform.OS !== 'web',
+    });
+    animation.start(({ finished }) => {
+      if (finished && !visible) setMounted(false);
+    });
+    return () => animation.stop();
+  }, [visible, reduced, anim]);
+
+  if (!mounted) return null;
+
+  // На мобильном док стоит над нижней капсулой навигации (её прячет только чат и клавиатура),
+  // на ПК навбара снизу нет — док у нижнего края. Профиль чужого пользователя: навбар виден.
+  const userMatch = /^\/user\/([^/]+)(?:\/edit)?/.exec(pathname);
+  const viewingOtherProfile =
+    Boolean(userMatch) &&
+    !pathname.endsWith('/edit') &&
+    decodeURIComponent(userMatch?.[1] ?? '').toLowerCase() !== myUsername.toLowerCase();
+  const navbarVisible =
+    !wide &&
+    (pathname.startsWith('/chats') ||
+      pathname.startsWith('/feed') ||
+      pathname.startsWith('/mini') ||
+      pathname.startsWith('/settings') ||
+      viewingOtherProfile);
+  const bottom = wide
+    ? (insets.bottom || 0) + 20
+    : (insets.bottom || 0) + (navbarVisible ? 6 + MOBILE_CAPSULE_HEIGHT + 8 : 16);
+  const dockWidth = Math.max(160, Math.min(320, windowWidth - 32 - (insets.left || 0) - (insets.right || 0)));
+  const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [14, 0] });
+
+  const open = (key: string) => {
+    const entry = state.entries.find((e) => poolKeyOf(e) === key);
+    if (!entry) return;
+    if (entry.offline) {
+      // Офлайн-кадр не переиспользуем: повторное открытие идёт обычным онлайн-путём
+      // (при мёртвой сети launch снова упадёт в офлайн-фолбэк).
+      removeMiniKey(key);
+      router.push({ pathname: '/mini-app', params: miniRouteParams(entry) } as never);
+      return;
+    }
+    resumeMiniApp(key);
+    router.push({ pathname: '/mini-app', params: miniRouteParams(entry) } as never);
+  };
+
+  return (
+    <Animated.View
+      pointerEvents={visible ? 'box-none' : 'none'}
+      style={{
+        position: 'absolute', left: 0, right: 0, bottom, alignItems: 'center', zIndex: 40,
+        opacity: anim, transform: [{ translateY }],
+      }}
+    >
+      <Glass
+        radius={20}
+        priority="high"
+        fill={GLASS_FILL_DOCK}
+        borderColor={theme.line}
+        style={{ width: dockWidth, padding: 6, gap: 2 }}
+      >
+        {items.map((entry) => {
+          const key = poolKeyOf(entry);
+          const name = entry.name || 'Мини-приложение';
+          return (
+            <View key={entry.id} style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <Pressable
+                onPress={() => open(key)}
+                accessibilityRole="button"
+                accessibilityLabel={`Открыть ${name}`}
+                style={({ pressed }) => ({
+                  flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0,
+                  paddingLeft: 6, paddingVertical: 5, borderRadius: 14,
+                  backgroundColor: pressed ? theme.surfacePressed : 'transparent',
+                })}
+              >
+                <AppIcon app={{ name, iconUrl: entry.iconUrl ?? null }} size={30} />
+                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>
+                  {name}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => removeMiniAppById(entry.id)}
+                accessibilityRole="button"
+                accessibilityLabel={`Закрыть ${name}`}
+                hitSlop={6}
+                style={({ pressed }) => ({
+                  width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center',
+                  backgroundColor: pressed ? theme.surfacePressed : 'transparent',
+                })}
+              >
+                <Ionicons name="close" size={18} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+          );
+        })}
+      </Glass>
+    </Animated.View>
   );
 }
 
@@ -412,6 +705,12 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const [attempt, setAttempt] = React.useState(0);
   const [consent, setConsent] = React.useState<ConsentRequest | null>(null);
   const [gate, setGate] = React.useState<MiniGateRequest | null>(null);
+  /** Причина ошибки кадра для текста оверлея ('timeout', 'load', 'http_500', 'render_gone'...). */
+  const [frameError, setFrameError] = React.useState<string | null>(null);
+  /** Автоповтор после временной ошибки: показываем «Переподключаемся…», а не ошибку. */
+  const [retrying, setRetrying] = React.useState(false);
+  /** Прогресс загрузки страницы (native onLoadProgress), 0..100; на вебе не приходит. */
+  const [progress, setProgress] = React.useState(0);
 
   const resolver = React.useRef<((r: ConsentResult) => void) | null>(null);
   const gateResolver = React.useRef<((r: boolean | null) => void) | null>(null);
@@ -447,11 +746,18 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const failedRef = React.useRef(false);
   const infoRef = React.useRef<{ url: string; origin: string } | null>(null);
   infoRef.current = info;
+  /** Сколько автоповторов уже было для текущего кадра (один на попытку запуска). */
+  const autoRetry = React.useRef(0);
+  const retryTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (retryTimer.current) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
       // Висячий запрос согласия не должен держать цепочку и вызывающего навсегда.
       resolver.current?.(null);
       resolver.current = null;
@@ -493,9 +799,27 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     return task;
   }, []);
 
+  /**
+   * Закрыть окно = полностью выгрузить кадр (WebView размонтируется) и уйти назад.
+   * Keep-alive остаётся для системного «назад»/жеста: маршрут размонтируется,
+   * deactivateMiniApp оставляет кадр скрытым в пуле. Явный крестик означает «закрыть»,
+   * а не «спрятать»: иначе закрытые приложения копили бы память без доступа из UI.
+   */
   const close = React.useCallback(() => {
-    if (mountedRef.current && activeRef.current) router.back();
-  }, []);
+    const wasActive = mountedRef.current && activeRef.current;
+    // Активное приложение закрываем целиком (обе возможные записи одного id);
+    // скрытую в пуле запись — только её саму, не трогая активную копию того же приложения.
+    if (wasActive) removeMiniAppById(id);
+    else removeMiniKey(offlineRef.current ? `${id}:offline` : id);
+    if (wasActive) leaveMiniScreen();
+  }, [id]);
+
+  /** Свернуть: кадр остаётся живым в пуле, а в доке появляется строка с иконкой и именем. */
+  const minimize = React.useCallback(() => {
+    if (!mountedRef.current || !activeRef.current) return;
+    minimizeMiniApp(offlineRef.current ? `${id}:offline` : id);
+    leaveMiniScreen();
+  }, [id]);
 
   /** Id текущего пользователя для ключа локального согласия (сессия обязательна до ответа Hub). */
   const currentUserId = React.useCallback((): string =>
@@ -538,9 +862,9 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   /** Отказ гейта: приложение не запущено — тост, запись пула долой, маршрут назад. */
   const denyGateLaunch = React.useCallback(() => {
     useStore.getState().pushToast({ kind: 'info', message: 'Приложение не запушено' });
-    removeMiniAppFromPool(id);
+    // close() выгружает запись из пула и уходит с экрана (если она активна).
     close();
-  }, [close, id]);
+  }, [close]);
 
   // Уход с экрана при открытом окне согласия: Modal рендерится порталом поверх всего
   // и не спрячется вместе с записью пула — отменяем запрос (вызывающий получит null).
@@ -554,7 +878,12 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     first.current = null;
     failedRef.current = false;
     readyRef.current = false;
+    autoRetry.current = 0;
+    if (retryTimer.current) { clearTimeout(retryTimer.current); retryTimer.current = null; }
     if (!mountedRef.current) return;
+    setFrameError(null);
+    setRetrying(false);
+    setProgress(0);
     setFailed(null);
     setReady(false);
     setMountKey((k) => k + 1);
@@ -1006,15 +1335,59 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   const onFrameReady = React.useCallback(() => {
     readyRef.current = true;
     failedRef.current = false;
+    autoRetry.current = 0;
+    if (retryTimer.current) { clearTimeout(retryTimer.current); retryTimer.current = null; }
     if (!mountedRef.current) return;
+    setRetrying(false);
+    setFrameError(null);
+    setProgress(100);
     setReady(true);
     setFailed(null);
   }, []);
 
-  const onFrameError = React.useCallback((_reason: string) => {
+  /**
+   * Ошибка кадра. Временные (обрыв соединения, таймаут, 5xx, неудачный выпуск тикета)
+   * один раз повторяем сами с паузой: WebView перемонтируется, тикет остаётся
+   * (first не сбрасываем) — это лечит ERR_CONNECTION_RESET и «медленный старт»,
+   * не дёргая launch-эндпоинт без нужды. Постоянные (4xx, render_gone) сразу
+   * показывают оверлей с причиной.
+   */
+  const onFrameError = React.useCallback((reason: string) => {
     failedRef.current = true;
-    // Скрытый кадр пула ошибку только запоминает — оверлей поднимется при переактивации.
-    if (activeRef.current && mountedRef.current) setFailed('frame');
+    if (!mountedRef.current) return;
+    // Скрытый кадр пула ошибку только запоминает (причину сохраняем для оверлея
+    // при переактивации) — автоповтор и оверлей принадлежат активному кадру.
+    if (!activeRef.current) {
+      setFrameError(reason);
+      return;
+    }
+    const transient = reason === 'load' || reason === 'timeout' || reason === 'launch_failed' || /^http_5\d\d$/.test(reason);
+    if (transient && autoRetry.current < 1 && !retryTimer.current) {
+      autoRetry.current += 1;
+      setRetrying(true);
+      setReady(false);
+      retryTimer.current = setTimeout(() => {
+        retryTimer.current = null;
+        if (!mountedRef.current) return;
+        failedRef.current = false;
+        setRetrying(false);
+        setFailed(null);
+        setReady(false);
+        setProgress(0);
+        setMountKey((k) => k + 1);
+      }, 1500);
+      return;
+    }
+    setRetrying(false);
+    setFrameError(reason);
+    setFailed('frame');
+  }, []);
+
+  /** Прогресс загрузки: обновляем процент не чаще шага в 5%, чтобы не гонять рендер. */
+  const onLoadProgress = React.useCallback((p: number) => {
+    if (!activeRef.current) return;
+    const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+    setProgress((prev) => (pct < prev || pct - prev >= 5 ? pct : prev));
   }, []);
 
   const onNavState = React.useCallback((_canGoBack: boolean) => {
@@ -1044,6 +1417,11 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   }, [active]);
 
   const retry = React.useCallback(() => {
+    autoRetry.current = 0;
+    if (retryTimer.current) { clearTimeout(retryTimer.current); retryTimer.current = null; }
+    setRetrying(false);
+    setFrameError(null);
+    setProgress(0);
     // Офлайн-запись: убрать её из пула и вернуться на онлайн-путь (consent -> launch по её переактивации).
     if (offlineRef.current) {
       reactivateOnlineMiniApp(id);
@@ -1061,7 +1439,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     readyRef.current = false;
     setFailed(null);
     setReady(false);
-  }, [failed, info]);
+  }, [failed, info, id]);
 
   const displayName = appName || desc.name || 'Мини-приложение';
   const iconApp = { name: displayName, iconUrl: desc.iconUrl };
@@ -1096,6 +1474,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             onClose={close}
             onReady={onFrameReady}
             onLoadError={onFrameError}
+            onLoadProgress={onLoadProgress}
             onBackAttempt={onBackAttempt}
             onNavState={onNavState}
             onExternalLink={handleExternalLink}
@@ -1108,42 +1487,93 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
             <AppIcon app={iconApp} size={64} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{displayName}</Text>
-            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>{desc.offline ? 'Не удалось загрузить приложение офлайн' : 'Не удалось загрузить приложение'}</Text>
-            <Pressable onPress={retry} accessibilityRole="button" accessibilityLabel="Повторить загрузку"
-              style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6, marginTop: 4 })}>
-              <Ionicons name="refresh" size={17} color={theme.onAccent} />
-              <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Повторить</Text>
-            </Pressable>
+            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>
+              {failed === 'launch'
+                ? (desc.offline ? 'Не удалось загрузить приложение офлайн' : 'Не удалось запустить приложение. Проверьте соединение и повторите.')
+                : frameErrorText(frameError)}
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+              <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть приложение"
+                style={({ pressed }) => ({ height: 44, paddingHorizontal: 20, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}>
+                <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Закрыть</Text>
+              </Pressable>
+              <Pressable onPress={retry} accessibilityRole="button" accessibilityLabel="Повторить загрузку"
+                style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
+                <Ionicons name="refresh" size={17} color={theme.onAccent} />
+                <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Повторить</Text>
+              </Pressable>
+            </View>
           </View>
         ) : !ready ? (
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }} pointerEvents="none">
             <AppIcon app={iconApp} size={72} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{displayName}</Text>
             <ActivityIndicator color={theme.accent} />
+            {retrying ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Переподключаемся…</Text>
+            ) : progress > 0 && progress < 100 ? (
+              <>
+                <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загрузка… {progress}%</Text>
+                <View style={{ width: '60%', maxWidth: 220, height: 4, borderRadius: 2, backgroundColor: theme.surfacePressed, overflow: 'hidden' }}>
+                  <View style={{ width: `${progress}%` as `${number}%`, height: '100%', backgroundColor: theme.accent }} />
+                </View>
+              </>
+            ) : null}
           </View>
         ) : null}
       </View>
-      {/* Кнопка закрытия: отступ только safe-area (insets + 12 от края окна), иначе ушла бы
-          под Dynamic Island/статус-бар. Стоит ВНЕ паддированного бокса кадра: её
-          insets+12 считается от края окна, а контент кадра начинается с insets —
-          итого кнопка на 12px внутри контентной зоны, без двойного смещения.
-          Прозрачность 60% в покое (не мешает тапам
-          по контенту приложения сильнее нынешнего), полное стекло при нажатии. */}
-      <Pressable
-        onPress={close}
-        accessibilityRole="button"
-        accessibilityLabel="Закрыть"
-        style={({ pressed }) => ({
-          position: 'absolute', top: shell.insets.top + 12, left: shell.insets.left + 12, width: 46, height: 46, borderRadius: 23, zIndex: 5,
-          opacity: pressed ? 1 : 0.6,
-          alignItems: 'center', justifyContent: 'center', backgroundColor: pressed ? theme.surfacePressed : theme.surface,
-          borderWidth: 1, borderColor: theme.line,
-        })}
-      >
-        <Ionicons name="close" size={24} color={theme.textPrimary} />
-      </Pressable>
+      {/* Кнопки сворачивания и закрытия: верхний ПРАВЫЙ угол, отступ только safe-area
+          (insets + 12 от края окна) — под Dynamic Island/статус-бар/вырез не попадают
+          ни на телефоне, ни в PWA, ни на ПК. Стоят ВНЕ паддированного бокса кадра:
+          insets+12 считается от края окна, а контент кадра начинается с insets,
+          итого кнопки на 12px внутри контентной зоны без двойного смещения.
+          Круглое стекло 46×46 (touch-target ≥44), 60% прозрачности в покое, при
+          нажатии — полная. Рендерятся только у активного кадра: скрытые в пуле
+          не тратят слоты размытия. */}
+      {active ? (
+        <View
+          pointerEvents="box-none"
+          style={{
+            position: 'absolute', top: (shell.insets.top || 0) + 12, right: (shell.insets.right || 0) + 12,
+            flexDirection: 'row', gap: 8, zIndex: 5,
+          }}
+        >
+          <ChromeButton icon="chevron-down" label="Свернуть" onPress={minimize} />
+          <ChromeButton icon="close" label="Закрыть" onPress={close} />
+        </View>
+      ) : null}
       <ConsentSheet request={consent} onDone={answer} />
       <MiniGateSheet request={gate} onDone={answerGate} />
     </View>
+  );
+}
+
+/** Круглая стеклянная кнопка управления окном мини-приложения. */
+function ChromeButton({ icon, label, onPress }: {
+  icon: keyof typeof Ionicons.glyphMap;
+  label: string;
+  onPress: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={6}
+      style={({ pressed }) => ({ width: 46, height: 46, borderRadius: 23, opacity: pressed ? 1 : 0.6 })}
+    >
+      {({ pressed }) => (
+        <Glass
+          radius={23}
+          priority="high"
+          fill={pressed ? GLASS_FILL_BUTTON : GLASS_FILL_DOCK}
+          borderColor={theme.glassBorder}
+          style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Ionicons name={icon} size={22} color={theme.textPrimary} />
+        </Glass>
+      )}
+    </Pressable>
   );
 }

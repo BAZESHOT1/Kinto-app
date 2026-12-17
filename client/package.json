@@ -1,6 +1,6 @@
 {
   "name": "@klinto/client",
-  "version": "1.32.51",
+  "version": "1.32.52",
   "private": true,
   "main": "index.js",
   "scripts": {

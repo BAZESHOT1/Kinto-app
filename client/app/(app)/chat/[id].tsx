@@ -39,6 +39,7 @@ import {
 } from 'react-native-keyboard-controller';
 import { runOnJS } from 'react-native-reanimated';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect } from '@react-navigation/native';
 import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
 import { useShellMetrics } from '../../../src/components/AppShell';
 import { contentWidth, listBottomReserve, spacing } from '../../../src/theme/layout';
@@ -126,7 +127,7 @@ import { MediaViewerHost } from '../../../src/components/media/MediaViewer';
 import { AttachmentMenu } from '../../../src/components/chat/AttachmentMenu';
 import { pollErrorText, type PollDraft } from '../../../src/components/chat/PollMessage';
 import { VoiceDraftChip, VoiceRecorder } from '../../../src/components/chat/VoiceRecorder';
-import { useChatMessages, humanError, useDeleteMessage, useSendChatMessage, useUserProfile } from '../../../src/data/queries';
+import { CHATS_KEY, useChatMessages, humanError, useDeleteMessage, useSendChatMessage, useUserProfile } from '../../../src/data/queries';
 import { flushSendQueue, hydrateQueuedSends, removeQueuedSend, retryQueuedSend } from '../../../src/state/sendQueue';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -364,7 +365,8 @@ function estimateChatRowHeight(row: Row, windowW: number, paneW: number, isChann
       const tile = Math.floor((albumW - 3 * (cols - 1)) / cols);
       const gridH = Math.ceil(files.length / cols) * tile + 3 * (Math.ceil(files.length / cols) - 1);
       const albumReactions = files.some((f) => (f.reactions?.length ?? 0) > 0) ? 27 : 0;
-      return 8 + (!m.mine ? 20 : 0) + gridH + 19 + albumReactions + comments + scheduled;
+      // Пузырь вокруг сетки: паддинг 5×2 + строка автора + мета.
+      return 8 + 10 + (!m.mine || isChannel ? 20 : 0) + gridH + 19 + albumReactions + comments + scheduled;
     }
     case 'poll': {
       const options = m.poll?.options ?? [];
@@ -822,10 +824,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const connectionPhase = useConnectionPhase();
   // Typing-подписку держит шапка (TypingSubtitle в ChatHeader): экран на тик не подписан.
 
-  // Чат сразу берём из локального кэша (личный/группа/канал), чтобы экран
-  // открывался из памяти, а серверное обновление шло в фоне.
+  // Чат сразу берём из локального кэша (личный/группа/канал) или из react-query
+  // (префетч строки списка), чтобы экран открывался из памяти, а серверное
+  // обновление шло в фоне.
   const [chat, setChat] = useState<ChatExt | null>(
-    () => (findCachedChat(myUsername, chatId) as ChatExt | null) ?? null,
+    () => (findCachedChat(myUsername, chatId) as ChatExt | null) ?? (qc.getQueryData<api.Chat>(['chat', chatId]) as ChatExt | null) ?? null,
   );
   const [cachedMessages, setCachedMessages] = useState<ViewMessage[]>(
     () => (getCachedMessages(chatId) as ViewMessage[] | null) ?? [],
@@ -1135,6 +1138,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   const sendScale = useRef(new Animated.Value(1)).current;
   const lastScrollYRef = useRef(0);
+  /**
+   * Позиция ленты на момент ухода с экрана (инфо/медиа/звонок поверх диалога).
+   * Обновляется из onScroll только пока экран в фокусе; при возврате
+   * восстанавливается без анимации. Скрытый экран в web-стеке получает
+   * display:none, а вместе с ним сброс offset в 0 (визуально «в самый верх»).
+   */
+  const scrollMemoryRef = useRef<{ chatId: string; offset: number; atBottom: boolean } | null>(null);
+  // Фокус экрана в стеке поддерживается useFocusEffect ниже (события навигации,
+  // а не рендер): при freezeOnBlur поддерево не перерисовывается на blur, и
+  // булев стейт фокуса мог бы не дойти до эффекта вовсе.
+  const screenFocusedRef = useRef(true);
   const atBottomRef = useRef(true);
   /** Когда лента последний раз была у низа (мс): окно 3с для автоскролла к входящему. */
   const lastAtBottomAtRef = useRef(0);
@@ -1869,8 +1883,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         alive = false;
       };
     }
-    void api.api
-      .getChat(chatId)
+    void qc
+      // Тот же ключ, что у liveChat ниже и у префетча строки списка:
+      // один сетевой запрос вместо трёх параллельных getChat.
+      .fetchQuery({ queryKey: ['chat', chatId], queryFn: () => api.api.getChat(chatId), staleTime: 30_000 })
       .then((c) => {
         if (!alive) return;
         setChat(c as ChatExt);
@@ -1920,6 +1936,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (!chat) return null;
     return chat.myRole ?? rolesByUsername.get(myUsername) ?? null;
   }, [chat, rolesByUsername, myUsername]);
+
+  /**
+   * Право закреплять/откреплять: в личном чате — всем, в группе/канале —
+   * владельцу всегда, админу/модератору по матрице прав. Без матрицы
+   * (старый ответ) админу разрешаем, модератору — нет.
+   */
+  const canPinMessages = useMemo(() => {
+    if (!chat) return false;
+    if (chat.type === 'direct') return true;
+    const role = myRole;
+    if (role === 'owner') return true;
+    if (role === 'admin') return chat.permissions?.admin?.pinMessages ?? true;
+    if (role === 'moderator') return chat.permissions?.moderator?.pinMessages ?? false;
+    return false;
+  }, [chat, myRole]);
 
   /* ---------------- боты в чате: команды, мини-приложение, pending /start ---------------- */
   const botMembers = useMemo(
@@ -3121,6 +3152,55 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }
   settleRef.current = settleInitialPosition;
 
+  /* ---------------- возврат на экран: восстановление позиции ленты ----
+   * Web-стек держит нижний экран смонтированным, но скрытым (display:none):
+   * при показе прокрутка может сброситься в 0 — визуально «в самый верх».
+   * Позицию запомнили в onScroll до ухода; здесь возвращаем её без анимации.
+   * Событие focus срабатывает на каждом возврате (и при freezeOnBlur, когда
+   * поддерево не перерисовывается), поэтому восстанавливаем именно из него.
+   * Начальный settle после первого открытия не повторяется (initialScrollRef/
+   * restoreDoneRef), поэтому восстановление ни с чем не спорит. */
+  useFocusEffect(
+    useCallback(() => {
+      screenFocusedRef.current = true;
+      // Фолбэк на lastScrollY/atBottom: onScroll мог ни разу не сработать после
+      // открытия (лента сразу у низа), а скрытый сброс эти refs не трогает.
+      const mem = scrollMemoryRef.current ?? {
+        chatId,
+        offset: lastScrollYRef.current,
+        atBottom: atBottomRef.current,
+      };
+      let cancelled = false;
+      if (mem.chatId === chatId && openPositionDoneRef.current && !searchActiveRef.current && !seekingRef.current) {
+        // Снимок цели: onScroll во время восстановления обновляет scrollMemoryRef,
+        // и сравнение с «живой» памятью всегда давало бы «уже на месте».
+        const targetOffset = mem.offset;
+        const targetAtBottom = mem.atBottom;
+        let attempts = 0;
+        const restore = () => {
+          if (cancelled || chatIdRef.current !== chatId) return;
+          attempts += 1;
+          if (targetAtBottom) {
+            // Были у низа: за время отсутствия могли прийти новые — встаём к ним.
+            if (attempts <= 2) progScrollToEnd(false);
+          } else if (attempts === 1 || Math.abs(lastScrollYRef.current - targetOffset) > 2) {
+            // Первая попытка безусловна: сброс display:none может не прислать
+            // onScroll, и lastScrollY ещё хранит старое (верное) значение.
+            progScrollToOffset(targetOffset, false);
+          } else {
+            return;
+          }
+          if (attempts < 8) requestAnimationFrame(restore);
+        };
+        requestAnimationFrame(restore);
+      }
+      return () => {
+        cancelled = true;
+        screenFocusedRef.current = false;
+      };
+    }, [chatId]),
+  );
+
   // Токен «один раз на чат»: initialScrollRef сбрасывается только сменой chatId
   // (эффект сброса выше по файлу идёт раньше этого), внутри settle — restoreDoneRef
   // и сверка chatIdRef после каждого await. Refetch/инвалидации эффект перезапускают,
@@ -3169,6 +3249,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   function onScroll(e: NativeSyntheticEvent<NativeScrollEvent>) {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
     const y = contentOffset.y;
+    // Скрытый стеком экран (под инфо/медиа) не должен трактовать сброс прокрутки
+    // от display:none как жест пользователя или «достигли низа»: позицию
+    // запоминаем до ухода и восстанавливаем эффектом ниже.
+    if (!screenFocusedRef.current) return;
     // Низ ленты (новейшее): inverted — offset≈0 в data-координатах; web — остаток
     // контента под вьюпортом < 90 (тот же порог, что до инверсии).
     const distance = LIST_INVERTED
@@ -3243,6 +3327,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     lastContentHRef.current = contentSize.height;
     recomputeNearOldestByScroll(contentSize.height);
     if (!searchActive) void requestOlderPrefetch();
+    // Память позиции для возврата из инфо/медиа: обновляем только в фокусе
+    // (выше ранний return), чтобы скрытый сброс не затёр последнее значение.
+    const mem = scrollMemoryRef.current;
+    if (mem && mem.chatId === chatId) {
+      mem.offset = y;
+      mem.atBottom = bottom;
+    } else {
+      scrollMemoryRef.current = { chatId, offset: y, atBottom: bottom };
+    }
   }
 
   /* ------------------------------------------- прокрутка к сообщению/индексу */
@@ -3550,6 +3643,23 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     }
     void seekToMessage(messageId);
   }
+
+  /**
+   * Переход к источнику пересылки из шапки «Переслано от…». from_id может быть
+   * id чата (пересылка из канала) или пользователя (обычная пересылка) —
+   * переходим только если это реально известный чат из кэша списка.
+   */
+  const openForwardOrigin = useCallback(
+    (fromId: string) => {
+      for (const [, list] of qc.getQueriesData<api.Chat[]>({ queryKey: [CHATS_KEY] })) {
+        const found = (Array.isArray(list) ? list : []).find((c) => c.id === fromId);
+        if (!found) continue;
+        if (found.id !== chatId) router.push(chatHref(found, myUsername) as never);
+        return;
+      }
+    },
+    [qc, chatId, myUsername],
+  );
 
   function goMatch(delta: number) {
     if (!matchedRows.length) return;
@@ -4996,13 +5106,26 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const pinnedMessage = pinned ? allMessages.find((m) => m.id === pinned.id) ?? null : null;
   const pinnedPreview = pinned ? quotePreviews[pinned.id] : undefined;
   const pinnedText = pinnedMessage
-    ? pinnedMessage.text || pinnedMessage.file?.name || 'Вложение'
+    ? pinnedMessage.text || pinnedMessage.poll?.question || pinnedMessage.file?.name || 'Вложение'
     : pinnedPreview
       ? pinnedPreview.text
       : pinned
         ? 'Закреплённое сообщение'
         : '';
   const pinnedUsername = pinnedMessage?.senderUsername ?? pinnedPreview?.username ?? pinned?.senderUsername;
+  /** Иконка типа вложения для сниппета закреплённого сообщения (как в Telegram). */
+  const pinnedMediaIcon = ((): keyof typeof Ionicons.glyphMap | undefined => {
+    if (!pinnedMessage) return undefined;
+    if (pinnedMessage.kind === 'poll') return 'stats-chart-outline';
+    if (pinnedMessage.kind === 'koin_check') return 'cash-outline';
+    const f = pinnedMessage.file ?? pinnedMessage.files?.[0];
+    const mime = (f?.mime ?? '').toLowerCase();
+    if (mime.startsWith('image/')) return 'image-outline';
+    if (mime.startsWith('video/')) return 'videocam-outline';
+    if (mime.startsWith('audio/')) return 'mic-outline';
+    if (f) return 'document-outline';
+    return undefined;
+  })();
 
   const canCreateSecret = Boolean(chat && chat.type === 'direct' && (chat as ChatExt).encryption === 'server');
 
@@ -5286,6 +5409,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       onReactionPress={h.onReactionPress}
                       onEditedPress={h.onEditedPress}
                       onDoubleTap={h.onDoubleTap}
+                      onForwardOriginPress={openForwardOrigin}
                       moduleOnline={memberPresence.get(row.m.senderUsername)?.moduleOnline}
                       avatar={memberPresence.get(row.m.senderUsername)?.avatar}
                       role={row.m.mine ? myRole : rolesByUsername.get(row.m.senderUsername)}
@@ -5501,11 +5625,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           <PinnedBanner
             text={pinnedText}
             username={pinnedUsername}
+            mediaIcon={pinnedMediaIcon}
             onPress={() => {
               // Пин вне загруженного окна: seek догрузит страницы к нему сам.
               if (pinned) scrollToMessage(pinned.id);
             }}
-            onUnpin={() => void pinMessage(null)}
+            onUnpin={canPinMessages ? () => void pinMessage(null) : undefined}
           />
         ) : null}
 
@@ -5605,7 +5730,12 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               data={listData}
               keyExtractor={chatRowKey}
               estimatedItemSize={72}
-              drawDistance={1000}
+              // 600px упреждающего рендера вместо 1000: тяжёлые пузыри
+              // (MessageBubble/MediaAlbum с оценкой layout) на стартовом кадре
+              // открытия рендерятся втрое меньше; maxRenderAhead FlashList тоже
+              // падает с 3000 до 1800px. Скролл остаётся плавным за счёт
+              // overrideItemLayout и переиспользования ячеек.
+              drawDistance={600}
               getItemType={chatRowItemType}
               overrideItemLayout={overrideChatRowLayout}
               // Спиннер истории у визуального верха: inverted — футер (data-конец,
@@ -5805,6 +5935,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           <ForwardBar
             fromName={fwdDraft.fromName}
             preview={fwdDraft.preview}
+            kind={fwdDraft.kind}
             hidden={fwdDraft.hidden}
             onSetHidden={(h) => useForwardDraft.getState().setHidden(h)}
             onClose={() => useForwardDraft.getState().setDraft(null)}
@@ -6270,6 +6401,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 anchor={menuAnchor}
                 onLayoutHeight={onHeight}
                 pinned={Boolean(sheetMessage && pinned?.id === sheetMessage.id)}
+                canPin={canPinMessages}
                 allowCopy={!secret}
                 editAllowed={Boolean(sheetMessage && canEditMessage(sheetMessage))}
                 onView={(() => {
