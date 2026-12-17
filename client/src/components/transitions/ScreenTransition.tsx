@@ -4,8 +4,8 @@
  * Одно правило: на ОДНУ навигацию — ОДНА анимация.
  *
  *  - native (iOS/Android): движение рисует только нативный стек
- *    react-native-screens ('slide_from_right', animationDuration 240 в
- *    app/(app)/_layout.tsx). Этот компонент там всегда пассивен: прежний
+ *    react-native-screens (simple_push, 240 мс на iOS в app/(app)/_layout.tsx).
+ *    Этот компонент там всегда пассивен: прежний
  *    второй слой (origin: scale+translate+opacity, fade: opacity+translateY)
  *    шёл поверх системного слайда и давал двойную анимацию с рывками.
  *  - web: анимации стека нет, поэтому единственное движение здесь — обычный
@@ -24,6 +24,7 @@ import { Platform, StyleSheet, useWindowDimensions } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import Animated, { Easing, runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useEffectiveReduceMotion } from '../../theme/perf';
+import { useIsWide } from '../../theme/useIsWide';
 import { registerExit } from './transitionState';
 
 const EASE_OUT = Easing.bezier(0.2, 0.8, 0.2, 1);
@@ -52,21 +53,33 @@ export function ScreenTransition({
 }) {
   const reduced = useEffectiveReduceMotion();
   const { width: W } = useWindowDimensions();
+  const wide = useIsWide();
   // Единственная анимация на навигацию: на native её уже рисует стек.
   const active = Platform.OS === 'web' && !reduced;
   const p = useSharedValue(active ? 0 : 1);
   const focused = useIsFocused();
-  // ПК-колонка въезжает на 28px, полноэкранные страницы — на всю ширину.
-  const distance = kind === 'pane' ? 28 : W;
+  // ПК-колонка въезжает на 28px. Полноэкранная страница на телефоне — на всю
+  // ширину, но на широком ПК сдвиг в 1000-2000px выглядит прыжком: ограничиваем
+  // его ~шириной колонки контента.
+  const distance = kind === 'pane' ? 28 : wide ? Math.min(W, 420) : W;
 
   React.useEffect(() => {
-    if (!active) return undefined;
-    // Старт после двух кадров: тяжёлая первая отрисовка экрана не попадает внутрь анимации (иначе рывки).
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 16);
-    raf(() => raf(() => {
+    if (!active) {
+      // Reduce-motion включили посреди перехода — сразу ставим конечное положение.
+      p.value = 1;
+      return undefined;
+    }
+    // Один кадр: экран уже отрисован в стартовом положении, дальше движение
+    // идёт на UI-потоке. Двойной rAF давал лишнюю паузу перед стартом.
+    const start = () => {
       p.value = withTiming(1, { duration: SCREEN_TRANSITION_ENTER_MS[kind], easing: EASE_OUT });
-    }));
-    return undefined;
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      const raf = requestAnimationFrame(start);
+      return () => cancelAnimationFrame(raf);
+    }
+    const timer = setTimeout(start, 16);
+    return () => clearTimeout(timer);
   }, [active, kind, p]);
 
   // Выход регистрируется только на сфокусированном экране: иначе safeBack с

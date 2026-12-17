@@ -1,26 +1,30 @@
 /**
  * Глобальный хост звонка: владеет жизненным циклом LiveKit/kMesh-звонка. Экран можно свернуть
- * (звонок продолжается), тогда сверху на всех экранах показывается зелёная полоса 10 px
- * с названием и таймером; нажатие разворачивает звонок на весь экран.
+ * (звонок продолжается), тогда сверху на всех экранах показывается мини-плашка с таймером,
+ * микрофоном и громкой связью; нажатие разворачивает звонок на весь экран.
+ *
+ * Сам экран звонка рисует CallStage (личный iOS-стиль / групповая адаптивная сетка),
+ * плашку — CallPill. Здесь остаются только состояние и аудио/Lifecycle.
  */
 import { playCallConnect, playCallLeave, playMic, startLoop, stopLoop } from './callSounds';
 import React from 'react';
-import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { BackHandler, Platform, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useTheme';
-import { api } from '../data/api';
-import { Avatar } from '../components/Avatar';
+import { api, type AvatarInfo } from '../data/api';
 import { useStore } from '../state/useStore';
 import { useCallStore, type CallSession } from './callStore';
 import { startMeshVoice, type MeshVoiceHandle } from './meshVoice';
-import { supportsSpeakerToggle } from './audioSession';
+import { supportsAudioRouteSwitch, supportsSpeakerToggle, type AudioRoute } from './audioSession';
 import { startCallKeepAlive } from './callBackground';
 import { ParticipantSheet } from './ParticipantSheet';
 import { CallAudioSheet } from './CallAudioSheet';
 import { callFlag } from './callFlags';
 import { callBitrate } from './meshCodec';
 import { chooseCallChannel, getMeshLinkState, type ChannelChoice } from './meshLinkState';
+import { CallStage, type ScreenShareState } from './CallStage';
+import { CallPill } from './CallPill';
+import { AudioRouteSheet } from './CallVisuals';
 import {
   joinCallRoom,
   type CallParticipantView,
@@ -67,6 +71,14 @@ async function pickReachableServer(): Promise<string | undefined> {
 
 const fmt = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
+/**
+ * Ожидаемый видеоконтракт комнаты звонка (владелец room.ts может ещё не добавить).
+ * UI проверяет наличие методов и честно пишет «недоступно», пока их нет.
+ */
+type ScreenShareRoomApi = CallRoomHandle & {
+  setScreenShare?: (on: boolean) => Promise<void>;
+};
+
 export function CallHost() {
   const session = useCallStore((st) => st.session);
   if (!session) return null;
@@ -104,17 +116,25 @@ function ActiveCall({ session }: { session: CallSession }) {
   const [seconds, setSeconds] = React.useState(0);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [audioOpen, setAudioOpen] = React.useState(false);
+  const [chatAvatar, setChatAvatar] = React.useState<AvatarInfo | null>(null);
+  const [screenShare, setScreenShare] = React.useState<ScreenShareState>({ supported: false, active: false });
+  // Маршрут вывода звука (динамик/разговорный/Bluetooth/гарнитура) — API комнаты от аудио-слоя.
+  const [routeOpen, setRouteOpen] = React.useState(false);
+  const [routes, setRoutes] = React.useState<AudioRoute[]>([]);
+  const [routeId, setRouteId] = React.useState('');
   // Администрация группы (владелец / админ / модератор) может мутить участников у всех.
   const [canModerate, setCanModerate] = React.useState(false);
   React.useEffect(() => {
-    if (chatType !== 'group' || !chatId) return undefined;
+    if (!chatId) return undefined;
     let alive = true;
     void api.getChat(chatId).then((c) => {
+      if (!alive) return;
+      setChatAvatar(c.avatar ?? null);
       const role = (c as unknown as { myRole?: string }).myRole;
-      if (alive) setCanModerate(role === 'owner' || role === 'admin' || role === 'moderator');
+      setCanModerate(role === 'owner' || role === 'admin' || role === 'moderator');
     }).catch(() => undefined);
     return () => { alive = false; };
-  }, [chatId, chatType]);
+  }, [chatId]);
   const [error, setError] = React.useState('');
   const loraCallRef = React.useRef(false);
   const roomRef = React.useRef<CallRoomHandle | null>(null);
@@ -162,6 +182,12 @@ function ActiveCall({ session }: { session: CallSession }) {
     },
     [setActiveCallId],
   );
+
+  // Выход из звонка, запрошенный из UI вне самого экрана (например, карточка голосового топика).
+  const leaveRequested = useCallStore((s) => s.leaveRequested);
+  React.useEffect(() => {
+    if (leaveRequested) void leave(false);
+  }, [leaveRequested, leave]);
 
   // Подключение к комнате LiveKit; при обрыве (свернули браузер/PWA, пропала сеть, система усыпила приложение)
   // звонок не завершается, а переподключается с новым токеном.
@@ -425,6 +451,49 @@ function ActiveCall({ session }: { session: CallSession }) {
     speakerRef.current = next;
     await roomRef.current?.setSpeaker(next);
   };
+  const openRoute = async () => {
+    setRouteOpen(true);
+    setRouteId(roomRef.current?.getAudioRoute() ?? '');
+    try {
+      setRoutes(await (roomRef.current?.getAudioRoutes() ?? Promise.resolve([])));
+    } catch {
+      setRoutes([]);
+    }
+  };
+  const pickRoute = async (id: string) => {
+    setRouteId(id);
+    setRouteOpen(false);
+    await roomRef.current?.setAudioRoute(id).catch(() => undefined);
+  };
+
+  // Демонстрация экрана: UI готов, видеотреки публикует комната звонка.
+  // Пока room.ts не отдаёт setScreenShare, честно сообщаем об этом (web умеет это
+  // нативно через LiveKit; на iOS/Android нужен RTCView и отдельный трек).
+  const toggleScreenShare = async () => {
+    if (screenShare.active) {
+      const room = roomRef.current as ScreenShareRoomApi | null;
+      try {
+        await room?.setScreenShare?.(false);
+      } catch { /* ниже вернём состояние */ }
+      setScreenShare((s) => ({ ...s, active: false }));
+      return;
+    }
+    if (Platform.OS !== 'web') {
+      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана доступна только в веб-версии и на ПК' });
+      return;
+    }
+    const room = roomRef.current as ScreenShareRoomApi | null;
+    if (!room?.setScreenShare) {
+      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана: звонок ещё не подключил видеотреки' });
+      return;
+    }
+    try {
+      await room.setScreenShare(true);
+      setScreenShare({ supported: true, active: true });
+    } catch {
+      setScreenShare({ supported: true, active: false, reason: 'Не удалось начать демонстрацию экрана' });
+    }
+  };
 
   const status =
     phase === 'starting' || phase === 'connecting'
@@ -440,67 +509,57 @@ function ActiveCall({ session }: { session: CallSession }) {
   return (
     <>
       {minimized ? (
-        <Pressable
-          onPress={() => useCallStore.getState().setMinimized(false)}
-          accessibilityRole="button"
-          accessibilityLabel="Вернуться к звонку"
-          style={[styles.bar, { top: insets.top }]}
-        >
-          <Text style={styles.barText} numberOfLines={1}>
-            {barLabel}{phase === 'connected' ? `  ·  ${fmt(seconds)}` : phase === 'ended' ? '  ·  завершён' : '  ·  соединение…'}
-          </Text>
-        </Pressable>
-      ) : null}
-    <View style={[styles.root, { backgroundColor: theme.background, paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 }, minimized ? styles.hidden : null]} pointerEvents={minimized ? 'none' : 'auto'}>
-      <Pressable
-        onPress={() => useCallStore.getState().setMinimized(true)}
-        accessibilityRole="button"
-        accessibilityLabel="Свернуть звонок"
-        style={[styles.minBtn, { top: insets.top + 12, backgroundColor: theme.surfaceElevated }]}
-      >
-        <Ionicons name="chevron-down" size={22} color={theme.textPrimary} />
-      </Pressable>
-      <Pressable
-        onPress={() => setAudioOpen(true)}
-        accessibilityRole="button"
-        accessibilityLabel="Звук звонка: микрофон, громкость, подавление шума"
-        style={[styles.audioBtn, { top: insets.top + 12, backgroundColor: theme.surfaceElevated }]}
-      >
-        <Ionicons name="options-outline" size={22} color={theme.textPrimary} />
-      </Pressable>
+        <CallPill
+          theme={theme}
+          top={insets.top}
+          label={barLabel}
+          seconds={seconds}
+          connected={phase === 'connected'}
+          muted={muted}
+          speaker={speaker}
+          showSpeaker={supportsSpeakerToggle}
+          routeSupported={supportsAudioRouteSwitch}
+          onExpand={() => useCallStore.getState().setMinimized(false)}
+          onToggleMute={() => void toggleMute()}
+          onToggleSpeaker={() => void toggleSpeaker()}
+          onOpenRoute={() => void openRoute()}
+        />
+      ) : (
+        <View style={[StyleSheet.absoluteFill, { zIndex: 9990, elevation: 9990 }]}>
+          <CallStage
+            theme={theme}
+            insets={insets}
+            title={title}
+            avatar={chatAvatar}
+            status={status}
+            participants={participants}
+            muted={muted}
+            speaker={speaker}
+            supportsSpeaker={supportsSpeakerToggle}
+            supportsRoute={supportsAudioRouteSwitch}
+            isDirect={isDirect}
+            connected={phase === 'connected'}
+            screenShare={screenShare}
+            onMinimize={() => useCallStore.getState().setMinimized(true)}
+            onOpenAudio={() => setAudioOpen(true)}
+            onToggleMute={() => void toggleMute()}
+            onToggleSpeaker={() => void toggleSpeaker()}
+            onOpenRoute={() => void openRoute()}
+            onEnd={() => void leave(true)}
+            onSelectParticipant={setSelectedId}
+            onToggleScreenShare={() => void toggleScreenShare()}
+          />
+        </View>
+      )}
       <CallAudioSheet visible={audioOpen} onClose={() => setAudioOpen(false)} />
-      <View style={styles.header}>
-        <Text style={{ color: theme.textPrimary, fontSize: 22, fontWeight: '800' }} numberOfLines={1}>{title}</Text>
-        <Text style={{ color: phase === 'reconnecting' || error ? theme.warning : theme.accent, fontSize: 16, marginTop: 6 }}>{status}</Text>
-      </View>
-
-      <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
-        {participants.map((p) => (
-          <Pressable key={p.id} onPress={p.local ? undefined : () => setSelectedId(p.id)} disabled={p.local} accessibilityRole="button" accessibilityLabel={`Громкость: ${p.name}`} style={styles.cell}>
-            <View
-              style={[
-                styles.ring,
-                { borderColor: p.speaking ? theme.accent : 'transparent', transform: [{ scale: p.speaking ? 1.04 : 1 }] },
-              ]}
-            >
-              <Avatar name={p.name} size={84} />
-              {p.muted || p.modMuted ? (
-                <View style={[styles.mutedBadge, { backgroundColor: theme.surfaceElevated }]}>
-                  <Ionicons name="mic-off" size={14} color={p.modMuted ? theme.danger : theme.textSecondary} />
-                </View>
-              ) : null}
-              {!p.local && p.volume !== 1 ? (
-                <View style={[styles.volBadge, { backgroundColor: theme.surfaceElevated }]}>
-                  <Text style={{ color: p.volume === 0 ? theme.danger : theme.textPrimary, fontSize: 10, fontWeight: '800' }}>{Math.round(p.volume * 100)}%</Text>
-                </View>
-              ) : null}
-            </View>
-            <Text style={{ color: theme.textPrimary, marginTop: 8, fontSize: 14 }} numberOfLines={1}>
-              {p.local ? 'Вы' : p.name}
-            </Text>
-          </Pressable>
-        ))}
-      </ScrollView>
+      <AudioRouteSheet
+        visible={routeOpen}
+        routes={routes}
+        current={routeId}
+        theme={theme}
+        onPick={(id) => void pickRoute(id)}
+        onClose={() => setRouteOpen(false)}
+      />
       <ParticipantSheet
         participant={participants.find((p) => p.id === selectedId) ?? null}
         canModerate={canModerate}
@@ -508,53 +567,6 @@ function ActiveCall({ session }: { session: CallSession }) {
         onVolume={setVolume}
         onModMute={modMute}
       />
-
-      <View style={styles.controls}>
-        <Pressable
-          onPress={() => void toggleMute()}
-          accessibilityRole="button"
-          accessibilityLabel={muted ? 'Включить микрофон' : 'Выключить микрофон'}
-          style={[styles.btn, { backgroundColor: muted ? theme.textPrimary : theme.surfaceElevated }]}
-        >
-          <Ionicons name={muted ? 'mic-off' : 'mic'} size={26} color={muted ? theme.background : theme.textPrimary} />
-        </Pressable>
-        {supportsSpeakerToggle ? (
-          <Pressable
-            onPress={() => void toggleSpeaker()}
-            accessibilityRole="button"
-            accessibilityLabel={speaker ? "Выключить громкую связь (разговорный динамик)" : "Включить громкую связь"}
-            style={[styles.btn, { backgroundColor: speaker ? theme.textPrimary : theme.surfaceElevated }]}
-          >
-            <Ionicons name="volume-high" size={26} color={speaker ? theme.background : theme.textPrimary} />
-          </Pressable>
-        ) : null}
-        <Pressable
-          onPress={() => void leave(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Завершить звонок"
-          style={[styles.btn, { backgroundColor: theme.danger }]}
-        >
-          <Ionicons name="call" size={26} color="#FFFFFF" style={{ transform: [{ rotate: '135deg' }] }} />
-        </Pressable>
-      </View>
-    </View>
     </>
   );
 }
-
-const styles = StyleSheet.create({
-  root: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 9990, elevation: 9990 },
-  hidden: { display: 'none' },
-  bar: { position: 'absolute', left: 0, right: 0, height: 10, backgroundColor: '#22C55E', zIndex: 9999, elevation: 9999, alignItems: 'center', justifyContent: 'center' },
-  barText: { color: '#04210F', fontSize: 9, lineHeight: 10, fontWeight: '800', maxWidth: '90%' },
-  audioBtn: { position: 'absolute', right: 16, width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', zIndex: 2 },
-  minBtn: { position: 'absolute', left: 16, width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', zIndex: 2 },
-  header: { alignItems: 'center', paddingHorizontal: 24, paddingTop: 12 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', padding: 24, gap: 18 },
-  cell: { width: 112, alignItems: 'center' },
-  ring: { borderWidth: 3, borderRadius: 999, padding: 3 },
-  volBadge: { position: 'absolute', left: -2, bottom: 0, minWidth: 30, height: 20, paddingHorizontal: 4, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
-  mutedBadge: { position: 'absolute', right: 0, bottom: 0, width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
-  controls: { flexDirection: 'row', justifyContent: 'center', gap: 22, paddingHorizontal: 24 },
-  btn: { width: 66, height: 66, borderRadius: 33, alignItems: 'center', justifyContent: 'center' },
-});

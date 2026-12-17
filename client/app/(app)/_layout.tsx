@@ -20,30 +20,65 @@ import { ErrorBoundary, type ErrorBoundaryZone } from '../../src/components/Erro
 export const unstable_settings = { initialRouteName: 'chats' };
 
 /**
- * Нативный жест назад доступен всем экранам, кроме корневых вкладок.
- * Включаем полноэкранный pan с зоной 44pt от левого края: gestureResponseDistance
- * задаёт горизонтальный диапазон [start, end], поэтому свайп ловится не только
- * с самой кромки экрана. Зона не конфликтует со свайпом-ответом на сообщение:
- * ответ срабатывает только при движении влево, а жест назад ведёт вправо.
- * customAnimationOnGesture точечно включается там, где анимация перехода
- * кастомная (chat/[id]/info, user/[username]); с дефолтной анимацией iOS он
- * не нужен, а на остальных экранах может дать snap в 1-2 кадра.
+ * Общие опции push/pop для всех экранов стека, кроме корневых вкладок и модалок.
+ *
+ * iOS: `simple_push` с фиксированными 240 мс. `animationDuration` работает
+ * только для simple_push/fade/slide_from_bottom: `slide_from_right` на iOS
+ * превращается в системный default (~350 мс, длительность не настраивается),
+ * а полноэкранный жест назад и так проигрывал simple_push — push и pop одного
+ * экрана шли с разной скоростью. Android платформенную анимацию не настраивает
+ * (simple_push там не поддерживается и падает в default) — так и должно быть.
+ *
+ * Полноэкранный pan с зоной 44pt от левого края: gestureResponseDistance задаёт
+ * горизонтальный диапазон [start, end], поэтому свайп ловится не только с самой
+ * кромки. Зона не конфликтует со свайпом-ответом на сообщение: ответ срабатывает
+ * только при движении влево, а жест назад ведёт вправо.
  */
-const backGesture = {
+const pushOptions = {
   gestureEnabled: true,
   fullScreenGestureEnabled: true,
   gestureResponseDistance: { start: 0, end: 44 },
+  animation: 'simple_push',
+  customAnimationOnGesture: true,
 } as const;
 
 /**
- * Единый push/pop подэкранов настроек и профиля: нативная iOS-пружина стека
- * (simple_push, как у info/профиля) + интерактивный жест. На web анимации стека
- * нет — там единственный горизонтальный сдвиг рисует ScreenTransition внутри SettingsPage.
+ * Корневые вкладки: единственное движение рисует TabSlide внутри страницы,
+ * стек переключает экран мгновенно (animation none) и без жеста назад.
  */
-const pushTransition = {
-  ...backGesture,
-  animation: 'simple_push',
-  customAnimationOnGesture: true,
+const tabOptions = {
+  gestureEnabled: false,
+  fullScreenGestureEnabled: false,
+  animation: 'none',
+} as const;
+
+/** Кадр мини-приложения рисует MiniAppHost поверх стека: стек не анимирует и не жестикулирует. */
+const miniAppOptions = { animation: 'none', gestureEnabled: false, fullScreenGestureEnabled: false } as const;
+
+/**
+ * Звонок открывает глобальный CallHost и сразу уходит назад: анимация модалки
+ * успевала начаться и тут же отмениться — это был видимый рывок.
+ */
+const callOptions = { presentation: 'modal', animation: 'none', gestureEnabled: false, fullScreenGestureEnabled: false } as const;
+
+// Модальные экраны показываются поверх всего окна и своих отступов оболочки не имели.
+// Прозрачно: после завершения перехода нижний экран отцепляется, и под модалкой
+// остаётся тот же корневой градиент, что и под остальными страницами.
+const MODAL_CONTENT = { backgroundColor: 'transparent' as const };
+
+/**
+ * Создание чата: нижний лист со свайпом вниз, как системная модалка iOS.
+ * Зона 44pt задана для горизонтального жеста назад; для свайпа вниз она бы
+ * ограничила старт узкой полосой у левого края, поэтому здесь диапазон полный.
+ */
+const composeOptions = {
+  presentation: 'modal',
+  animation: 'slide_from_bottom',
+  contentStyle: MODAL_CONTENT,
+  gestureEnabled: true,
+  fullScreenGestureEnabled: false,
+  gestureDirection: 'vertical',
+  gestureResponseDistance: { start: 0, end: 100000 },
 } as const;
 
 /** Каркас приложения: маршрут без сессии всегда уводит на /login. */
@@ -148,77 +183,50 @@ export default function AppLayout() {
 const AppStack = React.memo(function AppStack() {
   const shell = useShellMetrics();
   const native = Platform.OS !== 'web';
-  const pad = native ? { paddingTop: shell.paddingTop, paddingLeft: shell.paddingLeft, paddingRight: shell.paddingRight } : null;
-  const content = { backgroundColor: 'transparent' as const, ...pad };
-  // Модальные экраны показываются поверх всего окна и своих отступов оболочки не имели.
-  // Прозрачно: модалка внутри стека внутри AppShell — под ней тот же корневой градиент.
-  const modalContent = { backgroundColor: 'transparent' as const };
+  // Стабильные объекты стилей: новая ссылка на каждый рендер заставляла
+  // react-navigation пересчитывать опции всех ~28 экранов во время перехода.
+  const content = React.useMemo(
+    () => ({
+      backgroundColor: 'transparent' as const,
+      ...(native
+        ? { paddingTop: shell.paddingTop, paddingLeft: shell.paddingLeft, paddingRight: shell.paddingRight }
+        : null),
+    }),
+    [native, shell.paddingTop, shell.paddingLeft, shell.paddingRight],
+  );
+  const screenOptions = React.useMemo(
+    () => ({
+      headerShown: false,
+      presentation: 'card' as const,
+      contentStyle: content,
+      animationDuration: 240,
+      // Под экраном в стеке (список чатов под диалогом, диалог под медиа/звонком/инфо)
+      // React-дерево замораживается: WS-события и рефетчи продолжают жить в кэше
+      // react-query, но скрытый экран не перерисовывается и не отбирает JS-поток
+      // у анимации перехода и открываемого экрана. При возврате экран
+      // размораживается и дорисовывает актуальные данные одним батчем.
+      freezeOnBlur: true,
+      gestureDirection: 'horizontal' as const,
+      ...pushOptions,
+    }),
+    [content],
+  );
   const stack = (
-      <Stack
-        screenOptions={{
-          headerShown: false,
-          presentation: 'card',
-          contentStyle: content,
-          animation: 'slide_from_right',
-          animationDuration: 240,
-          // Под экраном в стеке (список чатов под диалогом, диалог под медиа/звонком/инфо)
-          // React-дерево замораживается: WS-события и рефетчи продолжают жить в кэше
-          // react-query, но скрытый экран не перерисовывается и не отбирает JS-поток
-          // у анимации перехода и открываемого экрана. При возврате экран
-          // размораживается и дорисовывает актуальные данные одним батчем.
-          freezeOnBlur: true,
-          // Обычный свайп от левого края по умолчанию. Экраны с backGesture
-          // дополнительно включают полноэкранный pan в зоне 44pt от края.
-          // Кастомная анимация жеста здесь выключена: с дефолтной анимацией
-          // iOS она не нужна и включается точечно (chat/[id]/info, user/[username]).
-          gestureEnabled: true,
-          fullScreenGestureEnabled: false,
-          customAnimationOnGesture: false,
-          gestureDirection: 'horizontal',
-        }}
-      >
-        <Stack.Screen
-          name="chats"
-          // Корневая вкладка: свайп назад не должен уводить на другой экран.
-          // Анимация фиксированная — смена опций по route.params во время
-          // перехода тоже давала рывок.
-          options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }}
-        />
-        <Stack.Screen name="mini" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
-        {/* Лента — корневая вкладка навбара: без свайпа назад и слайда, как Mini/Чаты/Настройки. */}
-        <Stack.Screen name="feed" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
-        {/* Обсуждение поста внутри ленты: обычный push с жестом назад. */}
-        <Stack.Screen name="feed/comments" options={pushTransition} />
+      <Stack screenOptions={screenOptions}>
+        {/* Корневые вкладки: свайп назад не должен уводить на другой экран,
+            анимация фиксированная (смена опций во время перехода даёт рывок). */}
+        <Stack.Screen name="chats" options={tabOptions} />
+        <Stack.Screen name="mini" options={tabOptions} />
+        <Stack.Screen name="feed" options={tabOptions} />
+        <Stack.Screen name="settings" options={tabOptions} />
         {/* Кадр рисует MiniAppHost поверх стека: анимация перехода не нужна и только дёргала бы фон. */}
-        <Stack.Screen name="mini-app" options={{ animation: 'none' }} />
-        <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
-        {/* Все экраны, кроме корневых «Чаты»/«Настройки», поддерживают
-            нативный жест назад: edge swipe плюс pan в зоне 44pt от левого края (iOS). */}
-        <Stack.Screen name="settings/params" options={pushTransition} />
-        <Stack.Screen name="settings/notifications" options={pushTransition} />
-        <Stack.Screen name="settings/appearance" options={pushTransition} />
-        <Stack.Screen name="settings/security" options={pushTransition} />
-        <Stack.Screen name="settings/api-keys" options={pushTransition} />
-        <Stack.Screen name="settings/privacy" options={pushTransition} />
-        <Stack.Screen name="settings/about" options={pushTransition} />
-        <Stack.Screen name="settings/logs" options={pushTransition} />
-        <Stack.Screen name="settings/storage" options={pushTransition} />
-        <Stack.Screen name="settings/cluster" options={pushTransition} />
-        <Stack.Screen name="modules" options={backGesture} />
-        <Stack.Screen name="module-manage" options={backGesture} />
-        <Stack.Screen name="modules-add" options={backGesture} />
-        <Stack.Screen name="firmware" options={backGesture} />
-        <Stack.Screen name="language" options={backGesture} />
-        <Stack.Screen name="admin" options={backGesture} />
-        <Stack.Screen name="chat/[id]" options={backGesture} />
-        <Stack.Screen name="chat/[id]/call" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
-        {/* animation 'none' не даёт интерактивному жесту назад анимироваться (UIKit
-            не может скраббить нулевую длительность), поэтому здесь нативный push:
-            сдвиг этих экранов на web рисует ScreenTransition (на native он пассивен). */}
-        <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
-        <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
-        <Stack.Screen name="user/[username]/edit" options={pushTransition} />
-        <Stack.Screen name="compose" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
+        <Stack.Screen name="mini-app" options={miniAppOptions} />
+        <Stack.Screen name="chat/[id]/call" options={callOptions} />
+        {/* Создание чата: нижний лист со свайпом вниз, как системная модалка iOS. */}
+        <Stack.Screen name="compose" options={composeOptions} />
+        {/* Остальные маршруты (включая undeclared: медиа, комментарии диалога,
+            диагностика модулей) наследуют pushOptions: один и тот же 240 мс
+            simple_push на iOS и жест назад в зоне 44pt. */}
       </Stack>
   );
   if (!native) return stack;

@@ -876,6 +876,46 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           </InfoSection>
         )}
 
+        {/* Голосовые/текстовые топики группы: из карточки информации можно сразу
+            войти в голосовой топик (постоянная комната, телефон никому не звонит). */}
+        {!isDirect && type === 'group' && topicsOn && (topicsQ.data?.topics.length ?? 0) > 0 ? (
+          <InfoSection title="Топики">
+            {topicsQ.data!.topics.map((t) => (
+              <InfoRow
+                key={t.id}
+                icon={t.kind === 'voice' ? 'volume-high' : 'pricetag-outline'}
+                value={t.title}
+                label={
+                  t.kind === 'voice'
+                    ? `Голосовой топик · ${t.members.length} ${t.members.length === 1 ? 'участник' : t.members.length < 5 ? 'участника' : 'участников'}`
+                    : 'Текстовый топик'
+                }
+                trailing={t.kind === 'voice' ? 'call-outline' : undefined}
+                onPress={
+                  t.kind === 'voice'
+                    ? () => {
+                        const s = useCallStore.getState();
+                        // Не обрываем другой звонок входом в топик: сначала надо выйти.
+                        if (s.session && s.session.topicId !== t.id) {
+                          pushToast({ kind: 'info', message: 'Вы уже в звонке' });
+                          return;
+                        }
+                        s.openCall({
+                          chatId,
+                          chatType: 'group',
+                          joinId: '',
+                          title: t.title,
+                          mesh: false,
+                          topicId: t.id,
+                        });
+                      }
+                    : undefined
+                }
+              />
+            ))}
+          </InfoSection>
+        ) : null}
+
         <InfoSection>
           <InfoRow
             icon="folder-outline"

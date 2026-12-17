@@ -30,7 +30,11 @@ import { ensureMeshEvents, meshHttpAvailable, sendTextViaData, splitSegments } f
 export const SCHEME_PEER = 4;
 export const SCHEME_PEER_OPEN = 5;
 const ACK_WAIT_MS = 25_000;
-const SEGMENT_PAUSE_MS = 150;
+/* Пауза между сегментами одного кадра. Запись и так ждёт подтверждения BLE
+ * (transmit → sendKmeshPeerPayloadAsync), поэтому 150 мс были чистой задержкой:
+ * голосовое на 58 сегментов стояло 8,7 с только в этих паузах. 40 мс даёт модулю
+ * разгрузить очередь ESP-NOW, не растягивая длинный кадр втрое. */
+const SEGMENT_PAUSE_MS = 40;
 const PENDING_KEY = 'sg:kmesh:peer-pending';
 
 type Frame =

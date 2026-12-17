@@ -1,12 +1,16 @@
 /**
- * Настройки звука звонков (хранятся на устройстве): шумо- и эхоподавление, автоусиление, усиление микрофона,
- * выбор микрофона (web/Windows) и «студийная» цепочка обработки голоса (web/Windows).
- * Меняются в «Настройки → Звонки и звук»; во время звонка применяются сразу (см. room.ts).
+ * Настройки звука звонков (хранятся на устройстве): режим шумоподавления, шумо- и эхоподавление,
+ * автоусиление, усиление микрофона, выбор микрофона (web/Windows), «студийная» цепочка обработки
+ * голоса и субтитры звонка. Меняются в настройках звонка; во время звонка применяются сразу (см. room.ts).
  */
 import { create } from 'zustand';
 import { kv } from '../crypto/storage';
+import type { NoiseMode } from './noiseControl';
+import { noiseSuppressionOn } from './noiseControl';
 
 export type AudioPrefs = {
+  /** Режим шумоподавления: «Авто» (по уровню фона), «Шум», «Голос», «Выкл». */
+  noiseMode: NoiseMode;
   noiseSuppression: boolean;
   echoCancellation: boolean;
   autoGainControl: boolean;
@@ -16,15 +20,19 @@ export type AudioPrefs = {
   micDeviceId: string;
   /** Лёгкая обработка голоса: фильтр гула, мягкая компрессия, присутствие (web/Windows). */
   voiceChain: boolean;
+  /** Субтитры звонка (web: локальный Whisper по кускам микрофона). */
+  captions: boolean;
 };
 
 export const DEFAULT_AUDIO_PREFS: AudioPrefs = {
+  noiseMode: 'auto',
   noiseSuppression: true,
   echoCancellation: true,
   autoGainControl: false,
   micGain: 1,
   micDeviceId: '',
   voiceChain: true,
+  captions: false,
 };
 
 const KEY = 'sg:audio-prefs';
@@ -50,8 +58,13 @@ export function onAudioPrefsChanged(fn: () => void): () => void {
 }
 
 export function getAudioPrefs(): AudioPrefs {
-  const { noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain } = useAudioPrefs.getState();
-  return { noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain };
+  const { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, captions } = useAudioPrefs.getState();
+  return { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, captions };
+}
+
+/** Шумоподавление WebRTC: старое булево и новый режим должны оба разрешать его. */
+export function effectiveNoiseSuppression(prefs: AudioPrefs): boolean {
+  return prefs.noiseSuppression && noiseSuppressionOn(prefs.noiseMode);
 }
 
 // Загрузка сохранённых значений при старте (best-effort: до загрузки действуют значения по умолчанию).
@@ -61,12 +74,14 @@ void Promise.resolve(kv.get(KEY))
     try {
       const parsed = JSON.parse(raw) as Partial<AudioPrefs>;
       const patch: Partial<AudioPrefs> = {};
+      if (parsed.noiseMode === 'auto' || parsed.noiseMode === 'noise' || parsed.noiseMode === 'voice' || parsed.noiseMode === 'off') patch.noiseMode = parsed.noiseMode;
       if (typeof parsed.noiseSuppression === 'boolean') patch.noiseSuppression = parsed.noiseSuppression;
       if (typeof parsed.echoCancellation === 'boolean') patch.echoCancellation = parsed.echoCancellation;
       if (typeof parsed.autoGainControl === 'boolean') patch.autoGainControl = parsed.autoGainControl;
       if (typeof parsed.micGain === 'number' && parsed.micGain >= 0 && parsed.micGain <= 2) patch.micGain = parsed.micGain;
       if (typeof parsed.micDeviceId === 'string') patch.micDeviceId = parsed.micDeviceId;
       if (typeof parsed.voiceChain === 'boolean') patch.voiceChain = parsed.voiceChain;
+      if (typeof parsed.captions === 'boolean') patch.captions = parsed.captions;
       useAudioPrefs.setState({ ...patch, loaded: true });
     } catch {
       /* повреждённое значение — остаются значения по умолчанию */

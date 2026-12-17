@@ -8,6 +8,7 @@ import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-nativ
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import type { ChatTopic } from '../../data/api';
+import { useCallStore } from '../../call/callStore';
 
 const GREEN = '#22C55E';
 
@@ -52,6 +53,16 @@ export function TopicsBar({
     borderColor: selected ? accent ?? theme.accent : theme.line,
     backgroundColor: selected ? (accent ? 'rgba(34,197,94,0.16)' : theme.accentSoft) : theme.surfaceElevated,
   });
+
+  // Голосовой топик, о котором стоит показать карточку: активный (я внутри)
+  // или первый занятый (кто-то говорит — можно войти).
+  const activeVoice =
+    topics.find((t) => t.kind === 'voice' && (t.id === voiceActiveId || (t.callId !== null && t.callId === voiceActiveId))) ?? null;
+  const insideVoice = activeVoice !== null;
+  // Идёт обычный звонок (не голосовой топик): карточку не показываем,
+  // чтобы «Войти» не оборвал текущий звонок.
+  const inOtherCall = Boolean(voiceActiveId) && activeVoice === null;
+  const voiceCard = inOtherCall ? null : activeVoice ?? topics.find((t) => t.kind === 'voice' && t.members.length > 0) ?? null;
 
   const openCreate = () => { setKind('text'); setTitle(''); setEditor({ mode: 'create', topic: null }); };
   const manage = (t: ChatTopic) => { if (canManage && !t.auto) setMenu(t); };
@@ -108,6 +119,83 @@ export function TopicsBar({
           </Pressable>
         ) : null}
       </ScrollView>
+
+      {/* Карточка голосового топика: шапка «Голосовой топик · N участников»,
+          список участников и вход/возврат/выход. */}
+      {voiceCard ? (
+        <View
+          style={{
+            marginHorizontal: 12,
+            marginTop: 8,
+            borderRadius: 18,
+            borderWidth: 1,
+            borderColor: insideVoice ? 'rgba(34,197,94,0.55)' : theme.line,
+            backgroundColor: theme.surfaceElevated,
+            padding: 12,
+            gap: 9,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <View style={{ width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(34,197,94,0.16)' }}>
+              <Ionicons name="volume-high" size={18} color={GREEN} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text numberOfLines={1} style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 14.5 }}>{voiceCard.title}</Text>
+              <Text style={{ color: GREEN, fontSize: 12, fontWeight: '700', marginTop: 1 }}>
+                Голосовой топик · {voiceCard.members.length} {voiceCard.members.length === 1 ? 'участник' : voiceCard.members.length < 5 ? 'участника' : 'участников'}
+                {insideVoice ? ' · вы внутри' : ''}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => onJoinVoice(voiceCard)}
+              accessibilityRole="button"
+              accessibilityLabel={insideVoice ? 'Вернуться в голосовой топик' : 'Войти в голосовой топик'}
+              style={({ pressed }) => ({
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 999,
+                backgroundColor: pressed ? 'rgba(34,197,94,0.28)' : 'rgba(34,197,94,0.16)',
+                borderWidth: 1,
+                borderColor: GREEN,
+              })}
+            >
+              <Text style={{ color: GREEN, fontWeight: '800', fontSize: 13 }}>{insideVoice ? 'Вернуться' : 'Войти'}</Text>
+            </Pressable>
+          </View>
+          {voiceCard.members.length ? (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {voiceCard.members.slice(0, 10).map((m) => (
+                <View
+                  key={m.userId}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999, backgroundColor: theme.dark ? 'rgba(255,255,255,0.07)' : 'rgba(16,24,40,0.05)' }}
+                >
+                  <View style={{ width: 16, height: 16, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: GREEN }}>
+                    <Text style={{ color: '#04210F', fontSize: 9, fontWeight: '900' }}>{(m.displayName || m.username || '?').slice(0, 1).toUpperCase()}</Text>
+                  </View>
+                  <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 12, maxWidth: 110 }}>{m.displayName || m.username}</Text>
+                </View>
+              ))}
+              {voiceCard.members.length > 10 ? (
+                <Text style={{ color: theme.textSecondary, fontSize: 12, alignSelf: 'center' }}>+{voiceCard.members.length - 10}</Text>
+              ) : null}
+            </View>
+          ) : (
+            <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Пока никого нет — войдите первым.</Text>
+          )}
+          {insideVoice ? (
+            <Pressable
+              onPress={() => useCallStore.getState().requestLeave()}
+              accessibilityRole="button"
+              accessibilityLabel="Выйти из голосового топика"
+              style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 7, borderRadius: 12, backgroundColor: pressed ? theme.dangerSoft : 'transparent' })}
+            >
+              <Ionicons name="call" size={14} color={theme.danger} style={{ transform: [{ rotate: '135deg' }] }} />
+              <Text style={{ color: theme.danger, fontSize: 12.5, fontWeight: '700' }}>Выйти из топика</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
       <Modal visible={editor !== null} transparent animationType="fade" onRequestClose={() => setEditor(null)}>
         <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 20 }} onPress={() => setEditor(null)}>
           <Pressable onPress={() => undefined} style={{ alignSelf: 'center', width: '100%', maxWidth: 420, borderRadius: 24, padding: 18, gap: 14, backgroundColor: theme.surfaceElevated, borderWidth: 1, borderColor: theme.line }}>

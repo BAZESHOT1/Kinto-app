@@ -50,6 +50,9 @@ type CallStoreState = {
   /** Звонок перехвачен другим устройством аккаунта: закрываем его у себя без обращения к серверу. */
   replacedCallId: string | null;
   onCallReplaced: (callId: string, exceptKey: string) => void;
+  /** Запрос на выход из звонка из UI вне экрана звонка (карточка голосового топика). */
+  leaveRequested: number;
+  requestLeave: () => void;
 };
 
 export const useCallStore = create<CallStoreState>((set, get) => ({
@@ -64,11 +67,13 @@ export const useCallStore = create<CallStoreState>((set, get) => ({
       const same = (session.topicId && session.topicId === cur.topicId) || (session.joinId && session.joinId === cur.joinId && !session.topicId && !cur.topicId);
       if (same || (!session.topicId && !session.joinId && !cur.topicId && !cur.joinId && session.chatId === cur.chatId)) { set({ minimized: false }); return; }
     }
-    set({ session: { ...session, key: `${Date.now()}` }, minimized: false, connectedAt: null });
+    set({ session: { ...session, key: `${Date.now()}` }, minimized: false, connectedAt: null, leaveRequested: 0 });
   },
   setMinimized: (minimized) => set({ minimized }),
   setConnectedAt: (connectedAt) => set({ connectedAt }),
-  closeCall: () => set({ session: null, minimized: false, connectedAt: null }),
+  closeCall: () => set({ session: null, minimized: false, connectedAt: null, leaveRequested: 0 }),
+  leaveRequested: 0,
+  requestLeave: () => set({ leaveRequested: Date.now() }),
   incoming: null,
   activeCallId: null,
   setIncoming: (incoming) => set({ incoming }),

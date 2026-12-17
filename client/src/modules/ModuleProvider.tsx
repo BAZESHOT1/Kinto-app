@@ -1395,6 +1395,40 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
     [qc],
   );
 
+  // Подтверждение Hub по kMesh-сообщению: meshPeer.saved() уже снял запись с очереди досылки,
+  // но пузырь об этом не знал и оставался «В очереди», пока не придёт эхо по WS или рефетч.
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    void import('./meshPeer')
+      .then((m) => {
+        off = m.onPeerEvent((event) => {
+          if (event.type !== 'saved') return;
+          const { chatId, clientId } = event;
+          qc.setQueryData<unknown[]>(['messages', chatId], (prev) => {
+            if (!Array.isArray(prev)) return prev;
+            let changed = false;
+            const next = prev.map((row) => {
+              const msg = row as { clientId?: string; kmeshLabel?: string };
+              if (msg.clientId !== clientId) return row;
+              changed = true;
+              return { ...(row as object), delivered: true, pending: false, failed: false, kmeshLabel: 'Сохранено в Hub' };
+            });
+            return changed ? next : prev;
+          });
+          void kmeshV1List()
+            .then((list) => {
+              const item = list.find((row) => row.clientId === clientId);
+              return item ? kmeshV1Update({ ...item, state: 'SYNCED_PERMANENT' }) : undefined;
+            })
+            .catch(() => undefined);
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      off?.();
+    };
+  }, [qc]);
+
   /** Автовосстановление последнего модуля без запроса нового порта/устройства. */
   const restore = useCallback(async () => {
     if (!useStore.getState().session) return;

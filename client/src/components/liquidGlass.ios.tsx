@@ -78,10 +78,13 @@ const NativeGlass: React.ComponentType<{
   pointerEvents?: string;
 }> | null = NATIVE_GLASS_VIEW ? requireNativeViewManager('KlintoGlass') : null;
 
-/** Включено ли «жидкое стекло»: выбор пользователя, без привязки к версии iOS. */
+/**
+ * Включено ли «жидкое стекло»: выбор пользователя И iOS 26+ с нативной вью
+ * (UIGlassEffect). На старых iOS всегда классическое стекло.
+ */
 export function useLiquidGlass(): boolean {
   const variant = useStore((s) => s.uiVariant);
-  return variant === 'liquid';
+  return variant === 'liquid' && LIQUID_GLASS_RENDER;
 }
 
 /**

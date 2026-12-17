@@ -7,6 +7,9 @@
 import { fromB64 } from '../crypto/core';
 import { onKmeshDataPayload } from '../kmesh/v1/events';
 import { sendKmeshDataPayload } from '../kmesh/v1/runtime';
+import { getAudioPrefs } from './audioPrefs';
+import { beginMeshCall, createMeshQualityMeter, endMeshCall, reportMeshQuality } from './callQuality';
+import { createNoiseGate, useNoiseControl } from './noiseControl';
 import { createMeshAudioIO } from './meshAudioIO';
 import { createPlayout, createVoiceLeveler } from './voiceDsp';
 import { createCallMode, type CallRate } from './meshCodec';
@@ -56,6 +59,10 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
   let pendingIdx = 0;
   let floor = SILENCE_MAX / 3;
   const level = createVoiceLeveler();
+  // Шумоподавление до кодека: на kMesh нет WebRTC-цепочки, чистим кадры сами (см. noiseControl.ts).
+  const gate = createNoiseGate(() => getAudioPrefs().noiseMode, MESH_RATE);
+  const meter = createMeshQualityMeter();
+  let noiseAt = 0;
   // Диагностика раз в 5 с (только счётчики и уровни, без звука).
   const stat = { chunks: 0, voiced: 0, peak: 0, tx: 0, rx: 0, encMs: 0, decMs: 0 };
   const statTimer = setInterval(() => {
@@ -106,6 +113,13 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
         hang = HANGOVER_MS;
         stat.voiced += 1;
       } else hang -= pcm.length / 16;
+      // Шумодав до кодека: «Шум» давит фон, «Голос» только срезает гул, «Выкл» пропускает как есть.
+      gate.process(pcm);
+      const nowMs = Date.now();
+      if (nowMs - noiseAt >= 1000) {
+        noiseAt = nowMs;
+        useNoiseControl.getState().setAmbient(Math.round(gate.ambient), gate.active, 'mesh');
+      }
       level(pcm);
       if (hang <= 0) { flush(); continue; } // тишина: в эфир кадры не отправляем
       if (!pending.length) pendingIdx = idx;
@@ -116,6 +130,8 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     }
     acc = merged.slice(off);
   });
+  // Индикатор звонка сразу честно помечает mesh-канал и его потолок качества.
+  beginMeshCall({ channel: params.channel, bitrate: start });
 
   // --- голос комнаты: модуль -> конверт -> Codec2 -> динамик ---
   const frameSec = (br: CallRate) => decoders[br].samplesPerFrame / MESH_RATE;
@@ -137,9 +153,13 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
     if (newest) remoteIdx = pkt.frameIdx;
     // Мост отвечает не тем режимом — наше сообщение о смене потерялось.
     if (br !== bitrate && Date.now() - modeSentAt > 4000) sendMode();
+    const nowAt = io.now();
     stat.rx += 1;
     onRemoteAudio?.();
-    const at = playout.place(pkt.frameIdx, pkt.frames.length, io.now());
+    // Потери по разрывам номеров кадров и джиттер по времени прихода (ACK на голос не летит).
+    const sample = meter.push({ frameIdx: pkt.frameIdx, frames: pkt.frames.length, at: nowAt, frameSec: frameSec(br), cushion: playout.cushion, bitrate: br });
+    if (sample) reportMeshQuality(sample, params.channel);
+    const at = playout.place(pkt.frameIdx, pkt.frames.length, nowAt);
     if (at === null) return;
     const t0 = Date.now();
     const decoded = pkt.frames.map((bits) => decoders[br].decode(bits));
@@ -158,6 +178,8 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
       un();
       flush();
       io.stop();
+      endMeshCall();
+      useNoiseControl.getState().reset();
       [...encList, ...decList].forEach(([, c]) => c.destroy());
     },
   };

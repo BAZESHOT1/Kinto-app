@@ -5,11 +5,12 @@
 import { Platform } from 'react-native';
 import type { Participant, RemoteTrack, ConnectionState as LkConnectionState } from 'livekit-client';
 import { createNoiseProcessor } from './noiseSuppression';
-import { effectiveAgc, getAudioPrefs, onAudioPrefsChanged } from './audioPrefs';
+import { effectiveAgc, effectiveNoiseSuppression, getAudioPrefs, onAudioPrefsChanged } from './audioPrefs';
+import { applyAudioRoute, getAudioRoute, listAudioRoutes, onAudioRouteChanged, setAudioRoute, setSpeakerphone, startCallAudioSession, stopCallAudioSession, type AudioRoute } from './audioSession';
+import { startCallQualityMonitor, useCallQuality, type CallQualityLevel } from './callQuality';
 import { getSavedVolume, saveVolume } from './callVolumes';
 import { callFlag } from './callFlags';
 import { ensureCallGlobals, guarded } from './globals';
-import { setSpeakerphone, startCallAudioSession, stopCallAudioSession } from './audioSession';
 
 export type CallChannel = 'internet' | 'e-kmesh' | 'l-kmesh';
 
@@ -34,6 +35,10 @@ export type CallRoomHandle = {
   setSpeaker: (on: boolean) => Promise<void>;
   /** Громкость собеседника у меня, 0…2 (0 — заглушить у себя). */
   setParticipantVolume: (id: string, volume: number) => void;
+  /** Быстрое переключение вывода звука: список, текущий и выбор. */
+  getAudioRoutes: () => Promise<AudioRoute[]>;
+  getAudioRoute: () => string;
+  setAudioRoute: (id: string) => Promise<boolean>;
   disconnect: () => Promise<void>;
 };
 
@@ -77,10 +82,20 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   console.log('[call] step globals');
   ensureCallGlobals();
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { ConnectionState, DisconnectReason, Room, RoomEvent, Track } = guarded(() => require('livekit-client') as typeof import('livekit-client'));
+  const { ConnectionQuality, ConnectionState, DisconnectReason, Room, RoomEvent, Track } = guarded(() => require('livekit-client') as typeof import('livekit-client'));
   console.log('[call] step audio-session');
   if (!callFlag('nosess')) await startCallAudioSession();
   const prefs = getAudioPrefs();
+  // Ограничения захвата микрофона: WebRTC NS/AEC/AGC. Режим «Авто» включает NS (режим выбирает обработчик),
+  // «Выкл» выключает. AGC на телефонах дополнительно включается ползунком усиления > 125 %.
+  const micConstraints = (p: typeof prefs) => ({
+    echoCancellation: p.echoCancellation,
+    noiseSuppression: effectiveNoiseSuppression(p),
+    autoGainControl: callFlag('agc1') || effectiveAgc(p, Platform.OS !== 'web'),
+    // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows: на телефонах WebRTC их не знает.
+    ...(Platform.OS === 'web' ? { voiceIsolation: effectiveNoiseSuppression(p), channelCount: 1, sampleRate: 48000 } : null),
+    ...(p.micDeviceId ? { deviceId: p.micDeviceId } : null),
+  });
   if (callFlag('lkdebug')) {
     try {
       const lk = require('livekit-client') as typeof import('livekit-client');
@@ -95,24 +110,48 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     stopLocalTrackOnUnpublish: true,
     // Эквивалент getUserMedia({ audio: { noiseSuppression: true } }): web/Windows — браузерный движок,
     // iOS/Android — react-native-webrtc (noiseSuppression) поверх AVAudioSession voiceChat / NoiseSuppressor.
-    audioCaptureDefaults: {
-      echoCancellation: prefs.echoCancellation,
-      noiseSuppression: prefs.noiseSuppression,
-      autoGainControl: callFlag('agc1') || effectiveAgc(prefs, Platform.OS !== 'web'),
-      // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows: на телефонах WebRTC их не знает.
-      ...(Platform.OS === 'web' ? { voiceIsolation: prefs.noiseSuppression, channelCount: 1, sampleRate: 48000 } : null),
-      ...(prefs.micDeviceId ? { deviceId: prefs.micDeviceId } : null),
-    },
-    // Голос по интернету: Opus fullband (48 кГц) 32 кбит/с (при плохой сети снижается до 24, см. ниже), DTX, RED против потерь. AGC выключен — голос не «плоский».
+    audioCaptureDefaults: micConstraints(prefs),
+    // Голос по интернету: Opus fullband (48 кГц) 32 кбит/с (при плохой сети 24 или 16, см. applyBitrate), DTX, RED против потерь. AGC выключен — голос не «плоский».
     // На телефонах DTX/RED отключены: с ними JS-поток зависал на публикации микрофона (100 % CPU, кнопки не нажимались).
     publishDefaults: { audioPreset: { maxBitrate: callFlag('p64') ? 64_000 : 32_000 }, dtx: Platform.OS === 'web' || callFlag('dtx'), red: Platform.OS === 'web' || callFlag('red') },
   });
 
   const audioEls = new Map<string, HTMLMediaElement>();
+  // Смена маршрута вывода (наушники/Bluetooth/динамик) применяется ко всем уже подключённым аудио.
+  const stopRouteWatch = onAudioRouteChanged(() => audioEls.forEach((el) => applyAudioRoute(el)));
   const emit = () => {
     const list: CallParticipantView[] = [view(room.localParticipant, true)];
     room.remoteParticipants.forEach((p) => list.push(view(p, false)));
     opts.onParticipants(list);
+  };
+
+  // Адаптивный Opus под качество сети: плохо — ниже битрейт и DTX, хорошо — полный битрейт.
+  const applyBitrate = (level: CallQualityLevel) => {
+    if (callFlag('noq')) return;
+    try {
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const sender = (pub?.audioTrack as unknown as { sender?: RTCRtpSender } | undefined)?.sender;
+      if (!sender) return;
+      const params = sender.getParameters();
+      if (!params.encodings?.length) return;
+      const base = callFlag('p64') ? 64_000 : 32_000;
+      const want = level === 'critical' ? 16_000 : level === 'poor' ? 24_000 : base;
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & { dtx?: boolean };
+      let changed = false;
+      if (enc.maxBitrate !== want) {
+        enc.maxBitrate = want;
+        changed = true;
+      }
+      // DTX отдаёт эфир паузам; при плохой сети экономим, при хорошей не режем тишину.
+      const wantDtx = level === 'poor' || level === 'critical';
+      if (typeof enc.dtx === 'boolean' && enc.dtx !== wantDtx) {
+        enc.dtx = wantDtx;
+        changed = true;
+      }
+      if (changed) void sender.setParameters(params).catch(() => undefined);
+    } catch {
+      /* не критично */
+    }
   };
 
   // Web: удалённое аудио нужно подключить к <audio>; на iOS/Android им управляет нативный WebRTC.
@@ -121,6 +160,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     const el = track.attach() as HTMLMediaElement;
     el.style.display = 'none';
     document.body.appendChild(el);
+    applyAudioRoute(el);
     audioEls.set(track.sid ?? '', el);
   };
   const detach = (track: RemoteTrack) => {
@@ -162,23 +202,11 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       else if (state === ConnectionState.Connecting) opts.onPhase('connecting');
     })
     .on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
-      if (callFlag('noq')) return;
-      // Адаптивный битрейт: при плохом качестве сети 24 кбит/с, иначе 32.
-      if (participant !== room.localParticipant) return;
-      try {
-        const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-        const sender = (pub?.audioTrack as unknown as { sender?: RTCRtpSender } | undefined)?.sender;
-        if (!sender) return;
-        const params = sender.getParameters();
-        if (!params.encodings?.length) return;
-        const want = quality === 'poor' || quality === 'lost' ? 24_000 : 32_000;
-        if (params.encodings[0].maxBitrate !== want) {
-          params.encodings[0].maxBitrate = want;
-          void sender.setParameters(params).catch(() => undefined);
-        }
-      } catch {
-        /* не критично */
-      }
+      if (callFlag('noq') || participant !== room.localParticipant) return;
+      // Быстрая реакция на оценку LiveKit; точные потери/RTT уточняет монитор статистики ниже.
+      const level: CallQualityLevel =
+        quality === ConnectionQuality.Lost ? 'critical' : quality === ConnectionQuality.Poor ? 'poor' : quality === ConnectionQuality.Excellent ? 'excellent' : 'good';
+      applyBitrate(level);
     })
     .on(RoomEvent.Disconnected, (reason) =>
       // DUPLICATE_IDENTITY: тот же аккаунт вошёл в звонок на другом устройстве.
@@ -192,6 +220,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
 
   let wantMuted = false;
   let stopPrefsWatch: (() => void) | null = null;
+  let stopQuality: (() => void) | null = null;
   opts.onPhase('connecting');
   try {
     console.log('[call] step connect', opts.url);
@@ -205,13 +234,7 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       const mic = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
       if (!mic) return;
       void mic
-        .restartTrack({
-          echoCancellation: next.echoCancellation,
-          noiseSuppression: next.noiseSuppression,
-          autoGainControl: effectiveAgc(next, Platform.OS !== 'web'),
-          ...(Platform.OS === 'web' ? { voiceIsolation: next.noiseSuppression, channelCount: 1, sampleRate: 48000 } : null),
-          ...(next.micDeviceId ? { deviceId: next.micDeviceId } : null),
-        })
+        .restartTrack(micConstraints(next))
         .catch((e) => console.warn('[call] restart mic failed', String(e)));
     });
     // iOS: микрофон мог остаться выключенным (сессия ещё не активна) — проверяем и включаем повторно, пока пользователь сам его не выключил.
@@ -234,7 +257,24 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
         console.warn('[call] noise suppression unavailable', String(e));
       }
     }
+    // Монитор качества: RTCStats треков → индикатор сети (useCallQuality) и адаптивный битрейт Opus.
+    stopQuality = startCallQualityMonitor(
+      () => {
+        const list: Array<{ getRTCStatsReport(): Promise<RTCStatsReport | undefined> }> = [];
+        const mic = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+        if (mic) list.push(mic);
+        room.remoteParticipants.forEach((p) =>
+          p.trackPublications.forEach((pub) => {
+            if (pub.kind === Track.Kind.Audio && pub.audioTrack) list.push(pub.audioTrack);
+          }),
+        );
+        return list;
+      },
+      { onSample: (q) => applyBitrate(q.level) },
+    );
   } catch (e) {
+    stopQuality?.();
+    stopRouteWatch();
     await stopCallAudioSession().catch(() => undefined);
     room.disconnect();
     throw e;
@@ -258,12 +298,18 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     setSpeaker: async (on) => {
       await setSpeakerphone(on).catch(() => undefined);
     },
+    getAudioRoutes: () => listAudioRoutes(),
+    getAudioRoute: () => getAudioRoute(),
+    setAudioRoute: (id) => setAudioRoute(id),
     disconnect: async () => {
       volumes.clear();
       stopPrefsWatch?.();
+      stopQuality?.();
+      stopRouteWatch();
       audioEls.forEach((el) => el.remove());
       audioEls.clear();
       await room.disconnect().catch(() => undefined);
+      useCallQuality.getState().reset();
       await stopCallAudioSession().catch(() => undefined);
     },
   };

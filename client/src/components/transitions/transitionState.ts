@@ -69,7 +69,16 @@ export function setTabDirection(dir: number): void {
 }
 
 export function consumeTabDirection(): number {
-  const d = Date.now() - tabAt < 1000 ? tabDir : 0;
+  const d = peekTabDirection();
   tabDir = 0;
   return d;
+}
+
+/**
+ * То же направление, но без сброса: нужен для стартового значения сдвига
+ * в первом рендере вкладки (до отрисовки кадра), чтобы страница не мигнула
+ * на месте перед анимацией.
+ */
+export function peekTabDirection(): number {
+  return Date.now() - tabAt < 1000 ? tabDir : 0;
 }

@@ -11,6 +11,8 @@ import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { isVoiceMessage } from '../../data/voiceLabel';
 import { syncKv } from '../../storage/kv';
 import { isDataSaverActive } from '../../data/dataSaver';
+import { MESH_VOICE_MIME } from '../../data/voiceMesh';
+import { amplifyPcm16, VOICE_GAIN, VOICE_GAIN_MESH } from '../../data/voiceGain';
 
 export type VoiceState = {
   playing: boolean;
@@ -96,11 +98,18 @@ type Events = { duration: (s: number) => void; position: (s: number) => void; en
  * по касанию — иначе следующее голосовое не стартовало бы само. */
 let webAudio: HTMLAudioElement | null = null;
 
-async function createPlayer(bytes: Uint8Array, mime: string, on: Events, cacheKey?: string): Promise<VoicePlayer> {
+/**
+ * cache: entryKey — запись байтового кэша, к которой привязать временный файл;
+ * pathKey — имя файла. Оно включает применённое усиление, чтобы старый файл без
+ * gain (или с другим gain) не переиспользовался по совпадению размера.
+ */
+async function createPlayer(bytes: Uint8Array, mime: string, on: Events, cache?: { entryKey: string; pathKey: string }): Promise<VoicePlayer> {
   if (Platform.OS === 'web') {
     const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime || 'audio/webm' }));
     const audio = (webAudio ??= new globalThis.Audio());
     audio.src = url;
+    // Громкость элемента уже максимальная; реальное усиление WAV сделано в PCM до этого.
+    audio.volume = 1;
     audio.playbackRate = voiceSpeed;
     if ('preservesPitch' in audio) audio.preservesPitch = true;
     audio.onloadedmetadata = () => Number.isFinite(audio.duration) && on.duration(audio.duration);
@@ -141,8 +150,8 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events, cacheKe
   // С ключом кэша путь детерминирован: файл переживает смену плеера и переиспользуется, а не пишется/удаляется на каждое нажатие.
   let path: string;
   let needsWrite = true;
-  if (cacheKey) {
-    const safe = cacheKey.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+  if (cache) {
+    const safe = cache.pathKey.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
     path = `${FS.cacheDirectory}voice-${safe}.${ext}`;
     try {
       const info = await FS.getInfoAsync(path);
@@ -157,11 +166,13 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events, cacheKe
     const { toB64 } = await import('../../crypto/core');
     await FS.writeAsStringAsync(path, toB64(bytes), { encoding: FS.EncodingType.Base64 });
   }
-  if (cacheKey) setCachePath(cacheKey, path);
+  if (cache) setCachePath(cache.entryKey, path);
   await ExpoAudio.setAudioModeAsync({ playsInSilentModeIOS: true, allowsRecordingIOS: false }).catch(() => undefined);
   const { sound, status } = await ExpoAudio.Sound.createAsync(
     { uri: path },
-    { shouldPlay: false, progressUpdateIntervalMillis: 150, rate: voiceSpeed, shouldCorrectPitch: true },
+    // volume 1.0 — потолок expo-av: сжатые голосовые (AAC/Opus/mp3) громче сделать нельзя
+    // без декодера в PCM; WAV уже усилен в байтах, ему громкость не нужна.
+    { shouldPlay: false, volume: 1, progressUpdateIntervalMillis: 150, rate: voiceSpeed, shouldCorrectPitch: true },
     (st) => {
       if (!st.isLoaded) return;
       if (st.durationMillis) on.duration(st.durationMillis / 1000);
@@ -192,7 +203,7 @@ async function createPlayer(bytes: Uint8Array, mime: string, on: Events, cacheKe
     release: () => {
       sound.setOnPlaybackStatusUpdate(null);
       void sound.unloadAsync().catch(() => undefined);
-      if (!cacheKey) void FS.deleteAsync(path, { idempotent: true }).catch(() => undefined);
+      if (!cache) void FS.deleteAsync(path, { idempotent: true }).catch(() => undefined);
     },
   };
 }
@@ -288,6 +299,12 @@ function cacheDelete(key: string): void {
   if (!entry) return;
   byteCache.delete(key);
   byteCacheBytes -= entry.bytes.length;
+  // Усиленные копии этого файла больше не нужны (ключ: <entryKey>|g<gain>).
+  for (const ampKey of [...ampCache.keys()]) {
+    if (!ampKey.startsWith(`${key}|g`)) continue;
+    ampCacheBytes -= ampCache.get(ampKey)!.length;
+    ampCache.delete(ampKey);
+  }
   if (entry.path && Platform.OS !== 'web') {
     void import('expo-file-system')
       .then((FS) => FS.deleteAsync(entry.path!, { idempotent: true }))
@@ -320,6 +337,45 @@ function cachePut(key: string, entry: CacheEntry): void {
   }
 }
 
+/* ---------------------------- кэш усиленных WAV (LRU ~32 МБ, ключ: entryKey|g<gain>) */
+
+const AMP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const ampCache = new Map<string, Uint8Array>();
+let ampCacheBytes = 0;
+
+/**
+ * Усиленные байты для записи кэша. Кэш отдельный от сырых: сырьё остаётся
+ * нетронутым, поэтому повторное усиление возможно только из оригинала, а
+ * ключ с gain исключает двойное усиление при переиспользовании.
+ */
+function amplifiedBytes(entryKey: string, bytes: Uint8Array, gain: number): Uint8Array {
+  if (!(gain > 1)) return bytes;
+  const key = `${entryKey}|g${gain}`;
+  const hit = ampCache.get(key);
+  if (hit) {
+    ampCache.delete(key);
+    ampCache.set(key, hit);
+    return hit;
+  }
+  const out = amplifyPcm16(bytes, gain);
+  if (out === bytes || out.length > AMP_CACHE_MAX_BYTES) return out;
+  ampCache.set(key, out);
+  ampCacheBytes += out.length;
+  while (ampCacheBytes > AMP_CACHE_MAX_BYTES && ampCache.size > 1) {
+    const oldest = ampCache.keys().next().value;
+    if (oldest === undefined || oldest === key) break;
+    ampCacheBytes -= ampCache.get(oldest)!.length;
+    ampCache.delete(oldest);
+  }
+  return out;
+}
+
+/** Усиление голосового: kMesh (Codec2 в сообщении) — 2.5×, остальные голосовые — 2×. */
+function voiceGainFor(item: ViewMessage, mime: string, name: string): number {
+  const mesh = item.file?.mime === MESH_VOICE_MIME || mime === MESH_VOICE_MIME || /\.c2$/i.test(name);
+  return mesh ? VOICE_GAIN_MESH : VOICE_GAIN;
+}
+
 /* ------------------------------------------ статистика/очистка (экран «Хранилище») */
 
 export interface VoiceCacheStats {
@@ -327,9 +383,9 @@ export interface VoiceCacheStats {
   count: number;
 }
 
-/** Размер байтового кэша голосовых в памяти (native temp-файлы записей удаляются вместе с записями). */
+/** Размер кэша голосовых в памяти, включая усиленные WAV-копии (native temp-файлы удаляются вместе с записями). */
 export function getVoiceCacheStats(): VoiceCacheStats {
-  return { bytes: byteCacheBytes, count: byteCache.size };
+  return { bytes: byteCacheBytes + ampCacheBytes, count: byteCache.size + ampCache.size };
 }
 
 /**
@@ -528,7 +584,12 @@ async function start(item: ViewMessage, opts?: { autoNext?: boolean; seekTo?: nu
       markBroken();
       return;
     }
-    created = await createPlayer(entry.bytes, entry.mime || item.file?.mime || 'audio/webm', {
+    const gain = voiceGainFor(item, entry.mime, entry.name);
+    const playBytes = amplifiedBytes(ckey, entry.bytes, gain);
+    // Имя файла включает фактически применённый gain: старый файл без усиления
+    // (или с другим gain) не переиспользуется по совпадению размера WAV.
+    const pathKey = playBytes !== entry.bytes ? `${ckey}|g${gain}` : ckey;
+    created = await createPlayer(playBytes, entry.mime || item.file?.mime || 'audio/webm', {
       duration: (d) => {
         if (mine !== generation) return;
         knownDur = d;
@@ -551,7 +612,7 @@ async function start(item: ViewMessage, opts?: { autoNext?: boolean; seekTo?: nu
         if (player === created) player = null;
         markBroken();
       },
-    }, ckey);
+    }, { entryKey: ckey, pathKey });
     if (mine !== generation) {
       created.release();
       return;

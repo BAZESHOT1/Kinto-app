@@ -38,6 +38,7 @@ import * as api from '../data/api';
 import { parseInlineButtons } from '../data/messaging';
 import { isEmojiOnly, loadStickerDataUri, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
 import { parseInlineStickers } from '../data/inlineStickers';
+import { CallHistoryCard, parseCallEvent } from '../call/CallHistoryCard';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -274,6 +275,11 @@ export function SystemMessage({
       name: names.some((n) => n.toLowerCase() === part.toLowerCase()),
     }));
   }, [text, names]);
+
+  // Звонок из системного сообщения Hub: отдельная карточка с иконкой,
+  // длительностью и «Перезвонить» вместо обычной серой плашки.
+  const callInfo = parseCallEvent(item.systemEvent);
+  if (callInfo) return <CallHistoryCard item={item} info={callInfo} />;
 
   return (
     <View style={styles.systemRow}>

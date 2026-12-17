@@ -144,29 +144,30 @@ export default function AppearanceScreen() {
         </Text>
       </SettingsSection>
 
-      <SettingsSection title="Вариант интерфейса" delay={30}>
-        <GlassCard>
-          {([['liquid', 'Жидкое стекло', 'water-outline'], ['brand', 'Классический', 'square-outline']] as const).map(([value, label, icon]) => {
-            const selected = uiVariant === value;
-            const liquidHint = LIQUID_GLASS_SUPPORTED
-              ? 'Нативный материал iOS 26 с бликами'
-              : 'Многослойное стекло с бликами и преломлением';
-            return (
-              <SettingsRow
-                key={value}
-                icon={icon}
-                title={label}
-                subtitle={value === 'liquid' ? liquidHint : 'Плоское матовое стекло Kinto'}
-                onPress={() => setUiVariant(value)}
-                right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
-              />
-            );
-          })}
-        </GlassCard>
-        <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
-          Вариант действует на всех устройствах: web, Android и iOS. Режим «Скорость» убирает размытие, но сохраняет вид выбранного варианта.
-        </Text>
-      </SettingsSection>
+      {/* «Жидкое стекло» есть только на iOS 26+ (нативная вью); на остальных
+          платформах единственный вид - классический, выбор не показываем. */}
+      {LIQUID_GLASS_SUPPORTED ? (
+        <SettingsSection title="Вариант интерфейса" delay={30}>
+          <GlassCard>
+            {([['liquid', 'Жидкое стекло', 'water-outline'], ['brand', 'Классический', 'square-outline']] as const).map(([value, label, icon]) => {
+              const selected = uiVariant === value;
+              return (
+                <SettingsRow
+                  key={value}
+                  icon={icon}
+                  title={label}
+                  subtitle={value === 'liquid' ? 'Нативный материал iOS 26 с бликами' : 'Плоское матовое стекло Kinto'}
+                  onPress={() => setUiVariant(value)}
+                  right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
+                />
+              );
+            })}
+          </GlassCard>
+          <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
+            Жидкое стекло доступно только на iOS 26 и новее; на остальных устройствах используется классическое.
+          </Text>
+        </SettingsSection>
+      ) : null}
 
       {/* ------------------------------------------------------ акцент ---- */}
       <SettingsSection title="Акцентный цвет" delay={60}>

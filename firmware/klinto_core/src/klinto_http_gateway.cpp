@@ -181,13 +181,15 @@ bool HttpGatewayTransport::connected() const {
   return enabled_ && WiFi.status() == WL_CONNECTED;
 }
 
-bool HttpGatewayTransport::open_request(const String &url) {
+bool HttpGatewayTransport::open_request(const String &url, uint32_t read_timeout_ms) {
   /* Keep-alive и для TLS: опрос downlink идёт каждые 0.7 с, и новое рукопожатие на каждый
    * запрос стоило ~1 с, 45 КБ кучи и давало 20-секундные паузы шлюза при её нехватке.
    * Если сервер закрыл соединение, HTTPClient увидит Connection: close или ошибку, и
    * post()/опрос повторят запрос с нового соединения. */
   http_.setReuse(true);
-  http_.setTimeout(tls_ ? 15000 : 4000);
+  /* Таймаут чтения: у опроса downlink он короткий. Мёртвое keep-alive соединение иначе
+   * держало задачу шлюза 15 с (в логах longest_gap=15-16 с), и голос/ответы стояли всё это время. */
+  http_.setTimeout(read_timeout_ms ? read_timeout_ms : (tls_ ? 15000 : 4000));
   http_.setConnectTimeout(tls_ ? 15000 : 5000);
   /* Память C3: TLS-контекст занимает ~45 КБ. Старый обязан освободиться до нового рукопожатия, а без запаса кучи
    * рукопожатие не начинаем — иначе Wi-Fi остаётся без буферов и шлюз встаёт целиком. */
@@ -395,7 +397,9 @@ bool HttpGatewayTransport::poll_downlink(uint32_t now_ms) {
   }
   String url = String(base_) + "/v1/kmesh/v1/downlink?gateway_id=" +
                String((unsigned long)cfg_.gateway_id) + "&since=" + String((unsigned long)cursor_);
-  if (!open_request(url)) return false;
+  /* 3 с, а не 15: ответ Hub короткий и приходит быстро; если keep-alive соединение умерло,
+   * лучше потерять один опрос, чем держать задачу шлюза 15 с без downlink и uplink. */
+  if (!open_request(url, 3000)) return false;
   add_auth_headers();
   const int code = http_.GET();
   if (code < 200 || code >= 300) {

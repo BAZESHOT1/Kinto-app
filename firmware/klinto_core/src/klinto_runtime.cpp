@@ -1857,14 +1857,19 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
   uint32_t source_limit = KL_OTA_SOURCE_ROTATE_MS;
   for (;;) {
     const uint32_t now = kl_uptime_ms();
+    g_beat_gw = now ? now : 1;
+    /* Сначала ответы Hub (опрос downlink), потом uplink: иначе пачка archive-POST'ов
+     * задерживала приём ответов на секунды, а телефон в это время видел «В очереди». */
+    g_gw_stage = "hub-loop";
+    self->gateway_.loop(now);
     {
       /* Пакеты из радио-пути: HTTP-публикация (при отказе — во флеш-очередь) здесь, не под блокировкой роутера. */
-      /* Вся RAM-очередь за один проход: publish_archives склеит их в один batch-POST. */
       static RamUp items[kRamUpSlots];
-      constexpr int kBatch = (int)(sizeof(items) / sizeof(items[0]));
+      /* Не больше 6 пакетов за проход: каждый — отдельный HTTPS-запрос (~0,4 с).
+       * Очередь за один проход выкачивала до 24 подряд и держала шлюз минутами без downlink. */
+      constexpr int kBatch = 6;
       KlintoGateway::Up list[kBatch];
       int count = 0;
-      g_beat_gw = now ? now : 1;
       g_gw_stage = "uplink";
       for (int budget = kBatch; budget > 0 && self->ramUpPop(&items[count]); --budget) {
         if (items[count].pkt.type == KL_TYPE_NODE_PRESENCE) {
@@ -1891,8 +1896,6 @@ void KlintoNode::gatewayTaskEntry(void *arg) {
       }
       if (count) self->gateway_.publish_archives(list, count, now);
     }
-    g_gw_stage = "hub-loop";
-    self->gateway_.loop(now);
     g_gw_stage = "ota";
 
     /* Раздача одного образа не должна длиться вечно: ротация по чипам/вариантам кластера. */

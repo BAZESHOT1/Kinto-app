@@ -33,18 +33,22 @@ export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
     iosMajor: 0,
     nativeModule: false,
     nativeIsAvailable: undefined,
-    // Жидкий вид доступен везде за счёт собственных слоёв, нативной вью нет.
-    supported: true,
+    // Жидкое стекло есть только на iOS 26+ с нативной вью; здесь всегда классика.
+    supported: false,
     renderNative: false,
   };
 }
 
 export interface LiquidGlassProps extends UniversalGlassSurfaceProps {}
 
-/** Включено ли «жидкое стекло»: выбор пользователя, без привязки к платформе. */
+/**
+ * Включено ли «жидкое стекло»: только iOS 26+ (нативная вью UIGlassEffect).
+ * На остальных платформах всегда классическое стекло: аппроксимация бликами
+ * вне iOS выглядела чужеродно и стоила лишних слоёв.
+ */
 export function useLiquidGlass(): boolean {
   const variant = useStore((s) => s.uiVariant);
-  return variant === 'liquid';
+  return variant === 'liquid' && LIQUID_GLASS_RENDER;
 }
 
 /** Универсальное стекло: один слой размытия плюс блики и кромка. */

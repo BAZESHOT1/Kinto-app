@@ -56,7 +56,8 @@ class HttpGatewayTransport : public IGatewayTransport {
   WiFiClientSecure tls_client_;
   /* Один HTTPClient на всё время: keep-alive, без нового TLS-рукопожатия на каждый пакет (куча и задержка). */
   HTTPClient http_;
-  bool open_request(const String &url);
+  /* read_timeout_ms: свой таймаут чтения для коротких запросов (опрос downlink). */
+  bool open_request(const String &url, uint32_t read_timeout_ms = 0);
   /* Восстановление Wi-Fi без потери mesh: редкие попытки на прежнем канале вместо непрерывных скачков по каналам. */
   void wifi_tick(uint32_t now_ms);
   uint8_t wifi_channel_ = 0;
