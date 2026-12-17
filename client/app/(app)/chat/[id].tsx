@@ -119,7 +119,6 @@ import { sendKmeshReadReceipt } from '../../../src/kmesh/v1/runtime';
 import { MessageActionSheet } from '../../../src/components/chat/MessageActionSheet';
 import { ReactionPicker } from '../../../src/components/chat/ReactionPicker';
 import { AttachmentsGallery } from '../../../src/components/chat/AttachmentsGallery';
-import { CommentsSheet, type CommentsPost } from '../../../src/components/chat/CommentsSheet';
 import { HistorySheet } from '../../../src/components/chat/HistorySheet';
 import { ReactorsSheet } from '../../../src/components/chat/ReactorsSheet';
 import { MediaAlbum } from '../../../src/components/chat/MediaAlbum';
@@ -968,7 +967,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     })();
   }, [chatId, draftChatReady, draftEncryption, transportOnline, qc, cachedMessages]);
   const [galleryOpen, setGalleryOpen] = useState(false);
-  const [commentsPost, setCommentsPost] = useState<CommentsPost | null>(null);
   // Листы прозрачности: история правок (своё сообщение) и кто отреагировал.
   const [historyMessage, setHistoryMessage] = useState<{ id: string; text?: string; kind?: string } | null>(null);
   const [reactorsTarget, setReactorsTarget] = useState<{ messageId: string; emoji?: string } | null>(null);
@@ -5145,7 +5143,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       },
       onOpenComments: () => {
         const m = latestMsg();
-        if (m) setCommentsPost({ id: m.id, text: m.text, senderUsername: m.senderUsername, createdAt: m.createdAt, kind: m.kind });
+        // Обсуждение живёт отдельной страницей: пост закреплён сверху,
+        // на ПК она открывается в основной колонке рядом со списком чатов.
+        if (m) router.push(`/chat/${chatId}/comments?post=${m.id}` as never);
       },
       onRetryUpload: () => {
         const m = latestMsg();
@@ -6332,15 +6332,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
         </Modal>
 
         <AttachmentsGallery visible={galleryOpen} messages={allMessages} onClose={() => setGalleryOpen(false)} />
-
-        <CommentsSheet
-          visible={Boolean(commentsPost)}
-          chatId={chatId}
-          post={commentsPost}
-          encryption={(chat as ChatExt | null)?.encryption === 'e2e' ? 'e2e' : 'server'}
-          onClose={() => setCommentsPost(null)}
-          onChanged={() => void chatQuery.refetch()}
-        />
 
         <HistorySheet
           visible={Boolean(historyMessage)}

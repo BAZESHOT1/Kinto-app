@@ -2523,6 +2523,14 @@ export const api = {
   deleteChannelComment: (chatId: string, messageId: string, commentId: string) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}`, { method: 'DELETE' }),
 
+  /* ---- лента ---- */
+  /** Лента постов каналов: opaque-курсор из ответа передаётся обратно как ?cursor=.
+   *  Форма ответа не контрактная: экран /feed нормализует её защитно (feedTypes). */
+  feed: (cursor?: string) =>
+    req<{ items?: unknown[]; posts?: unknown[]; nextCursor?: string | null; cursor?: string | null }>(
+      `/v1/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`,
+    ),
+
   /* ---- esp32 модули ---- */
   pairModule: (input: {
     hardwareId?: string;

@@ -613,6 +613,11 @@ function RealtimeBridge() {
           } else if (event.type === 'koin_balance') {
             // Баланс изменился (чек активирован/возвращён): кошелёк перечитает снимок.
             void qc.invalidateQueries({ queryKey: ['koin'] });
+          } else if (event.type === 'comment_added' || event.type === 'comment_deleted') {
+            // Комментарии под постами каналов: страница комментариев открыта по
+            // (chatId, postId) — перечитываем её точечно, без полной ленты чата.
+            const postId = typeof (event as any).messageId === 'string' ? (event as any).messageId : '';
+            if (postId) void qc.invalidateQueries({ queryKey: ['comments', postId] });
           } else if (event.type === 'message_reaction' || event.type === 'message_edited') {
             const messageId = typeof event.messageId === 'string' ? event.messageId : '';
             const patch = (m: any) => ({

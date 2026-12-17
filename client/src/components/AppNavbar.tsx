@@ -44,10 +44,11 @@ const MOBILE_CAPSULE_BOTTOM_GAP = 6;
 const MOBILE_CAPSULE_PADDING = 6;
 const MOBILE_TAB_GAP = 4;
 const MOBILE_TAB_HEIGHT = MOBILE_CAPSULE_HEIGHT - MOBILE_CAPSULE_PADDING * 2;
-const MOBILE_TAB_ORDER = ['/mini', '/chats', '/settings'];
+const MOBILE_TAB_ORDER = ['/mini', '/feed', '/chats', '/settings'];
 
 const BASE_ITEMS = [
   { key: 'chats', href: '/chats', label: 'Чаты', icon: 'chatbubbles-outline' as const },
+  { key: 'feed', href: '/feed', label: 'Лента', icon: 'newspaper-outline' as const },
   { key: 'mini', href: '/mini', label: 'Mini', icon: 'grid-outline' as const },
   { key: 'settings', href: '/settings', label: 'Настройки', icon: 'settings-outline' as const },
 ];
@@ -123,16 +124,18 @@ export function AppNavbar() {
       ? 'settings'
       : pathname.startsWith('/admin')
         ? 'admin'
-        : pathname.startsWith('/mini')
-          ? 'mini'
-          : pathname.startsWith('/chats') || pathname.startsWith('/chat/')
-            ? 'chats'
-            : '';
+        : pathname.startsWith('/feed')
+          ? 'feed'
+          : pathname.startsWith('/mini')
+            ? 'mini'
+            : pathname.startsWith('/chats') || pathname.startsWith('/chat/')
+              ? 'chats'
+              : '';
 
   /** Переход по разделу: не блокируем его, если раздел уже подсвечен. */
   const navigateTo = (href: string) => {
-    // ПК: боковое меню вертикальное — Чаты, Mini, Настройки; направление нужно только для сдвига.
-    const order = ['/chats', '/mini', '/settings'];
+    // ПК: боковое меню вертикальное — Чаты, Лента, Mini, Настройки; направление нужно только для сдвига.
+    const order = ['/chats', '/feed', '/mini', '/settings'];
     const from = order.findIndex((h) => pathname.startsWith(h) || (h === '/chats' && pathname.startsWith('/chat/')));
     const to = order.indexOf(href);
     if (from >= 0 && to >= 0 && from !== to) setTabDirection(Math.sign(to - from));
@@ -332,19 +335,22 @@ function MobileDock({
 
   const tiles = [
     { id: 'mini', label: 'Mini', icon: 'grid-outline' as const, href: '/mini' },
+    { id: 'feed', label: 'Лента', icon: 'newspaper-outline' as const, href: '/feed' },
     { id: 'chats', label: 'Чаты', icon: 'chatbubbles' as const, href: '/chats', badge: unread },
     { id: 'settings', label: 'Настройки', icon: 'settings-outline' as const, href: '/settings' },
   ];
   const activeId = pathname.startsWith('/mini')
     ? 'mini'
-    : pathname.startsWith('/chats')
-      ? 'chats'
-      : pathname.startsWith('/settings') ||
-          pathname.startsWith('/admin') ||
-          pathname.startsWith('/modules') ||
-          pathname.startsWith('/language')
-        ? 'settings'
-        : '';
+    : pathname.startsWith('/feed')
+      ? 'feed'
+      : pathname.startsWith('/chats')
+        ? 'chats'
+        : pathname.startsWith('/settings') ||
+            pathname.startsWith('/admin') ||
+            pathname.startsWith('/modules') ||
+            pathname.startsWith('/language')
+          ? 'settings'
+          : '';
   const activeIndex = tiles.findIndex((t) => t.id === activeId);
   const tileWidth =
     capsuleWidth > 0
@@ -408,13 +414,18 @@ function MobileDock({
     !pathname.endsWith('/edit') &&
     decodeURIComponent(userMatch?.[1] ?? '').toLowerCase() !== myUsername.toLowerCase();
   const dockVisible =
-    pathname.startsWith('/chats') || pathname.startsWith('/mini') || pathname.startsWith('/settings') || viewingOtherProfile;
+    pathname.startsWith('/chats') ||
+    pathname.startsWith('/feed') ||
+    pathname.startsWith('/mini') ||
+    pathname.startsWith('/settings') ||
+    viewingOtherProfile;
   if (!dockVisible) return null;
 
   const tabIndexOf = (path: string): number => {
     if (path.startsWith('/mini')) return 0;
-    if (path.startsWith('/chats') || path.startsWith('/chat/')) return 1;
-    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/modules') || path.startsWith('/language')) return 2;
+    if (path.startsWith('/feed')) return 1;
+    if (path.startsWith('/chats') || path.startsWith('/chat/')) return 2;
+    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/modules') || path.startsWith('/language')) return 3;
     return -1;
   };
   const navigateTo = (href: string) => {

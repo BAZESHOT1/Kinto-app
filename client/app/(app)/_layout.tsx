@@ -185,6 +185,8 @@ const AppStack = React.memo(function AppStack() {
           options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }}
         />
         <Stack.Screen name="mini" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
+        {/* Лента — корневая вкладка навбара: без свайпа назад и слайда, как Mini/Чаты/Настройки. */}
+        <Stack.Screen name="feed" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Кадр рисует MiniAppHost поверх стека: анимация перехода не нужна и только дёргала бы фон. */}
         <Stack.Screen name="mini-app" options={{ animation: 'none' }} />
         <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />

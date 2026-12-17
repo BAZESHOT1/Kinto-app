@@ -1,106 +1,68 @@
 /**
- * Обсуждение под постом канала.
+ * Обсуждение под постом канала — полноценная страница, а не нижний лист.
  *
- * Комментарии живут отдельно от ленты канала: список приходит из data-слоя
- * (`channelComments`), текст расшифровывается тем же серверным ключом чата.
- * Отправка повторяет путь сообщения: encryptPayload → uploadEnvelope → Hub.
- * Если data-слой ещё не содержит хуков, используется локальный фолбэк на api.
+ * Модель данных: Hub хранит плоский список `post_comments` под конкретным
+ * сообщением канала (без веток, реакций и вложений). Пост показываем карточкой
+ * сверху, комментарии расшифровываем тем же серверным ключом чата.
+ *
+ * Реалтайм: Hub публикует `comment_added`/`comment_deleted`, но корневой
+ * realtime-диспетчер приложения их пока не разбирает, поэтому открытая
+ * страница обновляется опросом `channelComments` (12 с) и по возврату
+ * приложения в foreground; отправленный комментарий вставляется в кэш сразу.
  */
 import React from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   KeyboardAvoidingView as RNKeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { KeyboardAvoidingView as KCKeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
+import { useIsFocused } from '@react-navigation/native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
-import { Avatar } from '../Avatar';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import { SkeletonBlock } from '../skeletons/Skeleton';
-import * as api from '../../data/api';
-import * as queries from '../../data/queries';
-import { humanError } from '../../data/queries';
-import { decryptPayload, downloadObject, encryptPayload, getServerChatKey, uploadEnvelope } from '../../data/chatkit';
-import { fromB64u, storage, toB64 } from '../../crypto/core';
+import { Wallpaper } from '../Wallpaper';
+import { ReactorsSheet } from './ReactorsSheet';
+import { useShellMetrics } from '../AppShell';
 import { useStore } from '../../state/useStore';
+import { syncKv } from '../../storage/kv';
+import * as api from '../../data/api';
+import { humanError, useChannelComments } from '../../data/queries';
+import { decryptEnvelopeAuto, type ViewMessage } from '../../data/messaging';
+import { encryptPayload, getServerChatKey, uploadEnvelope, type MessagePayload } from '../../data/chatkit';
+import { fromB64u, storage } from '../../crypto/core';
+import { CommentBubble } from './comments/CommentBubble';
+import { CommentsComposer } from './comments/CommentsComposer';
+import { PostCard } from './comments/PostCard';
+import { DateChip, DiscussionStart } from './comments/Pills';
+import {
+  commentSearchText,
+  commentsLabel,
+  dayKey,
+  dayLabel,
+  loadCommentBody,
+  type CommentBody,
+  type CommentRow,
+  type ReplyTarget,
+} from './comments/model';
 
-/** Комментарий в том виде, в котором его отдаёт data-слой. */
-export interface ChannelComment {
-  id: string;
-  messageId: string;
-  userId: string;
-  username: string;
-  createdAt: string;
-  objectId?: string | null;
-  nonce?: string;
-  header?: unknown;
-  canDelete?: boolean;
-  /** Расшифрованный текст: data-слой может добавлять его сразу. */
-  text?: string;
-}
+export type { CommentRow } from './comments/model';
 
-/** Пост, под которым открыто обсуждение. */
-export interface CommentsPost {
-  id: string;
-  text?: string;
-  senderUsername: string;
-  createdAt?: string;
-  kind?: string;
-}
-
-export type InviteEncryption = 'server' | 'e2e';
-
-type CommentsResult = {
-  data?: ChannelComment[];
-  isLoading?: boolean;
-  isError?: boolean;
-  error?: unknown;
-  refetch?: () => unknown;
-};
-
-/** Запасной вариант, пока data-слой не отдаёт useChannelComments. */
-function useCommentsFallback(chatId: string, messageId: string, enabled: boolean): CommentsResult {
-  return useQuery<ChannelComment[]>({
-    queryKey: ['channel-comments', chatId, messageId],
-    enabled: enabled && Boolean(chatId) && Boolean(messageId),
-    staleTime: 0,
-    queryFn: async () => {
-      const fn = (api.api as unknown as {
-        channelComments?: (chatId: string, messageId: string) => Promise<ChannelComment[]>;
-      }).channelComments;
-      if (typeof fn !== 'function') throw new Error('Комментарии пока недоступны');
-      const list = await fn(chatId, messageId);
-      return Array.isArray(list) ? list : [];
-    },
-  });
-}
-
-/** Берём хук data-слоя, если он уже появился; иначе — локальный фолбэк. */
-const useComments =
-  (queries as unknown as { useChannelComments?: typeof useCommentsFallback }).useChannelComments ??
-  useCommentsFallback;
-
-/** Кэш расшифрованного текста: objectId → текст (комментарии не меняются). */
-const decryptedCache = new Map<string, string>();
-
-/**
- * Один контроллер клавиатуры: KeyboardProvider в корне приложения.
- * На нативе — KAV из react-native-keyboard-controller (поднимает композер и на
- * Android, где RN KAV без behavior не работает), на web — RN KAV.
- */
-const Avoider: React.ComponentType<any> = Platform.OS === 'web' ? RNKeyboardAvoidingView : KCKeyboardAvoidingView;
+/** Один контроллер клавиатуры: KeyboardProvider в корне приложения. */
+const Avoider: React.ComponentType<any> =
+  Platform.OS === 'web' ? RNKeyboardAvoidingView : KCKeyboardAvoidingView;
 
 /** Текст ошибки: русские сообщения ApiError + собственные понятные причины. */
 function errorText(err: unknown): string {
@@ -109,252 +71,291 @@ function errorText(err: unknown): string {
   return humanError(err);
 }
 
-function parseHeader(value: unknown): Record<string, unknown> {
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value) as unknown;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
-  }
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-function fmtWhen(iso: string): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return '';
-  const now = new Date();
-  const sameDay = date.toDateString() === now.toDateString();
-  if (sameDay) return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-  return date.toLocaleDateString('ru-RU', { day: '2-digit', month: 'short' });
-}
-
-function postPreview(post: CommentsPost | null): string {
-  if (!post) return '';
-  if (post.text) return post.text;
-  return post.kind === 'media' ? 'Вложение' : 'Зашифрованное сообщение';
-}
-
-/**
- * Строка комментария: расшифровывает свой текст сама (кэш по objectId общий),
- * чтобы виртуализированный FlashList не держал батч-расшифровку всего списка.
- */
-const CommentItem = React.memo(function CommentItem({
-  comment,
-  chatId,
-  myUserId,
-  myUsername,
-  isDeleting,
-  onDelete,
-}: {
-  comment: ChannelComment;
-  chatId: string;
-  myUserId: string;
-  myUsername: string;
-  isDeleting: boolean;
-  onDelete: (comment: ChannelComment) => void;
-}) {
-  const theme = useTheme();
-  const [body, setBody] = React.useState<string>(() =>
-    typeof comment.text === 'string' ? comment.text : comment.objectId ? decryptedCache.get(comment.objectId) ?? '' : '',
-  );
-
-  React.useEffect(() => {
-    if (typeof comment.text === 'string') {
-      setBody(comment.text);
-      return undefined;
-    }
-    const objectId = comment.objectId;
-    if (!objectId || !comment.nonce) return undefined;
-    const cached = decryptedCache.get(objectId);
-    if (cached !== undefined) {
-      setBody(cached);
-      return undefined;
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const header = parseHeader(comment.header);
-        const version = typeof header.keyVersion === 'number' ? header.keyVersion : undefined;
-        const { key } = await getServerChatKey(chatId, version);
-        const bytes = await downloadObject(objectId);
-        const payload = bytes ? await decryptPayload(key, toB64(bytes), comment.nonce as string) : null;
-        const value = payload?.text ?? '';
-        decryptedCache.set(objectId, value);
-        if (!cancelled) setBody(value);
-      } catch {
-        if (!cancelled) setBody('');
-      }
-    })().catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [comment.id, comment.text, comment.objectId, comment.nonce, comment.header, chatId]);
-
-  const mine = comment.userId === myUserId || comment.username === myUsername;
-  const removable = comment.canDelete ?? mine;
+function CommentsSkeleton() {
   return (
-    <View style={styles.commentRow}>
-      <Avatar name={comment.username || '?'} size={30} hasModule={false} />
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-          <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>
-            {comment.username}
-          </Text>
-          <Text style={{ color: theme.textDisabled, fontSize: 11 }}>{fmtWhen(comment.createdAt)}</Text>
+    <View style={{ paddingHorizontal: 12, paddingTop: 8, gap: 14 }}>
+      {[0, 1, 2].map((i) => (
+        <View key={i} style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
+          <SkeletonBlock width={32} height={32} radius={16} />
+          <View style={{ flex: 1, gap: 6 }}>
+            <SkeletonBlock width="42%" height={11} radius={5} />
+            <SkeletonBlock width={i % 2 ? '88%' : '72%'} height={10} radius={5} />
+          </View>
         </View>
-        <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 19, marginTop: 1 }}>{body || '…'}</Text>
-      </View>
-      {removable ? (
-        <Pressable
-          onPress={() => onDelete(comment)}
-          disabled={isDeleting}
-          accessibilityRole="button"
-          accessibilityLabel="Удалить комментарий"
-          hitSlop={6}
-          style={({ pressed }) => [styles.deleteBtn, { opacity: isDeleting ? 0.5 : pressed ? 0.6 : 1 }]}
-        >
-          {isDeleting ? (
-            <ActivityIndicator size="small" color={theme.danger} />
-          ) : (
-            <Ionicons name="trash-outline" size={16} color={theme.textDisabled} />
-          )}
-        </Pressable>
-      ) : null}
+      ))}
     </View>
   );
-});
+}
 
-export function CommentsSheet({
-  visible,
+export function CommentsScreen({
   chatId,
-  post,
-  encryption,
-  onClose,
-  onChanged,
+  postId,
+  onBack,
+  onOpenChat,
 }: {
-  visible: boolean;
   chatId: string;
-  post: CommentsPost | null;
-  /** Секретные каналы комментарии не поддерживают. */
-  encryption?: InviteEncryption;
-  onClose: () => void;
-  /** Вызывается после успешной отправки/удаления — обновляет счётчики в ленте. */
-  onChanged?: () => void;
+  postId: string;
+  onBack: () => void;
+  /** Переход в сам чат (кнопки вложений/голосовых в композере). */
+  onOpenChat?: () => void;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  const shell = useShellMetrics();
   const qc = useQueryClient();
+  const focused = useIsFocused();
   const pushToast = useStore((s) => s.pushToast);
   const myUsername = useStore((s) => s.session?.username ?? '');
   const myUserId = useStore((s) => s.session?.userId ?? '');
 
-  const messageId = post?.id ?? '';
-  const secretsOnly = encryption === 'e2e';
-  const open = visible && Boolean(post) && !secretsOnly;
+  /* ------------------------------------------------------------- данные -- */
 
-  const comments = useComments(chatId, messageId, open);
+  const chatQuery = useQuery({
+    queryKey: ['chat', chatId],
+    queryFn: () => api.api.getChat(chatId),
+    staleTime: 30_000,
+    enabled: Boolean(chatId),
+  });
+  const chat = chatQuery.data ?? null;
+  const secretsOnly = chat?.encryption === 'e2e';
+
+  const comments = useChannelComments(chatId, postId, Boolean(postId) && !secretsOnly);
+  // Data-слой может добавить уже расшифрованный `text`; базовый тип Hub его не знает.
+  const list = React.useMemo<CommentRow[]>(() => (comments.data ?? []) as CommentRow[], [comments.data]);
+
+  // Пост уже в кэше ленты после перехода из чата; observer без fetch
+  // перерисовывается на WS-патчи реакций/просмотров.
+  const selectPost = React.useCallback(
+    (rows: ViewMessage[] | undefined) => rows?.find((m) => m.id === postId || m.clientId === postId),
+    [postId],
+  );
+  const feedPost = useQuery<ViewMessage[], Error, ViewMessage | undefined>({
+    queryKey: ['messages', chatId],
+    enabled: false,
+    queryFn: () => qc.getQueryData<ViewMessage[]>(['messages', chatId]) ?? [],
+    select: selectPost,
+  });
+  // Прямая ссылка/перезагрузка web: кэша ленты нет — читаем один конверт.
+  const postQuery = useQuery({
+    queryKey: ['post-card', chatId, postId],
+    enabled: Boolean(chat) && Boolean(postId) && !feedPost.data,
+    staleTime: 20_000,
+    queryFn: async () => {
+      if (!chat) throw new Error('Чат не загружен');
+      const envelope = await api.api.getMessage(chatId, postId);
+      return decryptEnvelopeAuto(envelope, chat, myUsername);
+    },
+  });
+  const post = feedPost.data ?? postQuery.data ?? null;
+
+  const roles = React.useMemo(
+    () => new Map((chat?.members ?? []).map((member) => [member.userId, member.role])),
+    [chat?.members],
+  );
+
+  /* -------------------------------------------------------------- состояние -- */
 
   const [text, setText] = React.useState('');
   const [sending, setSending] = React.useState(false);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
-  const inputRef = React.useRef<TextInput | null>(null);
+  const [reply, setReply] = React.useState<ReplyTarget | null>(null);
+  const [searchOpen, setSearchOpen] = React.useState(false);
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [bodies, setBodies] = React.useState<Record<string, string>>({});
+  const [newCount, setNewCount] = React.useState(0);
+  const [unreadId, setUnreadId] = React.useState<string | null>(null);
+  const [reactors, setReactors] = React.useState<{ emoji?: string } | null>(null);
 
-  const list = comments.data ?? [];
+  const listRef = React.useRef<FlashList<CommentRow>>(null);
+  const nearBottomRef = React.useRef(true);
+  const newCountRef = React.useRef(0);
+  const prevLenRef = React.useRef(0);
+  const seenInitRef = React.useRef(false);
+  const seenKey = `sg:comments-seen:${postId}`;
 
-  // Расшифровка — в CommentItem (поэлементно, с общим кэшем по objectId).
+  const handleDecoded = React.useCallback((id: string, body: CommentBody) => {
+    const value = commentSearchText(body);
+    setBodies((prev) => (prev[id] === value ? prev : { ...prev, [id]: value }));
+  }, []);
 
-  // При открытии другого поста очищаем недописанный текст.
+  // Поиск по тексту: расшифровываем недостающие комментарии фоном (общий кэш).
   React.useEffect(() => {
-    if (!visible) {
-      setText('');
-      setSending(false);
-      setDeletingId(null);
-    }
-  }, [visible, messageId]);
-
-  async function refresh() {
-    // Реальный хук data-слоя ключует список как ['comments', messageId],
-    // локальный фолбэк — ['channel-comments', chatId, messageId]: читаем/инвалидируем оба.
-    const readCount = () =>
-      qc.getQueryData<ChannelComment[]>(['comments', messageId])?.length ??
-      qc.getQueryData<ChannelComment[]>(['channel-comments', chatId, messageId])?.length;
-    const before = readCount() ?? list.length;
-    await Promise.resolve(comments.refetch?.()).catch(() => undefined);
-    void qc.invalidateQueries({ queryKey: ['comments', messageId] });
-    void qc.invalidateQueries({ queryKey: ['channel-comments', chatId, messageId] });
-    const nowCount = readCount();
-    if (nowCount !== undefined && nowCount !== before) {
-      // Число комментариев изменилось: ленту за шитом не трогаем целиком —
-      // правим счётчик поста прямо в кэше сообщений. onChanged (refetch у родителя) —
-      // только если кэша сообщений нет и править нечего.
-      if (qc.getQueryData(['messages', chatId]) != null) {
-        qc.setQueryData<Array<{ id: string; commentsCount?: number }>>(['messages', chatId], (old) =>
-          old ? old.map((m) => (m.id === messageId ? { ...m, commentsCount: nowCount } : m)) : old,
-        );
-      } else {
-        onChanged?.();
+    const q = searchQuery.trim();
+    if (!q) return undefined;
+    let cancelled = false;
+    for (const comment of list) {
+      if (comment.text !== undefined) {
+        handleDecoded(comment.id, { text: comment.text });
+        continue;
       }
+      if (bodies[comment.id] !== undefined) continue;
+      void loadCommentBody(comment, chatId)
+        .then((body) => {
+          if (!cancelled) handleDecoded(comment.id, body);
+        })
+        .catch(() => undefined);
     }
-  }
+    return () => {
+      cancelled = true;
+    };
+    // bodies намеренно не в зависимостях: догрузка не должна перезапускать проход.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, list, chatId, handleDecoded]);
+
+  const filtered = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (comment) =>
+        comment.username.toLowerCase().includes(q) ||
+        (bodies[comment.id] ?? comment.text ?? '').toLowerCase().includes(q),
+    );
+  }, [list, searchQuery, bodies]);
+
+  const count = comments.data ? list.length : post?.commentsCount ?? 0;
+
+  // Первый непрочитанный: позиция по времени последнего открытия страницы.
+  React.useEffect(() => {
+    if (!list.length || seenInitRef.current || searchOpen) return;
+    seenInitRef.current = true;
+    let lastSeen = 0;
+    try {
+      lastSeen = syncKv.getNumber(seenKey, 0);
+    } catch {
+      lastSeen = 0;
+    }
+    const index = lastSeen ? list.findIndex((c) => Date.parse(c.createdAt) > lastSeen) : -1;
+    if (index > 0) {
+      setUnreadId(list[index].id);
+      setTimeout(() => {
+        try {
+          listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.15 });
+        } catch {
+          /* список ещё не разложен — остаёмся сверху */
+        }
+      }, 120);
+    }
+    try {
+      syncKv.setNumber(seenKey, Date.parse(list[list.length - 1].createdAt) || Date.now());
+    } catch {
+      /* хранилище недоступно — непрочитанные просто не запомнятся */
+    }
+  }, [list, seenKey, searchOpen]);
+
+  // Новые комментарии из опроса: внизу следуем за лентой, иначе показываем пилюлю.
+  React.useEffect(() => {
+    const prev = prevLenRef.current;
+    prevLenRef.current = list.length;
+    if (prev === 0 || list.length <= prev || searchOpen) return;
+    const diff = list.length - prev;
+    if (nearBottomRef.current) {
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+    } else {
+      newCountRef.current += diff;
+      setNewCount(newCountRef.current);
+    }
+  }, [list.length, searchOpen]);
+
+  const refetch = comments.refetch;
+  React.useEffect(() => {
+    if (!focused || secretsOnly) return undefined;
+    const timer = setInterval(() => {
+      if (useStore.getState().transportOnline) void refetch();
+    }, 12_000);
+    return () => clearInterval(timer);
+  }, [focused, secretsOnly, refetch]);
+
+  React.useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void refetch();
+    });
+    return () => sub.remove();
+  }, [refetch]);
+
+  const onScroll = React.useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    nearBottomRef.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 120;
+    if (nearBottomRef.current && newCountRef.current) {
+      newCountRef.current = 0;
+      setNewCount(0);
+    }
+  }, []);
+
+  /* --------------------------------------------------------- отправка/удаление -- */
+
+  const patchCount = React.useCallback(
+    (next: number) => {
+      qc.setQueryData<ViewMessage[]>(['messages', chatId], (old) =>
+        old ? old.map((m) => (m.id === postId ? { ...m, commentsCount: next } : m)) : old,
+      );
+      qc.setQueryData<ViewMessage | undefined>(['post-card', chatId, postId], (old) =>
+        old ? { ...old, commentsCount: next } : old,
+      );
+    },
+    [qc, chatId, postId],
+  );
 
   async function onSend() {
     const body = text.trim();
-    if (!body || sending || !post) return;
+    if (!body || sending) return;
     setSending(true);
     try {
       const keys = await storage.loadKeys();
       if (!keys) throw new Error('Нет ключей устройства');
-      const chat = await api.api.getChat(chatId);
-      if (chat.encryption === 'e2e') throw new Error('Обсуждения недоступны для секретных каналов');
+      const freshChat = chat ?? (await api.api.getChat(chatId));
+      if (freshChat.encryption === 'e2e') throw new Error('Обсуждения недоступны для секретных каналов');
       const { key, version } = await getServerChatKey(chatId);
-      const { ciphertext, nonce } = await encryptPayload(key, { text: body });
+      // Отдельной ветки ответов Hub не хранит: в тексте остаётся упоминание
+      // автора (поймут все клиенты), а снимок цитаты едет рядом в payload.
+      const payloadText = reply ? `@${reply.username}, ${body}` : body;
+      const payload = {
+        text: payloadText,
+        ...(reply ? { reply: { username: reply.username, text: reply.text } } : {}),
+      };
+      const { ciphertext, nonce } = await encryptPayload(key, payload as MessagePayload);
       const uploaded = await uploadEnvelope(fromB64u(ciphertext));
-      const create = (api.api as unknown as {
-        createChannelComment?: (
-          chatId: string,
-          messageId: string,
-          body: { objectId: string; nonce: string; header: unknown },
-        ) => Promise<unknown>;
-      }).createChannelComment;
-      if (typeof create !== 'function') throw new Error('Комментарии пока недоступны');
-      await create(chatId, post.id, {
+      const created = await api.api.createChannelComment(chatId, postId, {
         objectId: uploaded.objectId,
         nonce,
         header: { scheme: 'server', keyVersion: version, nonce },
       });
+      const row: CommentRow = {
+        ...created,
+        localBody: { text: body, ...(reply ? { reply } : {}) },
+      };
+      qc.setQueryData<CommentRow[]>(['comments', postId], (old) => (old ? [...old, row] : [row]));
+      patchCount(list.length + 1);
       setText('');
-      await refresh();
+      setReply(null);
+      nearBottomRef.current = true;
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+      // Сверяем с сервером в фоне: это же снимает error-состояние после успешной отправки.
+      void refetch();
       pushToast({ kind: 'success', message: 'Комментарий отправлен' });
-    } catch (e: unknown) {
-      pushToast({ kind: 'error', message: errorText(e) });
+    } catch (error) {
+      pushToast({ kind: 'error', message: errorText(error) });
     } finally {
       setSending(false);
     }
   }
 
-  async function doDelete(comment: ChannelComment) {
+  async function doDelete(comment: CommentRow) {
     setDeletingId(comment.id);
     try {
-      const remove = (api.api as unknown as {
-        deleteChannelComment?: (chatId: string, messageId: string, commentId: string) => Promise<unknown>;
-      }).deleteChannelComment;
-      if (typeof remove !== 'function') throw new Error('Удаление пока недоступно');
-      await remove(chatId, post?.id ?? messageId, comment.id);
-      await refresh();
+      await api.api.deleteChannelComment(chatId, postId, comment.id);
+      qc.setQueryData<CommentRow[]>(['comments', postId], (old) => old?.filter((c) => c.id !== comment.id));
+      patchCount(Math.max(0, list.length - 1));
+      void refetch();
       pushToast({ kind: 'success', message: 'Комментарий удалён' });
-    } catch (e: unknown) {
-      pushToast({ kind: 'error', message: errorText(e) });
+    } catch (error) {
+      pushToast({ kind: 'error', message: errorText(error) });
     } finally {
       setDeletingId(null);
     }
   }
 
-  // Стабильный обработчик для memo-строк FlashList: всегда зовёт свежий doDelete через ref.
-  const doDeleteRef = React.useRef<(comment: ChannelComment) => Promise<void>>(async () => undefined);
+  const doDeleteRef = React.useRef<(comment: CommentRow) => Promise<void>>(async () => undefined);
   doDeleteRef.current = doDelete;
-  const confirmDelete = React.useCallback((comment: ChannelComment) => {
+  const confirmDelete = React.useCallback((comment: CommentRow) => {
     if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
       if (window.confirm('Удалить комментарий?')) void doDeleteRef.current(comment);
       return;
@@ -365,227 +366,297 @@ export function CommentsSheet({
     ]);
   }, []);
 
-  const renderComment = React.useCallback(
-    ({ item }: { item: ChannelComment }) => (
-      <CommentItem
-        comment={item}
-        chatId={chatId}
-        myUserId={myUserId}
-        myUsername={myUsername}
-        isDeleting={deletingId === item.id}
-        onDelete={confirmDelete}
-      />
-    ),
-    [chatId, myUserId, myUsername, deletingId, confirmDelete],
+  const handleReply = React.useCallback((comment: CommentRow, body: string) => {
+    setReply({ username: comment.username, text: body });
+  }, []);
+
+  const openChatHint = (what: string) =>
+    pushToast({
+      kind: 'info',
+      message: `${what} отправляются в чате`,
+      actionLabel: 'Открыть чат',
+      action: onOpenChat ?? onBack,
+    });
+
+  const canSend = Boolean(text.trim()) && !sending && !secretsOnly;
+  const countText =
+    searchOpen && searchQuery.trim()
+      ? `Найдено: ${filtered.length}`
+      : count > 0
+        ? commentsLabel(count)
+        : 'Комментарии';
+
+  /* ---------------------------------------------------------------- разметка -- */
+
+  const header = (
+    <View style={styles.header}>
+      <Glass radius={999} fill={GLASS_FILL_BUTTON} intensity={64} style={styles.headerBtn}>
+        <Pressable
+          onPress={onBack}
+          accessibilityRole="button"
+          accessibilityLabel="Назад"
+          style={({ pressed }) => [styles.headerBtnPress, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Ionicons name="chevron-back" size={20} color={theme.textPrimary} />
+        </Pressable>
+      </Glass>
+      <Glass radius={999} fill={GLASS_FILL_BUTTON} intensity={64} style={styles.countPill}>
+        <Text style={[styles.countText, { color: theme.textPrimary }]} numberOfLines={1}>
+          {countText}
+        </Text>
+      </Glass>
+      {secretsOnly ? (
+        <View style={styles.headerBtn} />
+      ) : (
+        <Glass radius={999} fill={GLASS_FILL_BUTTON} intensity={64} style={styles.headerBtn}>
+          <Pressable
+            onPress={() => {
+              if (searchOpen) {
+                setSearchQuery('');
+              } else {
+                newCountRef.current = 0;
+                setNewCount(0);
+              }
+              setSearchOpen(!searchOpen);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={searchOpen ? 'Закрыть поиск' : 'Поиск по комментариям'}
+            style={({ pressed }) => [styles.headerBtnPress, { opacity: pressed ? 0.6 : 1 }]}
+          >
+            <Ionicons name={searchOpen ? 'close' : 'search'} size={19} color={theme.textPrimary} />
+          </Pressable>
+        </Glass>
+      )}
+    </View>
   );
 
-  const canSend = !secretsOnly && Boolean(post) && Boolean(text.trim()) && !sending;
+  const searchBar = searchOpen ? (
+    <Glass radius={14} fill={GLASS_FILL_BUTTON} intensity={64} style={styles.searchPill}>
+      <Ionicons name="search" size={16} color={theme.textDisabled} />
+      <TextInput
+        autoFocus
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        placeholder="Поиск по комментариям"
+        placeholderTextColor={theme.textSecondary}
+        accessibilityLabel="Поиск по комментариям"
+        style={[styles.searchInput, { color: theme.textPrimary }]}
+        returnKeyType="search"
+      />
+      {searchQuery ? (
+        <Pressable
+          onPress={() => setSearchQuery('')}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Очистить поиск"
+        >
+          <Ionicons name="close" size={15} color={theme.textSecondary} />
+        </Pressable>
+      ) : null}
+    </Glass>
+  ) : null;
+
+  const empty = (
+    <View style={styles.empty}>
+      <Ionicons
+        name={searchQuery ? 'search-outline' : 'chatbubbles-outline'}
+        size={28}
+        color={theme.textDisabled}
+      />
+      <Text style={{ color: theme.textSecondary, fontSize: 13.5, fontWeight: '600' }}>
+        {searchQuery ? 'Ничего не найдено' : 'Пока нет комментариев'}
+      </Text>
+      <Text style={{ color: theme.textDisabled, fontSize: 12, textAlign: 'center' }}>
+        {searchQuery
+          ? 'Попробуйте другой запрос или имя автора.'
+          : 'Напишите первым — обсуждение появится под постом.'}
+      </Text>
+    </View>
+  );
 
   return (
-    <Modal visible={visible && Boolean(post)} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.root}>
-        <Pressable
-          style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay }]}
-          onPress={onClose}
-          accessibilityRole="button"
-          accessibilityLabel="Закрыть обсуждение"
-        />
+    <View style={styles.root}>
+      <Wallpaper image={chat?.background ?? null} bleed />
+      <View style={[styles.page, { paddingTop: shell.paddingTop }]}>
+        {header}
+        {searchBar}
+        {!searchOpen ? (
+          <>
+            {post?.createdAt ? <DateChip label={dayLabel(post.createdAt)} /> : null}
+            <View style={styles.postWrap}>
+              <PostCard
+                post={post}
+                chat={chat}
+                chatId={chatId}
+                loading={!post && (postQuery.isLoading || chatQuery.isLoading)}
+                onReact={(emoji) => setReactors({ emoji })}
+              />
+            </View>
+            <DiscussionStart />
+          </>
+        ) : null}
+
         <Avoider
           behavior={Platform.OS === 'web' ? undefined : 'padding'}
           keyboardVerticalOffset={Platform.OS === 'web' ? 0 : Platform.OS === 'ios' ? 24 : 0}
-          style={styles.keyboardWrap}
+          style={{ flex: 1 }}
         >
-          <MotiView
-            from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 46, scale: 0.98 }}
-            animate={{ opacity: 1, translateY: 0, scale: 1 }}
-            transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-            style={[styles.sheet, { backgroundColor: theme.surfaceElevated, borderColor: theme.line, ...theme.shadow }]}
-          >
-            <View style={styles.grabber}>
-              <View style={{ width: 38, height: 4, borderRadius: 2, backgroundColor: theme.line }} />
+          {secretsOnly ? (
+            <View style={styles.secret}>
+              <Ionicons name="lock-closed" size={20} color={theme.warning} />
+              <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18, flex: 1 }}>
+                Обсуждения недоступны для секретных каналов.
+              </Text>
             </View>
-
-            <View style={styles.head}>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }} numberOfLines={1}>
-                  Обсуждение
-                </Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
-                  {list.length ? `${list.length} ${plural(list.length, 'комментарий', 'комментария', 'комментариев')}` : 'Под постом'}
-                </Text>
-              </View>
-              <Pressable
-                onPress={onClose}
-                accessibilityRole="button"
-                accessibilityLabel="Закрыть"
-                hitSlop={8}
-                style={({ pressed }) => [styles.close, { backgroundColor: pressed ? theme.surfacePressed : theme.surface }]}
-              >
-                <Ionicons name="close" size={18} color={theme.textSecondary} />
-              </Pressable>
-            </View>
-
-            {post ? (
-              <View style={[styles.post, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>
-                  {post.senderUsername}
-                </Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }} numberOfLines={3}>
-                  {postPreview(post)}
-                </Text>
-              </View>
-            ) : null}
-
-            {secretsOnly ? (
-              <View style={styles.secret}>
-                <Ionicons name="lock-closed" size={18} color={theme.warning} />
-                <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18, flex: 1 }}>
-                  Обсуждения недоступны для секретных каналов.
-                </Text>
-              </View>
-            ) : (
-              <>
+          ) : (
+            <>
+              <View style={{ flex: 1, minHeight: 0 }}>
                 {comments.isLoading ? (
-                  <View style={[styles.list, { gap: 12, paddingVertical: 8 }]}>
-                      {[0, 1, 2].map((i) => (
-                        <View key={i} style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
-                          <SkeletonBlock width={30} height={30} radius={15} />
-                          <View style={{ flex: 1, gap: 6 }}>
-                            <SkeletonBlock width="42%" height={11} radius={5} />
-                            <SkeletonBlock width={i % 2 ? '88%' : '72%'} height={10} radius={5} />
-                          </View>
-                        </View>
-                      ))}
-                    </View>
-                  ) : comments.isError ? (
-                    <View style={[styles.list, { paddingVertical: 16, gap: 8, alignItems: 'center' }]}>
-                      <Text style={{ color: theme.danger, fontSize: 13, textAlign: 'center' }}>
-                        {errorText(comments.error)}
-                      </Text>
-                      <Pressable
-                        onPress={() => void refresh()}
-                        accessibilityRole="button"
-                        accessibilityLabel="Повторить загрузку комментариев"
-                        style={({ pressed }) => [
-                          styles.retry,
-                          { borderColor: theme.line, backgroundColor: pressed ? theme.surfacePressed : theme.surface },
-                        ]}
-                      >
-                        <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>Повторить</Text>
-                      </Pressable>
-                    </View>
-                  ) : list.length === 0 ? (
-                    <View style={[styles.list, styles.empty]}>
-                      <Ionicons name="chatbubbles-outline" size={26} color={theme.textDisabled} />
-                      <Text style={{ color: theme.textSecondary, fontSize: 13.5, fontWeight: '600' }}>Пока нет комментариев</Text>
-                      <Text style={{ color: theme.textDisabled, fontSize: 12, textAlign: 'center' }}>
-                        Напишите первым — обсуждение появится под постом.
-                      </Text>
-                    </View>
-                  ) : (
-                    <FlashList
-                      data={list}
-                      estimatedItemSize={64}
-                      getItemType={() => 'comment'}
-                      keyExtractor={(c) => c.id}
-                      renderItem={renderComment}
-                      style={styles.list}
-                      contentContainerStyle={{ paddingVertical: 6 }}
-                      keyboardShouldPersistTaps="handled"
-                      showsVerticalScrollIndicator={false}
-                    />
-                  )}
-
-                <View style={[styles.composer, { borderTopColor: theme.line }]}>
-                  <TextInput
-                    ref={inputRef}
-                    value={text}
-                    onChangeText={setText}
-                    multiline
-                    placeholder="Комментарий"
-                    placeholderTextColor={theme.textSecondary}
-                    accessibilityLabel="Текст комментария"
-                    maxLength={2000}
-                    style={[
-                      styles.input,
-                      { backgroundColor: theme.surface, color: theme.textPrimary, borderColor: theme.line },
-                    ]}
+                  <CommentsSkeleton />
+                ) : comments.isError ? (
+                  <View style={styles.state}>
+                    <Text style={{ color: theme.danger, fontSize: 13, textAlign: 'center' }}>
+                      {errorText(comments.error)}
+                    </Text>
+                    <Pressable
+                      onPress={() => void refetch()}
+                      accessibilityRole="button"
+                      accessibilityLabel="Повторить загрузку комментариев"
+                      style={({ pressed }) => [
+                        styles.retry,
+                        {
+                          borderColor: theme.line,
+                          backgroundColor: pressed ? theme.surfacePressed : theme.surface,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>Повторить</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <FlashList
+                    ref={listRef}
+                    data={filtered}
+                    estimatedItemSize={92}
+                    keyExtractor={(item) => item.id}
+                    renderItem={({ item, index }) => {
+                      const prev = filtered[index - 1];
+                      // Первый комментарий дня: не дублируем чип, если пост уже показал эту дату.
+                      const firstOfDay = prev
+                        ? dayKey(prev.createdAt) !== dayKey(item.createdAt)
+                        : searchOpen || !post?.createdAt || dayKey(post.createdAt) !== dayKey(item.createdAt);
+                      return (
+                        <CommentBubble
+                          comment={item}
+                          chatId={chatId}
+                          role={roles.get(item.userId)}
+                          myUserId={myUserId}
+                          myUsername={myUsername}
+                          deleting={deletingId === item.id}
+                          dateLabel={firstOfDay ? dayLabel(item.createdAt) : null}
+                          unread={item.id === unreadId}
+                          searchQuery={searchQuery}
+                          onDelete={confirmDelete}
+                          onReply={handleReply}
+                          onDecoded={handleDecoded}
+                        />
+                      );
+                    }}
+                    ListEmptyComponent={empty}
+                    contentContainerStyle={styles.listContent}
+                    onScroll={onScroll}
+                    scrollEventThrottle={64}
+                    keyboardShouldPersistTaps="handled"
+                    showsVerticalScrollIndicator={false}
                   />
+                )}
+                {newCount > 0 ? (
                   <Pressable
-                    onPress={() => void onSend()}
-                    disabled={!canSend}
+                    onPress={() => {
+                      newCountRef.current = 0;
+                      setNewCount(0);
+                      listRef.current?.scrollToEnd({ animated: true });
+                    }}
                     accessibilityRole="button"
-                    accessibilityLabel="Отправить комментарий"
-                    style={({ pressed }) => [
-                      styles.send,
-                      { backgroundColor: theme.accent, opacity: !canSend ? 0.45 : pressed ? 0.85 : 1 },
-                    ]}
+                    accessibilityLabel="Показать новые комментарии"
+                    style={[styles.newPill, { backgroundColor: theme.accent }]}
                   >
-                    {sending ? (
-                      <ActivityIndicator size="small" color={theme.onAccent} />
-                    ) : (
-                      <Ionicons name="paper-plane" size={16} color={theme.onAccent} />
-                    )}
+                    <Ionicons name="arrow-down" size={13} color={theme.onAccent} />
+                    <Text style={{ color: theme.onAccent, fontSize: 12, fontWeight: '800' }}>
+                      Новые · {newCount}
+                    </Text>
                   </Pressable>
-                </View>
-              </>
-            )}
-          </MotiView>
+                ) : null}
+              </View>
+              <CommentsComposer
+                text={text}
+                onChangeText={setText}
+                onSend={() => void onSend()}
+                sending={sending}
+                canSend={canSend}
+                myUsername={myUsername}
+                reply={reply}
+                onCancelReply={() => setReply(null)}
+                onAttach={() => openChatHint('Вложения')}
+                onMic={() => openChatHint('Голосовые')}
+                bottomInset={shell.insets.bottom}
+              />
+            </>
+          )}
         </Avoider>
       </View>
-    </Modal>
+
+      <ReactorsSheet
+        visible={Boolean(reactors)}
+        chatId={chatId}
+        messageId={postId}
+        emoji={reactors?.emoji}
+        onClose={() => setReactors(null)}
+      />
+    </View>
   );
 }
 
-function plural(n: number, one: string, few: string, many: string): string {
-  const mod10 = n % 10;
-  const mod100 = n % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
-  return many;
-}
-
 const styles = StyleSheet.create({
-  root: { flex: 1, justifyContent: 'flex-end', alignItems: 'center' },
-  keyboardWrap: { width: '100%', maxWidth: 560, justifyContent: 'flex-end' },
-  sheet: {
-    width: '100%',
-    maxHeight: '86%',
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    borderWidth: 1,
-    borderBottomWidth: 0,
-    paddingHorizontal: 12,
-    paddingBottom: Platform.OS === 'ios' ? 22 : 12,
-    paddingTop: 6,
-  },
-  grabber: { alignItems: 'center', paddingVertical: 6 },
-  head: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 2, paddingBottom: 8 },
-  close: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
-  post: { borderRadius: 12, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 8, gap: 2 },
-  secret: {
+  root: { flex: 1 },
+  page: { flex: 1, width: '100%', maxWidth: 760, alignSelf: 'center' },
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingVertical: 26,
-    paddingHorizontal: 8,
-  },
-  list: { maxHeight: 420, minHeight: 120, marginTop: 4 },
-  commentRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 9, paddingVertical: 7, paddingHorizontal: 2 },
-  deleteBtn: { width: 30, height: 30, alignItems: 'center', justifyContent: 'center' },
-  empty: { alignItems: 'center', gap: 6, paddingVertical: 26, paddingHorizontal: 18 },
-  retry: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 6 },
-  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, borderTopWidth: 1, paddingTop: 9, marginTop: 2 },
-  input: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 16,
+    gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 9,
-    minHeight: 40,
-    maxHeight: 110,
-    textAlignVertical: 'top',
-    fontSize: 14.5,
+    paddingTop: 6,
+    paddingBottom: 6,
   },
-  send: { width: 40, height: 40, borderRadius: 999, alignItems: 'center', justifyContent: 'center' },
+  headerBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
+  headerBtnPress: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  countPill: { flex: 1, height: 36, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14 },
+  countText: { fontSize: 13.5, fontWeight: '800' },
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 12,
+    marginBottom: 4,
+    paddingHorizontal: 12,
+    minHeight: 40,
+  },
+  searchInput: { flex: 1, fontSize: 14, paddingVertical: 7 },
+  postWrap: { paddingHorizontal: 12, paddingTop: 2 },
+  listContent: { paddingHorizontal: 12, paddingTop: 4, paddingBottom: 20 },
+  empty: { alignItems: 'center', gap: 6, paddingVertical: 30, paddingHorizontal: 18 },
+  state: { alignItems: 'center', gap: 8, paddingVertical: 26, paddingHorizontal: 18 },
+  retry: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 6 },
+  secret: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 26, paddingHorizontal: 16 },
+  newPill: {
+    position: 'absolute',
+    alignSelf: 'center',
+    bottom: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
 });
