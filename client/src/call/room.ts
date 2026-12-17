@@ -30,6 +30,16 @@ export type CallParticipantView = {
   modMuted: boolean;
 };
 
+/** Активный видеотрек демонстрации экрана: свой или удалённый. */
+export type ScreenShareTrackInfo = {
+  /** Видеотрек экрана (web: MediaStreamTrack). */
+  track: MediaStreamTrack;
+  /** true — показывает мой экран. */
+  local: boolean;
+  participantId: string;
+  participantName: string;
+};
+
 export type CallRoomHandle = {
   setMuted: (muted: boolean) => Promise<void>;
   setSpeaker: (on: boolean) => Promise<void>;
@@ -39,6 +49,16 @@ export type CallRoomHandle = {
   getAudioRoutes: () => Promise<AudioRoute[]>;
   getAudioRoute: () => string;
   setAudioRoute: (id: string) => Promise<boolean>;
+  /**
+   * Включить/выключить демонстрацию экрана. Web публикует видеотрек экрана в комнату;
+   * на iOS/Android это не поддерживается и промис отклоняется с 'native_unsupported'.
+   */
+  setScreenShare: (on: boolean) => Promise<void>;
+  /**
+   * Подписка на видеотрек демонстрации экрана (свой или удалённый). Колбэк получает
+   * null, когда показывать больше нечего. Возвращает функцию отписки.
+   */
+  onScreenShareTrack: (cb: (info: ScreenShareTrackInfo | null) => void) => () => void;
   disconnect: () => Promise<void>;
 };
 
@@ -88,12 +108,16 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   const prefs = getAudioPrefs();
   // Ограничения захвата микрофона: WebRTC NS/AEC/AGC. Режим «Авто» включает NS (режим выбирает обработчик),
   // «Выкл» выключает. AGC на телефонах дополнительно включается ползунком усиления > 125 %.
+  // web/Windows: браузерный APM + voiceIsolation (Chromium; Safari/Firefox неизвестное ограничение игнорируют).
+  // iOS/Android: Android отдаёт NS/AEC/AGC в WebRTC APM, iOS создаёт аудиотрек без ограничений,
+  // но AVAudioSession mode=voiceChat включает системную обработку голоса.
   const micConstraints = (p: typeof prefs) => ({
     echoCancellation: p.echoCancellation,
     noiseSuppression: effectiveNoiseSuppression(p),
     autoGainControl: callFlag('agc1') || effectiveAgc(p, Platform.OS !== 'web'),
-    // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows: на телефонах WebRTC их не знает.
-    ...(Platform.OS === 'web' ? { voiceIsolation: effectiveNoiseSuppression(p), channelCount: 1, sampleRate: 48000 } : null),
+    // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows:
+    // на телефонах WebRTC их не знает. ideal, а не exact: иначе моно-микрофон или 44.1 кГц дают OverconstrainedError.
+    ...(Platform.OS === 'web' ? { voiceIsolation: effectiveNoiseSuppression(p), channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 } } : null),
     ...(p.micDeviceId ? { deviceId: p.micDeviceId } : null),
   });
   if (callFlag('lkdebug')) {
@@ -124,6 +148,25 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     room.remoteParticipants.forEach((p) => list.push(view(p, false)));
     opts.onParticipants(list);
   };
+
+  // Демонстрация экрана: активные видеотреки экрана. Приоритет у своего (превью),
+  // иначе показываем последнего удалённого участника, который начал демонстрацию.
+  const screenTracks = new Map<string, ScreenShareTrackInfo>();
+  const screenListeners = new Set<(info: ScreenShareTrackInfo | null) => void>();
+  const localScreenKey = 'local';
+  const currentScreen = (): ScreenShareTrackInfo | null =>
+    screenTracks.get(localScreenKey) ?? Array.from(screenTracks.values()).pop() ?? null;
+  const emitScreen = () => {
+    const cur = currentScreen();
+    screenListeners.forEach((cb) => cb(cur));
+  };
+  const setScreenTrack = (key: string, info: ScreenShareTrackInfo | null) => {
+    const existed = screenTracks.delete(key);
+    if (info) screenTracks.set(key, info);
+    if (existed || info) emitScreen();
+  };
+  let localScreenTrack: MediaStreamTrack | null = null;
+  let wantScreenShare = false;
 
   // Адаптивный Opus под качество сети: плохо — ниже битрейт и DTX, хорошо — полный битрейт.
   const applyBitrate = (level: CallQualityLevel) => {
@@ -171,8 +214,24 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   };
 
   room
-    .on(RoomEvent.TrackSubscribed, (track) => { attach(track); emit(); })
-    .on(RoomEvent.TrackUnsubscribed, (track) => { detach(track); emit(); })
+    .on(RoomEvent.TrackSubscribed, (track, _pub, p) => {
+      attach(track);
+      // Удалённая демонстрация экрана: отдаём видеотрек на просмотр (web рисует <video>).
+      if (track.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
+        setScreenTrack(p.identity, {
+          track: track.mediaStreamTrack,
+          local: false,
+          participantId: p.identity,
+          participantName: p.name || p.identity,
+        });
+      }
+      emit();
+    })
+    .on(RoomEvent.TrackUnsubscribed, (track, _pub, p) => {
+      detach(track);
+      if (track.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) setScreenTrack(p.identity, null);
+      emit();
+    })
     .on(RoomEvent.ParticipantConnected, (p) => {
       // Громкость, выставленная ранее, действует и после переподключения собеседника.
       const v = volumes.get(p.identity) ?? getSavedVolume(p.identity);
@@ -191,7 +250,11 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
       }
       emit();
     })
-    .on(RoomEvent.ParticipantDisconnected, emit)
+    .on(RoomEvent.ParticipantDisconnected, (p) => {
+      // Ушедший участник больше не показывает экран.
+      setScreenTrack(p.identity, null);
+      emit();
+    })
     .on(RoomEvent.ActiveSpeakersChanged, emit)
     .on(RoomEvent.TrackMuted, emit)
     .on(RoomEvent.TrackUnmuted, emit)
@@ -281,6 +344,62 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   }
   emit();
 
+  // Локальная демонстрация экрана: захват экрана браузера и публикация видеотрека.
+  // На iOS/Android getDisplayMedia нет — честно отклоняем, интерфейс покажет «недоступно».
+  const stopLocalScreenShare = async () => {
+    wantScreenShare = false;
+    const track = localScreenTrack;
+    if (!track) {
+      setScreenTrack(localScreenKey, null);
+      return;
+    }
+    localScreenTrack = null;
+    setScreenTrack(localScreenKey, null);
+    try {
+      await room.localParticipant.unpublishTrack(track, true);
+    } catch {
+      /* публикации могло ещё не быть */
+    }
+    try { track.stop(); } catch { /* уже остановлен */ }
+  };
+  const startLocalScreenShare = async () => {
+    if (Platform.OS !== 'web') throw new Error('native_unsupported');
+    if (localScreenTrack) return;
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!md?.getDisplayMedia) throw new Error('screen_share_unsupported');
+    wantScreenShare = true;
+    const stream = await md.getDisplayMedia({ video: true, audio: false });
+    const track = stream.getVideoTracks()[0];
+    // Пока браузер выбирал экран, пользователь мог передумать.
+    if (!wantScreenShare || !track) {
+      stream.getTracks().forEach((t) => t.stop());
+      if (!track) throw new Error('screen_share_no_track');
+      return;
+    }
+    localScreenTrack = track;
+    // Кнопка «остановить» самого браузера завершает трек — снимаем публикацию и состояние.
+    track.addEventListener('ended', () => { void stopLocalScreenShare(); });
+    try {
+      await room.localParticipant.publishTrack(track, { source: Track.Source.ScreenShare, name: 'screen' });
+    } catch (e) {
+      if (localScreenTrack === track) localScreenTrack = null;
+      setScreenTrack(localScreenKey, null);
+      try { track.stop(); } catch { /* уже остановлен */ }
+      throw e;
+    }
+    if (localScreenTrack !== track) {
+      // Остановили во время публикации: не оставляем висящий видеотрек в комнате.
+      await room.localParticipant.unpublishTrack(track, true).catch(() => undefined);
+      return;
+    }
+    setScreenTrack(localScreenKey, {
+      track,
+      local: true,
+      participantId: room.localParticipant.identity,
+      participantName: room.localParticipant.name || room.localParticipant.identity,
+    });
+  };
+
   return {
     setMuted: async (muted) => {
       wantMuted = muted;
@@ -301,11 +420,28 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
     getAudioRoutes: () => listAudioRoutes(),
     getAudioRoute: () => getAudioRoute(),
     setAudioRoute: (id) => setAudioRoute(id),
+    setScreenShare: async (on) => {
+      if (on) await startLocalScreenShare();
+      else await stopLocalScreenShare();
+    },
+    onScreenShareTrack: (cb) => {
+      // Видеоэкран рисует только web; на телефонах RTCView для этого не подключён.
+      if (Platform.OS !== 'web') return () => undefined;
+      screenListeners.add(cb);
+      const cur = currentScreen();
+      if (cur) cb(cur);
+      return () => {
+        screenListeners.delete(cb);
+      };
+    },
     disconnect: async () => {
       volumes.clear();
       stopPrefsWatch?.();
       stopQuality?.();
       stopRouteWatch();
+      await stopLocalScreenShare().catch(() => undefined);
+      screenListeners.clear();
+      screenTracks.clear();
       audioEls.forEach((el) => el.remove());
       audioEls.clear();
       await room.disconnect().catch(() => undefined);

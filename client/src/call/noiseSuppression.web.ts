@@ -2,21 +2,27 @@
  * Обработка голоса микрофона для web и Windows (Electron).
  *
  * Режимы шумоподавления (см. noiseControl.ts):
- *   «Шум»   — агрессивно: RNNoise (WASM-ворклет) + жёсткий гейт + срез гула, если ворклет недоступен;
+ *   «Шум»   — агрессивно: RNNoise (WASM-ворклет) + остаточный гейт + срез гула и EQ/компрессия;
  *   «Голос»  — бережно: студийная цепочка (фильтр гула, присутствие, мягкая компрессия) без гейта;
  *   «Выкл»   — только усиление микрофона и мягкое насыщение;
  *   «Авто»   — режим выбирается по уровню фона (RMS с анализатора): тихо → «Голос», шумно → «Шум».
  *
  * Цепочка: источник → (сухая ветка | ветка обработки) → сумма → компенсация → усиление → насыщение → выход.
- * В ветке обработки параллельно стоят два входа: через RNNoise (режим «Шум») и напрямую (режим «Голос»).
- * Если WebAudio недоступен или инициализация упала — звонок идёт без обработки.
+ * В ветке обработки: RNNoise (только «Шум») → ФВЧ → гейт → EQ → компрессор → лимитер.
+ * Гейт управляется VAD с удержанием 250 мс, чтобы не срезать атаки слов; после RNNoise он мягкий
+ * (добирает остатки), без RNNoise — жёсткий. Если WebAudio недоступен или инициализация упала —
+ * звонок идёт без обработки.
  */
 import type { TrackProcessor, Track } from 'livekit-client';
-import { getAudioPrefs, useAudioPrefs } from './audioPrefs';
-import { createAmbientFloor, resolveNoiseMode, rms16, useNoiseControl, type ActiveNoiseMode } from './noiseControl';
+import { effectiveNoiseMode, getAudioPrefs, useAudioPrefs } from './audioPrefs';
+import { createAmbientFloor, resolveNoiseMode, useNoiseControl, type ActiveNoiseMode } from './noiseControl';
 
-const METER_MS = 500;
-const GATE_HANG_MS = 300;
+/** Как часто меряем фон/VAD. 50 мс хватает для удержания онсетов и почти не стоит CPU. */
+const METER_MS = 50;
+/** Удержание гейта после речи: слово не обрывается на затухании. */
+const GATE_HANG_MS = 250;
+/** Пути ворклета: сначала корень сайта (Expo public), затем относительный (подпапка хостинга). */
+const WORKLET_PATHS = ['/rnnoise-worklet.js', 'rnnoise-worklet.js'];
 
 export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null {
   if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return null;
@@ -28,6 +34,8 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
   const ambient = createAmbientFloor();
   let activeMode: ActiveNoiseMode = 'noise';
   let gateHang = 0;
+  /** Шумовой фон для VAD: обновляется только на неречевых кадрах, чтобы монолог не «поднял» порог. */
+  let vadFloor = 120;
   let publishAt = 0;
   let dry: GainNode | null = null;
   let wet: GainNode | null = null;
@@ -46,20 +54,22 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
     if (!dry || !wet || !preNr || !voiceIn || !hp || !boom || !presence || !air || !comp || !limiter || !gate) return;
     const noise = mode === 'noise';
     const voice = mode === 'voice';
-    const studio = getAudioPrefs().voiceChain;
+    const prefs = getAudioPrefs();
+    const studio = prefs.voiceChain;
     dry.gain.value = mode === 'off' ? 1 : 0;
     wet.gain.value = mode === 'off' ? 0 : 1;
     // RNNoise стоит в этой же ветке последовательно (если загрузился); гейт добирает агрессивность без него.
     preNr.gain.value = noise ? 1 : 0;
     voiceIn.gain.value = voice ? 1 : 0;
-    hp.frequency.value = noise ? 100 : 90;
+    hp.frequency.value = noise ? 110 : 90;
     boom.gain.value = noise ? -4 : studio ? -2.5 : 0;
     presence.gain.value = noise ? 2.5 : studio ? 2 : 0;
-    air.gain.value = noise ? 2 : studio ? 1.5 : 0;
+    air.gain.value = noise ? 1.5 : studio ? 1.5 : 0;
     comp.threshold.value = noise ? -30 : studio ? -26 : 0;
     comp.ratio.value = noise ? 4 : studio ? 3 : 1;
     limiter.threshold.value = noise ? -2 : -3;
-    gate.gain.value = 1;
+    // Вне «Шума» гейт всегда открыт; в «Шуме» его ведёт VAD-таймер ниже.
+    if (!noise) gate.gain.setTargetAtTime(1, ctx?.currentTime ?? 0, 0.02);
   };
 
   const processor = {
@@ -103,18 +113,28 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       limiter.attack.value = 0.001;
       limiter.release.value = 0.08;
 
-      // RNNoise (10 мс кадров 48 кГц) грузится отдельным ворклетом; нет его — агрессивный режим держится на гейте.
+      // RNNoise (10 мс кадров при 48 кГц) грузится отдельным ворклетом из public. Нет его — агрессивный
+      // режим держится на гейте. Пробуем два пути: абсолютный и относительный.
       let rnnoise: AudioWorkletNode | null = null;
       try {
-        if (typeof AudioWorkletNode !== 'undefined') {
-          await c.audioWorklet.addModule('/rnnoise-worklet.js');
-          rnnoise = new AudioWorkletNode(c, 'NoiseSuppressorWorklet');
-          hasRnnoise = true;
+        if (typeof AudioWorkletNode !== 'undefined' && c.audioWorklet) {
+          let moduleLoaded = false;
+          for (const path of WORKLET_PATHS) {
+            try {
+              await c.audioWorklet.addModule(path);
+              moduleLoaded = true;
+              break;
+            } catch {
+              /* пробуем следующий путь */
+            }
+          }
+          if (moduleLoaded) rnnoise = new AudioWorkletNode(c, 'NoiseSuppressorWorklet');
         }
       } catch {
         rnnoise = null;
-        hasRnnoise = false;
       }
+      hasRnnoise = rnnoise !== null;
+      if (!hasRnnoise) console.warn('[call] RNNoise worklet unavailable, falling back to gate');
 
       const sum = c.createGain();
       source.connect(dry).connect(sum);
@@ -122,7 +142,8 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       if (rnnoise) preNr.connect(rnnoise).connect(hp);
       else preNr.connect(hp);
       source.connect(voiceIn).connect(hp);
-      hp.connect(boom).connect(presence).connect(air).connect(comp).connect(limiter).connect(gate).connect(wet).connect(sum);
+      // Гейт — сразу после RNNoise/ФВЧ, до EQ и компрессора: компрессор не поднимает остатки шума.
+      hp.connect(gate).connect(boom).connect(presence).connect(air).connect(comp).connect(limiter).connect(wet).connect(sum);
 
       // Компенсация после компрессии (+4 дБ) и ползунок громкости микрофона (0–200 %) в конце цепочки:
       // он масштабирует готовый сигнал, а не упирается в компрессор. Насыщение (tanh) вместо жёсткого клиппа.
@@ -142,41 +163,44 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       sum.connect(makeup).connect(gain).connect(sat).connect(dest);
 
       nodes.push(analyser, dry, wet, preNr, voiceIn, gate, hp, boom, presence, air, comp, limiter, sum, makeup, gain, sat, ...(rnnoise ? [rnnoise] : []));
-      applyMode(resolveNoiseMode(getAudioPrefs().noiseMode, ambient.get(), activeMode));
+      const requestedMode = (): ActiveNoiseMode => {
+        const p = getAudioPrefs();
+        return resolveNoiseMode(effectiveNoiseMode(p), ambient.get(), activeMode);
+      };
+      activeMode = requestedMode();
+      applyMode(activeMode);
 
       unsubscribe = useAudioPrefs.subscribe((st, prev) => {
         if (st.micGain !== prev.micGain) gain.gain.value = st.micGain;
-        if (st.noiseMode !== prev.noiseMode || st.voiceChain !== prev.voiceChain) {
-          activeMode = resolveNoiseMode(st.noiseMode, ambient.get(), activeMode);
+        if (st.noiseMode !== prev.noiseMode || st.noiseSuppression !== prev.noiseSuppression || st.voiceChain !== prev.voiceChain) {
+          activeMode = requestedMode();
           applyMode(activeMode);
         }
       });
 
-      // Индикатор фона и авто-режим: RMS с анализатора раз в полсекунды.
+      // Индикатор фона, авто-режим и VAD гейта: RMS с анализатора раз в 50 мс.
       const buf = new Float32Array(analyser.fftSize);
       meterTimer = setInterval(() => {
-        if (!ctx) return;
+        if (!ctx || !gate) return;
         analyser.getFloatTimeDomainData(buf);
         let sumSq = 0;
         for (let i = 0; i < buf.length; i += 1) sumSq += buf[i] * buf[i];
         const frameRms = Math.sqrt(sumSq / buf.length) * 32768;
         const floor = ambient.push(frameRms);
-        const next = resolveNoiseMode(getAudioPrefs().noiseMode, floor, activeMode);
+        const next = requestedMode();
         if (next !== activeMode) {
           activeMode = next;
           applyMode(activeMode);
         }
-        // Гейт работает только в агрессивном режиме (и только когда RNNoise нет: с ним гейт не нужен).
-        const g = gate;
-        if (!g) return;
-        if (activeMode === 'noise' && !hasRnnoise) {
-          const threshold = Math.max(55, floor * 2.2);
-          if (frameRms >= threshold) gateHang = GATE_HANG_MS;
-          else gateHang = Math.max(0, gateHang - METER_MS);
-          const target = gateHang > 0 ? 1 : 0.12;
-          g.gain.setTargetAtTime(target, ctx.currentTime, target > g.gain.value ? 0.02 : 0.08);
-        } else {
-          g.gain.setTargetAtTime(1, ctx.currentTime, 0.02);
+        // VAD: речь заметно громче фона. Удержание 250 мс не даёт гейту щёлкать на слогах.
+        // Порог считается по отдельному фону, который не растёт от самой речи.
+        const speech = frameRms >= Math.max(80, vadFloor * 2);
+        if (!speech) vadFloor = frameRms < vadFloor ? vadFloor * 0.8 + frameRms * 0.2 : Math.min(8000, vadFloor * 1.01);
+        gateHang = speech ? GATE_HANG_MS : Math.max(0, gateHang - METER_MS);
+        if (activeMode === 'noise') {
+          // С RNNoise гейт только добирает остатки (−6 дБ в паузах), без него — давит жёстко.
+          const target = gateHang > 0 ? 1 : hasRnnoise ? 0.5 : 0.12;
+          gate.gain.setTargetAtTime(target, ctx.currentTime, target > gate.gain.value ? 0.015 : 0.1);
         }
         const now = Date.now();
         if (now - publishAt >= 1000) {
@@ -211,6 +235,7 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       source = null;
       dry = wet = preNr = voiceIn = gate = null;
       hp = boom = presence = air = comp = limiter = null;
+      hasRnnoise = false;
       processor.processedTrack = undefined;
       useNoiseControl.getState().reset();
     },

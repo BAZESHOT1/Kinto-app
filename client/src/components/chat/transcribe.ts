@@ -203,6 +203,11 @@ export async function transcribeVoice(item: ViewMessage, onProgress?: Transcribe
 
   const format = classifyFormat(opened.mime || item.file?.mime || '', opened.name || item.file?.name || '', opened.bytes);
   if (!format) throw new TranscribeError('unavailable', TRANSCRIBE_UNAVAILABLE_MSG);
+  // Пустой WAV (один заголовок) распознаватель принимает за «тишину» и отвечает no-speech:
+  // честнее сказать сразу, что звука нет.
+  if (format.ext === 'wav' && opened.bytes.length <= 44) {
+    throw new TranscribeError('failed', 'В голосовом нет звука для расшифровки.');
+  }
 
   // Файловый режим распознавателя ест только файл: пишем байты во временный кэш (как voicePlayback).
   const FS = await import('expo-file-system');
@@ -320,7 +325,12 @@ function recognizeFile(path: string, format: VoiceFileFormat, lang?: string): Pr
         audioSource: {
           uri: path,
           audioChannels: format.audioChannels,
-          audioEncoding: speech()?.AudioEncodingAndroid?.ENCODING_PCM_16BIT ?? 2,
+          // Кодировку задаём только для несжатого WAV: для mp3/ogg/m4a распознаватель
+          // сам разбирает контейнер, а ложный PCM_16BIT заставлял его читать сжатые
+          // байты как отсчёты (мусор → «речь не распознана»).
+          ...(format.ext === 'wav'
+            ? { audioEncoding: speech()?.AudioEncodingAndroid?.ENCODING_PCM_16BIT ?? 2 }
+            : {}),
           sampleRate: format.sampleRate,
         },
       });

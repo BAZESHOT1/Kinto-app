@@ -67,6 +67,11 @@ export function effectiveNoiseSuppression(prefs: AudioPrefs): boolean {
   return prefs.noiseSuppression && noiseSuppressionOn(prefs.noiseMode);
 }
 
+/** Фактический режим обработки: общий выключатель «Шумоподавление» сильнее выбора режима. */
+export function effectiveNoiseMode(prefs: AudioPrefs): NoiseMode {
+  return prefs.noiseSuppression ? prefs.noiseMode : 'off';
+}
+
 // Загрузка сохранённых значений при старте (best-effort: до загрузки действуют значения по умолчанию).
 void Promise.resolve(kv.get(KEY))
   .then((raw) => {

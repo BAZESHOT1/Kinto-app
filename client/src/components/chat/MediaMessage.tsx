@@ -970,7 +970,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
   /* Расшифровка голосового: squircle-кнопка справа в строке длительности/скорости,
      результат — раскрывающийся текст под карточкой. Видна только у готовых голосовых
      (не во время передачи по kMesh/сети); ошибки расшифровки не трогают воспроизведение. */
-  const showTranscribe = !transfer && Boolean(item.file?.id);
+  const showTranscribe = !transfer && Boolean(item.file?.id) && item.file?.id !== 'pending';
   const transcriptKey = transcriptCacheKey(item);
   const [transcript, setTranscript] = React.useState<TranscribeResult | null>(() => getCachedTranscript(transcriptKey));
   const [transcribeBusy, setTranscribeBusy] = React.useState<TranscribeProgress['stage'] | null>(null);
@@ -1059,6 +1059,9 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
   const runTranscribe = React.useCallback(() => {
     if (transcribeRunRef.current) return;
     transcribeRunRef.current = true;
+    // Чат фиксируем ДО ожидания: если пользователь уйдёт в другой чат, расшифровка
+    // не должна уехать туда (activeChat на момент ответа уже другой).
+    const chatIdAtStart = useStore.getState().activeChat?.id;
     setTranscribeError(null);
     setTranscriptCopied(false);
     setDownloadPct(undefined);
@@ -1073,10 +1076,9 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
         // (e2e — transcript_e2e_local_only, клиент туда и не стучится), только если
         // серверного текста ещё не было. Ошибка глушится: локальный кэш уже сохранён.
         if (useStore.getState().transportOnline && item.scheme !== 'e2e' && !item.transcript?.text) {
-          const activeChatId = useStore.getState().activeChat?.id;
-          if (activeChatId) {
+          if (chatIdAtStart && item.id) {
             void api.api
-              .postMessageTranscript(activeChatId, item.id, {
+              .postMessageTranscript(chatIdAtStart, item.id, {
                 text: result.text.slice(0, 20_000),
                 ...(result.lang ? { lang: result.lang } : {}),
               })
@@ -1090,7 +1092,14 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
       } catch (e) {
         if (currentTranscriptKeyRef.current !== transcriptKey) return;
         setTranscribeErrorRetry(!(e instanceof TranscribeError && e.code === 'unavailable'));
-        setTranscribeError(e instanceof TranscribeError ? e.message : 'Расшифровка не удалась. Попробуйте ещё раз.');
+        // Не-TranscribeError раньше прятался за общей фразой: показываем его текст, иначе причину не видно.
+        setTranscribeError(
+          e instanceof TranscribeError
+            ? e.message
+            : e instanceof Error && e.message
+              ? `Расшифровка не удалась: ${e.message}`
+              : 'Расшифровка не удалась. Попробуйте ещё раз.',
+        );
       } finally {
         transcribeRunRef.current = false;
         setTranscribeBusy(null);

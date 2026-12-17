@@ -2186,10 +2186,18 @@ export async function openMessageFile(
   opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
 ): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
-  if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
-    const bytes = await meshVoiceToWav(vm.file.data, vm.file.name);
-    opts.onProgress?.(1);
-    return { bytes, mime: 'audio/wav', name: vm.file.name };
+  if (vm.file.mime === MESH_VOICE_MIME) {
+    // Голосовое ещё докачивается по kMesh (заглушка без data) или data потеряна:
+    // честный null. Раньше отсюда уходил сетевой запрос за несуществующим объектом
+    // 'pending' и карточка становилась «битой» ещё до прихода тела.
+    if (!vm.file.data) {
+      if (!vm.file.id || vm.file.id === 'pending') return null;
+      // Объектное вложение с mesh-mime (старые записи): идём обычным сетевым путём ниже.
+    } else {
+      const bytes = await meshVoiceToWav(vm.file.data, vm.file.name);
+      opts.onProgress?.(1);
+      return { bytes, mime: 'audio/wav', name: vm.file.name };
+    }
   }
   const report = opts.onProgress;
   // Сетевой путь даёт 0…0.9, расшифровка и mesh-докачка добирают остаток.

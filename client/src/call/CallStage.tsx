@@ -92,27 +92,54 @@ export function CallStage({
         {isDirect ? (
           <>
             <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
-              <View
-                style={{
-                  borderRadius: 999,
-                  padding: 5,
-                  borderWidth: remoteSpeaking ? 3 : 0,
-                  borderColor: theme.accent,
-                  shadowColor: theme.accent,
-                  shadowOpacity: remoteSpeaking ? 0.45 : 0,
-                  shadowRadius: 18,
-                  shadowOffset: { width: 0, height: 0 },
-                }}
-              >
-                <Avatar name={title} avatar={avatar} size={150} />
-              </View>
+              {screenShare.active ? (
+                // Личный звонок: демонстрация экрана заменяет область видео/аватара.
+                <View
+                  style={{
+                    width: '100%',
+                    maxWidth: 720,
+                    flex: 1,
+                    borderRadius: 24,
+                    overflow: 'hidden',
+                    borderWidth: 1,
+                    borderColor: theme.accent,
+                    backgroundColor: '#07070C',
+                  }}
+                >
+                  {screenShare.viewer ?? (
+                    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                      <Ionicons name="desktop-outline" size={30} color="rgba(255,255,255,0.55)" />
+                      <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11.5 }}>
+                        {screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Область демонстрации'}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ) : (
+                <View
+                  style={{
+                    borderRadius: 999,
+                    padding: 5,
+                    borderWidth: remoteSpeaking ? 3 : 0,
+                    borderColor: theme.accent,
+                    shadowColor: theme.accent,
+                    shadowOpacity: remoteSpeaking ? 0.45 : 0,
+                    shadowRadius: 18,
+                    shadowOffset: { width: 0, height: 0 },
+                  }}
+                >
+                  <Avatar name={title} avatar={avatar} size={150} />
+                </View>
+              )}
               <Text numberOfLines={2} style={{ color: theme.textPrimary, fontSize: 30, fontWeight: '800', textAlign: 'center', letterSpacing: -0.4 }}>
                 {title}
               </Text>
               <Text style={{ color: connected ? theme.textSecondary : theme.warning, fontSize: 17, fontWeight: '700', fontVariant: ['tabular-nums'] }}>
                 {status}
               </Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 12.5, opacity: 0.8 }}>Аудиозвонок · защищён</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 12.5, opacity: 0.8 }}>
+                {screenShare.active ? (screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Вы показываете экран') : 'Аудиозвонок · защищён'}
+              </Text>
             </View>
             <View style={{ gap: 18 }}>
               <View style={{ flexDirection: 'row', justifyContent: 'center', gap: 26 }}>
@@ -178,7 +205,9 @@ export function CallStage({
                   <Text style={{ flex: 1, color: theme.textPrimary, fontSize: 13.5, fontWeight: '800' }} numberOfLines={1}>
                     {screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Вы показываете экран'}
                   </Text>
-                  <CallRoundButton icon="stop-circle" label="Остановить демонстрацию" onPress={onToggleScreenShare} theme={theme} size={34} />
+                  {screenShare.viewerName ? null : (
+                    <CallRoundButton icon="stop-circle" label="Остановить демонстрацию" onPress={onToggleScreenShare} theme={theme} size={34} />
+                  )}
                 </View>
                 <View
                   style={{

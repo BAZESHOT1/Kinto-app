@@ -71,13 +71,27 @@ async function pickReachableServer(): Promise<string | undefined> {
 
 const fmt = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
-/**
- * Ожидаемый видеоконтракт комнаты звонка (владелец room.ts может ещё не добавить).
- * UI проверяет наличие методов и честно пишет «недоступно», пока их нет.
- */
-type ScreenShareRoomApi = CallRoomHandle & {
-  setScreenShare?: (on: boolean) => Promise<void>;
-};
+/** Видео демонстрации экрана. Только web: на телефонах отдельный RTCView не подключён. */
+function ScreenShareVideo({ track }: { track: MediaStreamTrack | null }) {
+  const ref = React.useRef<HTMLVideoElement | null>(null);
+  React.useEffect(() => {
+    const el = ref.current;
+    if (!el || Platform.OS !== 'web' || !track) return undefined;
+    el.srcObject = new MediaStream([track]);
+    void el.play().catch(() => undefined);
+    return () => {
+      el.srcObject = null;
+    };
+  }, [track]);
+  if (Platform.OS !== 'web' || !track) return null;
+  return React.createElement('video', {
+    ref,
+    autoPlay: true,
+    playsInline: true,
+    muted: true,
+    style: { width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#07070C' },
+  });
+}
 
 export function CallHost() {
   const session = useCallStore((st) => st.session);
@@ -138,6 +152,7 @@ function ActiveCall({ session }: { session: CallSession }) {
   const [error, setError] = React.useState('');
   const loraCallRef = React.useRef(false);
   const roomRef = React.useRef<CallRoomHandle | null>(null);
+  const unbindScreenRef = React.useRef<(() => void) | null>(null);
   const meshRef = React.useRef<MeshVoiceHandle | null>(null);
   const callIdRef = React.useRef('');
   // Постоянный голосовой топик группы: звонок не создаётся, комната принадлежит топику.
@@ -159,6 +174,8 @@ function ActiveCall({ session }: { session: CallSession }) {
       if (connectedAtRef.current) playCallLeave();
       setPhase('ended');
       const id = callIdRef.current;
+      unbindScreenRef.current?.();
+      unbindScreenRef.current = null;
       await roomRef.current?.disconnect();
       roomRef.current = null;
       meshRef.current?.stop();
@@ -193,9 +210,31 @@ function ActiveCall({ session }: { session: CallSession }) {
   // звонок не завершается, а переподключается с новым токеном.
   const rejoinRef = React.useRef<() => void>(() => undefined);
   const rejoiningRef = React.useRef(false);
+
+  // Демонстрация экрана: подписка на видеотрек комнаты (свой или удалённый).
+  // CallStage получает готовый viewer, а Sharer остаётся подсвечен именем в панели.
+  const bindScreenShare = React.useCallback((room: CallRoomHandle) => {
+    unbindScreenRef.current?.();
+    unbindScreenRef.current = null;
+    setScreenShare({ supported: Platform.OS === 'web', active: false });
+    if (Platform.OS !== 'web') return;
+    unbindScreenRef.current = room.onScreenShareTrack((info) => {
+      if (!info) {
+        setScreenShare((s) => (s.active ? { supported: true, active: false } : s));
+        return;
+      }
+      setScreenShare({
+        supported: true,
+        active: true,
+        viewerName: info.local ? undefined : info.participantName,
+        viewer: <ScreenShareVideo track={info.track} />,
+      });
+    });
+  }, []);
+
   const joinWith = React.useCallback(
-    (url: string, token: string) =>
-      joinCallRoom({
+    async (url: string, token: string) => {
+      const room = await joinCallRoom({
         url,
         token,
         onParticipants: (list) => !closedRef.current && setParticipants(list),
@@ -211,9 +250,12 @@ function ActiveCall({ session }: { session: CallSession }) {
           }
           setPhase(p);
         },
-      }),
+      });
+      bindScreenShare(room);
+      return room;
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [leave],
+    [leave, bindScreenShare],
   );
   rejoinRef.current = () => {
     if (rejoiningRef.current || closedRef.current || meshMode) {
@@ -466,32 +508,44 @@ function ActiveCall({ session }: { session: CallSession }) {
     await roomRef.current?.setAudioRoute(id).catch(() => undefined);
   };
 
-  // Демонстрация экрана: UI готов, видеотреки публикует комната звонка.
-  // Пока room.ts не отдаёт setScreenShare, честно сообщаем об этом (web умеет это
-  // нативно через LiveKit; на iOS/Android нужен RTCView и отдельный трек).
+  // Демонстрация экрана: web публикует видеотрек экрана через room.setScreenShare,
+  // на iOS/Android захвата экрана нет — честно показываем «недоступно».
   const toggleScreenShare = async () => {
     if (screenShare.active) {
-      const room = roomRef.current as ScreenShareRoomApi | null;
+      const room = roomRef.current;
       try {
-        await room?.setScreenShare?.(false);
+        await room?.setScreenShare(false);
       } catch { /* ниже вернём состояние */ }
-      setScreenShare((s) => ({ ...s, active: false }));
+      // Удалённую демонстрацию остановить нельзя — оставляем её на экране.
+      setScreenShare((s) => (s.viewerName ? s : { supported: true, active: false }));
       return;
     }
     if (Platform.OS !== 'web') {
       setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана доступна только в веб-версии и на ПК' });
       return;
     }
-    const room = roomRef.current as ScreenShareRoomApi | null;
-    if (!room?.setScreenShare) {
-      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана: звонок ещё не подключил видеотреки' });
+    const room = roomRef.current;
+    if (!room) {
+      setScreenShare({ supported: false, active: false, reason: 'Демонстрация экрана: звонок ещё не подключён' });
       return;
     }
     try {
       await room.setScreenShare(true);
-      setScreenShare({ supported: true, active: true });
-    } catch {
-      setScreenShare({ supported: true, active: false, reason: 'Не удалось начать демонстрацию экрана' });
+      // viewer мог уже прийти из onScreenShareTrack — не затираем его.
+      setScreenShare((s) => ({ ...s, supported: true, active: true, reason: undefined }));
+    } catch (e) {
+      const code = e instanceof Error ? e.message : String(e);
+      setScreenShare({
+        supported: true,
+        active: false,
+        reason: /native_unsupported/.test(code)
+          ? 'Демонстрация экрана доступна только в веб-версии и на ПК'
+          : /NotAllowed|Permission/i.test(code)
+            ? 'Разрешите доступ к экрану в браузере'
+            : /screen_share_unsupported/.test(code)
+              ? 'Браузер не поддерживает демонстрацию экрана'
+              : 'Не удалось начать демонстрацию экрана',
+      });
     }
   };
 

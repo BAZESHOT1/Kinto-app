@@ -686,7 +686,13 @@ export async function sendTextViaData(chatId: string, text: string, clientId?: s
 
 /** Тексты длиннее идут сжатыми и по частям. */
 export const LONG_TEXT_CHARS = 500;
-const PART_BYTES = 900;
+/**
+ * Размер части длинного тела. 3600 Б: data 4800 симв. base64 + JSON остаётся в лимите
+ * запроса туннеля (6 КБ), а голосовое Codec2 1300 на минуту едет 4 частями вместо 12.
+ * Каждая часть — отдельный круг «модуль → шлюз → Hub → ответ», поэтому число кругов
+ * важнее размера пакета. Держать согласованным с MESH_PART_BYTES Hub (services/hub/src/meshLong.ts).
+ */
+const PART_BYTES = 3600;
 /** Какие части Hub уже подтвердил: повторная попытка продолжает с места обрыва. */
 const sentParts = new Map<string, Set<number>>();
 

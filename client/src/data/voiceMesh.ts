@@ -28,7 +28,7 @@ export const MESH_VOICE_MIME = 'audio/codec2';
  * Opus 6 (кадр 40 мс, 30 байт): 750 Б/с; 60 с = 45 000 Б → base64url 60 000 симв. → deflate ≈ 45 КБ
  *   → ~237 сегментов: оценка проходит впритык, но peer-кадр дублирует data в file и files,
  *   поэтому точная проверка по факту упаковки честно откажет — длинное Opus-голосовое идёт шлюзом.
- * Шлюз (mesh-part) тянет оба: 160 частей × 900 Б = 144 КБ deflate (Codec2 60 с ≈ 12 частей, Opus 6 60 с ≈ 50).
+ * Шлюз (mesh-part) тянет оба: 160 частей × 3600 Б = 576 КБ deflate (Codec2 60 с ≈ 4 части, Opus 6 60 с ≈ 17).
  * Старые записи Opus 6/12 и Codec2 3200 по-прежнему декодируются по имени файла: кодек новой записи
  * выбирается по пути, а не фиксирован.
  *
@@ -89,12 +89,14 @@ const MARK_OF = { 700: 1, 1300: 2, 3200: 3, 12000: 4, 6000: 5 } as const;
 const NAME_OF: Record<string, string> = { '1': 'voice-kmesh.c2', '2': 'voice-kmesh-1300.c2', '3': 'voice-kmesh-3200.c2', '4': 'voice-kmesh-12000.c2', '5': 'voice-kmesh-6000.c2' };
 
 export const meshVoiceText = (data: string, seconds: number, name?: string): string =>
-  `${MESH_VOICE_MARK}${MARK_OF[voiceRate(name)]}:${seconds}:${data}`;
+  `${MESH_VOICE_MARK}${MARK_OF[voiceRate(name)]}:${Math.max(1, Math.min(MESH_VOICE_SECONDS, Math.round(seconds) || 1))}:${data}`;
 
 /** Строка очереди kMesh → части голосового сообщения. null — это обычный текст. */
 export function parseMeshVoiceText(text: string): { name: string; seconds: number; data: string } | null {
-  const m = /^\u0001c2v([12345]):(\d{1,2}):([A-Za-z0-9_-]+)$/.exec(text);
-  return m ? { name: NAME_OF[m[1]!]!, seconds: Number(m[2]) || 1, data: m[3]! } : null;
+  const m = /^\u0001c2v([12345]):(\d{1,2}):([A-Za-z0-9_-]+)$/.exec((text ?? '').trim());
+  if (!m) return null;
+  const seconds = Math.max(1, Math.min(MESH_VOICE_SECONDS, Number(m[2]) || 1));
+  return { name: NAME_OF[m[1]!]!, seconds, data: m[3]! };
 }
 
 /** RMS-пики каждые ~100 мс (1600 отсчётов @16 кГц), после левеллера; в конце записи ужимаются до ≤80 значений. */

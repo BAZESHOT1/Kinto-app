@@ -84,6 +84,8 @@ export function backoffDelayMs(
  *    и служебные отметки (view/receipt/typing).
  */
 export function priorityForPath(path: string, method = 'GET'): MeshPriority {
+  // Тело длинного сообщения/голосового по открытию: это действие пользователя, а не bulk.
+  if (/^\/v1\/chats\/[^/?]+\/messages\/[^/?]+\/mesh-part(\?|$)/.test(path)) return MESH_PRIORITY.high;
   if (/mesh-(file|part)/.test(path) || /\/objects\/[^/]+\/mesh-part/.test(path)) {
     return MESH_PRIORITY.low;
   }

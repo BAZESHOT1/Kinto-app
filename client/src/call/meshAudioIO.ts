@@ -33,9 +33,15 @@ export function createMeshAudioIO(): MeshAudioIO {
       // Контекст на 16 кГц: браузер сам ресемплирует микрофон и вывод.
       ctx = new AC({ sampleRate: 16000 });
       // Те же настройки микрофона, что у звонка: NS/AEC/AGC из «Звука звонка», а не жёстко включённые.
+      // Моно — обязательно для голосового кодека; ideal не ломает стерео-микрофоны.
       const prefs = getAudioPrefs();
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: prefs.echoCancellation, noiseSuppression: effectiveNoiseSuppression(prefs), autoGainControl: prefs.autoGainControl },
+        audio: {
+          echoCancellation: prefs.echoCancellation,
+          noiseSuppression: effectiveNoiseSuppression(prefs),
+          autoGainControl: prefs.autoGainControl,
+          channelCount: { ideal: 1 },
+        },
       });
       // Захват умер сам (трэк завершён ОС/браузером, отключён микрофон): вызывающий решает, что это прерывание.
       if (onInterrupted) {

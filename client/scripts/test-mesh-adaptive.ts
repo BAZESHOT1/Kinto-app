@@ -43,6 +43,7 @@ assert.equal(priorityForPath('/v1/chats/abc/messages'), MESH_PRIORITY.high, 'и�
 assert.equal(priorityForPath('/v1/chats/abc/mesh-envelope', 'POST'), MESH_PRIORITY.high, 'отправка сообщения — HIGH');
 assert.equal(priorityForPath('/v1/chats/abc/mesh-file/part?i=1'), MESH_PRIORITY.low, 'кусок файла — LOW');
 assert.equal(priorityForPath('/v1/objects/xyz/mesh-part?i=1'), MESH_PRIORITY.low, 'кусок объекта — LOW');
+assert.equal(priorityForPath('/v1/chats/abc/messages/m1/mesh-part?i=1'), MESH_PRIORITY.high, 'тело длинного сообщения по открытию — HIGH');
 assert.equal(priorityForPath('/v1/presence/abc'), MESH_PRIORITY.lowest, 'presence — LOWEST');
 assert.equal(priorityForPath('/v1/chats'), MESH_PRIORITY.lowest, 'список чатов — LOWEST');
 assert.equal(priorityForPath('/v1/calls/active'), MESH_PRIORITY.lowest, 'активный звонок — LOWEST');

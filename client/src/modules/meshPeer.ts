@@ -360,8 +360,9 @@ export async function handlePeerEnvelope(env: DataEnvelope): Promise<void> {
  * Текст, E2E-чат: шлюз пробуется mesh-text'ом (Hub отвечает 409 e2e_chat — шифровать нечем),
  *   дальше пир кадром под ключом чата. Поведение не меняем.
  * Голосовое, серверный чат: шлюз (маркер → mesh-part частями, Hub превращает в медиа) → пир,
- *   ЕСЛИ голосовое влезает в peer-бюджет сегментов. Не влезает и шлюз недоступен/отказал —
+ *   ЕСЛИ голосовое влезает в peer-бюджет сегментов. Не влезает и шлюза нет вообще —
  *   MeshTooLongError (постоянная): очередь снимает элемент, пузырь показывает причину, outbox хранит.
+ *   Шлюз есть, но сейчас не ответил, — обычный временный отказ: очередь повторит.
  * Голосовое, E2E-чат: ТОЛЬКО пир. Маркер с открытым аудио в Hub не идёт никогда: mesh-text
  *   зашифровал бы его серверным ключом (у E2E его нет), а конверт mesh-envelope голосовое
  *   не несёт. Кадр пира сеется ключом чата (scheme 4 умеет E2E-ключ) — получатель расшифровывает сам.
@@ -380,31 +381,33 @@ export async function deliverMeshText(chatId: string, text: string, clientId?: s
   }
   if (hubFirst) {
     if (await sendTextViaData(chatId, text, clientId)) return saved(chatId, clientId);
-    if (!e2e) hubDownUntil = Date.now() + 120_000;
   }
   const peerFits = !voice || meshVoicePeerFits(voice.data.length);
-  if (clientId && peerFits && (await sendPeerMessage(chatId, text, clientId))) return true;
-  if (hubFirst) {
-    // Шлюз уже пробовали в этой попытке. Голосовому, не влезшему в peer-сегменты, идти некуда —
-    // постоянная ошибка сейчас честнее, чем шесть повторов по полторы минуты в очереди.
-    // Влезающее голосовое без подтверждения пира — обычный временный отказ (false, повторит очередь).
-    if (voice && !peerFits) failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
-    return false;
+  if (clientId && peerFits) {
+    try {
+      if (await sendPeerMessage(chatId, text, clientId)) return true;
+    } catch (e) {
+      // Точная проверка по факту упаковки может не согласиться с дешёвой оценкой:
+      // это не приговор голосовому, пока есть шлюз — просто идём шлюзовым путём.
+      if (!(e instanceof MeshTooLongError)) throw e;
+    }
   }
-  if (voice && !meshVoicePeerFits(voice.data.length)) {
-    // Шлюз в этой попытке ещё не пробовали (пауза hubDownUntil): попробуем его один раз,
-    // а если пути на Hub нет вообще — постоянная ошибка с честным текстом.
-    if (gateway && (await sendTextViaData(chatId, text, clientId))) {
+  if (!hubFirst && gateway) {
+    // Шлюз в этой попытке ещё не пробовали (пауза hubDownUntil): пробуем один раз.
+    if (await sendTextViaData(chatId, text, clientId)) {
       hubDownUntil = 0;
       return saved(chatId, clientId);
     }
-    failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
   }
-  // Напрямую никто не принял, а Hub в этой попытке ещё не пробовали: пауза после его отказа не должна копить очередь.
-  const sent = await sendTextViaData(chatId, text, clientId);
-  if (!sent) return false;
-  hubDownUntil = 0;
-  return saved(chatId, clientId);
+  if (voice && !peerFits) {
+    // Ни шлюз, ни пир: постоянный отказ только если шлюза нет вообще.
+    // Шлюз есть, но не ответил сейчас, — очередь повторит, а не снимет навсегда.
+    if (!gateway) failTooLong(chatId, clientId, VOICE_TOO_LONG_LABEL);
+    return false;
+  }
+  // Не доставлено ни шлюзом, ни пиром: короткая пауза шлюза, чтобы не долбить его каждые 4 с.
+  if (!e2e) hubDownUntil = Date.now() + 120_000;
+  return false;
 }
 let hubDownUntil = 0;
 
