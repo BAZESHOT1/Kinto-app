@@ -431,22 +431,8 @@ export function ChatHeader({
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
   }, []);
 
-  // Появление шапки при открытии чата: мягкий fade + сдвиг сверху.
-  const enter = React.useRef(new Animated.Value(reduced ? 1 : 0)).current;
-  React.useEffect(() => {
-    if (reduced) {
-      enter.setValue(1);
-      return;
-    }
-    Animated.spring(enter, {
-      toValue: 1,
-      damping: motion.softSpring.damping,
-      stiffness: motion.softSpring.stiffness,
-      mass: motion.softSpring.mass,
-      useNativeDriver: false,
-    }).start();
-  }, [reduced, enter]);
-
+  // Появления шапки больше нет: экран уже въезжает переходом стека, второй
+  // fade+сдвиг шапки (RN Animated на JS-потоке) был лишней анимацией на навигацию.
   /* FLIP-переход аватарки из строки списка: строка перед навигацией кладёт в
    * chatOpenTransition рамку своей аватарки. Совпавший по chatId pending
    * прячет аватарку шапки, замер ждёт стабилизации рамки (въезд экрана и
@@ -622,15 +608,13 @@ export function ChatHeader({
   // Шапка по макету: стеклянная «назад», капсула с названием и статусом, квадратный аватар справа.
   const titleSize = wide ? 17 : 20;
   return (
-    <Animated.View
+    <View
       style={[
         styles.header,
         {
           // Safe-area принадлежит оболочке — здесь только вертикальный ритм.
           paddingTop: wide ? 14 : 12,
           paddingHorizontal: wide ? 16 : 12,
-          opacity: enter,
-          transform: [{ translateY: enter.interpolate({ inputRange: [0, 1], outputRange: [-10, 0] }) }],
         },
       ]}
     >
@@ -749,7 +733,7 @@ export function ChatHeader({
         <Ionicons name="search" size={12} color={theme.accent} />
         <Text style={{ color: theme.textPrimary, fontSize: 12, fontWeight: '700' }}>Поиск по чату</Text>
       </MotiView>
-    </Animated.View>
+    </View>
   );
 }
 

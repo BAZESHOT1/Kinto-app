@@ -85,7 +85,8 @@ function PollBar({ pct, selected, track, fill, barKey }: { pct: number; selected
       width.setValue(pct);
       return;
     }
-    Animated.timing(width, { toValue: pct, duration: 450, useNativeDriver: false }).start();
+    // Нативный драйвер: ниже анимируется только transform.scaleX, не width.
+    Animated.timing(width, { toValue: pct, duration: 450, useNativeDriver: true }).start();
   }, [pct, reduced, width, barKey, seenBefore]);
   return (
     <View pointerEvents="none" style={[styles.barTrack, { backgroundColor: track }]}>
@@ -95,7 +96,9 @@ function PollBar({ pct, selected, track, fill, barKey }: { pct: number; selected
           {
             backgroundColor: fill,
             opacity: selected ? 0.55 : 0.32,
-            width: width.interpolate({ inputRange: [0, 100], outputRange: ['0%', '100%'] }),
+            width: '100%',
+            transformOrigin: 'left',
+            transform: [{ scaleX: width.interpolate({ inputRange: [0, 100], outputRange: [0, 1] }) }],
           },
         ]}
       />

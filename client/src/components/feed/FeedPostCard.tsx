@@ -114,7 +114,17 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           {post.text}
         </Text>
       ) : null}
-      {post.media ? <FeedMedia media={post.media} /> : null}
+      {post.poll ? (
+        <View style={[styles.poll, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+          <Ionicons name="stats-chart-outline" size={15} color={theme.accent} />
+          <Text numberOfLines={2} style={{ flex: 1, color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }}>
+            {post.poll.question && post.poll.question !== post.text ? post.poll.question : 'Опрос'}
+          </Text>
+        </View>
+      ) : null}
+      {post.media ? (
+        <FeedMedia media={post.media} postId={post.id} createdAt={post.createdAt} channelName={channel.name} />
+      ) : null}
       {post.caption ? (
         <Text style={[styles.caption, { color: theme.textSecondary }]} selectable>
           {post.caption}
@@ -123,7 +133,7 @@ export const FeedPostCard = React.memo(function FeedPostCard({
 
       {/* ----------------------------------------------------------- футер -- */}
       <View style={styles.footer}>
-        {post.reactions.length ? <FeedReactions reactions={post.reactions} /> : null}
+        {post.reactions.length ? <FeedReactions reactions={post.reactions} total={post.reactionsTotal} /> : null}
         <View style={{ flex: 1 }} />
         <Pressable
           onPress={() => onOpenComments(post)}
@@ -171,6 +181,15 @@ const styles = StyleSheet.create({
   },
   body: { fontSize: 15, lineHeight: 21 },
   caption: { fontSize: 13, lineHeight: 18, marginTop: -2 },
+  poll: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
   footer: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
   commentsBtn: {
     flexDirection: 'row',

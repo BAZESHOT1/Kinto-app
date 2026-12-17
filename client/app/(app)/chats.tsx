@@ -13,9 +13,6 @@ import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Animated,
-  Easing,
-
   Keyboard,
   PanResponder,
   Platform,
@@ -58,7 +55,6 @@ import { Avatar } from '../../src/components/Avatar';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
-import { createSpringCell } from '../../src/components/lists/SpringCell';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
 import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
@@ -139,11 +135,6 @@ const chatsListScrollMemory = { offset: 0, page: 30 };
 function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
 }const HISTORY_LIMIT = 8;
-
-/** Скрытие панели поиска при скролле списка: порог и шаг, чтобы не дёргалось. */
-const SEARCH_HIDE_AFTER = 100;
-const SEARCH_HIDE_DELTA = 8;
-const SEARCH_SCROLL_THROTTLE_MS = 80;
 
 const WEEKDAYS_SHORT = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
 const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
@@ -1266,12 +1257,7 @@ export function ChatsList() {
     // содержимое чатов, а состав списка остаётся прежним).
   }, [chatIdsSignature, transportOnline]);
 
-  /* -------------------------------------- скрытие поиска при скролле вниз */
-  const searchAnim = useRef(new Animated.Value(0)).current; // 0 — видно, 1 — скрыто
-  const searchHiddenRef = useRef(false);
   const [searchHeight, setSearchHeight] = useState(44);
-  const [searchHidden, setSearchHidden] = useState(false);
-  const listScrollYRef = useRef(chatsListScrollMemory.offset);
   const chatsListRef = useRef<FlashList<ChatListRow> | null>(null);
   const chatsScrollRestoredRef = useRef(false);
   // Web-only восстановление позиции списка после перемонтирования под диалогом:
@@ -1304,23 +1290,6 @@ export function ChatsList() {
       cancelled = true;
     };
   }, []);
-  const lastScrollTickRef = useRef(0);
-
-  const setSearchHiddenAnimated = useCallback(
-    (hidden: boolean) => {
-      if (searchHiddenRef.current === hidden) return;
-      searchHiddenRef.current = hidden;
-      setSearchHidden(hidden);
-      Animated.timing(searchAnim, {
-        toValue: hidden ? 1 : 0,
-        duration: hidden ? 180 : 220,
-        easing: Easing.out(Easing.quad),
-        // Высота не поддерживается native driver — анимируем на JS.
-        useNativeDriver: false,
-      }).start();
-    },
-    [searchAnim],
-  );
 
   const [search, setSearch] = useState('');
   const [debounced, setDebounced] = useState('');
@@ -1547,10 +1516,9 @@ export function ChatsList() {
     if (blurTimer.current) clearTimeout(blurTimer.current);
     searchFocusedRef.current = true;
     setSearchFocused(true);
-    setSearchHiddenAnimated(false);
     // Фокус получен — ретраи больше не нужны.
     cancelMobileFocusRetries();
-  }, [setSearchHiddenAnimated, cancelMobileFocusRetries]);
+  }, [cancelMobileFocusRetries]);
 
   const handleSearchBlur = useCallback(() => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
@@ -2425,9 +2393,8 @@ export function ChatsList() {
   const openMobileSearch = useCallback(() => {
     mobileSearchOpenRef.current = true;
     setMobileSearchOpen(true);
-    setSearchHiddenAnimated(false);
     scheduleMobileSearchFocus();
-  }, [scheduleMobileSearchFocus, setSearchHiddenAnimated]);
+  }, [scheduleMobileSearchFocus]);
 
   const closeMobileSearch = useCallback(() => {
     // Сначала инвалидируем ретраи: запоздалый focus() не должен поднять
@@ -2537,33 +2504,17 @@ export function ChatsList() {
   /* -------------------------------------------------------------- сортировка */
 
   /**
-   * Скролл списка чатов: прячем панель поиска при движении вниз (>100px),
-   * возвращаем при движении вверх. Порог + троттлинг: setState не на каждый пиксель.
+   * Скролл списка чатов: запоминаем позицию (для возврата из диалога) и
+   * закрываем открытую свайп-строку. Прежняя «прячущаяся» панель поиска
+   * анимировалась JS-таймингом (useNativeDriver: false), но её значение нигде
+   * не читалось — анимация и setState на каждый скролл удалены.
    */
   const onChatsListScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (openRowId) setOpenRowId(null);
-      const y = Math.max(0, e.nativeEvent.contentOffset.y);
-      // Память позиции пишем до троттлинга ниже: последнее resting-положение
-      // обязано попасть в chatsListScrollMemory даже между тиками 80мс.
-      chatsListScrollMemory.offset = y;
-      const now = Date.now();
-      if (now - lastScrollTickRef.current < SEARCH_SCROLL_THROTTLE_MS) return;
-      lastScrollTickRef.current = now;
-      const dy = y - listScrollYRef.current;
-      listScrollYRef.current = y;
-      // Пока поиск в фокусе или уже есть запрос — панель не прячем.
-      if (searchFocused || search.trim()) {
-        setSearchHiddenAnimated(false);
-        return;
-      }
-      if (!searchHiddenRef.current) {
-        if (y > SEARCH_HIDE_AFTER && dy > SEARCH_HIDE_DELTA) setSearchHiddenAnimated(true);
-      } else if (dy < -SEARCH_HIDE_DELTA || y < 60) {
-        setSearchHiddenAnimated(false);
-      }
+      chatsListScrollMemory.offset = Math.max(0, e.nativeEvent.contentOffset.y);
     },
-    [openRowId, searchFocused, search, setSearchHiddenAnimated],
+    [openRowId],
   );
 
   /** Контекст оценки папки: те же поля, что видит matchFolder. */
@@ -2656,21 +2607,10 @@ export function ChatsList() {
     return rows;
   }, [allChats, isPinned, chatPage, activeFolder, folderContextOf]);
 
-  // Ячейка списка чатов с пружинным layout-переходом: вставка/удаление/закрепление
-  // сдвигает строки, и они переезжают, а не прыгают. CellRendererComponent не
-  // получает item, поэтому id берём из ref на актуальные строки (см. SpringCell).
-  const chatRowsRef = useRef(chatRows);
-  chatRowsRef.current = chatRows;
-  const chatCellKey = useCallback((index: number) => {
-    const row = chatRowsRef.current[index];
-    return row ? (row.kind === 'section' ? `s:${row.title}` : `c:${row.chat.id}`) : `i:${index}`;
-  }, []);
-  const SpringChatCell = useMemo(
-    // web: позиционирование ячеек там на CSS-transform, layout-переходы Reanimated
-    // на web нестабильны — оставляем только натив.
-    () => createSpringCell({ enabled: !reduced && Platform.OS !== 'web', keyOf: chatCellKey }),
-    [reduced, chatCellKey],
-  );
+  // Layout-переход ячеек списка снят: анимации появления строк и переезда
+  // соседей при вставке/закреплении перезапускались на каждый рециклинг
+  // FlashList и тормозили список на iPhone. Остаётся один переход на навигацию
+  // экрана, список рисуется статично.
 
   // Ремонт превью: прежняя версия перетирала текст последнего сообщения пустым превью из ленты
   // kMesh («Сообщение»). Восстанавливаем текст из кэша сообщений чата.
@@ -2861,30 +2801,14 @@ export function ChatsList() {
   }, [allChats]);
 
   const renderChatRowRef = useRef<(info: { item: ChatListRow; index: number }) => React.ReactElement | null>(() => null);
-  // Один въезд на строку за жизнь экрана: FlashList рециклит ячейки и монтирует
-  // их заново при скролле — без этого каждая строка переигрывала бы анимацию.
-  // Stagger убран: задержка по index на скролле ощущалась как лаг, а не эффект.
-  const enteredRowsRef = useRef(new Set<string>());
+  // Без анимаций появления: строки и секции рисуются сразу (см. выше).
   renderChatRowRef.current = ({ item }) => {
               if (item.kind === 'section') {
-                const sectionKey = `s:${item.title}`;
-                const firstAppear = !enteredRowsRef.current.has(sectionKey);
-                if (firstAppear) enteredRowsRef.current.add(sectionKey);
                 return (
-                  <MotiView
-                    from={reduced || !firstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 6 }}
-                    animate={{ opacity: 1, translateY: 0 }}
-                    transition={reduced || !firstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
-                  >
-                    <Text style={[styles.sectionTitle, { color: theme.textSecondary }, wide ? null : { marginTop: 8 }]}>{item.title}</Text>
-                  </MotiView>
+                  <Text style={[styles.sectionTitle, { color: theme.textSecondary }, wide ? null : { marginTop: 8 }]}>{item.title}</Text>
                 );
               }
               const chat = item.chat;
-              // Тот же id-гард, что и у секций: рециклинг не переигрывает въезд.
-              const chatRowKey = `c:${chat.id}`;
-              const chatFirstAppear = !enteredRowsRef.current.has(chatRowKey);
-              if (chatFirstAppear) enteredRowsRef.current.add(chatRowKey);
               const content = wide || selecting ? (
                 <View style={styles.staticRow}>
                   <ChatRow
@@ -2926,20 +2850,12 @@ export function ChatsList() {
                 />
               );
 
-              return (
-                <MotiView
-                  from={reduced || !chatFirstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 8 }}
-                  animate={{ opacity: 1, translateY: 0 }}
-                  transition={reduced || !chatFirstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
-                >
-                  {chat.type === 'saved' ? (
-                    <View ref={tourAnchorRef('saved')} onLayout={tourAnchorLayout('saved')}>
-                      {content}
-                    </View>
-                  ) : (
-                    content
-                  )}
-                </MotiView>
+              return chat.type === 'saved' ? (
+                <View ref={tourAnchorRef('saved')} onLayout={tourAnchorLayout('saved')}>
+                  {content}
+                </View>
+              ) : (
+                content
               );
   };
   const renderChatRow = useCallback(
@@ -3174,13 +3090,8 @@ export function ChatsList() {
       </View>
 
       {chats.isLoading ? (
-        <MotiView
-          from={{ opacity: 0, translateY: 6 }}
-          animate={{ opacity: 1, translateY: 0 }}
-          transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
-        >
-          <SkeletonChatList rows={8} />
-        </MotiView>
+        // Скелетон без въезда: появление списка больше не анимируется.
+        <SkeletonChatList rows={8} />
       ) : noChats ? (
         <View style={{ flex: 1 }}>
           <EmptyState
@@ -3209,7 +3120,6 @@ export function ChatsList() {
             ref={chatsListRef}
             data={chatRows}
             keyExtractor={chatListKey}
-            CellRendererComponent={SpringChatCell}
             showsVerticalScrollIndicator={false}
             onEndReached={() => setChatPage((n) => n + 30)}
             onEndReachedThreshold={0.6}
@@ -3997,9 +3907,6 @@ function SearchResults({
   onTogglePin: (id: string) => void;
   onToggleMute: (id: string) => void;
 }) {
-  // Как и в списке чатов: один въезд на строку результата за жизнь экрана,
-  // рециклинг FlashList не переигрывает анимацию.
-  const enteredRowsRef = React.useRef(new Set<string>());
   if (queryTooShort) {
     return (
       <View style={{ flex: 1 }}>
@@ -4190,13 +4097,8 @@ function SearchResults({
 
           const key = rowKey(item);
           const selected = selectedKey === key;
-          const firstAppear = !enteredRowsRef.current.has(key);
-          if (firstAppear) enteredRowsRef.current.add(key);
           return (
-            <MotiView
-              from={reduced || !firstAppear ? { opacity: 1, translateY: 0 } : { opacity: 0, translateY: 8 }}
-              animate={{ opacity: 1, translateY: 0 }}
-              transition={reduced || !firstAppear ? { type: 'timing', duration: 0 } : motion.enterSpring}
+            <View
               style={[
                 styles.searchRowWrap,
                 selected
@@ -4205,7 +4107,7 @@ function SearchResults({
               ]}
             >
               {content}
-            </MotiView>
+            </View>
           );
         }}
       />

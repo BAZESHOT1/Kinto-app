@@ -1,8 +1,16 @@
-/** Страница навбара: въезжает со стороны, зависящей от направления перехода (Mini ← Чаты → Настройки). */
+/**
+ * Страница навбара: ОДНА анимация — сдвиг со стороны направления перехода
+ * (Mini ← Чаты → Настройки → Лента). Направление приходит из transitionState
+ * (setTabDirection при нажатии вкладки).
+ *
+ * Прозрачность больше не анимируется: прежний fade поверх слайда давал две
+ * анимации на переключение и лишний слой композитинга. Ширина экрана на
+ * телефоне, 36px на ПК (там порядок вкладок вертикальный в боковом меню).
+ */
 import React from 'react';
 import { StyleSheet, useWindowDimensions } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
+import Animated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { useIsWide } from '../../theme/useIsWide';
 import { useEffectiveReduceMotion } from '../../theme/perf';
 import { motion, springConfig } from '../../theme/motion';
@@ -13,22 +21,18 @@ export function TabSlide({ children }: { children: React.ReactNode }) {
   const wide = useIsWide();
   const reduced = useEffectiveReduceMotion();
   const x = useSharedValue(0);
-  const o = useSharedValue(1);
 
   useFocusEffect(
     React.useCallback(() => {
       const dir = consumeTabDirection();
       if (!dir || reduced) return;
-      // ПК: порядок в боковом меню вертикальный — лёгкий сдвиг и проявление; телефон: полноценный слайд.
+      // Единственное движение: пружина без отскока из стороны перехода в 0.
       x.value = dir * (wide ? 36 : W);
-      o.value = wide ? 0 : 1;
-      // Движение — пружина без отскока (критически задемпфированная), прозрачность — короткий timing.
       x.value = withSpring(0, springConfig(motion.tabSpring));
-      o.value = withTiming(1, { duration: motion.fadeIn.duration });
-    }, [W, wide, reduced, x, o]),
+    }, [W, wide, reduced, x]),
   );
 
-  const style = useAnimatedStyle(() => ({ opacity: o.value, transform: [{ translateX: x.value }] }));
+  const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
   return <Animated.View style={[styles.fill, style]}>{children}</Animated.View>;
 }
 

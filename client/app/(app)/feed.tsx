@@ -14,9 +14,9 @@
  * Фильтров нет намеренно: бэкенд отдаёт фиксированный микс «Все», вкладки
  * «Для вас/Подписки/Темы» без серверной поддержки были бы бутафорией.
  *
- * Комментарии: кнопка ведёт на /chat/<commentsChatId ?? chatId>/comments?post=<postId> —
- * страницу обсуждения под постом (владеет отдельный агент). Если Hub не отдал
- * commentsChatId, обсуждение открывается в чате самого канала.
+ * Комментарии: кнопка ведёт на /feed/comments?post=<postId>&chat=<chatId> —
+ * страницу обсуждения внутри «Ленты» (свой layout: пост сверху, плоский список
+ * комментариев, композер). Данные те же, что у страницы в чате (useChannelComments).
  */
 import React from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -117,6 +117,13 @@ function FeedScreen() {
     if (f.hasNextPage && !f.isFetchingNextPage) void f.fetchNextPage();
   }, []);
 
+  // Hub может отдать страницу без видимых постов (все отброшены как пустые),
+  // но с курсором: не показываем «пусто», пока есть куда листать.
+  React.useEffect(() => {
+    if (posts.length || feed.isLoading || feed.isFetchingNextPage || !feed.hasNextPage) return;
+    void feed.fetchNextPage();
+  }, [posts.length, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, feed.fetchNextPage]);
+
   /** Подписка на канал: сеть → точечный патч кэша (одна карточка, не список). */
   const subscribe = React.useCallback(
     async (channelId: string) => {
@@ -144,9 +151,9 @@ function FeedScreen() {
 
   const openComments = React.useCallback((post: FeedPost) => {
     if (!post.chatId) return;
-    const target = post.commentsChatId || post.chatId;
-    // Маршрут страницы обсуждения (chat/[id]/comments.tsx): пост = messageId.
-    router.push(`/chat/${target}/comments?post=${encodeURIComponent(post.id)}` as never);
+    // Своя страница обсуждения в «Ленте» (feed/comments.tsx): пост = messageId,
+    // chat = канал, в котором лежат и пост, и post_comments.
+    router.push(`/feed/comments?post=${encodeURIComponent(post.id)}&chat=${encodeURIComponent(post.chatId)}` as never);
   }, []);
 
   const renderPost = React.useCallback(

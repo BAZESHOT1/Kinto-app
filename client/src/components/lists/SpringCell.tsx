@@ -1,55 +1,31 @@
 /**
- * CellRendererComponent для FlashList с пружинным layout-переходом позиции ячейки.
+ * CellRendererComponent для FlashList.
  *
- * Зачем: RecyclerListView (движок FlashList) позиционирует ячейки абсолютно
- * (`position:absolute; left/top`), поэтому Reanimated-layout внутри строки
- * ничего не видит — двигается сама ячейка. FlashList отдаёт наружу
- * CellRendererComponent именно как корень ячейки (FlashListProps), и его
- * документированный контракт: прокинуть props дальше и оставить ref.
+ * Раньше здесь жил пружинный layout-переход позиции ячейки: при вставке,
+ * удалении или закреплении строки список сдвигал соседей, и Reanimated
+ * `LinearTransition.springify()` переезжал их плавно. На iPhone это оказалось
+ * дорого: FlashList рециклит ячейки и пересоздаёт layout-анимацию на каждую
+ * смену окна и id, а сама анимация ведётся на UI-потоке поверх скролла —
+ * список чатов подтормаживал даже в нативной сборке. Анимации появления и
+ * layout строк списков сняты полностью: остаётся один переход на навигацию
+ * экрана (slide стека / TabSlide навбара).
  *
- * Рециклинг: FlashList держит вью ячейки по stable id (keyExtractor), а при
- * выезде из окна переиспользует ключ под другой элемент. Чтобы не анимировать
- * «перелёт» переиспользованной ячейки, сравниваем id с последним
- * ЗАКОММИЧЕННЫМ (ref обновляется в layout-эффекте, не в рендере): смена id в
- * этом коммите отключает layout-переход на один кадр, дальше ячейка снова
- * анимируется уже как новый элемент. Данные для id берутся из замыкания
- * (dataRef списка), потому что FlashList не передаёт item в CellRendererComponent.
+ * Функция сохранена как совместимый passthrough: props и ref уходят в обычный
+ * View, как требует контракт FlashList.
  */
 import React from 'react';
-import type { View } from 'react-native';
-import Reanimated, { LinearTransition } from 'react-native-reanimated';
-import { motion } from '../../theme/motion';
+import { View } from 'react-native';
 
 export interface SpringCellConfig {
-  /** Выключено при reduced-motion/perf-режиме или на платформах без поддержки. */
+  /** Оставлено для совместимости вызовов; layout-переходов больше нет. */
   enabled: boolean;
-  /** Стабильный id элемента по индексу (обычно keyExtractor поверх текущих данных). */
+  /** Оставлено для совместимости вызовов; ключи ячеек больше не нужны. */
   keyOf: (index: number) => string;
 }
 
-export function createSpringCell(config: SpringCellConfig) {
+export function createSpringCell(_config: SpringCellConfig) {
   const Cell = React.forwardRef<View, any>(function SpringCell(props, ref) {
-    const index = Number(props.index ?? 0);
-    const id = config.keyOf(index);
-    const committedId = React.useRef(id);
-    const recycled = committedId.current !== id;
-    React.useLayoutEffect(() => {
-      committedId.current = id;
-    }, [id]);
-    const animate = config.enabled && !recycled;
-    return (
-      <Reanimated.View
-        ref={ref}
-        {...props}
-        layout={
-          animate
-            ? LinearTransition.springify()
-                .damping(motion.enterSpring.damping)
-                .stiffness(motion.enterSpring.stiffness)
-            : undefined
-        }
-      />
-    );
+    return <View ref={ref} {...props} />;
   });
   Cell.displayName = 'SpringCell';
   return Cell;

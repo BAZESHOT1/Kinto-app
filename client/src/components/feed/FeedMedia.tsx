@@ -1,25 +1,36 @@
 /**
  * Медиа поста в ленте.
  *
- * Компактный контракт ленты отдаёт только вид медиа (и, возможно, готовые
- * url/blurhash элементов) — без ключей расшифровки и файловых дескрипторов,
- * поэтому тяжёлые MediaMessage/MediaAlbum из чата здесь не переиспользуются:
- * им нужен ViewMessage с file/key/viewer-контекстом. Вместо этого честная
- * витрина:
- *  - фото/альбом/GIF: сетка до 4 картинок (если Hub дал url) или плейсхолдер;
- *  - видео: постер-рамка с кнопкой play и длительностью;
+ * Hub отдаёт зашифрованную ссылку на файл (objectId + key + mime) и blurhash.
+ * Тяжёлые MediaMessage/MediaAlbum из чата здесь не переиспользуются: им нужен
+ * ViewMessage и весь контекст пузыря. Вместо этого честная витрина:
+ *  - фото/альбом/GIF: сетка до 4 картинок; blurhash виден, пока файл грузится;
+ *  - тап по медиа открывает полноэкранный MediaViewer (тот же, что в чате);
+ *  - кнопка скачивания расшифровывает файл через openMessageFile и сохраняет
+ *    его через saveToDevice (общий путь вложений);
+ *  - видео: постер-рамка с play и длительностью;
  *  - файлы/аудио/голосовые: строка вложения с именем и размером.
  *
  * Все ветки защитные: неизвестный kind рисует нейтральный чип «Вложение»,
- * отсутствие url не ломает сетку.
+ * отсутствие ключа не ломает сетку.
  */
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { formatBytes, formatDuration } from './feedFormat';
-import { isVisualMedia, type FeedMedia as FeedMediaData } from './feedTypes';
+import {
+  isVisualMedia,
+  normalizeMediaKind,
+  type FeedMedia as FeedMediaData,
+  type FeedMediaItem,
+} from './feedTypes';
+import { dataUriToBytes, getCachedMediaUri, loadMediaFile, loadMediaUri, mediaFileName } from '../chat/mediaCache';
+import type { ViewMessage } from '../../data/messaging';
+import { useDataSaverActive } from '../../data/dataSaver';
+import { MediaViewer, type MediaViewerItem } from '../media/MediaViewer';
+import { MediaDownloadButton, useMediaDownload, type MediaLoader } from '../chat/MediaMessage';
 
 const KIND_LABEL: Record<string, string> = {
   image: 'Фото',
@@ -45,140 +56,504 @@ function fileIcon(kind: string): keyof typeof Ionicons.glyphMap {
   if (kind === 'audio') return 'musical-notes-outline';
   if (kind === 'video') return 'videocam-outline';
   if (kind === 'media') return 'attach-outline';
+  if (kind === 'image' || kind === 'album' || kind === 'gif' || kind === 'sticker') return 'images-outline';
   return 'document-outline';
 }
 
-export const FeedMedia = React.memo(function FeedMedia({ media }: { media: FeedMediaData }) {
-  // Hub отдаёт общий kind 'media' без mime: blurhash есть только у картинки,
-  // поэтому он и решает, рисовать визуальную витрину или строку вложения.
-  const visual = isVisualMedia(media.kind) || (media.kind === 'media' && media.items.some((i) => i.blurhash));
-  if (visual) return <FeedVisual media={media} />;
-  if (media.kind === 'video') return <FeedVideo media={media} />;
-  return <FeedFile media={media} />;
-});
+function itemKind(media: FeedMediaData, item: FeedMediaItem): string {
+  return normalizeMediaKind(item.kind ?? media.kind, item.mime);
+}
 
-function FeedVisual({ media }: { media: FeedMediaData }) {
+function mimeFor(media: FeedMediaData, item: FeedMediaItem): string {
+  if (item.mime) return item.mime;
+  const kind = itemKind(media, item);
+  if (kind === 'image' || kind === 'album' || kind === 'sticker') return 'image/jpeg';
+  if (kind === 'gif') return 'image/gif';
+  if (kind === 'video') return 'video/mp4';
+  if (kind === 'voice' || kind === 'audio') return 'audio/mpeg';
+  // Hub не отдал mime, но blurhash есть только у картинки.
+  if (item.blurhash) return 'image/jpeg';
+  return 'application/octet-stream';
+}
+
+/** Минимальный ViewMessage для общих путей mediaCache/openMessageFile/MediaViewer. */
+function syntheticMessage(
+  postId: string,
+  media: FeedMediaData,
+  item: FeedMediaItem,
+  index: number,
+): ViewMessage | null {
+  if (!item.objectId || !item.key) return null;
+  return {
+    id: `${postId}#${index}`,
+    seq: 0,
+    senderUsername: '',
+    mine: false,
+    createdAt: '',
+    kind: 'media',
+    file: {
+      id: item.objectId,
+      key: item.key,
+      name: item.name ?? media.name ?? 'Файл',
+      mime: mimeFor(media, item),
+      size: media.sizeBytes ?? 0,
+      ...(media.durationSec ? { duration: media.durationSec } : {}),
+      ...(item.blurhash ? { blur: item.blurhash } : {}),
+    },
+    delivered: true,
+    pending: false,
+    failed: false,
+  };
+}
+
+/**
+ * Загрузка/скачивание одного файла ленты: общий LRU mediaCache для картинок,
+ * loadMediaFile + useMediaDownload (кнопка с прогрессом/паузой/сохранением из
+ * медиа-хелперов чата). В экономии трафика автозагрузка выключена до явного запроса.
+ */
+function useFeedFile(
+  postId: string,
+  media: FeedMediaData,
+  item: FeedMediaItem,
+  index: number,
+  /** Только витрине картинок нужна автозагрузка: видео/файл качает кнопка. */
+  loadPreview: boolean,
+) {
+  const message = React.useMemo(
+    () => syntheticMessage(postId, media, item, index),
+    [postId, media, item, index],
+  );
+  const saver = useDataSaverActive();
+  const [uri, setUri] = React.useState<string | null>(() => (message ? getCachedMediaUri(message) : null));
+  const [failed, setFailed] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
+  const [requested, setRequested] = React.useState(false);
+  const enabled = loadPreview && Boolean(message) && (!saver || requested);
+  const loadedRef = React.useRef<((uri: string) => void) | null>(null);
+
+  React.useEffect(() => {
+    if (!message) {
+      setUri(null);
+      return undefined;
+    }
+    const hit = getCachedMediaUri(message);
+    if (hit) {
+      setUri(hit);
+      setFailed(false);
+      return undefined;
+    }
+    if (!enabled) return undefined;
+    let cancelled = false;
+    setLoading(true);
+    setFailed(false);
+    void loadMediaUri(message)
+      .then((next) => {
+        if (cancelled) return;
+        if (next) {
+          setUri(next);
+          loadedRef.current?.(next);
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // message пересобирается каждый рендер: слушаем идентичность файла.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message?.file?.id, message?.file?.key, enabled]);
+
+  const request = React.useCallback(() => setRequested(true), []);
+
+  // Скачивание с прогрессом/паузой/отменой: общий хук медиа-хелперов чата.
+  const loader = React.useCallback<MediaLoader>(
+    ({ onProgress, signal }) => {
+      if (!message) return Promise.resolve(null);
+      // Уже показанная картинка лежит в LRU: скачивать её заново незачем.
+      const hit = getCachedMediaUri(message);
+      const parsed = hit ? dataUriToBytes(hit) : null;
+      if (parsed) {
+        onProgress(1);
+        return Promise.resolve({ bytes: parsed.bytes, mime: parsed.mime, name: mediaFileName(message) });
+      }
+      return loadMediaFile(message, { onProgress, signal });
+    },
+    [message],
+  );
+  const download = useMediaDownload(loader, { auto: false });
+
+  // Скачали картинку — сразу показываем её в витрине (тот же LRU).
+  React.useEffect(() => {
+    if (download.uri) {
+      setUri(download.uri);
+      loadedRef.current?.(download.uri);
+    }
+  }, [download.uri]);
+
+  const onDownloadPress = React.useCallback(() => {
+    if (download.phase === 'downloading') download.pause();
+    else if (download.phase === 'ready') void download.save();
+    else download.start();
+  }, [download]);
+
+  const onLoaded = React.useCallback((fn: (uri: string) => void) => {
+    loadedRef.current = fn;
+  }, []);
+
+  return { message, uri: uri ?? download.uri ?? null, failed, loading, request, download, onDownloadPress, onLoaded };
+}
+
+function MediaTile({
+  postId,
+  media,
+  item,
+  index,
+  size,
+  onOpen,
+  onUri,
+}: {
+  postId: string;
+  media: FeedMediaData;
+  item: FeedMediaItem;
+  index: number;
+  size: { width: '100%' | '49.4%'; height: number };
+  onOpen: (id: string) => void;
+  onUri: (id: string, uri: string) => void;
+}) {
   const theme = useTheme();
-  const items = media.items.filter((i) => i.url);
-  const blur = media.items.find((i) => i.blurhash)?.blurhash;
-  if (!items.length) {
-    const count = media.items.length;
-    const label = `${labelOf(media.kind)}${count > 1 ? ` · ${count}` : ''}`;
-    // Hub отдал blurhash — рисуем размытый набросок вместо пустой иконки.
-    if (blur) {
-      return (
-        <View style={[styles.placeholder, styles.blurTile, { backgroundColor: theme.surfaceElevated }]} accessibilityLabel={label}>
+  const kind = itemKind(media, item);
+  const video = kind === 'video';
+  const file = useFeedFile(postId, media, item, index, !video);
+  const label = labelOf(kind);
+  const id = `${postId}#${index}`;
+  const pendingOpen = React.useRef(false);
+
+  React.useEffect(() => {
+    if (video) return undefined;
+    file.onLoaded((uri) => onUri(id, uri));
+    return undefined;
+  }, [video, file.onLoaded, id, onUri]);
+
+  React.useEffect(() => {
+    if (file.uri && pendingOpen.current) {
+      pendingOpen.current = false;
+      onOpen(id);
+    }
+  }, [file.uri, id, onOpen]);
+
+  const press = () => {
+    if (video) {
+      onOpen(id);
+      return;
+    }
+    if (file.uri) {
+      onOpen(id);
+      return;
+    }
+    if (!file.message) return;
+    pendingOpen.current = true;
+    file.request();
+  };
+
+  const blur = item.blurhash;
+
+  return (
+    <View style={[styles.tile, size]}>
+      <Pressable
+        onPress={press}
+        accessibilityRole="imagebutton"
+        accessibilityLabel={`${label}${item.name ? `: ${item.name}` : ''}`}
+        style={({ pressed }) => [
+          styles.tileFill,
+          { backgroundColor: theme.surfaceElevated, opacity: pressed ? 0.92 : 1 },
+        ]}
+      >
+        {file.uri ? (
+          <Image
+            source={{ uri: file.uri }}
+            placeholder={blur ? { blurhash: blur, width: 24, height: 24 } : undefined}
+            placeholderContentFit="cover"
+            contentFit="cover"
+            transition={120}
+            autoplay={kind === 'gif' ? true : undefined}
+            style={StyleSheet.absoluteFill as never}
+          />
+        ) : blur ? (
           <Image
             source={null}
             placeholder={{ blurhash: blur, width: 24, height: 24 }}
             placeholderContentFit="cover"
-            style={{ width: '100%', height: '100%' }}
+            style={StyleSheet.absoluteFill as never}
           />
-          <View style={[styles.kindBadge, { backgroundColor: 'rgba(0,0,0,0.55)' }]}>
-            <Ionicons name="images-outline" size={13} color="#FFFFFF" />
-            <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '700' }}>{label}</Text>
+        ) : (
+          <View style={styles.tileEmpty}>
+            <Ionicons name={fileIcon(kind)} size={26} color={theme.textSecondary} />
+            <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>{label}</Text>
           </View>
+        )}
+        {file.loading ? (
+          <View style={styles.tileOverlay}>
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          </View>
+        ) : null}
+        {!file.uri && file.failed ? (
+          <View style={styles.tileOverlay}>
+            <Ionicons name="alert-circle-outline" size={20} color="#FFFFFF" />
+            <Text style={styles.overlayText}>Недоступно</Text>
+          </View>
+        ) : null}
+        {video ? (
+          <View style={styles.playBadge} pointerEvents="none">
+            <Ionicons name="play" size={26} color="#FFFFFF" />
+          </View>
+        ) : null}
+        <View style={[styles.kindBadge, { backgroundColor: 'rgba(0,0,0,0.55)' }]}>
+          <Ionicons name={fileIcon(kind)} size={13} color="#FFFFFF" />
+          <Text style={styles.kindBadgeText}>{label}</Text>
         </View>
-      );
-    }
-    return (
-      <View
-        style={[styles.placeholder, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}
-        accessibilityLabel={label}
-      >
-        <Ionicons name="images-outline" size={26} color={theme.textSecondary} />
-        <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>{label}</Text>
-      </View>
-    );
-  }
-  const shown = items.slice(0, 4);
-  const single = shown.length === 1;
-  const tileH = single ? 220 : 120;
-  const hidden = items.length - shown.length;
-  return (
-    <View style={styles.grid}>
-      {shown.map((item, i) => (
-        <View
-          key={`${item.url ?? 'item'}-${i}`}
-          style={[
-            styles.tile,
-            { width: single ? '100%' : '49.4%', height: tileH, backgroundColor: theme.surfaceElevated },
-          ]}
-        >
-          <Image
-            source={{ uri: item.url }}
-            style={{ width: '100%', height: '100%' }}
-            contentFit="cover"
-            placeholder={item.blurhash ? { blurhash: item.blurhash, width: 24, height: 24 } : undefined}
-            placeholderContentFit="cover"
-            transition={120}
-          />
-          {i === shown.length - 1 && hidden > 0 ? (
-            <View style={[StyleSheet.absoluteFill, styles.moreOverlay]}>
-              <Text style={styles.moreText}>+{hidden}</Text>
-            </View>
-          ) : null}
-        </View>
-      ))}
-    </View>
-  );
-}
-
-function FeedVideo({ media }: { media: FeedMediaData }) {
-  const theme = useTheme();
-  const duration = formatDuration(media.durationSec);
-  return (
-    <View
-      style={[styles.video, { backgroundColor: theme.bubbleOther, borderColor: theme.line }]}
-      accessibilityLabel={`Видео${duration ? `, ${duration}` : ''}`}
-    >
-      <View style={[styles.playCircle, { backgroundColor: theme.accent }]}>
-        <Ionicons name="play" size={22} color={theme.onAccent} />
-      </View>
-      {duration ? (
-        <View style={styles.durationBadge}>
-          <Text style={styles.durationText}>{duration}</Text>
-        </View>
+      </Pressable>
+      {file.message ? (
+        <MediaDownloadButton
+          phase={file.download.phase}
+          progress={file.download.progress}
+          onPress={file.onDownloadPress}
+          size={28}
+          inset={8}
+          compact
+        />
       ) : null}
     </View>
   );
 }
 
-function FeedFile({ media }: { media: FeedMediaData }) {
+function VideoTile({
+  postId,
+  media,
+  item,
+  index,
+  onOpen,
+}: {
+  postId: string;
+  media: FeedMediaData;
+  item: FeedMediaItem;
+  index: number;
+  onOpen: (id: string) => void;
+}) {
   const theme = useTheme();
-  const label = labelOf(media.kind);
-  const size = formatBytes(media.sizeBytes);
+  const file = useFeedFile(postId, media, item, index, false);
+  const id = `${postId}#${index}`;
+  const duration = formatDuration(media.durationSec);
   return (
-    <View
-      style={[styles.fileRow, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}
-      accessibilityLabel={`${label}${media.name ? `: ${media.name}` : ''}${size ? `, ${size}` : ''}`}
-    >
-      <View style={[styles.fileIcon, { backgroundColor: theme.accentSoft }]}>
-        <Ionicons name={fileIcon(media.kind)} size={18} color={theme.accent} />
-      </View>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
-          {media.name ?? label}
-        </Text>
-        <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 11.5 }}>
-          {[label, size].filter(Boolean).join(' · ')}
-        </Text>
-      </View>
-      <Ionicons name="download-outline" size={18} color={theme.textDisabled} />
+    <View>
+      <Pressable
+        onPress={() => (file.message ? onOpen(id) : file.onDownloadPress())}
+        accessibilityRole="button"
+        accessibilityLabel={`Видео${duration ? `, ${duration}` : ''}`}
+        style={({ pressed }) => [
+          styles.video,
+          { backgroundColor: theme.bubbleOther, borderColor: theme.line, opacity: pressed ? 0.92 : 1 },
+        ]}
+      >
+        <View style={[styles.playCircle, { backgroundColor: theme.accent }]}>
+          {file.loading ? (
+            <ActivityIndicator size="small" color={theme.onAccent} />
+          ) : (
+            <Ionicons name="play" size={22} color={theme.onAccent} />
+          )}
+        </View>
+        {duration ? (
+          <View style={styles.durationBadge}>
+            <Text style={styles.durationText}>{duration}</Text>
+          </View>
+        ) : null}
+      </Pressable>
+      {file.message ? (
+        <MediaDownloadButton
+          phase={file.download.phase}
+          progress={file.download.progress}
+          onPress={file.onDownloadPress}
+          size={28}
+          inset={8}
+          compact
+        />
+      ) : null}
     </View>
   );
 }
 
+function FileRow({
+  postId,
+  media,
+  item,
+  index,
+}: {
+  postId: string;
+  media: FeedMediaData;
+  item: FeedMediaItem;
+  index: number;
+}) {
+  const theme = useTheme();
+  const file = useFeedFile(postId, media, item, index, false);
+  const kind = itemKind(media, item);
+  const label = labelOf(kind);
+  const size = formatBytes(media.sizeBytes);
+  const name = item.name ?? media.name ?? label;
+  const phase = file.download.phase;
+  const busy = phase === 'downloading' || phase === 'paused';
+  return (
+    <Pressable
+      onPress={file.onDownloadPress}
+      accessibilityRole="button"
+      accessibilityLabel={`Скачать ${name}`}
+      style={({ pressed }) => [
+        styles.fileRow,
+        { backgroundColor: theme.surfaceElevated, borderColor: theme.line, opacity: pressed ? 0.9 : 1 },
+      ]}
+    >
+      <View style={[styles.fileIcon, { backgroundColor: theme.accentSoft }]}>
+        <Ionicons name={fileIcon(kind)} size={18} color={theme.accent} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>
+          {name}
+        </Text>
+        <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 11.5 }}>
+          {[label, size, busy ? `${Math.round(file.download.progress * 100)}%` : null].filter(Boolean).join(' · ')}
+        </Text>
+      </View>
+      {phase === 'downloading' ? (
+        <ActivityIndicator size="small" color={theme.accent} />
+      ) : (
+        <Ionicons
+          name={phase === 'ready' ? 'checkmark' : phase === 'error' ? 'refresh' : phase === 'paused' ? 'play' : 'download-outline'}
+          size={18}
+          color={phase === 'ready' ? theme.success : phase === 'error' ? theme.warning : theme.textDisabled}
+        />
+      )}
+    </Pressable>
+  );
+}
+
+/**
+ * Полноэкранный просмотр: элементы строятся из тех же данных, что и витрина.
+ * Уже загруженные картинки идут с готовым uri, остальные MediaViewer догрузит
+ * через message/file сам (общий mediaCache).
+ */
+export const FeedMedia = React.memo(function FeedMedia({
+  media,
+  postId,
+  createdAt,
+  channelName,
+}: {
+  media: FeedMediaData;
+  /** id поста: ключ элемента просмотра и кэша. */
+  postId: string;
+  createdAt?: string;
+  channelName?: string;
+}) {
+  const theme = useTheme();
+  const [viewerId, setViewerId] = React.useState<string | null>(null);
+  const [uris, setUris] = React.useState<Record<string, string>>({});
+  const reportUri = React.useCallback((id: string, uri: string) => {
+    setUris((prev) => (prev[id] === uri ? prev : { ...prev, [id]: uri }));
+  }, []);
+
+  const entries = media.items.slice(0, 4);
+  // Hub может прислать только kind без файла: рисуем один плейсхолдер.
+  const tiles = entries.length ? entries : [{ kind: media.kind }];
+  const visual =
+    isVisualMedia(media.kind) ||
+    tiles.some((item) => {
+      const kind = itemKind(media, item);
+      return isVisualMedia(kind) || Boolean(item.blurhash) || (item.mime ?? '').toLowerCase().startsWith('image/');
+    });
+
+  const viewerItems = React.useMemo<MediaViewerItem[]>(() => {
+    const out: MediaViewerItem[] = [];
+    media.items.slice(0, 4).forEach((item, index) => {
+      const kind = itemKind(media, item);
+      const video = kind === 'video';
+      if (!video && !isVisualMedia(kind) && !item.blurhash) return;
+      const id = `${postId}#${index}`;
+      const message = syntheticMessage(postId, media, item, index);
+      const uri = uris[id];
+      if (!message && !uri) return;
+      out.push({
+        id,
+        kind: video ? 'video' : 'image',
+        ...(uri ? { uri } : {}),
+        ...(message ? { message, file: message.file } : {}),
+        caption: media.name,
+        createdAt,
+        ...(item.blurhash ? { blur: item.blurhash } : {}),
+      });
+    });
+    return out;
+  }, [media, postId, createdAt, uris]);
+
+  const viewerIndex = viewerId ? viewerItems.findIndex((item) => item.id === viewerId) : -1;
+  const open = React.useCallback((id: string) => setViewerId(id), []);
+  const close = React.useCallback(() => setViewerId(null), []);
+
+  return (
+    <View style={{ gap: 6 }}>
+      {visual ? (
+        <View style={styles.grid}>
+          {tiles.map((item, index) => {
+            const single = tiles.length === 1;
+            return (
+              <MediaTile
+                key={`${item.objectId ?? item.key ?? item.kind ?? 'item'}-${index}`}
+                postId={postId}
+                media={media}
+                item={item}
+                index={index}
+                size={{ width: single ? '100%' : '49.4%', height: single ? 220 : 120 }}
+                onOpen={open}
+                onUri={reportUri}
+              />
+            );
+          })}
+        </View>
+      ) : media.kind === 'video' ? (
+        <VideoTile postId={postId} media={media} item={tiles[0]!} index={0} onOpen={open} />
+      ) : (
+        tiles.map((item, index) => (
+          <FileRow key={`${item.objectId ?? item.key ?? item.kind ?? 'file'}-${index}`} postId={postId} media={media} item={item} index={index} />
+        ))
+      )}
+      {media.items.length > 4 ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Ещё {media.items.length - 4} вложения</Text>
+      ) : null}
+      <MediaViewer
+        items={viewerItems}
+        index={viewerIndex >= 0 ? viewerIndex : null}
+        onClose={close}
+        chatTitle={channelName}
+      />
+    </View>
+  );
+});
+
 const styles = StyleSheet.create({
-  placeholder: {
-    height: 150,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
+  tile: { borderRadius: 12, overflow: 'hidden' },
+  tileFill: { flex: 1 },
+  tileEmpty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 },
+  tileOverlay: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 4,
+    backgroundColor: 'rgba(0,0,0,0.35)',
   },
-  blurTile: { overflow: 'hidden', borderColor: 'transparent' },
+  overlayText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '700' },
   kindBadge: {
     position: 'absolute',
     left: 8,
@@ -190,10 +565,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     borderRadius: 11,
   },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
-  tile: { borderRadius: 12, overflow: 'hidden' },
-  moreOverlay: { backgroundColor: 'rgba(0,0,0,0.45)', alignItems: 'center', justifyContent: 'center' },
-  moreText: { color: '#FFFFFF', fontSize: 18, fontWeight: '800' },
+  kindBadgeText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '700' },
+  playBadge: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.22)',
+  },
   video: {
     height: 190,
     borderRadius: 14,

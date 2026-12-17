@@ -38,7 +38,7 @@ const backGesture = {
 /**
  * Единый push/pop подэкранов настроек и профиля: нативная iOS-пружина стека
  * (simple_push, как у info/профиля) + интерактивный жест. На web анимации стека
- * нет — там кроссфейд со сдвигом рисует ScreenTransition внутри SettingsPage.
+ * нет — там единственный горизонтальный сдвиг рисует ScreenTransition внутри SettingsPage.
  */
 const pushTransition = {
   ...backGesture,
@@ -187,6 +187,8 @@ const AppStack = React.memo(function AppStack() {
         <Stack.Screen name="mini" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
         {/* Лента — корневая вкладка навбара: без свайпа назад и слайда, как Mini/Чаты/Настройки. */}
         <Stack.Screen name="feed" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
+        {/* Обсуждение поста внутри ленты: обычный push с жестом назад. */}
+        <Stack.Screen name="feed/comments" options={pushTransition} />
         {/* Кадр рисует MiniAppHost поверх стека: анимация перехода не нужна и только дёргала бы фон. */}
         <Stack.Screen name="mini-app" options={{ animation: 'none' }} />
         <Stack.Screen name="settings" options={{ gestureEnabled: false, fullScreenGestureEnabled: false, animation: 'none' }} />
@@ -212,7 +214,7 @@ const AppStack = React.memo(function AppStack() {
         <Stack.Screen name="chat/[id]/call" options={{ ...backGesture, presentation: 'modal', animation: 'slide_from_bottom', contentStyle: modalContent }} />
         {/* animation 'none' не даёт интерактивному жесту назад анимироваться (UIKit
             не может скраббить нулевую длительность), поэтому здесь нативный push:
-            origin-переход этих экранов остаётся только на web (ScreenTransition webOnly). */}
+            сдвиг этих экранов на web рисует ScreenTransition (на native он пассивен). */}
         <Stack.Screen name="chat/[id]/info" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
         <Stack.Screen name="user/[username]" options={{ ...backGesture, animation: 'simple_push', customAnimationOnGesture: true }} />
         <Stack.Screen name="user/[username]/edit" options={pushTransition} />

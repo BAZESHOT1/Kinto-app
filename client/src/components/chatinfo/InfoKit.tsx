@@ -5,12 +5,9 @@
 import React from 'react';
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
 import { CONTENT_BOTTOM_PAD } from '../../theme/layout';
 import { useShellMetrics } from '../AppShell';
-import { useReducedMotion } from '../useReducedMotion';
 import { Wallpaper } from '../Wallpaper';
 import { Avatar } from '../Avatar';
 import { PressableScale } from '../profile/PressableScale';
@@ -122,14 +119,9 @@ export function InfoHeader({
   locked?: boolean;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  // Статичная шапка: scale-въезд аватара 116px стоил layout-кадра на открытии.
   return (
-    <MotiView
-      from={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : motion.softSpring}
-      style={styles.header}
-    >
+    <View style={styles.header}>
       <Avatar
         name={name || '?'}
         size={116}
@@ -160,7 +152,7 @@ export function InfoHeader({
           <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>{tag}</Text>
         </View>
       ) : null}
-    </MotiView>
+    </View>
   );
 }
 

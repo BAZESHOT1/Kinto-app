@@ -31,3 +31,12 @@ export function patchFeedChannel(qc: QueryClient, channelId: string, patch: Part
     ),
   );
 }
+
+/** Счётчик комментариев на карточке ленты: после отправки/удаления в обсуждении. */
+export function patchFeedCommentsCount(qc: QueryClient, postId: string, count: number): void {
+  if (!postId) return;
+  const next = Math.max(0, Math.round(count));
+  qc.setQueryData<FeedPages>(FEED_QUERY_KEY, (old) =>
+    mapPages(old, (post) => (post.id === postId ? { ...post, commentsCount: next } : post)),
+  );
+}

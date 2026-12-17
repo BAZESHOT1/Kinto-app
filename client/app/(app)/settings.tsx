@@ -7,7 +7,6 @@ import { TabSlide } from '../../src/components/transitions/TabSlide';
 import React from 'react';
 import { Platform, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
 import { useTheme } from '../../src/theme/useTheme';
 import { motion } from '../../src/theme/motion';
@@ -21,7 +20,6 @@ import { SettingsDivider } from '../../src/components/settings/SettingsWidgets';
 import { HoldToConfirm } from '../../src/components/settings/HoldToConfirm';
 import { SettingsDashboardSkeleton } from '../../src/components/skeletons/PageSkeletons';
 import { PressableScale } from '../../src/components/profile/PressableScale';
-import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { useMe, useModules } from '../../src/data/queries';
 import { hasNetworkAccess } from '../../src/data/access';
 import { logout } from '../../src/data/auth';
@@ -128,7 +126,6 @@ const SECTION_ROWS: SectionRow[] = [
 function SettingsScreen() {
   const theme = useTheme();
   const router = useRouter();
-  const reduced = useReducedMotion();
   const me = useMe();
   const modules = useModules();
   const session = useStore((s) => s.session);
@@ -191,12 +188,7 @@ function SettingsScreen() {
         </View>
 
         {/* Поиск по названиям разделов */}
-        <MotiView
-          from={reduced ? { opacity: 1 } : { opacity: 0, translateY: -8 }}
-          animate={{ opacity: 1, translateY: 0 }}
-          transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-          style={[styles.search, { backgroundColor: theme.glass, borderColor: theme.glassBorder }]}
-        >
+        <View style={[styles.search, { backgroundColor: theme.glass, borderColor: theme.glassBorder }]}>
           <Ionicons name="search" size={17} color={theme.textSecondary} />
           <TextInput
             value={query}
@@ -217,17 +209,12 @@ function SettingsScreen() {
               <Ionicons name="close-circle" size={17} color={theme.textDisabled} />
             </PressableScale>
           ) : null}
-        </MotiView>
+        </View>
 
         {me.isLoading && !session ? (
           <SettingsDashboardSkeleton />
         ) : (
-          <MotiView
-            key={q ? 'search' : 'all'}
-            from={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
-          >
+          <View key={q ? 'search' : 'all'}>
             {!anyVisible ? (
               <GlassCard style={{ marginTop: 8 }}>
                 <View style={{ alignItems: 'center', paddingVertical: 26, gap: 8 }}>
@@ -377,7 +364,7 @@ function SettingsScreen() {
                 />
               </SettingsSection>
             ) : null}
-          </MotiView>
+          </View>
         )}
 
       </View>

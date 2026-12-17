@@ -425,7 +425,7 @@ export function ConnectionCapsule({
         },
       ]}
     >
-      <Glass radius={999} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+      <Glass radius={999} fill={GLASS_FILL_BUTTON} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
       <View style={[styles.dot, { backgroundColor: dotColor }]} />
       <Text numberOfLines={1} style={[styles.brand, { color: theme.textPrimary }]}>
         Kinto
@@ -581,7 +581,7 @@ export function ConnectionDetails({
       importantForAccessibility={expanded ? 'auto' : 'no-hide-descendants'}
     >
       <View onLayout={collapsible.onContentLayout} style={styles.detailsMeasure}>
-        <Glass radius={18} fill={GLASS_FILL_DOCK} style={styles.detailsCard}>
+        <Glass radius={18} fill={GLASS_FILL_DOCK} priority="high" style={styles.detailsCard}>
           <View style={[styles.detailsBody, wide && styles.detailsBodyWide]}>
             <View style={styles.detailsMain}>
               {state.modules.map((m) => (

@@ -50,12 +50,13 @@ export function LoadingBar({ forceVisible = false }: { forceVisible?: boolean })
         toValue: 1,
         duration: 180,
         easing: Easing.out(Easing.quad),
-        useNativeDriver: false,
+        // Только transform/opacity ниже — обе анимации уходят на нативный драйвер.
+        useNativeDriver: true,
       }).start(() => {
         Animated.timing(opacity, {
           toValue: 0,
           duration: 140,
-          useNativeDriver: false,
+          useNativeDriver: true,
         }).start(() => {
           setVisible(false);
           progress.setValue(0);
@@ -92,7 +93,7 @@ export function LoadingBar({ forceVisible = false }: { forceVisible?: boolean })
         toValue: 0.82,
         duration: 2600,
         easing: Easing.out(Easing.cubic),
-        useNativeDriver: false,
+        useNativeDriver: true,
       }).start();
     }, 150);
 
@@ -104,7 +105,9 @@ export function LoadingBar({ forceVisible = false }: { forceVisible?: boolean })
 
   if (!visible) return null;
 
-  const width = progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] });
+  // Ширина вместо layout-анимации width: полоса на всю ширину, масштабируется
+  // transform.scaleX от левого края (нативный драйвер поддерживает transform).
+  const scaleX = progress;
 
   return (
     <View pointerEvents="none" style={styles.host} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
@@ -118,7 +121,9 @@ export function LoadingBar({ forceVisible = false }: { forceVisible?: boolean })
           style={[
             styles.fill,
             {
-              width,
+              width: '100%',
+              transformOrigin: 'left',
+              transform: [{ scaleX }],
               backgroundColor: theme.accent,
               ...(Platform.OS === 'web'
                 ? ({ backgroundImage: `linear-gradient(90deg, ${theme.accent}, #FFD27A)` } as object)

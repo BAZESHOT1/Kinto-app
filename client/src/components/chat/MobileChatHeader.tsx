@@ -122,7 +122,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
       {/* Полупрозрачная стеклянная полоса на весь ряд управления: ⋯, поиск и «+»
           сгруппированы, а строки чатов видны под ней при скролле. Это не
           сплошная подложка шапки: чипсы и капсула соединения остаются снаружи. */}
-      <Glass radius={24} fill={GLASS_FILL_DOCK} intensity={72} style={styles.topRowGlass}>
+      <Glass radius={24} fill={GLASS_FILL_DOCK} intensity={72} priority="high" style={styles.topRowGlass}>
       <View style={styles.topRow}>
         {props.searchOpen && props.onCloseSearch ? (
           <Pressable
@@ -135,7 +135,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
             hitSlop={4}
             style={({ pressed }) => [styles.iconButton, { opacity: pressed ? 0.6 : 1 }]}
           >
-            <Glass radius={20} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+            <Glass radius={20} fill={GLASS_FILL_BUTTON} priority="low" pointerEvents="none" style={StyleSheet.absoluteFill} />
             <Ionicons name="arrow-back" size={22} color={theme.textPrimary} />
           </Pressable>
         ) : (
@@ -177,7 +177,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
                   },
                 ]}
               >
-                <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+                <Glass radius={21} fill={GLASS_FILL_BUTTON} priority="low" pointerEvents="none" style={StyleSheet.absoluteFill} />
                 <Ionicons name="search" size={18} color={theme.textSecondary} />
                 <Text numberOfLines={1} style={[styles.searchPillLabel, { color: theme.textSecondary }]}>
                   Поиск
@@ -204,7 +204,7 @@ export function MobileChatHeader(props: MobileChatHeaderProps) {
             hitSlop={4}
             style={({ pressed }) => [styles.iconButton, { opacity: pressed ? 0.6 : 1 }]}
           >
-            <Glass radius={20} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
+            <Glass radius={20} fill={GLASS_FILL_BUTTON} priority="low" pointerEvents="none" style={StyleSheet.absoluteFill} />
             <Ionicons name="search" size={20} color={theme.textPrimary} />
           </Pressable>
         ) : null}

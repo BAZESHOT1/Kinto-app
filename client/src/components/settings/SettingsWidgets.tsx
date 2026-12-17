@@ -6,7 +6,6 @@
 import React from 'react';
 import {
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -19,7 +18,8 @@ import { MotiView } from 'moti';
 import Reanimated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { motion, springConfig } from '../../theme/motion';
-import { useEffectiveReduceMotion, usePerfReduced } from '../../theme/perf';
+import { useEffectiveReduceMotion } from '../../theme/perf';
+import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import { GlassCard } from './SettingsUI';
 
 export type BadgeTone = 'accent' | 'success' | 'warning' | 'danger' | 'neutral';
@@ -172,9 +172,10 @@ export function HeaderIconButton({
       hitSlop={6}
       style={({ pressed }) => [
         styles.headerBtn,
-        { backgroundColor: theme.glass, borderColor: theme.glassBorder, opacity: disabled ? 0.4 : pressed ? 0.7 : 1 },
+        { opacity: disabled ? 0.4 : pressed ? 0.7 : 1 },
       ]}
     >
+      <Glass radius={12} fill={GLASS_FILL_BUTTON} priority="low" pointerEvents="none" style={StyleSheet.absoluteFill} />
       <Ionicons name={icon} size={18} color={theme.accent} />
     </Pressable>
   );
@@ -234,7 +235,6 @@ export function SettingsModal({
 }) {
   const theme = useTheme();
   const reduced = useEffectiveReduceMotion();
-  const perfReduced = usePerfReduced();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={[styles.modalRoot, { backgroundColor: theme.overlay }]}>
@@ -248,12 +248,10 @@ export function SettingsModal({
             theme.shadow,
             {
               maxWidth,
-              backgroundColor: theme.glassStrong,
-              borderColor: theme.glassBorder,
-              ...(Platform.OS === 'web' && !perfReduced ? ({ backdropFilter: 'blur(18px) saturate(1.3)' } as object) : null),
             },
           ]}
         >
+          <Glass radius={20} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
           <View style={styles.modalHead}>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>{title}</Text>
@@ -412,7 +410,6 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 12,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     marginTop: 2,
@@ -426,7 +423,7 @@ const styles = StyleSheet.create({
     minHeight: 42,
   },
   modalRoot: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20 },
-  modalCard: { width: '100%', padding: 18, borderRadius: 20, borderWidth: 1 },
+  modalCard: { width: '100%', padding: 18, borderRadius: 20, overflow: 'hidden' },
   modalHead: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginBottom: 14 },
   modalClose: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
   modalButtons: { flexDirection: 'row', gap: 10, marginTop: 18 },

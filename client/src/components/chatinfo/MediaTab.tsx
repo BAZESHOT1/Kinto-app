@@ -1,11 +1,9 @@
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { Image as ExpoImage } from 'expo-image';
 import { useTheme } from '../../theme/useTheme';
 import { useIsWide } from '../../theme/useIsWide';
-import { useReducedMotion } from '../useReducedMotion';
 import { type ViewMessage } from '../../data/messaging';
 import { getCachedMediaUri, loadMediaUri } from '../chat/mediaCache';
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
@@ -26,7 +24,6 @@ const MEDIA_BATCH = 9;
 export function MediaTab({ messages }: { messages: ViewMessage[] }) {
   const theme = useTheme();
   const wide = useIsWide();
-  const reduced = useReducedMotion();
   const saverActive = useDataSaverActive();
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const [failed, setFailed] = React.useState<Record<string, true>>({});
@@ -97,11 +94,8 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
             const width = wide ? '16%' : '24%';
             const inWindow = index < windowCount || Boolean(requested[m.id]);
             return (
-              <MotiView
+              <View
                 key={m.id}
-                from={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ type: 'timing', duration: reduced ? 0 : 200, delay: reduced ? 0 : Math.min(index, 10) * 22 }}
                 style={{ width: width as `${number}%`, aspectRatio: 1, padding: 3 }}
               >
                 <Pressable
@@ -144,7 +138,7 @@ export function MediaTab({ messages }: { messages: ViewMessage[] }) {
                     </>
                   )}
                 </Pressable>
-              </MotiView>
+              </View>
             );
           })}
         </View>

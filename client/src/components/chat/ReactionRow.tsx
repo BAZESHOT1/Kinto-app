@@ -18,7 +18,6 @@ import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } fro
 import { Ionicons } from '@expo/vector-icons';
 import Reanimated, {
   interpolateColor,
-  LinearTransition,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
@@ -28,7 +27,6 @@ import { REACTION_STICKER_PREFIX, type StickerInfo } from '../../data/api';
 import { loadStickerInfo, useStickerEpoch } from '../../data/stickers';
 import { useTheme } from '../../theme/useTheme';
 import { useEffectiveReduceMotion } from '../../theme/perf';
-import { motion } from '../../theme/motion';
 import { StickerView } from '../stickers/StickerView';
 
 export interface ReactionItem { emoji: string; count: number; mine: boolean }
@@ -86,12 +84,9 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
 
   const lighter = r.mine && r.count > 1;
   return (
-    // layout: соседние плашки переезжают пружиной, когда реакций становится больше/меньше.
-    // Трансформа пульса на вложенном view: layout и transform на одном узле конфликтуют.
-    <Reanimated.View
-      layout={reduced ? undefined : LinearTransition.springify().damping(motion.enterSpring.damping).stiffness(motion.enterSpring.stiffness)}
-    >
-      <Reanimated.View style={wrapStyle}>
+    // Без layout-перехода соседних плашек: он вешал layout-анимацию на каждую
+    // реакцию в списке сообщений. Пульс новой реакции остаётся (UI-поток).
+    <Reanimated.View style={wrapStyle}>
       <Pressable
         onPress={onPress}
         disabled={!onPress}
@@ -106,7 +101,6 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
           <Text style={{ fontSize: 11.5, fontWeight: '700', color: r.mine ? theme.accent : theme.textSecondary }}>{r.count}</Text>
         </Reanimated.View>
       </Pressable>
-      </Reanimated.View>
     </Reanimated.View>
   );
 }

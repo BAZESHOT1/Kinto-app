@@ -2068,9 +2068,122 @@ export async function attachAndSend(
   return message;
 }
 
+/**
+ * GET с прогрессом и настоящей отменой через XHR.
+ * fetch не отдаёт прогресс скачивания на native, а AbortSignal без него не
+ * позволяет честно поставить загрузку на паузу. null — сеть/сервер не отдали файл.
+ */
+function xhrGetBytes(
+  url: string,
+  headers: Record<string, string>,
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
+): Promise<Uint8Array | null> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    // XHR шлёт события десятки раз в секунду: наружу отдаём только смену целого процента.
+    let lastPct = -1;
+    const emitProgress = (value: number) => {
+      const pct = Math.round(Math.max(0, Math.min(1, value)) * 100);
+      if (pct === lastPct) return;
+      lastPct = pct;
+      opts.onProgress?.(pct / 100);
+    };
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        /* уже отменён */
+      }
+      finish(() => reject(abortError()));
+    };
+    try {
+      xhr.open('GET', url);
+      for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+      xhr.responseType = 'arraybuffer';
+      xhr.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          emitProgress(event.loaded / event.total);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+          finish(() => {
+            opts.onProgress?.(1);
+            resolve(new Uint8Array(xhr.response as ArrayBuffer));
+          });
+        } else {
+          finish(() => resolve(null));
+        }
+      };
+      xhr.onerror = () => finish(() => resolve(null));
+      xhr.onabort = () => finish(() => reject(abortError()));
+      opts.signal?.addEventListener('abort', onAbort);
+      if (opts.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      xhr.send();
+    } catch {
+      finish(() => resolve(null));
+    }
+  });
+}
+
+/**
+ * Скачивание объекта с прогрессом и отменой (тот же порядок, что у
+ * chatkit.downloadObject: прямые фрагменты узлов → Hub-прокси), но на XHR.
+ * Нужен только путям, которым важны прогресс/пауза: без signal/прогресса
+ * остаётся канонический downloadObject. Отмена не сохраняет частичные байты:
+ * у транспорта нет диапазонного докачивания, повтор начнётся с нуля.
+ */
+async function downloadObjectAbortable(
+  objectId: string,
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
+): Promise<Uint8Array | null> {
+  const { onProgress, signal } = opts;
+  if (signal?.aborted) throw abortError();
+  const canXhr = typeof XMLHttpRequest !== 'undefined';
+  if (!canXhr) return downloadObject(objectId, onProgress ? { onProgress } : {});
+  const routes = await api.api.objectRoutes(objectId).catch(() => null);
+  for (const frag of routes?.fragments ?? []) {
+    if (!frag.nodeOnline) continue;
+    if (signal?.aborted) throw abortError();
+    try {
+      const bytes = await xhrGetBytes(api.nodeUrl(frag.url), { 'x-sg-ticket': frag.ticket }, { onProgress, signal });
+      if (bytes) return bytes;
+    } catch {
+      if (signal?.aborted) throw abortError();
+    }
+  }
+  if (signal?.aborted) throw abortError();
+  const token = api.getSession()?.accessToken ?? '';
+  try {
+    const bytes = await xhrGetBytes(
+      `${api.apiBase}/v1/objects/${objectId}/proxy`,
+      { authorization: `Bearer ${token}` },
+      { onProgress, signal },
+    );
+    if (bytes) return bytes;
+  } catch {
+    if (signal?.aborted) throw abortError();
+  }
+  return null;
+}
+
 export async function openMessageFile(
   vm: ViewMessage,
-  opts: { onProgress?: (progress: number) => void } = {},
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
 ): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
   if (!vm.file) return null;
   if (vm.file.data && vm.file.mime === MESH_VOICE_MIME) {
@@ -2080,8 +2193,11 @@ export async function openMessageFile(
   }
   const report = opts.onProgress;
   // Сетевой путь даёт 0…0.9, расшифровка и mesh-докачка добирают остаток.
-  let bytes = await downloadObject(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined });
-  if (!bytes) {
+  // С signal идём через XHR-путь: он умеет прогресс и настоящую отмену.
+  let bytes = opts.signal
+    ? await downloadObjectAbortable(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined, signal: opts.signal })
+    : await downloadObject(vm.file.id, { onProgress: report ? (p) => report(p * 0.9) : undefined });
+  if (!bytes && !opts.signal?.aborted) {
     // Офлайн-получатель: объект на Hub, телефон дотягивается только по kMesh —
     // тянем кусками mesh-part (resume по кускам в kv, сверка sha256 в конце).
     try {
@@ -2094,6 +2210,7 @@ export async function openMessageFile(
     }
   }
   if (!bytes) return null;
+  if (opts.signal?.aborted) throw abortError();
   const plain = decryptFileBytes(fromB64u(vm.file.key), bytes);
   report?.(1);
   return { bytes: plain, mime: vm.file.mime, name: vm.file.name };

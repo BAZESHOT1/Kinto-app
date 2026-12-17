@@ -228,7 +228,7 @@ export function AppNavbar() {
               transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
               style={[styles.chatsMenu, theme.shadow]}
             >
-              <Glass radius={16} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
+              <Glass radius={16} fill={GLASS_FILL_DOCK} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
               <Pressable
                 onPress={() => {
                   if (!unread) return;
@@ -461,6 +461,7 @@ function MobileDock({
           intensity={58}
           fill={GLASS_FILL_DOCK}
           borderColor={theme.line}
+          priority="high"
           style={styles.mobileCapsule}
         >
           {tileWidth > 0 && activeIndex >= 0 ? (
@@ -535,7 +536,7 @@ function MobileDock({
               transition={animReduced ? { type: 'timing', duration: 0 } : motion.spring}
               style={[styles.mobileMenuCard, theme.shadow]}
             >
-              <Glass radius={18} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
+              <Glass radius={18} fill={GLASS_FILL_DOCK} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
               <Pressable
                 onPress={() => {
                   if (!unread) return;

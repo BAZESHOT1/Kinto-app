@@ -4,7 +4,7 @@
  * Акцент меняется мгновенно через store; выбор анимируется spring-эффектом.
  */
 import React from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
@@ -144,25 +144,29 @@ export default function AppearanceScreen() {
         </Text>
       </SettingsSection>
 
-      {Platform.OS === 'ios' ? (
-        <SettingsSection title="Вариант интерфейса" delay={30}>
-          <GlassCard>
-            {([['liquid', 'Жидкое стекло', 'water-outline'], ['brand', 'Фирменный', 'color-palette-outline']] as const).map(([value, label, icon]) => {
-              const selected = LIQUID_GLASS_SUPPORTED ? uiVariant === value : value === 'brand';
-              return (
-                <SettingsRow
-                  key={value}
-                  icon={icon}
-                  title={label}
-                  subtitle={value === 'liquid' ? (LIQUID_GLASS_SUPPORTED ? 'Нативный материал iOS' : 'Нужна iOS 26 или новее') : 'Оформление Kinto'}
-                  onPress={LIQUID_GLASS_SUPPORTED ? () => setUiVariant(value) : undefined}
-                  right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
-                />
-              );
-            })}
-          </GlassCard>
-        </SettingsSection>
-      ) : null}
+      <SettingsSection title="Вариант интерфейса" delay={30}>
+        <GlassCard>
+          {([['liquid', 'Жидкое стекло', 'water-outline'], ['brand', 'Классический', 'square-outline']] as const).map(([value, label, icon]) => {
+            const selected = uiVariant === value;
+            const liquidHint = LIQUID_GLASS_SUPPORTED
+              ? 'Нативный материал iOS 26 с бликами'
+              : 'Многослойное стекло с бликами и преломлением';
+            return (
+              <SettingsRow
+                key={value}
+                icon={icon}
+                title={label}
+                subtitle={value === 'liquid' ? liquidHint : 'Плоское матовое стекло Kinto'}
+                onPress={() => setUiVariant(value)}
+                right={selected ? <Ionicons name="checkmark-circle" size={21} color={theme.accent} /> : <View style={[styles.radio, { borderColor: theme.line }]} />}
+              />
+            );
+          })}
+        </GlassCard>
+        <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
+          Вариант действует на всех устройствах: web, Android и iOS. Режим «Скорость» убирает размытие, но сохраняет вид выбранного варианта.
+        </Text>
+      </SettingsSection>
 
       {/* ------------------------------------------------------ акцент ---- */}
       <SettingsSection title="Акцентный цвет" delay={60}>

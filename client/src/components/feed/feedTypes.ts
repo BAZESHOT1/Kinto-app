@@ -30,12 +30,25 @@ export interface FeedReaction {
   mine: boolean;
 }
 
-/** Элемент медиа: url/blurhash есть только если их реально прислал Hub. */
+/**
+ * Элемент медиа. Hub присылает зашифрованную ссылку (objectId + key + mime),
+ * поэтому url/blurhash есть только если их реально прислал сервер.
+ */
 export interface FeedMediaItem {
   url?: string;
+  /** Объект вложения на узлах и ключ расшифровки (путь openMessageFile). */
+  objectId?: string;
+  key?: string;
   blurhash?: string;
   mime?: string;
   name?: string;
+  /** Вид конкретного элемента альбома (Hub кладёт kind на каждый файл). */
+  kind?: string;
+}
+
+/** Индикатор опроса в посте: вопрос необязателен. */
+export interface FeedPoll {
+  question?: string;
 }
 
 /** Медиа поста: kind обязателен, остальное защитно. */
@@ -58,9 +71,13 @@ export interface FeedPost {
   text?: string;
   caption?: string;
   media?: FeedMedia | null;
+  /** Пост-опрос: карточка всё равно должна показать индикатор. */
+  poll?: FeedPoll;
   createdAt?: string;
   commentsCount?: number;
   reactions: FeedReaction[];
+  /** Всего реакций (Hub отдаёт только топ-3 группы): для честного «+N». */
+  reactionsTotal?: number;
 }
 
 /** Страница ленты: посты + opaque-курсор следующей страницы. */
@@ -184,49 +201,96 @@ export function isVisualMedia(kind: string): boolean {
   return VISUAL_KINDS.has(kind);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Один элемент медиа. Hub отдаёт плоский объект
+ * { kind, objectId, key, mime, blurhash, name, sizeBytes, durationSec } или
+ * такой же элемент внутри items/album; старые формы с url тоже принимаем.
+ */
+function normalizeMediaItem(value: unknown): FeedMediaItem | null {
+  if (!isObj(value)) return null;
+  const objectId = firstString(
+    value.objectId,
+    value.object_id,
+    value.fileId,
+    value.file_id,
+    typeof value.id === 'string' && UUID_RE.test(value.id) ? value.id : undefined,
+  );
+  const key = firstString(value.key, value.encKey, value.enc_key, value.fileKey, value.file_key);
+  const url = firstString(value.url, value.uri, value.src);
+  const mime = firstString(value.mime, value.contentType, value.content_type);
+  const blurhash = firstString(value.blurhash, value.blur);
+  const name = firstString(value.name, value.fileName, value.filename);
+  const kind = firstString(value.kind, value.type, value.mediaKind, value.media_kind);
+  if (!objectId && !key && !url && !mime && !blurhash && !name) return null;
+  return {
+    ...(url ? { url } : {}),
+    ...(objectId ? { objectId } : {}),
+    ...(key ? { key } : {}),
+    ...(blurhash ? { blurhash } : {}),
+    ...(mime ? { mime } : {}),
+    ...(name ? { name } : {}),
+    ...(kind ? { kind } : {}),
+  };
+}
+
+function mediaItemKey(item: FeedMediaItem): string {
+  return [item.objectId, item.key, item.url, item.blurhash, item.mime, item.name].filter(Boolean).join('|');
+}
+
 function normalizeMedia(value: unknown, post: Obj): FeedMedia | null {
   // Нет медиа (Hub шлёт null у текстовых постов) — не выводим kind из самого
   // сообщения, иначе каждый текст получил бы чип «Вложение».
   if (value === null || value === undefined) return null;
-  const src = isObj(value) ? value : {};
-  const rawKind =
-    typeof value === 'string'
-      ? value
-      : src.kind ?? src.type ?? src.mediaKind ?? src.media_kind ?? post.mediaKind ?? post.media_kind ?? post.kind;
-  const mime = firstString(src.mime, src.contentType, post.mime);
-  const kind = normalizeMediaKind(rawKind, mime);
-  const rawItems = Array.isArray(src.items)
-    ? src.items
-    : Array.isArray(src.album)
-      ? src.album
-      : Array.isArray(src.photos)
-        ? src.photos
-        : Array.isArray(post.mediaItems)
-          ? post.mediaItems
-          : [];
+  const containers = Array.isArray(value) ? value : [value];
   const items: FeedMediaItem[] = [];
-  for (const it of rawItems) {
-    const o = isObj(it) ? it : {};
-    const url = firstString(o.url, o.uri, o.src);
-    const itemMime = firstString(o.mime, o.contentType);
-    const blurhash = firstString(o.blurhash, o.blur);
-    const name = firstString(o.name, o.fileName, o.filename);
-    if (!url && !blurhash && !itemMime && !name) continue;
-    items.push({
-      ...(url ? { url } : {}),
-      ...(blurhash ? { blurhash } : {}),
-      ...(itemMime ? { mime: itemMime } : {}),
-      ...(name ? { name } : {}),
-    });
+  const seen = new Set<string>();
+  let kindHint: unknown;
+  let name: string | undefined;
+  let sizeBytes: number | undefined;
+  let durationSec: number | undefined;
+  let mediaBlur: string | undefined;
+
+  const add = (raw: unknown) => {
+    const item = normalizeMediaItem(raw);
+    if (!item) return;
+    const key = mediaItemKey(item);
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(item);
+  };
+
+  for (const raw of containers) {
+    const src = isObj(raw) ? raw : typeof raw === 'string' ? { kind: raw } : {};
+    kindHint ??= src.kind ?? src.type ?? src.mediaKind ?? src.media_kind;
+    const list = Array.isArray(src.items)
+      ? src.items
+      : Array.isArray(src.album)
+        ? src.album
+        : Array.isArray(src.photos)
+          ? src.photos
+          : [src];
+    for (const entry of list) add(entry);
+    name ??= firstString(src.name, src.fileName, src.filename);
+    sizeBytes ??= firstNumber(src.size, src.sizeBytes, src.size_bytes);
+    durationSec ??= firstNumber(src.duration, src.durationSec, src.duration_sec);
+    mediaBlur ??= firstString(src.blurhash, src.blur);
   }
+  // Старая форма: элементы отдельным массивом рядом с media.
+  if (!items.length && Array.isArray(post.mediaItems)) {
+    for (const entry of post.mediaItems) add(entry);
+  }
+
+  const mime = items.find((item) => item.mime)?.mime;
+  const fallbackKind = post.mediaKind ?? post.media_kind ?? (post.kind === 'media' ? 'media' : undefined);
+  const kind = items.length > 1
+    ? 'album'
+    : normalizeMediaKind(kindHint ?? fallbackKind ?? items.find((item) => item.kind)?.kind, mime);
+  if (!kind && !items.length) return null;
   // Hub отдаёт blurhash на уровне медиа (media.blurhash): держим его первым
   // элементом, чтобы витрина могла нарисовать размытый набросок без файла.
-  const mediaBlur = firstString(src.blurhash, src.blur);
-  if (mediaBlur && !items.some((i) => i.blurhash === mediaBlur)) items.unshift({ blurhash: mediaBlur });
-  if (!kind && !items.length) return null;
-  const sizeBytes = firstNumber(src.size, src.sizeBytes, src.size_bytes, post.mediaSize);
-  const durationSec = firstNumber(src.duration, src.durationSec, src.duration_sec);
-  const name = firstString(src.name, src.fileName, src.filename, post.fileName);
+  if (mediaBlur && !items.some((item) => item.blurhash === mediaBlur)) items.unshift({ blurhash: mediaBlur });
   return {
     kind: kind || (items.length > 1 ? 'album' : 'image'),
     items,
@@ -265,7 +329,14 @@ export function normalizeFeedPost(value: unknown): FeedPost | null {
     comments.chat_id,
   );
   const media = normalizeMedia(value.media ?? value.attachment, value);
+  const pollRaw = value.poll;
+  const pollQuestion = isObj(pollRaw) ? firstString(pollRaw.question) : undefined;
+  const poll = isObj(pollRaw) || pollRaw === true ? { ...(pollQuestion ? { question: pollQuestion } : {}) } : undefined;
   const reactions = normalizeReactions(value.reactions ?? value.reactionSummary ?? value.reaction_summary);
+  const reactionsTotal = firstNumber(value.reactionsTotal, value.reactions_total);
+  // Пустой пост не показываем: карточка без текста, медиа и опроса бесполезна,
+  // а полный контент всё равно открывается только переходом в канал.
+  if (!text && !caption && !media && !poll) return null;
   return {
     id,
     chatId,
@@ -274,9 +345,11 @@ export function normalizeFeedPost(value: unknown): FeedPost | null {
     ...(text ? { text } : {}),
     ...(caption && caption !== text ? { caption } : {}),
     ...(media ? { media } : {}),
+    ...(poll ? { poll } : {}),
     ...(createdAt ? { createdAt } : {}),
     ...(commentsCount !== undefined ? { commentsCount } : {}),
     reactions,
+    ...(reactionsTotal !== undefined ? { reactionsTotal } : {}),
   };
 }
 

@@ -15,12 +15,22 @@ import type { FeedReaction } from './feedTypes';
 /** Больше шести чипсов не влезает в одну строку на узком экране. */
 const MAX_CHIPS = 6;
 
-export const FeedReactions = React.memo(function FeedReactions({ reactions }: { reactions: FeedReaction[] }) {
+export const FeedReactions = React.memo(function FeedReactions({
+  reactions,
+  total,
+}: {
+  reactions: FeedReaction[];
+  /** Всего реакций у сообщения: Hub отдаёт только топ-3 группы. */
+  total?: number;
+}) {
   const theme = useTheme();
   if (!reactions.length) return null;
+  const shown = reactions.slice(0, MAX_CHIPS);
+  const shownSum = shown.reduce((sum, r) => sum + r.count, 0);
+  const rest = total !== undefined && total > shownSum ? total - shownSum : 0;
   return (
     <View style={styles.row} accessibilityLabel="Реакции">
-      {reactions.slice(0, MAX_CHIPS).map((r) => (
+      {shown.map((r) => (
         <View
           key={r.emoji}
           style={[
@@ -37,6 +47,11 @@ export const FeedReactions = React.memo(function FeedReactions({ reactions }: { 
           </Text>
         </View>
       ))}
+      {rest > 0 ? (
+        <View style={[styles.chip, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+          <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>+{formatCount(rest)}</Text>
+        </View>
+      ) : null}
     </View>
   );
 });

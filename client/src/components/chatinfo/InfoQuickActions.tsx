@@ -1,10 +1,7 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
 import { PressableScale } from '../profile/PressableScale';
 import { useGlassSurface } from '../profile/Glass';
 
@@ -21,24 +18,13 @@ export interface QuickAction {
 /** Три быстрых действия в шапке информации о чате. */
 export function InfoQuickActions({ actions }: { actions: QuickAction[] }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
   const glass = useGlassSurface(16);
   return (
     <View style={styles.row}>
-      {actions.map((a, index) => {
+      {actions.map((a) => {
         const color = a.disabled ? theme.textDisabled : a.active ? theme.accent : theme.textPrimary;
         return (
-          <MotiView
-            key={a.key}
-            from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 10, scale: 0.98 }}
-            animate={{ opacity: 1, translateY: 0, scale: 1 }}
-            transition={
-              reduced
-                ? { type: 'timing', duration: 0 }
-                : { ...motion.spring, delay: Math.min(index, 4) * motion.staggerStepMs }
-            }
-            style={styles.cell}
-          >
+          <View key={a.key} style={styles.cell}>
             <PressableScale
               onPress={a.onPress}
               disabled={a.disabled}
@@ -67,7 +53,7 @@ export function InfoQuickActions({ actions }: { actions: QuickAction[] }) {
                 </Text>
               ) : null}
             </PressableScale>
-          </MotiView>
+          </View>
         );
       })}
     </View>

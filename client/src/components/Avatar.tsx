@@ -1,9 +1,7 @@
 import React from 'react';
 import { Text, View, StyleSheet } from 'react-native';
 import { Image } from 'expo-image';
-import { MotiView } from 'moti';
 import { useTheme } from '../theme/useTheme';
-import { useReducedMotion } from './useReducedMotion';
 import type { AvatarInfo } from '../data/api';
 import { downloadObject } from '../data/chatkit';
 import { decryptFileBytes, fromB64u, toB64 } from '../crypto/core';
@@ -137,8 +135,9 @@ export interface AvatarProps {
 /**
  * Аватар: зашифрованная картинка с узлов хранения или градиент по имени
  * (два полукруга), инициалы и обводка статуса.
- *  - модуль онлайн → зелёная;
- * Пока обводка активна — мягкая пульсация-свечение (уважает reduced motion).
+ *  - модуль онлайн → зелёная.
+ * Свечение обводки статичное: бесконечная Moti-пульсация крутилась на каждом
+ * аватаре списка одновременно и держала UI-поток занятым постоянно.
  */
 export function Avatar({
   name,
@@ -151,7 +150,6 @@ export function Avatar({
   squircle,
 }: AvatarProps) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
   const initial = (name.trim()[0] ?? '?').toUpperCase();
   const [c1, c2] = pairOf(name);
 
@@ -260,18 +258,17 @@ export function Avatar({
         ring,
       ]}
     >
-      {hasRing && !reduced ? (
-        <MotiView
+      {hasRing ? (
+        <View
           pointerEvents="none"
-          from={{ opacity: 0.3, scale: 0.97 }}
-          animate={{ opacity: 0.08, scale: 1.08 }}
-          transition={{ loop: true, repeatReverse: true, type: 'timing', duration: 1800 }}
           style={{
             position: 'absolute',
             width: size,
             height: size,
             borderRadius: outerRadius,
             backgroundColor: glowColor,
+            opacity: 0.12,
+            transform: [{ scale: 1.06 }],
           }}
         />
       ) : null}

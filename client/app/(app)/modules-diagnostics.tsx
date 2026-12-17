@@ -13,7 +13,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useFocusEffect } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, type ModuleRow, type ModuleTransferRow } from '../../src/data/api';
@@ -270,7 +269,6 @@ function ConnectedModuleCard({
   onOta: () => void;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
   const status = moduleStatusView(module);
   const batteryPct = Math.max(0, Math.min(100, Math.round(battery)));
   const batteryTone = batteryPct <= 20 ? 'danger' : batteryPct <= 50 ? 'warning' : 'success';
@@ -285,11 +283,7 @@ function ConnectedModuleCard({
     kind === 'ble' ? 'Беспроводное подключение к этому устройству' : kind === 'usb' ? 'Кабель к компьютеру' : 'Прямое подключение к клиенту';
 
   return (
-    <MotiView
-      from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 10, scale: 0.995 }}
-      animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
-    >
+    <View>
       <GlassCard style={{ borderColor: theme.accent, borderWidth: 1.5 }}>
         <View style={{ padding: 14, gap: 11 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -421,7 +415,7 @@ function ConnectedModuleCard({
           </View>
         </View>
       </GlassCard>
-    </MotiView>
+    </View>
   );
 }
 

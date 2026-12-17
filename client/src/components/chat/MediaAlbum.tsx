@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { Image as BlurImage } from 'expo-image';
@@ -8,11 +8,23 @@ import { useEffectiveReduceMotion } from '../../theme/perf';
 import { motion } from '../../theme/motion';
 import { Avatar } from '../Avatar';
 import { type ViewMessage } from '../../data/messaging';
-import { MediaLightbox } from './MediaMessage';
-import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
-import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
+import { MediaDownloadButton, MediaLightbox, useMediaDownload, type MediaLoader, AUTO_VIDEO_MAX_BYTES } from './MediaMessage';
+import {
+  dataUriToBytes,
+  getCachedMediaEntry,
+  getCachedMediaUri,
+  getVideoPoster,
+  loadMediaFile,
+  loadVideoPoster,
+  mediaCacheKey,
+  mediaFileName,
+  mimeLooksAnimated,
+} from './mediaCache';
+import { useDataSaverActive } from '../../data/dataSaver';
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
+import { openMediaViewer } from '../media/mediaViewerBus';
+import { viewerItemIdForMessage } from '../media/MediaViewer';
 import { roleColor } from './roles';
 import { ReactionRow } from './ReactionRow';
 
@@ -40,120 +52,177 @@ function AlbumTile({
 }) {
   const theme = useTheme();
   const cacheKey = mediaCacheKey(message);
-  const [uri, setUri] = React.useState<string | null>(() => message.localPreview ?? getCachedMediaUri(message));
-  const [failed, setFailed] = React.useState(false);
+  const video = (message.file?.mime ?? '').toLowerCase().startsWith('video/');
+  const visible = useMessageVisible(message.id);
+  // Экономия трафика: плитку без нажатия не качаем (локальное превью и кэш — сразу).
+  const saverActive = useDataSaverActive();
+  const [cachedUri] = React.useState<string | null>(() => getCachedMediaUri(message));
   const [animated, setAnimated] = React.useState(
     () => mimeLooksAnimated(message) || Boolean(getCachedMediaEntry(message)?.animated),
   );
-  const visible = useMessageVisible(message.id);
   const playSlot = usePlaySlot(animated && visible);
-  // Экономия трафика: плитку без нажатия не качаем (локальное превью и кэш — сразу).
-  const saverActive = useDataSaverActive();
-  const [userRequested, setUserRequested] = React.useState(false);
+
+  const loader: MediaLoader = React.useCallback(
+    async ({ onProgress, signal }) => {
+      if (!video) {
+        const hit = getCachedMediaUri(message);
+        if (hit) {
+          const parsed = dataUriToBytes(hit);
+          if (parsed) {
+            onProgress(1);
+            return { bytes: parsed.bytes, mime: parsed.mime, name: mediaFileName(message) };
+          }
+        }
+      }
+      return loadMediaFile(message, { onProgress, signal });
+    },
+    [message, video],
+  );
+  const sizeOk = (message.file?.size ?? 0) <= AUTO_VIDEO_MAX_BYTES;
+  const dl = useMediaDownload(loader, {
+    auto: !message.localPreview && Boolean(message.file?.id) && visible && !saverActive && (!video || sizeOk),
+  });
+
+  // Постер видео в плитке (только web: <video>+canvas): native без
+  // expo-video-thumbnails кадр не достаёт и остаётся иконка + play.
+  const web = Platform.OS === 'web';
+  const posterKey = mediaCacheKey(message) ?? message.id;
+  const [poster, setPoster] = React.useState<string | null>(() => getVideoPoster(posterKey));
+  React.useEffect(() => {
+    if (!web || !video || !dl.opened) return undefined;
+    if (!dl.opened.mime.toLowerCase().startsWith('video/')) return undefined;
+    const url = URL.createObjectURL(new Blob([dl.opened.bytes as unknown as BlobPart], { type: dl.opened.mime || 'video/mp4' }));
+    let alive = true;
+    void loadVideoPoster(posterKey, url).then((made) => {
+      if (alive && made) setPoster(made);
+    });
+    return () => {
+      alive = false;
+      URL.revokeObjectURL(url);
+    };
+  }, [web, video, dl.opened, posterKey]);
+
+  const uri = message.localPreview ?? dl.uri ?? cachedUri;
+  const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
+
+  // Сообщаем URI наверх один раз на значение: onLoaded пересоздаётся на каждый рендер.
+  const reportedRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!uri || reportedRef.current === uri) return;
+    reportedRef.current = uri;
+    onLoaded(albumUriKey(message), uri);
+  }, [uri, message, onLoaded]);
 
   React.useEffect(() => {
-    let cancelled = false;
-    const key = albumUriKey(message);
-    if (message.localPreview) {
-      setUri(message.localPreview);
-      onLoaded(key, message.localPreview);
-      return undefined;
-    }
-    if (!message.file?.id) return undefined;
-    const hit = getCachedMediaUri(message);
-    if (hit) {
-      setUri(hit);
-      if (getCachedMediaEntry(message)?.animated) setAnimated(true);
-      onLoaded(key, hit);
-      return undefined;
-    }
-    if (!userRequested && (!isAutoLoadAllowed() || !visible)) return undefined;
-    void (async () => {
-      try {
-        const next = await loadMediaUri(message);
-        if (cancelled) return;
-        if (!next) {
-          setFailed(true);
-          return;
-        }
-        setUri(next);
-        if (getCachedMediaEntry(message)?.animated) setAnimated(true);
-        onLoaded(key, next);
-      } catch {
-        if (!cancelled) setFailed(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // onLoaded намеренно не в зависимостях: загрузка идёт один раз на сообщение.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id, message.localPreview, message.file?.id, message.file?.key, saverActive, userRequested, visible]);
+    if (dl.phase === 'ready' && getCachedMediaEntry(message)?.animated) setAnimated(true);
+  }, [dl.phase, message]);
 
-  const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
-  // Экономия трафика: плитка ещё не загружена и не нажата — показываем заглушку, грузим по тапу.
-  const gated = !uri && saverActive && !userRequested && Boolean(message.file?.id) && !failed && !uploading;
+  // Экономия трафика: плитка ещё не загружена и не нажата — заглушка, грузим по тапу.
+  const gated = !uri && !video && saverActive && dl.phase === 'idle' && Boolean(message.file?.id) && !uploading;
+
+  const onDownloadPress = () => {
+    if (dl.phase === 'downloading') {
+      dl.pause();
+      return;
+    }
+    if (dl.phase === 'ready') {
+      void dl.save();
+      return;
+    }
+    dl.start();
+  };
 
   return (
-    <Pressable
-      onPress={() => {
-        if (gated) setUserRequested(true);
-        else if (uri) onOpen(message.id, uri);
-      }}
-      onLongPress={onLongPress}
-      delayLongPress={400}
-      accessibilityRole="imagebutton"
-      accessibilityLabel="Открыть фотографию из альбома"
-      style={({ pressed }) => [
-        { width: size, height: size, borderRadius: radius, overflow: 'hidden', backgroundColor: theme.surface, opacity: pressed ? 0.9 : 1 },
-      ]}
-    >
-      {!uri && message.file?.blur ? (
-        <BlurImage source={null} placeholder={{ blurhash: message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
-      ) : null}
-      {uri ? (
-        <BlurImage
-          source={{ uri }}
-          style={StyleSheet.absoluteFillObject as never}
-          contentFit="cover"
-          cachePolicy="memory-disk"
-          recyclingKey={cacheKey ?? message.file?.id ?? message.id}
-          transition={0}
-          autoplay={animated ? visible && playSlot && !saverActive : undefined}
-          placeholder={message.file?.blur ? { blurhash: message.file.blur, width: 24, height: 24 } : undefined}
-          placeholderContentFit="cover"
+    <View style={{ width: size, height: size, borderRadius: radius, overflow: 'hidden', backgroundColor: theme.surface }}>
+      <Pressable
+        onPress={() => {
+          if (video) {
+            if (openMediaViewer({ id: viewerItemIdForMessage(message) })) return;
+            if (dl.phase === 'ready') void dl.save();
+            else if (dl.phase !== 'downloading') dl.start();
+            return;
+          }
+          if (gated) {
+            dl.start();
+            return;
+          }
+          if (uri) onOpen(message.id, uri);
+          else dl.start();
+        }}
+        onLongPress={onLongPress}
+        delayLongPress={400}
+        accessibilityRole="imagebutton"
+        accessibilityLabel={video ? 'Открыть видео из альбома' : 'Открыть фотографию из альбома'}
+        style={StyleSheet.absoluteFill}
+      >
+        {!uri && message.file?.blur ? (
+          <BlurImage source={null} placeholder={{ blurhash: message.file.blur, width: 24, height: 24 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
+        ) : null}
+        {uri ? (
+          <BlurImage
+            source={{ uri }}
+            style={StyleSheet.absoluteFillObject as never}
+            contentFit="cover"
+            cachePolicy="memory-disk"
+            recyclingKey={cacheKey ?? message.file?.id ?? message.id}
+            transition={0}
+            autoplay={animated ? visible && playSlot && !saverActive : undefined}
+            placeholder={message.file?.blur ? { blurhash: message.file.blur, width: 24, height: 24 } : undefined}
+            placeholderContentFit="cover"
+          />
+        ) : video ? (
+          poster ? (
+            <BlurImage source={{ uri: poster }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
+          ) : (
+            <View style={styles.tileCenter}>
+              {dl.phase === 'downloading' ? (
+                <ActivityIndicator size="small" color={theme.accent} />
+              ) : (
+                <Ionicons name="videocam" size={20} color={theme.textSecondary} />
+              )}
+            </View>
+          )
+        ) : message.file?.blur ? null : dl.phase === 'error' ? (
+          <View style={styles.tileCenter}>
+            <Ionicons name="alert-circle-outline" size={20} color={theme.warning} />
+          </View>
+        ) : gated ? null : (
+          <View style={styles.tileCenter}>
+            <ActivityIndicator size="small" color={theme.accent} />
+          </View>
+        )}
+        {gated ? (
+          <View style={[StyleSheet.absoluteFillObject, styles.tileGatedOverlay]}>
+            <Ionicons name="image-outline" size={20} color="#fff" />
+            <Text style={{ color: '#fff', fontSize: 10, fontWeight: '600', textAlign: 'center' }}>Нажмите, чтобы загрузить</Text>
+          </View>
+        ) : null}
+        {uploading ? (
+          <View style={[StyleSheet.absoluteFillObject, styles.tileOverlay]}>
+            <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800' }}>
+              {Math.round(Math.max(0, Math.min(1, message.uploadProgress ?? 0)) * 100)}%
+            </Text>
+          </View>
+        ) : null}
+        {video ? (
+          <View style={styles.playBadge}>
+            <Ionicons name="play" size={13} color="#fff" />
+          </View>
+        ) : null}
+      </Pressable>
+      {message.file?.id && !uploading ? (
+        <MediaDownloadButton
+          phase={dl.phase}
+          progress={dl.progress}
+          onPress={onDownloadPress}
+          size={Math.min(22, Math.max(18, Math.round(size * 0.26)))}
+          inset={4}
+          compact
         />
-      ) : message.file?.blur ? null : failed ? (
-        <View style={styles.tileCenter}>
-          <Ionicons name="alert-circle-outline" size={20} color={theme.warning} />
-        </View>
-      ) : gated ? null : (
-        <View style={styles.tileCenter}>
-          <ActivityIndicator size="small" color={theme.accent} />
-        </View>
-      )}
-      {gated ? (
-        <View style={[StyleSheet.absoluteFillObject, styles.tileGatedOverlay]}>
-          <Ionicons name="image-outline" size={20} color="#fff" />
-          <Text style={{ color: '#fff', fontSize: 10, fontWeight: '600', textAlign: 'center' }}>Нажмите, чтобы загрузить</Text>
-        </View>
       ) : null}
-      {uploading ? (
-        <View style={[StyleSheet.absoluteFillObject, styles.tileOverlay]}>
-          <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800' }}>
-            {Math.round(Math.max(0, Math.min(1, message.uploadProgress ?? 0)) * 100)}%
-          </Text>
-        </View>
-      ) : null}
-      {message.file?.mime?.toLowerCase().startsWith('video/') ? (
-        <View style={styles.playBadge}>
-          <Ionicons name="play" size={13} color="#fff" />
-        </View>
-      ) : null}
-    </Pressable>
+    </View>
   );
 }
-
 /**
  * Альбом: подряд идущие фото одного отправителя в одном блоке-сетке.
  * Показывает имя/роль один раз, общие время и просмотры, агрегированные реакции.

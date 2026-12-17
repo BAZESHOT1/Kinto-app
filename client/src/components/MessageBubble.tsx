@@ -400,6 +400,24 @@ const inlineStyles = StyleSheet.create({
 });
 
 /**
+ * Смешать два hex-токена темы: t=0 → a, t=1 → b. Нужен, чтобы собрать оттенки
+ * «бумаги» чека из surface/accent, не заводя новых цветовых констант.
+ */
+function koinMix(a: string, b: string, t: number): string {
+  const parse = (c: string) => {
+    const m = /^#([0-9a-f]{6})$/i.exec(c);
+    if (!m) return null;
+    const n = parseInt(m[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  const ca = parse(a);
+  const cb = parse(b);
+  if (!ca || !cb) return b;
+  const mixed = ca.map((v, i) => Math.round(v + (cb[i] - v) * t));
+  return `#${mixed.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
  * Koin-чек в пузыре (kind='koin_check'): сумма одной активации, остаток,
  * подпись, принявшие и кнопка «Принять». Header ведёт Hub (accepted/status),
  * поэтому после активации карточка оптимистично патчится и сверяется с
@@ -482,30 +500,38 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
   const expired = refunded || (!burned && timeUp);
   const alreadyAccepted = Boolean(myUserId) && check.accepted.some((a) => a.userId === myUserId);
   const canAccept = Boolean(chatId) && !overlay && !item.mine && !burned && !expired && !alreadyAccepted && !busy && !item.pending;
-  const primary = item.mine ? theme.onAccent : theme.textPrimary;
-  const secondary = item.mine ? (theme.dark ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)') : theme.textSecondary;
-  const accent = item.mine ? theme.onAccent : theme.accent;
-  const paper = item.mine ? 'rgba(0,0,0,0.16)' : theme.dark ? 'rgba(245,166,35,0.08)' : 'rgba(232,133,12,0.06)';
-  const paperBorder = item.mine ? 'rgba(255,255,255,0.26)' : theme.dark ? 'rgba(245,166,35,0.30)' : 'rgba(232,133,12,0.28)';
-  const perforation = item.mine ? 'rgba(255,255,255,0.30)' : theme.dark ? 'rgba(245,166,35,0.26)' : 'rgba(232,133,12,0.24)';
-  const btnBg = item.mine ? theme.onAccent : theme.accent;
-  const btnFg = item.mine ? theme.accent : theme.onAccent;
+  // Бумага чека собирается из токенов темы: surface + мягкая примесь акцента.
+  // Тёмная тема — глубокая тёплая подложка, светлая — кремовая бумага. Карточка
+  // самодостаточна, поэтому читается и на акцентном «своём» пузыре, и на чужом.
+  const primary = theme.textPrimary;
+  const secondary = theme.textSecondary;
+  const accent = theme.accent;
+  const paper = koinMix(theme.surface, theme.accent, theme.dark ? 0.12 : 0.1);
+  const paperBorder = koinMix(paper, theme.accent, theme.dark ? 0.32 : 0.4);
+  // Пунктир отрыва: акцент заметнее на светлой бумаге, поэтому там доля выше.
+  const perforation = koinMix(paper, theme.accent, theme.dark ? 0.5 : 0.66);
+  const chip = theme.accentSoft;
+  // Успешная активация на пару секунд окрашивает кнопку в success.
+  const btnBg = justAccepted ? theme.success : accent;
+  // В тёмной теме onAccent уже тёмный (акцент яркий), в светлой accent
+  // средний по яркости и белый onAccent не проходит AA — берём чернила темы.
+  const btnFg = theme.dark ? theme.onAccent : theme.textPrimary;
   const acceptedTotal = acceptedCount;
 
   return (
     <View style={[checkStyles.card, { backgroundColor: paper, borderColor: paperBorder }]}>
       {/* Шапка «чека»: монета, надпись и статус-пилюля. */}
       <View style={checkStyles.head}>
-        <KoinCoin size={20} color={accent} fill={item.mine ? 'rgba(255,255,255,0.16)' : theme.accentSoft} />
-        <Text style={[checkStyles.kicker, { color: accent }]}>KOIN-ЧЕК</Text>
-        <View
-          style={[
-            checkStyles.statusPill,
-            { backgroundColor: item.mine ? 'rgba(255,255,255,0.16)' : theme.dark ? 'rgba(255,255,255,0.06)' : 'rgba(16,24,40,0.05)' },
-          ]}
-        >
-          <View style={[checkStyles.statusDot, { backgroundColor: expired || burned ? secondary : theme.success }]} />
-          <Text style={[checkStyles.status, { color: secondary }]}>
+        <KoinCoin size={20} color={primary} fill={chip} />
+        <Text style={[checkStyles.kicker, { color: primary }]}>KOIN-ЧЕК</Text>
+        <View style={[checkStyles.statusPill, { backgroundColor: chip }]}>
+          <View
+            style={[
+              checkStyles.statusDot,
+              { backgroundColor: expired ? theme.warning : burned ? theme.danger : theme.success },
+            ]}
+          />
+          <Text style={[checkStyles.status, { color: primary }]}>
             {expired ? 'истёк' : burned ? 'сгорел' : `${remaining} из ${check.activations}`}
           </Text>
         </View>
@@ -513,7 +539,7 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
 
       {/* Сумма одной активации: крупно, с монетой и юнитом. */}
       <View style={checkStyles.amountRow}>
-        <KoinCoin size={26} color={primary} />
+        <KoinCoin size={26} color={primary} fill={chip} />
         <Text style={[checkStyles.amount, { color: primary }]} numberOfLines={1} adjustsFontSizeToFit>
           {api.formatKoin(check.amountMilli)}
         </Text>
@@ -554,14 +580,9 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
           </Text>
         )}
         {remaining > 0 && !expired ? (
-          <View
-            style={[
-              checkStyles.remainingPill,
-              { backgroundColor: item.mine ? 'rgba(255,255,255,0.16)' : theme.accentSoft },
-            ]}
-          >
-            <Ionicons name="layers-outline" size={11} color={accent} />
-            <Text style={[checkStyles.remainingText, { color: accent }]}>Осталось {remaining}</Text>
+          <View style={[checkStyles.remainingPill, { backgroundColor: chip }]}>
+            <Ionicons name="layers-outline" size={11} color={primary} />
+            <Text style={[checkStyles.remainingText, { color: primary }]}>Осталось {remaining}</Text>
           </View>
         ) : null}
       </View>

@@ -1,6 +1,16 @@
-/** Вне iOS «жидкого стекла» нет: всегда фирменный вид. Реализация для iOS — liquidGlass.ios.tsx. */
-import type React from 'react';
-import type { StyleProp, ViewStyle } from 'react-native';
+/**
+ * Жидкое стекло вне iOS: та же настройка варианта, что и на iOS, но без
+ * нативной вью UIGlassEffect. Рисуем собственное многослойное стекло
+ * (размытие + спекулярная кромка + отблеск) через GlassLayers.
+ * Реализация для iOS с нативным материалом — liquidGlass.ios.tsx.
+ */
+import React from 'react';
+import { Platform } from 'react-native';
+import { useStore } from '../state/useStore';
+import {
+  UniversalGlassSurface,
+  type UniversalGlassSurfaceProps,
+} from './GlassLayers';
 
 export const LIQUID_GLASS_SUPPORTED = false;
 /** Нативной вью стекла вне iOS нет. */
@@ -19,33 +29,25 @@ export interface LiquidGlassDiagnostics {
 
 export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
   return {
-    platform: 'other',
+    platform: Platform.OS,
     iosMajor: 0,
     nativeModule: false,
     nativeIsAvailable: undefined,
-    supported: false,
+    // Жидкий вид доступен везде за счёт собственных слоёв, нативной вью нет.
+    supported: true,
     renderNative: false,
   };
 }
 
-export interface LiquidGlassProps {
-  children?: React.ReactNode;
-  style?: StyleProp<ViewStyle>;
-  radius?: number;
-  clear?: boolean;
-  tint?: string;
-  scheme?: 'light' | 'dark';
-  pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
-  /** Прогрессивная маска края (испарение под шапкой/полем ввода): непрозрачно у края экрана. */
-  fade?: 'top' | 'bottom' | 'left' | 'right';
-  /** 'glass' — нативное стекло iOS 26 (если доступно), 'blur' — обычный материал. */
-  material?: 'glass' | 'blur';
-}
+export interface LiquidGlassProps extends UniversalGlassSurfaceProps {}
 
+/** Включено ли «жидкое стекло»: выбор пользователя, без привязки к платформе. */
 export function useLiquidGlass(): boolean {
-  return false;
+  const variant = useStore((s) => s.uiVariant);
+  return variant === 'liquid';
 }
 
-export function LiquidGlass(_props: LiquidGlassProps) {
-  return null;
+/** Универсальное стекло: один слой размытия плюс блики и кромка. */
+export function LiquidGlass(props: LiquidGlassProps) {
+  return <UniversalGlassSurface {...props} />;
 }

@@ -86,6 +86,7 @@ export function HeaderCreateMenu() {
         <Glass
           radius={rad}
           fill={GLASS_FILL_BUTTON}
+          priority="low"
           pointerEvents="none"
           style={StyleSheet.absoluteFill}
         />
@@ -93,7 +94,7 @@ export function HeaderCreateMenu() {
           animate={{ rotate: open ? '135deg' : '0deg' }}
           transition={reduced ? { type: 'timing', duration: 0 } : motion.spring}
         >
-          <Ionicons name="add" size={wide ? 28 : 22} color="#FFFFFF" />
+          <Ionicons name="add" size={wide ? 28 : 22} color={theme.dark ? '#FFFFFF' : theme.textPrimary} />
         </MotiView>
       </PressableScale>
       </View>
@@ -116,7 +117,7 @@ export function HeaderCreateMenu() {
               theme.shadow,
             ]}
           >
-            <Glass radius={18} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
+            <Glass radius={18} fill={GLASS_FILL_DOCK} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
             <ScrollView
               bounces={false}
               showsVerticalScrollIndicator={false}

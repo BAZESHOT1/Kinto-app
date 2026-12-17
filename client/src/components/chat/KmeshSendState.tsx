@@ -37,7 +37,8 @@ export function KmeshFill({ progress, color }: { progress: number; color: string
 
   React.useEffect(() => {
     if (reduced) return undefined;
-    const half = { duration: 850, easing: Easing.inOut(Easing.quad), useNativeDriver: false };
+    // Заливка ниже анимирует только transform/opacity — работаем на нативном драйвере.
+    const half = { duration: 850, easing: Easing.inOut(Easing.quad), useNativeDriver: true };
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(pulse, { toValue: 1, ...half }),
@@ -49,7 +50,7 @@ export function KmeshFill({ progress, color }: { progress: number; color: string
   }, [pulse, reduced]);
 
   React.useEffect(() => {
-    Animated.timing(width, { toValue: progress, duration: reduced ? 0 : 420, useNativeDriver: false }).start();
+    Animated.timing(width, { toValue: progress, duration: reduced ? 0 : 420, useNativeDriver: true }).start();
   }, [progress, reduced, width]);
 
   return (
@@ -60,7 +61,9 @@ export function KmeshFill({ progress, color }: { progress: number; color: string
           left: 0,
           top: 0,
           bottom: 0,
-          width: width.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }),
+          width: '100%',
+          transformOrigin: 'left',
+          transform: [{ scaleX: width }],
           backgroundColor: color,
           opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.1, 0.24] }),
         }}

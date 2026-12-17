@@ -5,10 +5,7 @@
 import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
-import { motion } from '../../theme/motion';
-import { useReducedMotion } from '../useReducedMotion';
 import { GlassCard } from '../profile/Glass';
 
 export function ManageSection({
@@ -24,17 +21,13 @@ export function ManageSection({
   subtitle?: string;
   right?: React.ReactNode;
   children: React.ReactNode;
+  /** Устарел: секции появляются статично (без stagger-анимаций списка). */
   delay?: number;
 }) {
   const theme = useTheme();
-  const reduced = useReducedMotion();
+  // Без Moti-въезда: каждая секция экрана управления стартовала свою пружину.
   return (
-    <MotiView
-      from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 8 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.spring, delay: reduced ? 0 : delay }}
-      style={{ marginBottom: 10 }}
-    >
+    <View style={{ marginBottom: 10 }}>
       <GlassCard padding={12}>
         <View style={styles.head}>
           {icon ? (
@@ -56,7 +49,7 @@ export function ManageSection({
         </View>
         <View style={{ marginTop: 10 }}>{children}</View>
       </GlassCard>
-    </MotiView>
+    </View>
   );
 }
 

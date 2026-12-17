@@ -6,10 +6,7 @@ import { isGeoEnabled, setGeoEnabled } from '../../../src/geo/geoCollector';
 import React from 'react';
 import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../../../src/theme/useTheme';
-import { motion } from '../../../src/theme/motion';
-import { useEffectiveReduceMotion } from '../../../src/theme/perf';
 import {
   GlassCard,
   SettingsPage,
@@ -232,7 +229,6 @@ function ExportDataSection() {
 
 export default function PrivacyScreen() {
   const theme = useTheme();
-  const reduced = useEffectiveReduceMotion();
   const blocked = useBlockedUsers();
   const setBlock = useSetBlock();
   const me = useMe();
@@ -294,16 +290,7 @@ export default function PrivacyScreen() {
                 const saving = pendingInvite === option.value;
                 const disabled = updateProfile.isPending;
                 return (
-                  <MotiView
-                    key={option.value}
-                    from={reduced ? { opacity: 1 } : { opacity: 0, translateY: 6 }}
-                    animate={{ opacity: 1, translateY: 0 }}
-                    transition={
-                      reduced
-                        ? { type: 'timing', duration: 0 }
-                        : { ...motion.enterSpring, delay: Math.min(index, 10) * motion.staggerStepMs }
-                    }
-                  >
+                  <View key={option.value}>
                     <Pressable
                       onPress={() => void chooseInvite(option.value)}
                       disabled={disabled}
@@ -345,7 +332,7 @@ export default function PrivacyScreen() {
                       </View>
                       {saving ? <ActivityIndicator size="small" color={theme.accent} /> : null}
                     </Pressable>
-                  </MotiView>
+                  </View>
                 );
               })}
             </GlassCard>
@@ -425,16 +412,7 @@ export default function PrivacyScreen() {
             {rows.map((u, index) => {
               const pending = setBlock.isPending && setBlock.variables?.username === u.username;
               return (
-                <MotiView
-                  key={u.userId}
-                  from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 6 }}
-                  animate={{ opacity: 1, translateY: 0 }}
-                  transition={
-                    reduced
-                      ? { type: 'timing', duration: 0 }
-                      : { ...motion.enterSpring, delay: Math.min(index, 10) * motion.staggerStepMs }
-                  }
-                >
+                <View key={u.userId}>
                   <View style={[styles.row, { borderBottomColor: theme.line }]}>
                     <Avatar name={u.displayName || u.username} size={42} hasModule={false} />
                     <View style={{ flex: 1, minWidth: 0 }}>
@@ -454,7 +432,7 @@ export default function PrivacyScreen() {
                       accessibilityLabel={`Разблокировать @${u.username}`}
                     />
                   </View>
-                </MotiView>
+                </View>
               );
             })}
           </GlassCard>

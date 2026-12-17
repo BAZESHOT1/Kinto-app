@@ -26,8 +26,19 @@ import { BlockedMark } from '../stickers/BlockedMark';
 import { cycleVoiceSpeed, saveVoicePositionFor, seekVoice, toggleVoice, useVoiceSpeed, useVoiceState } from './voicePlayback';
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
-import { getCachedMediaEntry, getCachedMediaUri, loadMediaUri, mediaCacheKey, mimeLooksAnimated } from './mediaCache';
-import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
+import {
+  dataUriToBytes,
+  getCachedMediaEntry,
+  getCachedMediaUri,
+  getVideoPoster,
+  loadMediaFile,
+  loadVideoPoster,
+  mediaCacheKey,
+  mediaFileName,
+  mimeLooksAnimated,
+  type OpenedMediaFile,
+} from './mediaCache';
+import { useDataSaverActive } from '../../data/dataSaver';
 import { copyText } from '../../utils/clipboard';
 import { openMediaViewer } from '../media/mediaViewerBus';
 import { MediaViewer, viewerItemIdForMessage, type MediaViewerItem } from '../media/MediaViewer';
@@ -103,6 +114,290 @@ export function isImageMessage(m: ViewMessage): boolean {
 }
 
 /**
+ * Автодокачка видео в пузыре: только небольшие файлы. Отдельной настройки
+ * «автозагрузка медиа» в клиенте нет — политику решает «Экономия трафика»
+ * (dataSaver): при ней не грузим ничего без нажатия. Верхний предел по размеру
+ * страхует от автозагрузки многомегабайтных роликов в списке чата: крупное
+ * видео качается по нажатию/открытию просмотрщика.
+ */
+export const AUTO_VIDEO_MAX_BYTES = 8 * 1024 * 1024;
+
+/* --------------------------------------------------- скачивание медиа с прогрессом */
+
+export type MediaDownloadPhase = 'idle' | 'downloading' | 'paused' | 'ready' | 'error';
+
+export interface MediaDownloadSnapshot {
+  phase: MediaDownloadPhase;
+  /** 0…1; внутри одной попытки только растёт. */
+  progress: number;
+  /** Готовый data-URI для картинок (видео отдаётся через opened). */
+  uri?: string;
+  opened?: OpenedMediaFile;
+  error?: string;
+}
+
+export interface MediaDownloadControls extends MediaDownloadSnapshot {
+  /** Начать/продолжить (после паузы — заново: диапазонного докачивания нет). */
+  start: () => void;
+  /** Остановить загрузку: XHR прерывается, частичные байты не сохраняются. */
+  pause: () => void;
+  cancel: () => void;
+  /** Сохранить готовый файл на устройство (web — скачивание, native — кэш). */
+  save: () => Promise<boolean>;
+}
+
+export type MediaLoader = (opts: {
+  onProgress: (progress: number) => void;
+  signal: AbortSignal;
+}) => Promise<OpenedMediaFile | null>;
+
+const clamp01 = (value: number) => (Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0);
+
+/**
+ * Одна загрузка медиа на компонент: прогресс, пауза/продолжение, сохранение.
+ *
+ * Пауза честная: openMessageFile с signal идёт через XHR-путь, который умеет
+ * прервать запрос. Диапазонного докачивания у транспорта нет, поэтому
+ * продолжение после паузы начинается с нуля (частичные байты не кэшируются).
+ * Автозагрузка (opts.auto) не перезапускает вручную поставленную паузу.
+ */
+export function useMediaDownload(loader: MediaLoader, opts: { auto?: boolean } = {}): MediaDownloadControls {
+  const [snap, setSnap] = React.useState<MediaDownloadSnapshot>({ phase: 'idle', progress: 0 });
+  const snapRef = React.useRef(snap);
+  snapRef.current = snap;
+  const loaderRef = React.useRef(loader);
+  loaderRef.current = loader;
+  const controllerRef = React.useRef<AbortController | null>(null);
+  const intentRef = React.useRef<'run' | 'pause' | 'cancel'>('run');
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      intentRef.current = 'cancel';
+      controllerRef.current?.abort();
+    };
+  }, []);
+
+  const start = React.useCallback(() => {
+    const phase = snapRef.current.phase;
+    if (phase === 'downloading' || phase === 'ready') return;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    intentRef.current = 'run';
+    setSnap({ phase: 'downloading', progress: 0 });
+    void (async () => {
+      try {
+        const opened = await loaderRef.current({
+          onProgress: (p) => {
+            if (!mountedRef.current || controller.signal.aborted) return;
+            setSnap((s) => (s.phase === 'downloading' ? { ...s, progress: Math.max(s.progress, clamp01(p)) } : s));
+          },
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || controller.signal.aborted) return;
+        if (!opened) {
+          setSnap({ phase: 'error', progress: 0, error: 'Не удалось загрузить файл' });
+          return;
+        }
+        const mime = opened.mime.toLowerCase();
+        setSnap({
+          phase: 'ready',
+          progress: 1,
+          uri: mime.startsWith('image/') ? bytesToDataUri(opened.bytes, opened.mime) : undefined,
+          opened,
+        });
+      } catch (e) {
+        if (!mountedRef.current) return;
+        // Попытку уже сменили (пауза → быстрый resume): не затираем новое состояние.
+        if (controllerRef.current !== controller) return;
+        if (controller.signal.aborted) {
+          const paused = intentRef.current === 'pause';
+          setSnap({ phase: paused ? 'paused' : 'idle', progress: 0 });
+          return;
+        }
+        setSnap({ phase: 'error', progress: 0, error: e instanceof Error && e.message ? e.message : 'Не удалось загрузить файл' });
+      } finally {
+        if (controllerRef.current === controller) controllerRef.current = null;
+      }
+    })();
+  }, []);
+
+  const pause = React.useCallback(() => {
+    if (snapRef.current.phase !== 'downloading') return;
+    intentRef.current = 'pause';
+    snapRef.current = { ...snapRef.current, phase: 'paused' };
+    setSnap((s) => ({ ...s, phase: 'paused' }));
+    controllerRef.current?.abort();
+  }, []);
+
+  const cancel = React.useCallback(() => {
+    intentRef.current = 'cancel';
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    snapRef.current = { phase: 'idle', progress: 0 };
+    setSnap({ phase: 'idle', progress: 0 });
+  }, []);
+
+  const save = React.useCallback(async (): Promise<boolean> => {
+    const s = snapRef.current;
+    try {
+      if (s.opened) {
+        await saveToDevice(s.opened.name, s.opened.mime, s.opened.bytes);
+        return true;
+      }
+      if (s.uri) {
+        const parsed = dataUriToBytes(s.uri);
+        if (!parsed) return false;
+        const ext = parsed.mime.split('/')[1]?.split('+')[0] ?? 'bin';
+        await saveToDevice(`media.${ext}`, parsed.mime, parsed.bytes);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }, []);
+
+  React.useEffect(() => {
+    if (!opts.auto || snap.phase !== 'idle') return;
+    start();
+  }, [opts.auto, snap.phase, start]);
+
+  return { ...snap, start, pause, cancel, save };
+}
+
+/** Дуга прогресса из насечек: conic-gradient в RN недоступен, а SVG-зависимости нет. */
+function ProgressRing({
+  progress,
+  size,
+  stroke = 2,
+  color = '#FFFFFF',
+  track = 'rgba(255,255,255,0.3)',
+}: {
+  progress: number;
+  size: number;
+  stroke?: number;
+  color?: string;
+  track?: string;
+}) {
+  const segments = 24;
+  const filled = Math.round(clamp01(progress) * segments);
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
+      <View style={{ position: 'absolute', width: size, height: size, borderRadius: size / 2, borderWidth: stroke, borderColor: track }} />
+      {Array.from({ length: segments }, (_, i) => (
+        <View
+          key={i}
+          style={{
+            position: 'absolute',
+            width: size,
+            height: size,
+            alignItems: 'center',
+            transform: [{ rotate: `${(i / segments) * 360}deg` }],
+          }}
+        >
+          <View
+            style={{
+              width: stroke,
+              height: stroke * 1.7,
+              borderRadius: stroke,
+              marginTop: -stroke * 0.35,
+              backgroundColor: i < filled ? color : 'transparent',
+            }}
+          />
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/**
+ * Кнопка скачивания поверх медиа (слева сверху, как в Telegram): стрелка вниз,
+ * во время загрузки — пауза с кольцом прогресса и процентом справа, после
+ * паузы — play, готово — галочка, ошибка — повтор.
+ * Рендерится СОСЕДОМ медиа-пресса, а не внутри: тап по кнопке не открывает фото.
+ */
+export function MediaDownloadButton({
+  phase,
+  progress,
+  onPress,
+  size = 30,
+  inset = 6,
+  compact = false,
+}: {
+  phase: MediaDownloadPhase;
+  progress: number;
+  onPress: () => void;
+  size?: number;
+  inset?: number;
+  compact?: boolean;
+}) {
+  const busy = phase === 'downloading' || phase === 'paused';
+  const icon: keyof typeof Ionicons.glyphMap =
+    phase === 'downloading'
+      ? 'pause'
+      : phase === 'paused'
+        ? 'play'
+        : phase === 'ready'
+          ? 'checkmark'
+          : phase === 'error'
+            ? 'refresh'
+            : 'arrow-down';
+  const label =
+    phase === 'downloading'
+      ? `Пауза загрузки, ${Math.round(clamp01(progress) * 100)}%`
+      : phase === 'paused'
+        ? 'Продолжить загрузку'
+        : phase === 'ready'
+          ? 'Файл загружен, сохранить'
+          : phase === 'error'
+            ? 'Повторить загрузку'
+            : 'Скачать файл';
+  return (
+    <View pointerEvents="box-none" style={[styles.downloadRow, { top: inset, left: inset }]}>
+      <Pressable
+        onPress={onPress}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ busy: phase === 'downloading' }}
+        style={({ pressed }) => [
+          styles.downloadBtn,
+          { width: size, height: size, borderRadius: size / 2, opacity: pressed ? 0.72 : 1 },
+        ]}
+      >
+        {busy ? (
+          <ProgressRing progress={progress} size={size} />
+        ) : (
+          <View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              width: size,
+              height: size,
+              borderRadius: size / 2,
+              borderWidth: 2,
+              borderColor: 'rgba(255,255,255,0.3)',
+            }}
+          />
+        )}
+        <Ionicons
+          name={icon}
+          size={Math.round(size * 0.44)}
+          color="#FFFFFF"
+          style={phase === 'paused' ? { marginLeft: 1 } : undefined}
+        />
+      </Pressable>
+      {busy ? (
+        <Text style={[styles.downloadPct, compact ? { fontSize: 9.5 } : null]}>{Math.round(clamp01(progress) * 100)}%</Text>
+      ) : null}
+    </View>
+  );
+}
+
+/**
  * Полноэкранный просмотр изображений (одно или альбом).
  *
  * Если на экране чата смонтирован хост нового просмотрщика (MediaViewerHost),
@@ -158,7 +453,7 @@ type MediaImageProps = {
 /**
  * Одиночное изображение: крупный кадр + прогресс + полноэкранный просмотр.
  * Обёртка ключует внутреннюю компоненту по файлу: пузырь переиспользуют под другое
- * сообщение — прежние loadedUri/aspect/failed не должны «переехать» (нет вспышки чужого фото).
+ * сообщение — прежние uri/загрузка/aspect не должны «переехать» (нет вспышки чужого фото).
  */
 function MediaImage(props: MediaImageProps) {
   const file = props.item.file;
@@ -178,9 +473,8 @@ function MediaImageInner({
   const theme = useTheme();
   // Общий кэш расшифрованных картинок: хит — URI сразу при первом рендере, без спиннера.
   const cacheKey = mediaCacheKey(item);
-  const [loadedUri, setLoadedUri] = React.useState<string | null>(() => getCachedMediaUri(item));
+  const [cachedUri, setCachedUri] = React.useState<string | null>(() => getCachedMediaUri(item));
   const [aspect, setAspect] = React.useState(4 / 3);
-  const [failed, setFailed] = React.useState(false);
   const [animated, setAnimated] = React.useState(
     () => mimeLooksAnimated(item) || Boolean(getCachedMediaEntry(item)?.animated),
   );
@@ -190,38 +484,45 @@ function MediaImageInner({
   const playSlot = usePlaySlot(animated && visible);
   // Экономия трафика: без нажатия картинку не качаем (из кэша и локальное превью — можно сразу).
   const saverActive = useDataSaverActive();
-  const [userRequested, setUserRequested] = React.useState(false);
 
+  // Локальное превью живёт до готовности серверного файла: после подтверждения
+  // отправки previewUri пропадает, а картинка не должна мигать.
+  const [stickyPreview, setStickyPreview] = React.useState<string | undefined>(previewUri);
   React.useEffect(() => {
-    let cancelled = false;
-    if (previewUri || !item.file?.id) return undefined;
-    const hit = getCachedMediaUri(item);
-    if (hit) {
-      setLoadedUri(hit);
-      if (getCachedMediaEntry(item)?.animated) setAnimated(true);
-      return undefined;
-    }
+    if (previewUri) setStickyPreview(previewUri);
+  }, [previewUri]);
+
+  // Один загрузчик на фото: LRU-хит отдаём без сети, иначе качаем файл с
+  // прогрессом и возможностью паузы (кнопка слева сверху).
+  const loader: MediaLoader = React.useCallback(
+    async ({ onProgress, signal }) => {
+      const hit = getCachedMediaUri(item);
+      if (hit) {
+        const parsed = dataUriToBytes(hit);
+        if (parsed) {
+          onProgress(1);
+          return { bytes: parsed.bytes, mime: parsed.mime, name: mediaFileName(item) };
+        }
+      }
+      return loadMediaFile(item, { onProgress, signal });
+    },
+    [item],
+  );
+  const dl = useMediaDownload(loader, {
     // Полный размер качаем только когда пузырь реально виден в ленте: FlashList
     // монтирует строки с запасом, и раньше фото грузилось за экраном (трафик+память).
-    if (!userRequested && (!isAutoLoadAllowed() || !visible)) return undefined;
-    void (async () => {
-      try {
-        const uri = await loadMediaUri(item);
-        if (cancelled) return;
-        if (!uri) {
-          setFailed(true);
-          return;
-        }
-        setLoadedUri(uri);
-        if (getCachedMediaEntry(item)?.animated) setAnimated(true);
-      } catch {
-        if (!cancelled) setFailed(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [item.id, item.file?.id, item.file?.key, previewUri, saverActive, userRequested, visible]);
+    auto: !previewUri && Boolean(item.file?.id) && visible && !saverActive,
+  });
+  // Явное нажатие «скачать»: когда файл готов, сразу сохраняем его на устройство.
+  const saveOnReadyRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!saveOnReadyRef.current || dl.phase !== 'ready') return;
+    saveOnReadyRef.current = false;
+    void dl.save();
+  }, [dl.phase, dl.save]);
+  React.useEffect(() => {
+    if (dl.phase === 'ready' && getCachedMediaEntry(item)?.animated) setAnimated(true);
+  }, [dl.phase, item]);
 
   // Прогрев соседних сообщений/альбома мог положить картинку в LRU уже после
   // монтирования (например, prefetch открытого чата): при появлении на экране
@@ -229,34 +530,64 @@ function MediaImageInner({
   React.useEffect(() => {
     if (!visible) return;
     const hit = getCachedMediaUri(item);
-    if (hit) setLoadedUri((prev) => prev ?? hit);
+    if (hit) setCachedUri((prev) => prev ?? hit);
     // item намеренно не в зависимостях: эффект нужен только на смену видимости/файла.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, item.id, item.file?.id, item.file?.key]);
 
-  const uri = previewUri ?? loadedUri;
+  const uri = previewUri ?? dl.uri ?? cachedUri ?? stickyPreview;
   const blur = item.file?.blur;
   // Известные размеры из payload главнее промеренных по onLoad: высота верна сразу (без прыжка после загрузки).
   const known = item.file?.width && item.file?.height ? item.file.width / item.file.height : null;
   const height = Math.max(MEDIA_MIN_H, Math.min(MEDIA_MAX_H, width / (known ?? aspect)));
 
+  const canDownload = Boolean(item.file?.id) && !uploading;
+  const onDownloadPress = () => {
+    if (dl.phase === 'downloading') {
+      dl.pause();
+      return;
+    }
+    if (dl.phase === 'ready') {
+      void dl.save();
+      return;
+    }
+    // idle/paused/error: явное скачивание, после готовности сразу сохраняем.
+    saveOnReadyRef.current = true;
+    dl.start();
+  };
+
   if (!uri) {
     const pendingUpload = Boolean(uploading);
     // Экономия трафика и файл ещё не загружен: вместо автозагрузки — заглушка по нажатию.
-    if (!pendingUpload && saverActive && !userRequested && item.file?.id && !failed) {
+    if (!pendingUpload && item.file?.id && dl.phase !== 'error') {
+      const gated = saverActive && dl.phase === 'idle';
       return (
-        <Pressable
-          onPress={() => setUserRequested(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Загрузить фотографию"
-          style={[styles.mediaFrame, { width, height: blur || known ? height : 170, backgroundColor: theme.surface, overflow: 'hidden' }]}
-        >
-          {blur ? (
-            <Image source={null} placeholder={{ blurhash: blur, width: 32, height: 32 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
-          ) : null}
-          <Ionicons name="image-outline" size={26} color={theme.textSecondary} />
-          <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Нажмите, чтобы загрузить</Text>
-        </Pressable>
+        <View style={{ width, height }}>
+          <Pressable
+            onPress={dl.start}
+            accessibilityRole="button"
+            accessibilityLabel={dl.phase === 'paused' ? 'Продолжить загрузку фотографии' : 'Загрузить фотографию'}
+            style={[styles.mediaFrame, { width, height, backgroundColor: theme.surface, overflow: 'hidden' }]}
+          >
+            {blur ? (
+              <Image source={null} placeholder={{ blurhash: blur, width: 32, height: 32 }} placeholderContentFit="cover" style={StyleSheet.absoluteFillObject as never} />
+            ) : null}
+            {dl.phase === 'downloading' ? (
+              <>
+                <ActivityIndicator color={theme.accent} />
+                <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>{Math.round(dl.progress * 100)}%</Text>
+              </>
+            ) : (
+              <>
+                <Ionicons name={dl.phase === 'paused' ? 'play-circle-outline' : 'image-outline'} size={26} color={theme.textSecondary} />
+                <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+                  {dl.phase === 'paused' ? 'Продолжить' : gated ? 'Нажмите, чтобы загрузить' : 'Загрузить фото'}
+                </Text>
+              </>
+            )}
+          </Pressable>
+          <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+        </View>
       );
     }
     return (
@@ -269,7 +600,7 @@ function MediaImageInner({
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800' }}>{progressPct ?? 0}%</Text>
             <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>{stageLabel ?? 'Отправляем'}…</Text>
           </>
-        ) : blur && (failed || !item.file?.id) ? null : failed || !item.file?.id ? (
+        ) : blur && (!item.file?.id || dl.phase === 'error') ? null : !item.file?.id || dl.phase === 'error' ? (
           <>
             <Ionicons name="alert-circle-outline" size={26} color={theme.warning} />
             <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Фото недоступно</Text>
@@ -300,28 +631,36 @@ function MediaImageInner({
           if (src?.width && src?.height) setAspect(src.width / src.height);
         }}
       />
-      {uploading ? (
-        <View style={[StyleSheet.absoluteFillObject, styles.mediaOverlay]}>
-          <Text style={styles.overlayPct}>{progressPct ?? 0}%</Text>
-          <Text style={styles.overlayStage}>{stageLabel ?? 'Отправляем'}…</Text>
-        </View>
-      ) : null}
+      {/* Требование A: миниатюра показывается как есть и не ждёт сжатия.
+          Прогресс отправки уже рисует тонкая полоска под пузырём, поэтому
+          блокирующий оверлей «Сжимаем» поверх фото убран. */}
     </>
   );
+  const downloadButton = canDownload ? (
+    <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+  ) : null;
   // GIF рендерится без Pressable: тап ничего не делает, а долгое нажатие
   // должно доходить до внешнего пузыря (у него hold-меню с «Посмотреть»/удалением).
   if (!onPress) {
-    return <View style={{ width, height, borderRadius: 14, overflow: 'hidden' }}>{frame}</View>;
+    return (
+      <View style={{ width, height, borderRadius: 14, overflow: 'hidden' }}>
+        {frame}
+        {downloadButton}
+      </View>
+    );
   }
   return (
-    <Pressable
-      onPress={() => onPress(uri)}
-      accessibilityRole="imagebutton"
-      accessibilityLabel="Открыть фотографию"
-      style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
-    >
-      {frame}
-    </Pressable>
+    <View style={{ width, height }}>
+      <Pressable
+        onPress={() => onPress(uri)}
+        accessibilityRole="imagebutton"
+        accessibilityLabel="Открыть фотографию"
+        style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
+      >
+        {frame}
+      </Pressable>
+      {downloadButton}
+    </View>
   );
 }
 
@@ -337,147 +676,155 @@ function MediaVideo(props: MediaVideoProps) {
 
 function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   const theme = useTheme();
-  const [uri, setUri] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState(false);
-  const [duration, setDuration] = React.useState<number | null>(null);
-  const [poster, setPoster] = React.useState<string | null>(null);
-
   const web = Platform.OS === 'web';
+  const visible = useMessageVisible(item.id);
+  const saverActive = useDataSaverActive();
+  const [playRequested, setPlayRequested] = React.useState(false);
+  const [sourceUrl, setSourceUrl] = React.useState<string | null>(null);
+  const [duration, setDuration] = React.useState<number | null>(item.file?.duration ?? null);
+  const posterKey = mediaCacheKey(item) ?? item.id;
+  const [poster, setPoster] = React.useState<string | null>(() => getVideoPoster(posterKey));
+  const saveOnReadyRef = React.useRef(false);
 
-  const prepare = React.useCallback(async () => {
-    if (!item.file?.id) return;
-    if (uri) return;
-    setLoading(true);
-    setError(false);
-    try {
-      const opened = await openMessageFile(item);
-      if (!opened) {
-        setError(true);
-        return;
-      }
-      if (!web) {
-        // Нативный плеер не подключаем: сохраняем расшифрованный файл в кэш.
-        await saveToDevice(opened.name, opened.mime, opened.bytes);
-        return;
-      }
-      const blob = new Blob([opened.bytes as unknown as BlobPart], { type: opened.mime || 'video/mp4' });
-      const url = URL.createObjectURL(blob);
-      setUri(url);
-      // Метаданные/первый кадр: скрытый <video> без отображения.
-      try {
-        const probe = document.createElement('video');
-        probe.preload = 'metadata';
-        probe.muted = true;
-        probe.src = url;
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const done = () => {
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-          };
-          probe.onloadedmetadata = done;
-          probe.onerror = done;
-          setTimeout(done, 4000);
-        });
-        if (Number.isFinite(probe.duration) && probe.duration > 0) setDuration(probe.duration);
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const done = () => {
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-          };
-          probe.onseeked = done;
-          probe.onloadeddata = () => {
-            try {
-              probe.currentTime = Math.min(0.2, Math.max(0, probe.duration / 10));
-            } catch {
-              done();
-            }
-          };
-          setTimeout(done, 4000);
-        });
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = probe.videoWidth || 320;
-          canvas.height = probe.videoHeight || 180;
-          const ctx = canvas.getContext('2d');
-          if (ctx && canvas.width && canvas.height) {
-            ctx.drawImage(probe, 0, 0, canvas.width, canvas.height);
-            setPoster(canvas.toDataURL('image/jpeg', 0.7));
-          }
-        } catch {
-          /* кадр не критичен */
-        }
-        probe.removeAttribute('src');
-        probe.load();
-      } catch {
-        /* метаданные недоступны */
-      }
-    } catch {
-      setError(true);
-    } finally {
-      setLoading(false);
+  const loader: MediaLoader = React.useCallback((o) => loadMediaFile(item, o), [item]);
+  const sizeOk = (item.file?.size ?? 0) <= AUTO_VIDEO_MAX_BYTES;
+  const dl = useMediaDownload(loader, {
+    // Как у фото: авто только для видимого сообщения и без экономии трафика.
+    // Крупные видео ждут нажатия/просмотрщика (см. AUTO_VIDEO_MAX_BYTES).
+    auto: Boolean(item.file?.id) && visible && !saverActive && sizeOk,
+  });
+
+  // Готовые байты → blob URL для web (native играет через просмотрщик).
+  React.useEffect(() => {
+    if (!web || !dl.opened) return undefined;
+    if (!dl.opened.mime.toLowerCase().startsWith('video/')) return undefined;
+    const blob = new Blob([dl.opened.bytes as unknown as BlobPart], { type: dl.opened.mime || 'video/mp4' });
+    const url = URL.createObjectURL(blob);
+    setSourceUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+      setSourceUrl(null);
+    };
+  }, [web, dl.opened]);
+
+  // Постер (первый кадр) только на web: <video>+canvas. Native без
+  // expo-video-thumbnails (новая зависимость запрещена) кадр не достаёт:
+  // там честная заглушка с иконкой и длительностью.
+  React.useEffect(() => {
+    if (!web || !sourceUrl || poster) return undefined;
+    let alive = true;
+    void loadVideoPoster(posterKey, sourceUrl).then((made) => {
+      if (alive && made) setPoster(made);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [web, sourceUrl, poster, posterKey]);
+
+  // Длительность из метаданных, если отправитель её не прислал.
+  React.useEffect(() => {
+    if (!web || !sourceUrl || duration) return undefined;
+    const probe = document.createElement('video');
+    probe.preload = 'metadata';
+    probe.src = sourceUrl;
+    probe.onloadedmetadata = () => {
+      if (Number.isFinite(probe.duration) && probe.duration > 0) setDuration(probe.duration);
+    };
+    return () => {
+      probe.removeAttribute('src');
+      probe.load();
+    };
+  }, [web, sourceUrl, duration]);
+
+  React.useEffect(() => {
+    if (!saveOnReadyRef.current || dl.phase !== 'ready') return;
+    saveOnReadyRef.current = false;
+    void dl.save();
+  }, [dl.phase, dl.save]);
+
+  const onDownloadPress = React.useCallback(() => {
+    if (dl.phase === 'downloading') {
+      dl.pause();
+      return;
     }
-  }, [item, uri, web]);
+    if (dl.phase === 'ready') {
+      void dl.save();
+      return;
+    }
+    saveOnReadyRef.current = true;
+    dl.start();
+  }, [dl]);
 
-  React.useEffect(
-    () => () => {
-      if (uri && web) URL.revokeObjectURL(uri);
-    },
-    [uri, web],
-  );
-
-  if (uri && web) {
+  if (web && playRequested && sourceUrl) {
+    // Полный файл уже расшифрован локально: потоковое воспроизведение
+    // невозможно (один AES-GCM блок), но играть можно сразу после готовности.
     return (
       <View style={{ width, borderRadius: 14, overflow: 'hidden', backgroundColor: '#000' }}>
         {React.createElement('video', {
-          src: uri,
+          src: sourceUrl,
           controls: true,
           autoPlay: true,
           playsInline: true,
           poster: poster ?? undefined,
-          style: { width, height: 190, display: 'block', backgroundColor: '#000' },
+          style: { width: '100%', height: 190, display: 'block', backgroundColor: '#000' },
         })}
+        <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
       </View>
     );
   }
 
-  const shownPoster = poster;
   return (
-    <Pressable
-      onPress={() => {
-        // В чате с просмотрщиком видео открывается в общей ленте медиа;
-        // без хоста остаётся прежний путь (web — inline-плеер, native — сохранение).
-        if (openMediaViewer({ id: viewerItemIdForMessage(item) })) return;
-        void prepare();
-      }}
-      accessibilityRole="button"
-      accessibilityLabel="Воспроизвести видео"
-      style={({ pressed }) => [
-        styles.videoCard,
-        { width, backgroundColor: theme.surface, borderColor: theme.line, opacity: pressed ? 0.9 : 1 },
-      ]}
-    >
-      {shownPoster ? <Image source={{ uri: shownPoster }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" /> : null}
-      <View style={[StyleSheet.absoluteFillObject, shownPoster ? { backgroundColor: 'rgba(0,0,0,0.28)' } : null]} />
-      <View style={styles.playCircle}>
-        {loading ? <ActivityIndicator color="#fff" /> : <Ionicons name={error ? 'alert-circle' : 'play'} size={30} color="#fff" />}
-      </View>
-      <View style={styles.videoFooter}>
-        <Ionicons name="videocam" size={13} color="rgba(255,255,255,0.9)" />
-        <Text style={{ color: 'rgba(255,255,255,0.92)', fontSize: 12, fontWeight: '600' }}>
-          {error ? 'Видео недоступно' : duration ? formatDuration(duration) : 'Видео'}
-        </Text>
-        {!web && !loading ? (
-          <Text style={{ color: 'rgba(255,255,255,0.82)', fontSize: 11.5, marginLeft: 'auto' }}>Открыть</Text>
+    <View style={{ width, height: 190 }}>
+      <Pressable
+        onPress={() => {
+          // В чате с просмотрщиком видео открывается в общей ленте медиа;
+          // без хоста остаётся inline-плеер (web) или сохранение (native).
+          if (openMediaViewer({ id: viewerItemIdForMessage(item) })) return;
+          if (web && sourceUrl) {
+            setPlayRequested(true);
+            return;
+          }
+          if (dl.phase === 'ready') {
+            void dl.save();
+            return;
+          }
+          dl.start();
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={dl.phase === 'ready' ? 'Воспроизвести видео' : 'Загрузить видео'}
+        style={({ pressed }) => [
+          styles.videoCard,
+          { width: '100%', height: '100%', backgroundColor: theme.surface, borderColor: theme.line, opacity: pressed ? 0.9 : 1 },
+        ]}
+      >
+        {poster ? (
+          <Image source={{ uri: poster }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
+        ) : item.file?.blur ? (
+          <Image
+            source={null}
+            placeholder={{ blurhash: item.file.blur, width: 24, height: 24 }}
+            placeholderContentFit="cover"
+            style={StyleSheet.absoluteFillObject as never}
+          />
         ) : null}
-      </View>
-    </Pressable>
+        <View style={[StyleSheet.absoluteFillObject, poster || item.file?.blur ? { backgroundColor: 'rgba(0,0,0,0.28)' } : null]} />
+        <View style={styles.playCircle}>
+          {dl.phase === 'downloading' ? <ActivityIndicator color="#fff" /> : <Ionicons name="play" size={30} color="#fff" />}
+        </View>
+        <View style={styles.videoFooter}>
+          <Ionicons name="videocam" size={13} color="rgba(255,255,255,0.9)" />
+          <Text style={{ color: 'rgba(255,255,255,0.92)', fontSize: 12, fontWeight: '600' }}>
+            {dl.phase === 'error' ? 'Видео недоступно' : duration ? formatDuration(duration) : 'Видео'}
+          </Text>
+          {!web && dl.phase === 'ready' ? (
+            <Text style={{ color: 'rgba(255,255,255,0.82)', fontSize: 11.5, marginLeft: 'auto' }}>Готово</Text>
+          ) : !web && dl.phase !== 'downloading' ? (
+            <Text style={{ color: 'rgba(255,255,255,0.82)', fontSize: 11.5, marginLeft: 'auto' }}>Открыть</Text>
+          ) : null}
+        </View>
+      </Pressable>
+      <MediaDownloadButton phase={dl.phase} progress={dl.progress} onPress={onDownloadPress} />
+    </View>
   );
 }
 
@@ -1180,9 +1527,16 @@ export function MediaAppear({ children, mine }: { children: React.ReactNode; min
 
 const styles = StyleSheet.create({
   mediaFrame: { borderRadius: 14, alignItems: 'center', justifyContent: 'center', gap: 6, overflow: 'hidden' },
-  mediaOverlay: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(5,9,15,0.42)', gap: 2 },
-  overlayPct: { color: '#fff', fontSize: 18, fontWeight: '800' },
-  overlayStage: { color: 'rgba(255,255,255,0.86)', fontSize: 11.5, fontWeight: '600' },
+  downloadRow: { position: 'absolute', flexDirection: 'row', alignItems: 'center', gap: 5, zIndex: 3 },
+  downloadBtn: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.42)' },
+  downloadPct: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'] as never,
+    textShadowColor: 'rgba(0,0,0,0.65)',
+    textShadowRadius: 3,
+  },
   videoCard: { height: 190, borderRadius: 14, borderWidth: 1, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
   playCircle: {
     width: 56,

@@ -7,13 +7,11 @@ import React from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import { MotiView } from 'moti';
 import { LiquidGlass, useLiquidGlass } from '../liquidGlass';
 import { ScreenTransition } from '../transitions/ScreenTransition';
 import { useTheme } from '../../theme/useTheme';
 import { CONTENT_BOTTOM_PAD, contentWidth, spacing } from '../../theme/layout';
-import { motion } from '../../theme/motion';
-import { useEffectiveReduceMotion, usePerfReduced } from '../../theme/perf';
+import { usePerfReduced } from '../../theme/perf';
 import { PressableScale } from '../profile/PressableScale';
 import type { Theme } from '../../theme/theme';
 
@@ -21,7 +19,10 @@ export function GlassCard({ children, style }: { children: React.ReactNode; styl
   const theme = useTheme();
   const liquid = useLiquidGlass();
   const perfReduced = usePerfReduced();
-  if (liquid && !perfReduced) {
+  // Жидкий вариант рисуется и в режиме «Скорость»: LiquidGlass сам убирает
+  // backdrop-размытие, оставляя заливку, блики и кромку. Классический вид
+  // в «Скорости» остаётся плотной поверхностью без размытия.
+  if (liquid) {
     return (
       <LiquidGlass style={[styles.card, { borderWidth: 0 }, style]} radius={styles.card.borderRadius} scheme={theme.dark ? 'dark' : 'light'}>
         {children}
@@ -46,30 +47,24 @@ export function SettingsSection({
   title,
   right,
   children,
-  delay = 0,
 }: {
   title: string;
   right?: React.ReactNode;
   children: React.ReactNode;
-  /** Задержка появления секции для мягкого stagger-эффекта. */
+  /** Устарел: секции появляются статично (без stagger-анимаций списка). */
   delay?: number;
 }) {
   const theme = useTheme();
-  const reduced = useEffectiveReduceMotion();
+  // Без Moti-въезда: на экране настроек десятки секций и строк стартовали
+  // пружины одновременно. Остаётся единственный переход навигации экрана.
   return (
-    <MotiView
-      from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 10, scale: 0.995 }}
-      animate={{ opacity: 1, translateY: 0, scale: 1 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.enterSpring, delay }}
-    >
-      <View style={{ marginBottom: 18 }}>
-        <View style={styles.sectionHead}>
-          <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>{title.toUpperCase()}</Text>
-          {right}
-        </View>
-        {children}
+    <View style={{ marginBottom: 18 }}>
+      <View style={styles.sectionHead}>
+        <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>{title.toUpperCase()}</Text>
+        {right}
       </View>
-    </MotiView>
+      {children}
+    </View>
   );
 }
 
@@ -84,7 +79,6 @@ export function SettingsRow({
   accessibilityLabel,
   accessibilityRole,
   accessibilityState,
-  delay = 0,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
   title: string;
@@ -96,11 +90,10 @@ export function SettingsRow({
   accessibilityLabel?: string;
   accessibilityRole?: 'button' | 'switch';
   accessibilityState?: { checked?: boolean; disabled?: boolean; selected?: boolean };
-  /** Задержка появления строки (stagger внутри карточки). */
+  /** Устарел: строки появляются статично (без stagger-анимаций списка). */
   delay?: number;
 }) {
   const theme = useTheme();
-  const reduced = useEffectiveReduceMotion();
   const color = danger ? theme.danger : theme.textPrimary;
   const content = (
     <>
@@ -123,27 +116,19 @@ export function SettingsRow({
     </>
   );
 
-  return (
-    <MotiView
-      from={reduced ? { opacity: 0 } : { opacity: 0, translateY: 6 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.enterSpring, delay }}
+  return onPress ? (
+    <PressableScale
+      onPress={disabled ? undefined : onPress}
+      disabled={disabled}
+      accessibilityRole={accessibilityRole ?? 'button'}
+      accessibilityLabel={accessibilityLabel ?? (subtitle ? `${title}. ${subtitle}` : title)}
+      accessibilityState={accessibilityState}
+      style={[styles.row, disabled ? { opacity: 0.5 } : null]}
     >
-      {onPress ? (
-        <PressableScale
-          onPress={disabled ? undefined : onPress}
-          disabled={disabled}
-          accessibilityRole={accessibilityRole ?? 'button'}
-          accessibilityLabel={accessibilityLabel ?? (subtitle ? `${title}. ${subtitle}` : title)}
-          accessibilityState={accessibilityState}
-          style={[styles.row, disabled ? { opacity: 0.5 } : null]}
-        >
-          {content}
-        </PressableScale>
-      ) : (
-        <View style={[styles.row, disabled && { opacity: 0.5 }]}>{content}</View>
-      )}
-    </MotiView>
+      {content}
+    </PressableScale>
+  ) : (
+    <View style={[styles.row, disabled && { opacity: 0.5 }]}>{content}</View>
   );
 }
 

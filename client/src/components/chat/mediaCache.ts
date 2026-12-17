@@ -237,3 +237,243 @@ export function invalidateMedia(item: ViewMessage): void {
   const key = mediaCacheKey(item);
   if (key) cache.delete(key);
 }
+
+/* ------------------------------------------------ файл целиком: скачивание/сохранение */
+
+/**
+ * Расшифрованный файл сообщения (фото, видео, документ) целиком.
+ * В отличие от LRU картинок это разовая полезная нагрузка: держит её вызывающий
+ * (компонент/хук) столько, сколько нужно для показа или сохранения.
+ */
+export interface OpenedMediaFile {
+  bytes: Uint8Array;
+  mime: string;
+  name: string;
+}
+
+/** Ошибка отмены: тот же name, что у AbortError в uploader/messaging. */
+export function mediaAbortError(): Error {
+  const err = new Error('media_aborted');
+  (err as Error & { name: string }).name = 'AbortError';
+  return err;
+}
+
+export function isMediaAbortError(error: unknown): boolean {
+  return (error as { name?: string } | null)?.name === 'AbortError';
+}
+
+/** data-URI (base64) → байты: обратная операция к buildDataUri (для сохранения из кэша). */
+export function dataUriToBytes(uri: string): { bytes: Uint8Array; mime: string } | null {
+  const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(uri);
+  if (!match || !match[2]) return null;
+  try {
+    const bin = atob(match[3] ?? '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return { bytes, mime: match[1] || 'application/octet-stream' };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Положить уже скачанный файл в общий LRU картинок (если это картинка).
+ * Нужно, когда загрузку ведёт не loadMediaUri (например, хук с прогрессом/отменой),
+ * а остальные пузыри и просмотрщик должны получить мгновенный URI из кэша.
+ * Возвращает data-URI для картинок, null для остальных mime.
+ */
+export function cacheOpenedMedia(item: ViewMessage, opened: OpenedMediaFile): string | null {
+  const key = mediaCacheKey(item);
+  if (!key) return null;
+  const mime = opened.mime.toLowerCase();
+  if (!mime.startsWith('image/')) return null;
+  const uri = buildDataUri(opened.bytes, mime);
+  const animated = mime === 'image/gif' || (mime.startsWith('image/webp') && isAnimatedWebp(opened.bytes));
+  cache.set(key, { uri, bytesLen: opened.bytes.length, lastUsed: Date.now(), mime, animated });
+  return uri;
+}
+
+/**
+ * Скачать файл сообщения целиком с прогрессом и возможностью отмены.
+ * opt.signal реально прерывает сетевой запрос (openMessageFile → XHR), но
+ * частичные байты не сохраняются: диапазонного докачивания у транспорта нет,
+ * поэтому повтор после отмены начинается с нуля.
+ */
+export async function loadMediaFile(
+  item: ViewMessage,
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
+): Promise<OpenedMediaFile | null> {
+  const opened = await openMessageFile(item, opts);
+  if (!opened) return null;
+  // Картинку кладём в LRU: пузырь, альбом и просмотрщик переиспользуют один URI.
+  cacheOpenedMedia(item, opened);
+  return opened;
+}
+
+/** Имя файла медиа-сообщения: серверное имя или нейтральное по mime. */
+export function mediaFileName(item: ViewMessage): string {
+  const name = item.file?.name;
+  if (name) return name;
+  const mime = (item.file?.mime ?? '').toLowerCase();
+  if (mime.startsWith('image/')) return `photo.${mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'}`;
+  if (mime.startsWith('video/')) return 'video.mp4';
+  return 'file';
+}
+
+/**
+ * Скачать произвольный URL файла (лента/вложения без ключей) с прогрессом и отменой.
+ * XHR выбран ради честного прогресса и abort на web и native одинаково;
+ * без XMLHttpRequest (тесты/сервер) деградирует к fetch.
+ */
+export function fetchUrlFile(
+  url: string,
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal; name?: string } = {},
+): Promise<OpenedMediaFile | null> {
+  const fallbackName = (() => {
+    try {
+      const path = url.split('?')[0] ?? '';
+      const last = path.slice(path.lastIndexOf('/') + 1);
+      return last || 'file';
+    } catch {
+      return 'file';
+    }
+  })();
+  if (typeof XMLHttpRequest === 'undefined') {
+    return (async () => {
+      const res = await fetch(url, opts.signal ? { signal: opts.signal } : undefined);
+      if (!res.ok) return null;
+      const mime = res.headers.get('content-type')?.split(';')[0] ?? 'application/octet-stream';
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      opts.onProgress?.(1);
+      return { bytes, mime, name: opts.name ?? fallbackName };
+    })();
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        /* уже отменён */
+      }
+      finish(() => reject(mediaAbortError()));
+    };
+    try {
+      xhr.open('GET', url);
+      xhr.responseType = 'arraybuffer';
+      xhr.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) opts.onProgress?.(Math.min(1, event.loaded / event.total));
+      };
+      xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+          finish(() => resolve(null));
+          return;
+        }
+        const mime = (xhr.getResponseHeader('content-type') ?? '').split(';')[0] || 'application/octet-stream';
+        opts.onProgress?.(1);
+        finish(() => resolve({ bytes: new Uint8Array(xhr.response as ArrayBuffer), mime, name: opts.name ?? fallbackName }));
+      };
+      xhr.onerror = () => finish(() => resolve(null));
+      xhr.onabort = () => finish(() => reject(mediaAbortError()));
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          onAbort();
+          return;
+        }
+        opts.signal.addEventListener('abort', onAbort);
+      }
+      xhr.send();
+    } catch {
+      finish(() => resolve(null));
+    }
+  });
+}
+
+/**
+ * Первый кадр видео → сжатый JPEG data-URI (только web: <video> + canvas).
+ * Native без expo-video-thumbnails (новая зависимость запрещена) кадр не достаёт:
+ * там честная заглушка с иконкой и длительностью. null — кадр не получился.
+ */
+export function captureVideoPoster(uri: string, atSec = 0.2): Promise<string | null> {
+  if (typeof document === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        probe.removeAttribute('src');
+        probe.load();
+      } catch {
+        /* элемент уже отвязан */
+      }
+      resolve(value);
+    };
+    const probe = document.createElement('video');
+    probe.preload = 'metadata';
+    probe.muted = true;
+    probe.playsInline = true;
+    const timer = setTimeout(() => done(null), 5000);
+    probe.onerror = () => done(null);
+    probe.onloadeddata = () => {
+      try {
+        probe.currentTime = Math.min(atSec, Math.max(0, (probe.duration || 1) / 20));
+      } catch {
+        done(null);
+      }
+    };
+    probe.onseeked = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = probe.videoWidth || 320;
+        canvas.height = probe.videoHeight || 180;
+        const ctx = canvas.getContext('2d');
+        if (!ctx || !canvas.width || !canvas.height) {
+          done(null);
+          return;
+        }
+        ctx.drawImage(probe, 0, 0, canvas.width, canvas.height);
+        done(canvas.toDataURL('image/jpeg', 0.7));
+      } catch {
+        done(null);
+      }
+    };
+    probe.src = uri;
+  });
+}
+
+/** Готовые постеры видео (первый кадр): data-URI дешевле держать, чем пересчитывать. */
+const posterCache = new Map<string, string>();
+const POSTER_CACHE_MAX = 12;
+
+export function getVideoPoster(key: string): string | null {
+  const hit = posterCache.get(key);
+  if (!hit) return null;
+  // Касание: Map хранит порядок вставки, свежий постер переезжает в хвост.
+  posterCache.delete(key);
+  posterCache.set(key, hit);
+  return hit;
+}
+
+/** Снять первый кадр и запомнить его; повторный вызов для того же ключа кадр не пересчитывает. */
+export async function loadVideoPoster(key: string, uri: string): Promise<string | null> {
+  const hit = getVideoPoster(key);
+  if (hit) return hit;
+  const made = await captureVideoPoster(uri);
+  if (!made) return null;
+  while (posterCache.size >= POSTER_CACHE_MAX) {
+    const oldest = posterCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    posterCache.delete(oldest);
+  }
+  posterCache.set(key, made);
+  return made;
+}

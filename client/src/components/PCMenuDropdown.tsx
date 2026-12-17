@@ -75,7 +75,7 @@ export function PCMenuDropdown({ onHide }: { onHide: () => void }) {
       style={styles.menu}
     >
       {/* Стеклянная поверхность дропдауна: на iOS 26 нативная (UIGlassEffect). */}
-      <Glass radius={12} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
+      <Glass radius={12} fill={GLASS_FILL_DOCK} priority="high" pointerEvents="none" style={StyleSheet.absoluteFill} />
       <Item icon="person-outline" label="Профиль" onPress={() => go('/settings')} theme={theme} />
       <Sep theme={theme} />
       <Item icon="chatbubbles-outline" label="Чаты" onPress={() => go('/chats')} theme={theme} />

@@ -1,8 +1,17 @@
-/** Нативное «жидкое стекло» iOS 26 (modules/klinto-glass). */
+/**
+ * «Жидкое стекло» iOS: нативный UIGlassEffect iOS 26 (modules/klinto-glass),
+ * а на старых iOS / без нативной вью — те же универсальные слои, что на web и
+ * Android (размытие + блики, см. GlassLayers).
+ */
 import React from 'react';
-import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 import { useStore } from '../state/useStore';
+import { usePerfReduced } from '../theme/perf';
+import {
+  UniversalGlassSurface,
+  type UniversalGlassSurfaceProps,
+} from './GlassLayers';
 
 const native = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlass');
 const iosMajor = (() => {
@@ -19,7 +28,7 @@ const ios26 = Platform.OS === 'ios' && iosMajor >= 26;
 export const NATIVE_GLASS_VIEW = Boolean(native);
 /**
  * UIGlassEffect реально доступен (iOS 26+ и SDK сборки умеет его вызвать).
- * Это гейт для ПУНКТА НАСТРОЕК «Жидкое стекло»: true только когда эффект есть.
+ * Это гейт для НАСТРОЙКИ «Жидкое стекло»: true только когда эффект есть.
  *
  * isAvailable приходит константой из Swift. Если её нет в старом бинарнике,
  * решаем по версии ОС; если она есть, но false (сборка старым SDK) — не врём.
@@ -31,8 +40,7 @@ export const LIQUID_GLASS_SUPPORTED = Boolean(
  * Рендерить ли нативную вью. Отличается от LIQUID_GLASS_SUPPORTED: сама вью
  * умеет деградировать до обычного материала (UIBlurEffect), поэтому при
  * наличии модуля она рисуется и тогда, когда UIGlassEffect недоступен, —
- * лучше нативное размытие, чем пустая/плоская заливка. Настройка варианта
- * при этом остаётся под LIQUID_GLASS_SUPPORTED.
+ * лучше нативное размытие, чем пустая/плоская заливка.
  */
 export const LIQUID_GLASS_RENDER = Boolean(NATIVE_GLASS_VIEW && ios26);
 
@@ -57,35 +65,75 @@ export function liquidGlassDiagnostics(): LiquidGlassDiagnostics {
   };
 }
 
-export interface LiquidGlassProps {
-  children?: React.ReactNode;
-  style?: StyleProp<ViewStyle>;
+export interface LiquidGlassProps extends UniversalGlassSurfaceProps {}
+
+const NativeGlass: React.ComponentType<{
   radius?: number;
   clear?: boolean;
   tint?: string;
   scheme?: 'light' | 'dark';
-  pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
-  /** Прогрессивная маска края (испарение под шапкой/полем ввода): непрозрачно у края экрана. */
   fade?: 'top' | 'bottom' | 'left' | 'right';
-  /** 'glass' — нативное стекло iOS 26 (если доступно), 'blur' — обычный материал. */
   material?: 'glass' | 'blur';
-}
+  style?: unknown;
+  pointerEvents?: string;
+}> | null = NATIVE_GLASS_VIEW ? requireNativeViewManager('KlintoGlass') : null;
 
-const NativeGlass: React.ComponentType<LiquidGlassProps> | null = NATIVE_GLASS_VIEW
-  ? requireNativeViewManager<LiquidGlassProps>('KlintoGlass')
-  : null;
-
-/** Включено ли стекло сейчас: устройство умеет и пользователь не выбрал фирменный вид. */
+/** Включено ли «жидкое стекло»: выбор пользователя, без привязки к версии iOS. */
 export function useLiquidGlass(): boolean {
   const variant = useStore((s) => s.uiVariant);
-  return LIQUID_GLASS_RENDER && variant === 'liquid';
+  return variant === 'liquid';
 }
 
-/** Стекло — фон контейнера: размеры, отступы и касания остаются у обычного View. */
-export function LiquidGlass({ children, style, radius = 0, pointerEvents, ...glass }: LiquidGlassProps) {
+/**
+ * Стекло — фон контейнера: размеры, отступы и касания остаются у обычного View.
+ * На iOS 26 с нативной вью рисуется UIGlassEffect; иначе — универсальные слои.
+ */
+export function LiquidGlass({
+  children,
+  style,
+  radius = 0,
+  pointerEvents,
+  fill,
+  clear,
+  tint,
+  scheme,
+  fade,
+  material,
+  ...rest
+}: LiquidGlassProps) {
+  // «Скорость»: нативное стекло не ставим — остаются плотная заливка, блики и
+  // кромка (вид варианта сохраняется, backdrop-эффектов нет).
+  const perfReduced = usePerfReduced();
+  if (!NativeGlass || perfReduced) {
+    return (
+      <UniversalGlassSurface
+        style={style}
+        pointerEvents={pointerEvents}
+        radius={radius}
+        fill={fill}
+        scheme={scheme}
+        fade={fade}
+        material={material}
+        {...rest}
+      >
+        {children}
+      </UniversalGlassSurface>
+    );
+  }
+  const { intensity: _intensity, priority: _priority, blur: _blur, ...viewProps } = rest;
   return (
-    <View style={style} pointerEvents={pointerEvents}>
-      {NativeGlass ? <NativeGlass {...glass} radius={radius} style={StyleSheet.absoluteFill} pointerEvents="none" /> : null}
+    <View {...viewProps} style={style} pointerEvents={pointerEvents}>
+      <NativeGlass
+        radius={radius}
+        clear={clear}
+        tint={tint}
+        scheme={scheme}
+        fade={fade}
+        material={material}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
+      {fill ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: fill }]} /> : null}
       {children}
     </View>
   );

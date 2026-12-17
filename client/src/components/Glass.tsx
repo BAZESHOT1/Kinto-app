@@ -1,22 +1,25 @@
 /**
  * Стеклянная поверхность Kinto.
  *
- * Единый слой «матового стекла» для поиска, кнопки создания чата и навбара:
- *  - iOS — нативный BlurView;
- *  - Android — BlurView с экспериментальным методом размытия;
- *  - Web — CSS backdrop-filter.
+ * Единый слой стекла для поиска, кнопок создания чата, навбара, меню, карточек
+ * настроек и панелей:
+ *  - вариант «Жидкое стекло» (liquid) на ВСЕХ платформах: на iOS 26 с нативной
+ *    вью — UIGlassEffect, иначе собственные слои (размытие + спекулярная кромка,
+ *    внутренний отблеск и градиент преломления, см. GlassLayers);
+ *  - вариант «Классический» (brand) — прежнее плоское матовое стекло.
  *
- * Размытие всегда обрезается по радиусу контейнера (`overflow: 'hidden'`),
- * поэтому под скруглённой капсулой не появляется квадратная подложка.
- * В облегчённом режиме качества (theme/perf) размытие заменяется плотной
- * поверхностью theme.glassStrong.
+ * Размытие всегда обрезается по радиусу контейнера (`overflow: 'hidden'`).
+ * Режим качества НЕ меняет вариант: «Скорость» убирает только backdrop-размытие
+ * (плотная заливка + блики остаются), а число одновременных размытий на экран
+ * ограничено бюджетом (priority: high для дока/шапки/меню, low для строк).
  */
 import React from 'react';
 import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
 import { BlurView } from './AppBlur';
 import { useTheme } from '../theme/useTheme';
 import { NATIVE_BLUR_OK } from './blurSupport';
-import { LiquidGlass, NATIVE_GLASS_VIEW, useLiquidGlass } from './liquidGlass';
+import { LiquidGlass, useLiquidGlass } from './liquidGlass';
+import { useGlassBlurSlot, type GlassBlurPriority } from './GlassLayers';
 import { usePerfReduced } from '../theme/perf';
 
 export const GLASS_BORDER = 'rgba(255, 255, 255, 0.10)';
@@ -26,6 +29,8 @@ export const GLASS_FILL_BUTTON = 'rgba(255, 255, 255, 0.08)';
 export const GLASS_FILL_DOCK = 'rgba(255, 255, 255, 0.06)';
 /** Фон закреплённых чатов: 6% белого. */
 export const PINNED_SURFACE = 'rgba(255, 255, 255, 0.06)';
+
+export type GlassPriority = GlassBlurPriority;
 
 type GlassProps = ViewProps & {
   /** Заливка поверх размытия (процент белого). */
@@ -42,6 +47,10 @@ type GlassProps = ViewProps & {
   tint?: 'light' | 'dark' | 'default';
   /** Полностью прозрачная поверхность: без размытия, заливки и обводки. */
   transparent?: boolean;
+  /** Приоритет в бюджете размытий: high — док/шапка/меню, low — строки списков. */
+  priority?: GlassBlurPriority;
+  /** Выключить backdrop-размытие, оставив заливку и блики (длинные списки). */
+  blur?: boolean;
 };
 
 export function Glass({
@@ -54,12 +63,33 @@ export function Glass({
   intensity = 72,
   tint,
   transparent = false,
+  priority = 'normal',
+  blur = true,
   ...rest
 }: GlassProps) {
   const theme = useTheme();
   const liquid = useLiquidGlass();
-  // «Скорость»: без размытия — плотная поверхность из токенов.
   const perfReduced = usePerfReduced();
+  const web = Platform.OS === 'web';
+  const light = !theme.dark;
+
+  // Светлая тема: светлое стекло (белая заливка, светлое размытие, тёмная тонкая обводка).
+  // Белые полупрозрачные заливки тёмной темы переводим в их светлый аналог.
+  const lightFill = (value: string) => {
+    const m = /^rgba\(255,\s*255,\s*255,\s*([0-9.]+)\)$/.exec(value.replace(/\s+/g, ' ').trim());
+    if (!m) return value;
+    return `rgba(255,255,255,${Math.min(0.92, 0.6 + Number(m[1]) * 2)})`;
+  };
+  const effFill = light ? lightFill(fill) : fill;
+  const effBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.06)' : borderColor;
+  const effTint = tint ?? (light ? 'light' : 'dark');
+
+  const blurEnabled = !transparent && blur && !perfReduced && (web || NATIVE_BLUR_OK);
+  // Слот занимает только классическая ветка: жидкая делегирует отрисовку
+  // LiquidGlass, который ведёт собственный бюджет (иначе слот «съедался» бы дважды).
+  const blurSlot = useGlassBlurSlot(!liquid && blurEnabled, priority);
+  const showBlur = blurEnabled && blurSlot;
+
   if (transparent) {
     return (
       <View
@@ -74,37 +104,31 @@ export function Glass({
       </View>
     );
   }
-  const web = Platform.OS === 'web';
-  const light = !theme.dark;
-  // Светлая тема: светлое стекло (белая заливка, светлое размытие, тёмная тонкая обводка).
-  // Белые полупрозрачные заливки тёмной темы переводим в их светлый аналог.
-  const lightFill = (value: string) => {
-    const m = /^rgba\(255,\s*255,\s*255,\s*([0-9.]+)\)$/.exec(value.replace(/\s+/g, ' ').trim());
-    if (!m) return value;
-    return `rgba(255,255,255,${Math.min(0.92, 0.6 + Number(m[1]) * 2)})`;
-  };
-  const effFill = light ? lightFill(fill) : fill;
-  const effBorder = light && borderColor === GLASS_BORDER ? 'rgba(16,24,40,0.06)' : borderColor;
-  const effTint = tint ?? (light ? 'light' : 'dark');
-  if (liquid && NATIVE_GLASS_VIEW && !perfReduced) {
-    // Паритет с фирменной веткой: та же разрешённая заливка и обводка поверх нативного
-    // стекла, иначе док/шапка в жидком варианте теряли fill/border и без тонировки подложки
-    // материалу не за что было зацепиться темой (белое стекло поверх светлой подложки).
-    // overflow: 'hidden' на обёртке обрезает заливку и стекло по радиусу капсулы.
+
+  /* Жидкое стекло: вся отрисовка в LiquidGlass (нативная iOS или общие слои). */
+  if (liquid) {
     return (
       <LiquidGlass
+        {...rest}
         style={[{ borderRadius: radius, borderWidth, borderColor: effBorder, overflow: 'hidden' }, style]}
         radius={radius}
         scheme={theme.dark ? 'dark' : 'light'}
-        // pointerEvents из rest терялся в liquid-ветке: декоративное стекло
-        // перехватывало касания (кнопки/оверлеи) только на iOS 26.
-        pointerEvents={rest.pointerEvents as 'none' | 'auto' | 'box-none' | 'box-only' | undefined}
+        fill={effFill}
+        intensity={intensity}
+        priority={priority}
+        blur={blur}
       >
-        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: effFill }]} />
         {children}
       </LiquidGlass>
     );
   }
+
+  /* Классический вариант: прежнее плоское матовое стекло. */
+  const solidFill = perfReduced
+    ? theme.glassStrong
+    : light
+      ? 'rgba(244,246,250,0.86)'
+      : 'rgba(22,24,30,0.82)';
   return (
     <View
       {...rest}
@@ -114,16 +138,14 @@ export function Glass({
           borderRadius: radius,
           borderWidth,
           borderColor: effBorder,
-          // Облегчённый режим: плотная поверхность вместо размытия.
-          // На web лёгкая тёмная подложка нужна, чтобы стекло читалось на чёрном.
-          backgroundColor: perfReduced
-            ? theme.glassStrong
-            : web
+          backgroundColor: showBlur
+            ? web
               ? light
                 ? 'rgba(255, 255, 255, 0.65)'
                 : 'rgba(10, 10, 12, 0.50)'
-              : 'transparent',
-          ...(web && !perfReduced
+              : 'transparent'
+            : solidFill,
+          ...(showBlur && web
             ? ({
                 backdropFilter: 'blur(32px) saturate(1.6)',
                 WebkitBackdropFilter: 'blur(20px) saturate(1.5)',
@@ -133,7 +155,7 @@ export function Glass({
         style,
       ]}
     >
-      {!web && !perfReduced && NATIVE_BLUR_OK ? (
+      {showBlur && !web ? (
         <BlurView
           intensity={intensity}
           tint={effTint}
@@ -141,10 +163,6 @@ export function Glass({
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
         />
-      ) : null}
-      {/* Android < 12: без размытия — плотная подложка под заливкой (см. blurSupport). */}
-      {!web && !perfReduced && !NATIVE_BLUR_OK ? (
-        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: light ? 'rgba(244,246,250,0.86)' : 'rgba(22,24,30,0.82)' }]} />
       ) : null}
       {/* Заливка поверх стекла: задаёт точный процент белого. */}
       <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: effFill }]} />

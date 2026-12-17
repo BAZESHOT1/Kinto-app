@@ -1,7 +1,6 @@
 import React from 'react';
 import { Pressable, Text, View, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useTheme } from '../theme/useTheme';
 
 /** Строки квот/ёмкости: узлы, модули, квота хранилища. */
@@ -22,30 +21,22 @@ export function ProgressRow({
   const pct = Math.min(100, (used / Math.max(1, total)) * 100);
   const color = tone === 'success' ? theme.success : tone === 'warning' ? theme.warning : theme.accent;
   return (
-    <MotiView
-      from={{ opacity: 0, translateY: 8 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={{ type: 'timing', duration: 200 }}
-      style={[styles.row, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}
-    >
+    <View style={[styles.row, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
       <View style={[styles.iconBox, { backgroundColor: theme.surfacePressed }]}>
         <Ionicons name={icon} size={18} color={color} />
       </View>
       <View style={{ flex: 1 }}>
         <Text style={{ color: theme.textPrimary, fontWeight: '600', fontSize: 14 }}>{title}</Text>
+        {/* Заливка без анимации ширины: width анимируется через layout каждый
+            кадр (JS-поток), а прогресс-бар и так меняется только с данными. */}
         <View style={[styles.track, { backgroundColor: theme.surfacePressed }]}>
-          <MotiView
-            from={{ width: '0%' as `${number}%` }}
-            animate={{ width: `${pct}%` as `${number}%` }}
-            transition={{ type: 'timing', duration: 240 }}
-            style={[styles.fill, { backgroundColor: color }]}
-          />
+          <View style={[styles.fill, { width: `${pct}%`, backgroundColor: color }]} />
         </View>
       </View>
       <Text style={{ color: theme.textSecondary, fontSize: 13, fontVariant: ['tabular-nums'] as never }}>
         {used} / {total}
       </Text>
-    </MotiView>
+    </View>
   );
 }
 
@@ -76,10 +67,7 @@ export function MenuRow({
 }) {
   const theme = useTheme();
   return (
-    <MotiView
-      from={{ opacity: 0, translateY: 6 }}
-      animate={{ opacity: 1, translateY: 0 }}
-      transition={{ type: 'timing', duration: 200 }}
+    <View
       style={{ backgroundColor: theme.surfaceElevated, borderRadius: 14, marginBottom: 8, overflow: 'hidden', borderWidth: 1, borderColor: theme.line }}
     >
       <Pressable
@@ -102,7 +90,7 @@ export function MenuRow({
         ) : null}
         <Ionicons name="chevron-forward" size={16} color={theme.textDisabled} />
       </Pressable>
-    </MotiView>
+    </View>
   );
 }
 
