@@ -586,18 +586,21 @@ export async function loadCaches(username?: string | null): Promise<void> {
 
     const name = username ?? (isObject(me) && typeof me.username === 'string' ? me.username : null);
     if (name) {
-      const chats = await readEntry<Chat[]>(chatsKey(name));
+      // Все ключи читаем параллельно: раньше это была последовательная цепь
+      // round-trip'ов до первого кадра (на старте важна каждая миллисекунда).
+      const [chats, channels, archived, previews, index] = await Promise.all([
+        readEntry<Chat[]>(chatsKey(name)),
+        readEntry<Chat[]>(subsKey(name)),
+        readEntry<Chat[]>(archivedKey(name)),
+        readEntry<Record<string, ChatPreview>>(previewsKey(name)),
+        readEntry<string[]>(MESSAGE_INDEX_KEY),
+      ]);
       if (Array.isArray(chats)) memory.set(`chats:${name}`, chats.slice(0, MAX_CACHED_CHATS));
-      const channels = await readEntry<Chat[]>(subsKey(name));
       if (Array.isArray(channels)) memory.set(`channels:${name}`, channels.slice(0, MAX_CACHED_CHATS));
-      const archived = await readEntry<Chat[]>(archivedKey(name));
       if (Array.isArray(archived)) memory.set(`archived:${name}`, archived.slice(0, MAX_CACHED_CHATS));
-
-      const previews = await readEntry<Record<string, ChatPreview>>(previewsKey(name));
       if (isObject(previews)) memory.set(`previews:${name}`, previews);
 
       // Самые свежие ленты греем до первого кадра, остальные — в фоне.
-      const index = await readEntry<string[]>(MESSAGE_INDEX_KEY);
       if (Array.isArray(index)) {
         messageIndex = index.filter((id): id is string => typeof id === 'string').slice(0, MAX_PRELOADED_MESSAGES);
         void prefetchTopChats(messageIndex.slice(0, 5));

@@ -6,6 +6,9 @@
  *  - зафиксированную запись первое нажатие переводит в «черновик»: его можно прослушать
  *    и отправить/удалить чипом над композером (listen-before-send);
  *  - увести влево — отмена.
+ *  - Черновик-ревью после записи остаётся только в kMesh-режиме (нет интернета) и
+ *    только когда локальная модель расшифровки готова: там можно отправить текстом.
+ *    В остальных случаях запись уходит голосовым сразу.
  * Прерывание записи (ОС, входящий звонок, уход в фон, смерть трэка/рекордера)
  * НЕ отправляет сообщение: записанное уходит в черновик (onDraft), а не в сеть.
  * Web — MediaRecorder, iOS/Android — expo-av (m4a).
@@ -368,6 +371,23 @@ export function VoiceRecorder({
 
   const elapsedSec = React.useCallback(() => (startedAtRef.current ? (nowMs() - startedAtRef.current) / 1000 : 0), []);
 
+  /**
+   * Доступна ли локальная расшифровка прямо сейчас: web — скачанная модель,
+   * native — on-device распознаватель. Черновик с «отправить текстом» имеет
+   * смысл только тогда: без расшифровки это просто лишний шаг перед отправкой.
+   */
+  const transcriptionReady = React.useCallback(async () => {
+    try {
+      const [status, support] = await Promise.all([
+        getTranscriptionModelStatus(),
+        getTranscriptionSupport(),
+      ]);
+      return status === 'ready' && support.available;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const finish = React.useCallback(
     async (mode: FinishMode) => {
       if (finishingRef.current) return;
@@ -397,16 +417,25 @@ export function VoiceRecorder({
           useStore.getState().pushToast({ kind: 'info', message: 'Слишком короткая запись' });
           return;
         }
-        if (mode === 'send') {
+        // Ревью-черновик после записи оставляем только в kMesh-режиме (нет
+        // интернета) и когда расшифровка готова: там выбор «голос или текст»
+        // реально экономит передачу. С интернетом голосовое уходит сразу.
+        const meshOnly = !useStore.getState().transportOnline && mesh;
+        const wantsDraft = mode === 'draft' || ((mode === 'send' || mode === 'preview') && meshOnly && (await transcriptionReady()));
+        if (!wantsDraft) {
           onSend(file);
         } else {
           const draft = onDraftRef.current;
-          if (draft) draft(file);
-          else onSend(file);
-          useStore.getState().pushToast({
-            kind: 'info',
-            message: mode === 'draft' ? 'Запись прервана — сохранена черновиком над полем ввода' : 'Голосовое готово — прослушайте и отправьте черновик',
-          });
+          if (draft) {
+            draft(file);
+            useStore.getState().pushToast({
+              kind: 'info',
+              message: mode === 'draft' ? 'Запись прервана — сохранена черновиком над полем ввода' : 'Голосовое готово — прослушайте и отправьте черновик',
+            });
+          } else {
+            // Черновик показать некуда — лучше отправить, чем потерять запись.
+            onSend(file);
+          }
         }
       } catch {
         if (mode !== 'cancel') onError?.('Не удалось подготовить голосовое сообщение');
@@ -414,7 +443,7 @@ export function VoiceRecorder({
         finishingRef.current = false;
       }
     },
-    [elapsedSec, onError, onSend],
+    [elapsedSec, mesh, onError, onSend, transcriptionReady],
   );
   finishRef.current = finish;
 
@@ -688,6 +717,9 @@ export function VoiceDraftChip({
 }) {
   const theme = useTheme();
   const [playing, setPlaying] = React.useState(false);
+  // Текст вместо голосового предлагаем только в kMesh-only режиме: с интернетом
+  // голосовое и так уходит/уйдёт обычным путём, а расшифровка тут не нужна.
+  const transportOnline = useStore((s) => s.transportOnline);
   const webAudioRef = React.useRef<HTMLAudioElement | null>(null);
   const webUrlRef = React.useRef<string | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -805,7 +837,7 @@ export function VoiceDraftChip({
     }
   }, []);
 
-  const offerVisible = isMeshDraft && Boolean(onSendText) && offerReady;
+  const offerVisible = isMeshDraft && Boolean(onSendText) && offerReady && !transportOnline;
   const transcribingLabel =
     transcribing === 'download'
       ? typeof downloadPct === 'number'

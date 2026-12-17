@@ -48,13 +48,14 @@ import { TopicsBar } from '../../../src/components/chat/TopicsBar';
 import { HoldOverlay } from '../../../src/components/chat/HoldOverlay';
 import { hasRight } from '../../../src/components/chatinfo/ManageTypes';
 import { setSendTopic } from '../../../src/data/topicContext';
-import { ProgressiveBlur } from '../../../src/components/chat/ProgressiveBlur';
 import { Glass, GLASS_FILL_BUTTON } from '../../../src/components/Glass';
 import { ScreenTransition } from '../../../src/components/transitions/ScreenTransition';
 import { captureOrigin } from '../../../src/components/transitions/transitionState';
 import { setComposerHandlers } from '../../../src/state/composerBus';
 import { EMOJI_PANEL_SLOT_H, EmojiPanel } from '../../../src/components/stickers/EmojiPanel';
 import { isEmojiOnly, makeStickerText, parseStickerText, loadStickerInfo, checkGifBlocked, loadStickerBytes, peekStickerBytes } from '../../../src/data/stickers';
+import { makeInlineStickerToken } from '../../../src/data/inlineStickers';
+import { openPreview } from '../../../src/state/previewBus';
 import { BLOCKED_TEXT } from '../../../src/components/stickers/BlockedMark';
 import { ForwardPicker, type ForwardTarget } from '../../../src/components/chat/ForwardPicker';
 import { ForwardBar } from '../../../src/components/chat/ForwardBar';
@@ -164,7 +165,7 @@ import {
   setLastReadMessageId,
 } from '../../../src/storage/chatState';
 import { onVoicePlayed, setVoiceQueue, stopVoice, useVoiceCapsuleVisible, warmVoiceCache } from '../../../src/components/chat/voicePlayback';
-import { warmMediaCache } from '../../../src/components/chat/mediaCache';
+import { getCachedMediaUri, loadMediaUri, warmMediaCache } from '../../../src/components/chat/mediaCache';
 import { isDataSaverActive } from '../../../src/data/dataSaver';
 import { previewTextOf } from '../../../src/data/voiceLabel';
 
@@ -690,8 +691,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const insets = useLayoutInsets();
   const shell = useShellMetrics();
   const contentLeft = shell.wide ? Math.max(0, shell.paddingLeft - 12) : 0;
-  // Размытие сверху/снизу доходит до самого левого края фона диалога (правая граница списка чатов).
-  const blurLeftShift = shell.wide ? (shell.insets.left || 0) + SIDEBAR_WIDTH + LIST_PANE_WIDTH - contentLeft : 0;
   const { width: windowW, height: windowH } = useWindowDimensions();
   // topH — высота шапочного чанка (ChatHeader+TopicsBar); bottomH — вся нижняя
   // зона (reply/pending/composer + слот EmojiPanel). Оба коммитятся в state
@@ -959,6 +958,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const [dragActive, setDragActive] = useState(false);
   const [dropBusy, setDropBusy] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
+  // ПК: панель вложений раскрывается у кнопки-скрепки, поэтому запоминаем её
+  // прямоугольник в координатах окна в момент открытия.
+  const attachBtnRef = useRef<View>(null);
+  const [attachAnchor, setAttachAnchor] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   /** Вложения прикрепляются к черновику и уходят одним сообщением при Send. */
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
   /** Прерванная запись голосового: живёт только в этой сессии экрана, чипом над композером. */
@@ -2951,6 +2954,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
    */
   async function landAtBottom(): Promise<boolean> {
     if (LIST_INVERTED) {
+      // Уже у низа: скролл и 80-мс ожидание не нужны (settle зовёт landAtBottom
+      // дважды, на native это было до ~160 мс скрытой ленты).
+      if (lastScrollYRef.current <= 2) return true;
       markProgrammaticScroll(false);
       listRef.current?.scrollToOffset({ offset: 0, animated: false });
       await sleepMs(80);
@@ -4043,8 +4049,10 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   panelRef.current = {
     // Эмодзи: в пустом поле уходит сразу, иначе встаёт в текст одним символом.
     emoji: (e) => (fieldEmpty ? sendPlain(e) : setText((t) => t + e)),
-    // Стикер: в пустом поле уходит сразу (без фона), иначе в текст встаёт его эмодзи — один символ.
-    sticker: (st) => (fieldEmpty ? sendPlain(makeStickerText(st)) : setText((t) => t + st.emoji)),
+    // Стикер: в пустом поле уходит сразу отдельным сообщением (без фона), иначе в текст
+    // вставляется инлайн-токен: в поле виден эмодзи, в отправленном пузыре — мини-стикер
+    // (формат и парсер — data/inlineStickers). Старые клиенты увидят эмодзи.
+    sticker: (st) => (fieldEmpty ? sendPlain(makeStickerText(st)) : setText((t) => t + makeInlineStickerToken(st))),
     // GIF: в пустом поле уходит сразу, иначе прикрепляется к набранному тексту подписью.
     gif: (g, bytes) => {
       const ext = g.mime === 'image/webp' ? 'webp' : 'gif';
@@ -5141,8 +5149,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       );
     }
     const h = getRowHandlers(row.m.clientId ?? row.m.id);
+    // Пост канала: симметричный инсет от края панели (в PWA iOS учитываем
+    // safe-area), чтобы левый край не лип к экрану и совпадал с contentWidth.chat.
+    const channelPad = isChannel
+      ? {
+          paddingHorizontal:
+            (wide ? 8 : 12) + (wide ? 0 : Math.max(shell.insets.left || 0, shell.insets.right || 0)),
+        }
+      : undefined;
     return (
-                <View>
+                <View style={channelPad}>
                   {row.m.kind === 'system' ? (
                     <SystemMessage
                       item={row.m}
@@ -5185,7 +5201,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                       chatId={chatId}
                       animateEnter={row.animateEnter}
                       group={row.group}
-                      plate={chat?.type === 'direct'}
+                      plate={chat?.type === 'direct' || isChannel}
                       post={isChannel}
                       onCopy={h.onCopy}
                       onReply={h.onReply}
@@ -5333,12 +5349,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             <PaneBackdrop />
           </View>
         ) : null}
-        {/* Шапка и всё, что под ней, — прозрачный оверлей: история уходит под него и плавно размывается к краю. */}
+        {/* Шапка и всё, что под ней, — прозрачный оверлей: история уходит под него. */}
         <View
           pointerEvents="box-none"
           style={{ position: 'absolute', top: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-          <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: blurLeftShift, right: 0, height: topReserve }}><ProgressiveBlur edge="top" height={topReserve} /></View>
         <View style={{ paddingTop: shell.wide ? 0 : shell.insets.top }} pointerEvents="box-none">
         {/* Замеряется только шапочный чанк (ChatHeader+TopicsBar) — см. модель резерва у TOP_*_SLOT_H. Баннеры ниже остаются в потоке этого абсолютного контейнера. */}
         <View pointerEvents="box-none" onLayout={(e) => commitTopH(e.nativeEvent.layout.height)}>
@@ -5698,7 +5713,6 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           onLayout={(e) => commitBottomH(e.nativeEvent.layout.height)}
           style={{ position: 'absolute', bottom: 0, left: contentLeft, right: 0, zIndex: 20 }}
         >
-        <View pointerEvents="none" style={{ position: 'absolute', bottom: 0, left: blurLeftShift, right: 0, height: bottomH }}><ProgressiveBlur edge="bottom" height={bottomH} /></View>
         {/* «печатает» показываем только в шапке чата — дубль над композером убран. */}
 
         {dropBusy ? (
@@ -5865,7 +5879,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           style={[
             styles.composer,
             {
-              // Поле ввода прозрачное, без подложки и линии: фон чата просвечивает, историю размывает ProgressiveBlur.
+              // Поле ввода прозрачное, без подложки и линии: фон чата просвечивает.
               borderTopColor: 'transparent',
               backgroundColor: 'transparent',
               opacity: canCompose ? 1 : 0.65,
@@ -5876,7 +5890,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           ]}
         >
           <Pressable
-            onPress={() => setAttachOpen((v) => !v)}
+            ref={attachBtnRef}
+            onPress={() => {
+              // Замер только при открытии: при закрытии панель уже не позиционируется.
+              if (!attachOpen) {
+                attachBtnRef.current?.measureInWindow((x, y, width, height) =>
+                  setAttachAnchor({ x, y, width, height }),
+                );
+              }
+              setAttachOpen((v) => !v);
+            }}
             accessibilityRole="button"
             accessibilityLabel="Вложения"
             accessibilityState={{ expanded: attachOpen }}
@@ -6054,6 +6077,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           pollDisabled={isE2e || !transportOnline}
           pollDisabledHint={isE2e ? 'Опросы недоступны в секретных чатах' : 'Опросы доступны только с интернетом'}
           chatType={chat?.type === 'group' || chat?.type === 'channel' ? chat.type : 'direct'}
+          anchor={attachAnchor}
         />
 
         <SchedulePicker
@@ -6136,7 +6160,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               (reactionTarget ?? sheetMessage) ? (
                 <MessageBubble
                   overlay
-                  plate={chat?.type === 'direct'}
+                  plate={chat?.type === 'direct' || isChannel}
                   item={(reactionTarget ?? sheetMessage) as ViewMessage}
                   group="single"
                   post={isChannel}
@@ -6177,6 +6201,35 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 pinned={Boolean(sheetMessage && pinned?.id === sheetMessage.id)}
                 allowCopy={!secret}
                 editAllowed={Boolean(sheetMessage && canEditMessage(sheetMessage))}
+                onView={(() => {
+                  const m = sheetMessage;
+                  if (!m) return undefined;
+                  // Стикер: текст-маркер stk:<id>:<эмодзи> → окно просмотра стикера.
+                  const st = m.kind !== 'media' ? parseStickerText(m.text) : null;
+                  if (st) {
+                    return () => {
+                      closeHoldMenu();
+                      void loadStickerInfo(st.id)
+                        .then((s) => openPreview({ kind: 'sticker', sticker: s }))
+                        .catch(() => pushToast({ kind: 'error', message: 'Не удалось открыть стикер' }));
+                    };
+                  }
+                  // GIF: тап по пузырю больше ничего не открывает, просмотр — отсюда.
+                  const f = m.kind === 'media' ? (m.file ?? m.files?.[0]) : null;
+                  if (!f || !isGifFile(f)) return undefined;
+                  return () => {
+                    closeHoldMenu();
+                    void (async () => {
+                      try {
+                        const uri = getCachedMediaUri(m) ?? (await loadMediaUri(m));
+                        if (!uri) throw new Error('gif_unavailable');
+                        openPreview({ kind: 'gif', uri, mime: f.mime ?? 'image/gif', sender: m.senderUsername, objectId: f.id, key: f.key });
+                      } catch {
+                        pushToast({ kind: 'error', message: 'Не удалось открыть GIF' });
+                      }
+                    })();
+                  };
+                })()}
                 onReply={() => { if (sheetMessage) startReply(sheetMessage); closeHoldMenu(); }}
                 onForward={secret ? undefined : () => { if (sheetMessage) void startForward(sheetMessage); closeHoldMenu(); }}
                 onCopy={() => { if (sheetMessage) void copyMessageText(sheetMessage.text ?? ''); closeHoldMenu(); }}

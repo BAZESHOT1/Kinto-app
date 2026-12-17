@@ -1,48 +1,95 @@
+/**
+ * Экран «Mini»: магазин мини-приложений Kinto.
+ *
+ * Композиция слияния нашего дизайна и App Store:
+ *  - крупный заголовок страницы с аватаром и входом в кабинет разработчика;
+ *  - заметный поиск (debounce, история запросов), фильтры-категории;
+ *  - hero-карусель баннеров, 2–3-колоночный «Обзор» подборок;
+ *  - «Мои приложения» (свои с модерацией + добавленные), недавние, избранное;
+ *  - ранжированный «Рекомендуем», «Новинки»; pull-to-refresh, скелетоны,
+ *    пустые состояния и повтор ошибки.
+ *
+ * Все данные — существующие запросы: /mini/store, /mini/my, /mini/apps и
+ * локальные added/recents/favorites. Широкая раскладка (≥900) добавляет
+ * боковую панель категорий и сетки, мобильная остаётся одной колонкой.
+ */
 import React from 'react';
-import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Pressable, RefreshControl, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import * as api from '../../src/data/api';
-import { MINI_CATEGORY_LIST, MINI_SCOPES, type MiniApp } from '../../src/data/api';
+import { MINI_CATEGORY_LIST, type MiniApp } from '../../src/data/api';
 import { useTheme } from '../../src/theme/useTheme';
+import { useIsWide } from '../../src/theme/useIsWide';
+import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
+import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
+import { EmptyState } from '../../src/components/EmptyState';
+import { Avatar } from '../../src/components/Avatar';
 import { AppIcon } from '../../src/components/mini/AppIcon';
-import { AddButton, AppRow, BannerCarousel, FavoriteStar, InfoButton, Shelf } from '../../src/components/mini/StoreParts';
+import {
+  AppRow,
+  FilterChip,
+  RankedList,
+  RecentSearches,
+  ResultsSkeleton,
+  Reveal,
+  SectionHeader,
+  Shelf,
+  StoreSkeleton,
+  catLabel,
+  ownedStatusLabel,
+} from '../../src/components/mini/StoreParts';
+import { BannerCarousel, CollectionCard, MyAppsShelf, collectionGradient } from '../../src/components/mini/StoreSections';
+import { MiniDetailSheet, SectionSheet } from '../../src/components/mini/StoreSheets';
 import { mergeOwnedMiniApps, useMiniAdded } from '../../src/state/miniAdded';
 import { useStore } from '../../src/state/useStore';
 import { useMiniFavorites, useMiniRecents } from '../../src/state/miniHome';
+import { clearMiniSearchHistory, rememberMiniSearch, useMiniSearchHistory } from '../../src/state/miniSearchHistory';
 import { getCachedMiniSearchApps, getCachedMiniStore, miniSearchCacheKey, saveMiniSearchApps, saveMiniStore } from '../../src/data/queries';
 
 const SORTS = [['popular', 'Популярные'], ['new', 'Новые'], ['name', 'По алфавиту']] as const;
 /** Страница поиска: Hub поддерживает offset/limit (limit <= 100), длиннее списка — следующая страница по offset. */
 const PAGE = 30;
 
-const catLabel = (id: string) => MINI_CATEGORY_LIST.find((c) => c.id === id)?.label ?? 'Другое';
+type Sort = (typeof SORTS)[number][0];
+type StoreSection = { title: string; subtitle?: string; apps: MiniApp[] };
 
-/** Чип статуса своего приложения на полке; опубликованным и чужим (без статуса) чип не нужен. */
-const ownedStatusLabel = (status?: string): string | null =>
-  status === 'pending' ? 'На модерации'
-  : status === 'rejected' ? 'Отклонено'
-  : status === 'suspended' ? 'Приостановлено'
-  : null;
-
-/** Магазин мини-приложений Kinto: витрина с каруселью, категориями и подборками; поиск и фильтры. */
+/** Магазин мини-приложений Kinto: витрина, подборки, поиск и фильтры. */
 function MiniScreen() {
   const theme = useTheme();
+  const wide = useIsWide();
+  const { width: windowWidth } = useWindowDimensions();
+  // Внутренняя боковая панель нужна только когда после глобального сайдбара
+  // остаётся место: на 900–1179 контент уже узкий, категории остаются чипсами.
+  const desktopSidebar = wide && windowWidth >= 1180;
+  const overviewCols: 2 | 3 = wide && windowWidth >= 1280 ? 3 : 2;
+  const me = useStore((s) => s.me);
   const [q, setQ] = React.useState('');
   const [debounced, setDebounced] = React.useState('');
   const [category, setCategory] = React.useState('');
-  const [sort, setSort] = React.useState<'popular' | 'new' | 'name'>('popular');
+  const [sort, setSort] = React.useState<Sort>('popular');
   const [detail, setDetail] = React.useState<MiniApp | null>(null);
+  const [section, setSection] = React.useState<StoreSection | null>(null);
+  const [searchFocused, setSearchFocused] = React.useState(false);
+  const searchHistory = useMiniSearchHistory();
+  const blurTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
   React.useEffect(() => {
     const t = setTimeout(() => setDebounced(q.trim()), 250);
     return () => clearTimeout(t);
   }, [q]);
+
+  // Скрытие «недавних запросов» откладываем: на web blur приходит раньше
+  // onPress чипса, и без задержки список исчезал бы из-под пальца.
+  React.useEffect(() => () => {
+    if (blurTimer.current) clearTimeout(blurTimer.current);
+  }, []);
+
   // Холодный старт (SWR): последний успешный ответ витрины лежит в syncKv
   // (sg:mini-store-v1, queries.ts) — первый кадр рендерится из снимка,
-  // initialDataUpdatedAt: 0 заставляет сеть обновить его в фоне. Внутри
-  // сессии обычный кэш react-query и так отдаёт stale при ремаунте.
+  // initialDataUpdatedAt: 0 заставляет сеть обновить его в фоне.
   const store = useQuery({
     queryKey: ['mini', 'store'],
     queryFn: () => api.api.miniStore(),
@@ -52,15 +99,14 @@ function MiniScreen() {
     placeholderData: (prev) => prev ?? getCachedMiniStore() ?? undefined,
   });
   React.useEffect(() => {
-    // Только свежий сетевой ответ (dataUpdatedAt > 0): снимок сам себя не «омолаживает».
     if (store.data && store.dataUpdatedAt > 0) saveMiniStore(store.data);
   }, [store.data, store.dataUpdatedAt]);
+
   const searching = debounced.length > 0 || category !== '';
-  // Поиск: бесконечная прокрутка страницами offset/limit. Полки витрины (/mini/store) — курируемые
-  // списки сервера (LIMIT 12 и подборки целиком), их API пагинацию не отдаёт, показываем как есть.
-  // Первая страница поиска — тоже снимок в syncKv (карта ≤20 ключей
-  // запрос/категория/сортировка): повторный запрос после перезапуска
-  // рендерится мгновенно, сеть в фоне заменяет страницу свежей.
+
+  // Поиск: бесконечная прокрутка страницами offset/limit. Первая страница — снимок
+  // в syncKv (карта ≤20 ключей запрос/категория/сортировка): повторный запрос
+  // после перезапуска рендерится мгновенно, сеть в фоне заменяет страницу свежей.
   const searchCacheKey = miniSearchCacheKey(debounced, category, sort);
   const cachedFirstApps = React.useMemo(
     () => (searching ? getCachedMiniSearchApps(searchCacheKey) : null),
@@ -84,32 +130,38 @@ function MiniScreen() {
     const out: MiniApp[] = [];
     for (const p of results.data?.pages ?? []) {
       for (const a of p.apps) {
-        if (!seen.has(a.id)) { seen.add(a.id); out.push(a); }
+        if (!seen.has(a.id)) {
+          seen.add(a.id);
+          out.push(a);
+        }
       }
     }
     return out;
   }, [results.data]);
+
   const added = useMiniAdded();
   const recentIds = useMiniRecents();
   const favoriteIds = useMiniFavorites();
   // Свои приложения (/v1/mini/my, со status/reviewNote) нужны полке «Мои приложения»
   // всегда: созданное через Father приложение могло не попасть ни в каталог
-  // (там только approved), ни в локально добавленные. Запрос безусловный, но дешёвый
-  // (staleTime 30 с); при ошибке полка просто остаётся на добавленных снимках.
+  // (там только approved), ни в локально добавленные.
   const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy(), staleTime: 30_000 });
   const ownedApps = React.useMemo(() => mine.data?.apps ?? [], [mine.data]);
   const ownedById = React.useMemo(() => new Map(ownedApps.map((a) => [a.id, a])), [ownedApps]);
+
   /** Статус именно из серверного /mini/my (не из локальных снимков): только он отличает своё pending/rejected. */
   const ownedPendingStatus = (a: MiniApp): string | null => {
     const s = ownedById.get(a.id)?.status;
     return s && s !== 'approved' ? s : null;
   };
-  // Согласие на права показывается при запуске (и только если оно ещё не получено).
-  // name/iconUrl летят параметрами ради splash в MiniAppHost до ответа Hub.
-  // Собственное неодобренное приложение НЕ запускаем из стора: ведём в кабинет
-  // разработчика (там тестовый запуск «Тест» — Hub и так пускает только владельца),
-  // чтобы pending/rejected не выглядели опубликованными для пользователя.
+
+  /**
+   * Согласие на права показывается при запуске. Собственное неодобренное
+   * приложение НЕ запускаем из стора: ведём в кабинет разработчика, чтобы
+   * pending/rejected не выглядели опубликованными.
+   */
   const open = (a: MiniApp) => {
+    if (debounced.trim()) rememberMiniSearch(debounced);
     const st = ownedPendingStatus(a);
     if (st) {
       useStore.getState().pushToast({
@@ -123,11 +175,11 @@ function MiniScreen() {
     }
     router.push({ pathname: '/mini-app', params: { id: a.id, name: a.name, ...(a.iconUrl ? { iconUrl: a.iconUrl } : {}) } } as never);
   };
+
   const data = store.data;
-  // «Недавние»/«Избранное» хранят id: разрешаем их по уже загруженным данным экрана
+  // «Недавние»/«Избранное» хранят id: разрешаем их по уже загруженным данным
   // (витрина + «Мои приложения» + поиск); неизвестные id молча отбрасываются.
-  // Отдельного GET /mini/apps/:id на Hub нет (проверено по routes/mini.ts: только icon/cover/consent),
-  // поэтому detail-fetch по id невозможен без изменения Hub — неразрешённые id остаются отброшенными.
+  // Отдельного GET /mini/apps/:id на Hub нет, поэтому detail-fetch по id невозможен.
   const byId = React.useMemo(() => {
     const m = new Map<string, MiniApp>();
     const put = (a: MiniApp) => {
@@ -153,256 +205,312 @@ function MiniScreen() {
   // Полка «Мои приложения»: union своих с Hub и локально добавленных (свои — с приоритетом статуса).
   const myApps = React.useMemo(() => mergeOwnedMiniApps(added, ownedApps), [added, ownedApps]);
 
+  // «Обзор»: подборки редакции + топ + новинки как градиентные карточки.
+  const overview = React.useMemo(() => {
+    const cards: { key: string; title: string; subtitle?: string; count: number; icon: string; colors: [string, string]; apps: MiniApp[] }[] = [];
+    const collections = data?.collections ?? [];
+    collections.forEach((c, i) => {
+      if (!c.apps.length) return;
+      cards.push({ key: `c:${c.id || i}`, title: c.title, subtitle: c.subtitle, count: c.apps.length, icon: 'albums-outline', colors: collectionGradient(i), apps: c.apps });
+    });
+    const top = data?.top ?? [];
+    const fresh = data?.fresh ?? [];
+    if (top.length) cards.push({ key: 'top', title: 'Топ приложений', subtitle: 'Самое популярное', count: top.length, icon: 'flame-outline', colors: collectionGradient(collections.length), apps: top });
+    if (fresh.length) cards.push({ key: 'fresh', title: 'Новинки', subtitle: 'Только что появились', count: fresh.length, icon: 'sparkles-outline', colors: collectionGradient(collections.length + 1), apps: fresh });
+    return cards;
+  }, [data]);
+
+  const banners = data?.banners ?? [];
+  const top = data?.top ?? [];
+  const fresh = data?.fresh ?? [];
+
+  const openAll = (title: string, apps: MiniApp[], subtitle?: string) => {
+    if (apps.length) setSection({ title, subtitle, apps });
+  };
+
+  const refreshing = store.isRefetching || mine.isRefetching || (searching && results.isRefetching);
+  const onRefresh = () => {
+    void store.refetch();
+    void mine.refetch();
+    if (searching) void results.refetch();
+  };
+
   const onScroll = (e: { nativeEvent: { contentOffset: { y: number }; layoutMeasurement: { height: number }; contentSize: { height: number } } }) => {
     if (!searching || !results.hasNextPage || results.isFetchingNextPage) return;
     const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
     if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 320) void results.fetchNextPage();
   };
 
+  const pickCategory = (id: string) => setCategory((cur) => (cur === id ? '' : id));
+  const commitSearch = () => {
+    if (q.trim()) rememberMiniSearch(q);
+  };
+
+  const categoryChips = (
+    <>
+      <FilterChip label="Все" active={category === ''} vertical={desktopSidebar && !searching} onPress={() => setCategory('')} />
+      {MINI_CATEGORY_LIST.map((c) => {
+        const n = data?.categories.find((x) => x.id === c.id)?.count ?? 0;
+        if (data && !n && category !== c.id) return null;
+        return (
+          <FilterChip
+            key={c.id}
+            label={c.label}
+            icon={c.icon}
+            count={n || undefined}
+            active={category === c.id}
+            vertical={desktopSidebar && !searching}
+            onPress={() => pickCategory(c.id)}
+          />
+        );
+      })}
+    </>
+  );
+
+  const categoryRail = (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }} style={{ flexGrow: 0 }}>
+      {categoryChips}
+    </ScrollView>
+  );
+
+  const sidebar = desktopSidebar && !searching ? (
+    <View style={{ width: 264, gap: 14 }}>
+      <View style={{ padding: 10, borderRadius: 18, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line }}>
+        <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase', paddingHorizontal: 12, paddingVertical: 6 }}>Категории</Text>
+        <View style={{ gap: 2 }}>{categoryChips}</View>
+      </View>
+      <View style={{ padding: 14, borderRadius: 18, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line, gap: 6 }}>
+        <View style={{ width: 36, height: 36, borderRadius: 12, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center' }}>
+          <Ionicons name="code-slash-outline" size={19} color={theme.accent} />
+        </View>
+        <Text style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>Своё приложение</Text>
+        <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 17 }}>Кабинет разработчика: создание, обновление, модерация и тестовый запуск.</Text>
+        <Pressable onPress={() => router.push('/mini-dev' as never)} accessibilityRole="button" accessibilityLabel="Открыть кабинет разработчика" style={({ pressed }) => ({ marginTop: 4, height: 36, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.accentSoft, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 })}>
+          <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Открыть кабинет</Text>
+          <Ionicons name="arrow-forward" size={14} color={theme.accent} />
+        </Pressable>
+      </View>
+    </View>
+  ) : null;
+
   return (
     <>
-      <ScrollView contentContainerStyle={{ paddingBottom: 120, gap: 18 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} onScroll={onScroll} scrollEventThrottle={32}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, height: 46, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line }}>
-            <Ionicons name="search" size={18} color={theme.textSecondary} />
-            <TextInput value={q} onChangeText={setQ} placeholder="Поиск приложений" placeholderTextColor={theme.textSecondary} style={{ flex: 1, color: theme.textPrimary, fontSize: 16 }} accessibilityLabel="Поиск мини-приложений" />
-            {q ? <Pressable onPress={() => setQ('')} hitSlop={8} accessibilityRole="button" accessibilityLabel="Очистить поиск"><Ionicons name="close-circle" size={18} color={theme.textDisabled} /></Pressable> : null}
-          </View>
-          <Pressable onPress={() => router.push('/mini-dev' as never)} accessibilityRole="button" accessibilityLabel="Мои приложения" style={{ height: 46, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 }}>
-            <Ionicons name="code-slash-outline" size={18} color={theme.textPrimary} />
-            <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Разработчикам</Text>
-          </Pressable>
-        </View>
-
-        {!searching && recentApps.length ? (
-          <View style={{ gap: 8 }}>
-            <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }}>Недавние</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }} style={{ flexGrow: 0 }}>
-              {recentApps.map((a) => {
-                const stLabel = ownedStatusLabel(ownedPendingStatus(a) ?? undefined);
-                return (
-                <Pressable
-                  key={a.id}
-                  onPress={() => open(a)}
-                  accessibilityRole="button"
-                  accessibilityLabel={stLabel ? `${a.name}: ${stLabel.toLowerCase()}` : `Открыть ${a.name}`}
-                  style={({ pressed }) => ({ width: 92, gap: 6, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}
-                >
-                  <AppIcon app={a} size={52} />
-                  <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700', textAlign: 'center' }} numberOfLines={2}>{a.name}</Text>
-                  {stLabel ? <Text style={{ color: theme.textSecondary, fontSize: 10.5, fontWeight: '700', textAlign: 'center' }}>{stLabel}</Text> : null}
-                </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        {!searching && data?.banners.length ? <BannerCarousel banners={data.banners} onOpen={open} /> : null}
-
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }} style={{ flexGrow: 0 }}>
-          <Chip label="Все" active={category === ''} onPress={() => setCategory('')} />
-          {MINI_CATEGORY_LIST.map((c) => {
-            const n = data?.categories.find((x) => x.id === c.id)?.count ?? 0;
-            if (data && !n && category !== c.id) return null;
-            return <Chip key={c.id} label={c.label} icon={c.icon} count={n || undefined} active={category === c.id} onPress={() => setCategory(category === c.id ? '' : c.id)} />;
-          })}
-        </ScrollView>
-
-        {searching ? (
-          <View style={{ gap: 10 }}>
-            <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
-              <Text style={{ color: theme.textSecondary, fontWeight: '600' }}>Сортировка:</Text>
-              {SORTS.map(([k, l]) => <Chip key={k} label={l} small active={sort === k} onPress={() => setSort(k)} />)}
+      <ScrollView
+        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: 2 }}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        onScroll={onScroll}
+        scrollEventThrottle={32}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+      >
+        <View style={{ width: '100%', maxWidth: wide ? 1180 : undefined, alignSelf: 'center', gap: 16 }}>
+          {/* ------------------------------------------------------- заголовок -- */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: theme.textPrimary, fontSize: wide ? 34 : 30, fontWeight: '800', letterSpacing: -0.8 }}>Mini</Text>
+              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>Магазин мини-приложений</Text>
             </View>
-            {resultApps.map((a) => <AppRow key={a.id} app={a} onOpen={open} onInfo={setDetail} />)}
-            {results.data && !resultApps.length && !results.isLoading ? <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 30 }}>Ничего не найдено</Text> : null}
-            {results.isLoading ? <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Поиск…</Text> : null}
-            {results.isError ? (
-              <View style={{ alignItems: 'center', gap: 12, marginTop: 24 }}>
-                <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Не удалось выполнить поиск</Text>
-                <RetryButton onPress={() => void results.refetch()} />
-              </View>
-            ) : null}
-            {results.isFetchingNextPage ? <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Загрузка…</Text> : null}
-            {results.hasNextPage && resultApps.length ? (
-              <Pressable onPress={() => void results.fetchNextPage()} disabled={results.isFetchingNextPage} accessibilityRole="button" accessibilityLabel="Показать ещё"
-                style={({ pressed }) => ({ alignSelf: 'center', height: 42, paddingHorizontal: 20, borderRadius: 21, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}>
-                <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Показать ещё</Text>
-              </Pressable>
+            <Pressable
+              onPress={() => router.push('/mini-dev' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Кабинет разработчика"
+              style={({ pressed }) => ({ borderRadius: 21, opacity: pressed ? 0.7 : 1 })}
+            >
+              <Glass radius={21} fill={GLASS_FILL_BUTTON} style={{ width: 42, height: 42, alignItems: 'center', justifyContent: 'center' }}>
+                <Ionicons name="code-slash-outline" size={19} color={theme.textPrimary} />
+              </Glass>
+            </Pressable>
+            <Pressable onPress={() => router.push('/settings' as never)} accessibilityRole="button" accessibilityLabel="Профиль и настройки" hitSlop={4}>
+              <Avatar name={me?.displayName ?? me?.username ?? 'K'} avatar={me?.avatar ?? null} size={42} hasModule={false} />
+            </Pressable>
+          </View>
+
+          {/* ---------------------------------------------------------- поиск -- */}
+          <View style={{ gap: 10 }}>
+            <Glass radius={18} fill={GLASS_FILL_BUTTON} style={{ height: 50, maxWidth: wide ? 720 : undefined, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14 }}>
+              <Ionicons name="search" size={19} color={theme.textSecondary} />
+              <TextInput
+                value={q}
+                onChangeText={setQ}
+                onFocus={() => {
+                  if (blurTimer.current) clearTimeout(blurTimer.current);
+                  setSearchFocused(true);
+                }}
+                onBlur={() => {
+                  blurTimer.current = setTimeout(() => setSearchFocused(false), 150);
+                }}
+                onSubmitEditing={commitSearch}
+                returnKeyType="search"
+                placeholder="Приложения, игры, инструменты"
+                placeholderTextColor={theme.textSecondary}
+                style={{ flex: 1, color: theme.textPrimary, fontSize: 16, paddingVertical: 0 }}
+                accessibilityLabel="Поиск мини-приложений"
+              />
+              {q ? (
+                <Pressable onPress={() => setQ('')} hitSlop={8} accessibilityRole="button" accessibilityLabel="Очистить поиск">
+                  <Ionicons name="close-circle" size={19} color={theme.textDisabled} />
+                </Pressable>
+              ) : null}
+            </Glass>
+            {searchFocused && !q && !category ? (
+              <RecentSearches items={searchHistory} onPick={(term) => setQ(term)} onClear={clearMiniSearchHistory} />
             ) : null}
           </View>
-        ) : (
-          <>
-            {myApps.length ? <MyAppsShelf apps={myApps} ownedById={ownedById} onOpen={open} onInfo={setDetail} /> : null}
-            {favoriteApps.length ? <Shelf title="Избранное" apps={favoriteApps} onOpen={open} onInfo={setDetail} /> : null}
-            {(data?.collections ?? []).map((c) => <Shelf key={c.id} title={c.title} subtitle={c.subtitle} apps={c.apps} onOpen={open} onInfo={setDetail} />)}
-            <Shelf title="Популярное" apps={data?.top ?? []} onOpen={open} onInfo={setDetail} />
-            <Shelf title="Новинки" apps={data?.fresh ?? []} onOpen={open} onInfo={setDetail} />
-            {store.isLoading ? <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 30 }}>Загрузка…</Text> : null}
-            {store.isError ? (
-              <View style={{ alignItems: 'center', gap: 12, marginTop: 30 }}>
-                <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Не удалось загрузить каталог</Text>
-                <RetryButton onPress={() => void store.refetch()} />
+
+          {/* --------------------------------------------------- поиск/каталог -- */}
+          {searching ? (
+            <View style={{ gap: 12 }}>
+              {categoryRail}
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <Text style={{ color: theme.textPrimary, fontSize: 21, fontWeight: '800', flexGrow: 1, minWidth: 140, letterSpacing: -0.3 }} numberOfLines={1}>
+                  {debounced ? `«${debounced}»` : category ? catLabel(category) : 'Все приложения'}
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+                  {SORTS.map(([k, l]) => <FilterChip key={k} label={l} small active={sort === k} onPress={() => setSort(k)} />)}
+                </View>
               </View>
-            ) : null}
-            {data && !data.top.length && !data.fresh.length ? <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 30 }}>Приложений пока нет</Text> : null}
-          </>
-        )}
+              <View style={{ flexDirection: wide ? 'row' : 'column', flexWrap: 'wrap', gap: 8 }}>
+                {resultApps.map((a) => (
+                  <View key={a.id} style={wide ? { flexBasis: '48%', flexGrow: 1, minWidth: 280 } : undefined}>
+                    <AppRow app={a} onOpen={open} onInfo={setDetail} />
+                  </View>
+                ))}
+              </View>
+              {results.isLoading ? <ResultsSkeleton /> : null}
+              {results.isError && !resultApps.length ? (
+                <View style={{ minHeight: 220 }}>
+                  <EmptyState title="Не удалось выполнить поиск" subtitle="Проверьте соединение и повторите" actionLabel="Повторить" onAction={() => void results.refetch()} icon="cloud-offline-outline" />
+                </View>
+              ) : null}
+              {results.data && !resultApps.length && !results.isLoading && !results.isError ? (
+                <View style={{ minHeight: 220 }}>
+                  <EmptyState title="Ничего не найдено" subtitle="Попробуйте другой запрос или категорию" icon="search-outline" />
+                </View>
+              ) : null}
+              {results.isFetchingNextPage ? <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Загрузка…</Text> : null}
+              {results.hasNextPage && resultApps.length ? (
+                <Pressable
+                  onPress={() => void results.fetchNextPage()}
+                  disabled={results.isFetchingNextPage}
+                  accessibilityRole="button"
+                  accessibilityLabel="Показать ещё"
+                  style={({ pressed }) => ({ alignSelf: 'center', height: 42, paddingHorizontal: 20, borderRadius: 21, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}
+                >
+                  <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Показать ещё</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : (
+            <View style={{ flexDirection: 'row', gap: 24, alignItems: 'flex-start' }}>
+              {sidebar}
+              <View style={{ flex: 1, minWidth: 0, gap: 20 }}>
+                {!desktopSidebar ? <Reveal index={0}>{categoryRail}</Reveal> : null}
+                {store.isError && data ? (
+                  <Reveal index={0}>
+                    <Pressable
+                      onPress={() => void store.refetch()}
+                      accessibilityRole="button"
+                      accessibilityLabel="Не удалось обновить каталог. Повторить"
+                      style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, height: 42, borderRadius: 14, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}
+                    >
+                      <Ionicons name="cloud-offline-outline" size={17} color={theme.warning} />
+                      <Text style={{ flex: 1, color: theme.textSecondary, fontSize: 13 }} numberOfLines={1}>Не удалось обновить каталог</Text>
+                      <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Повторить</Text>
+                    </Pressable>
+                  </Reveal>
+                ) : null}
+                {banners.length ? <Reveal index={1}><BannerCarousel banners={banners} onOpen={open} /></Reveal> : null}
+                {myApps.length ? (
+                  <Reveal index={2}>
+                    <MyAppsShelf apps={myApps} ownedById={ownedById} onOpen={open} onInfo={setDetail} onSeeAll={() => openAll('Мои приложения', myApps, 'Свои и добавленные')} />
+                  </Reveal>
+                ) : null}
+                {recentApps.length ? <Reveal index={3}><RecentsRail apps={recentApps} statusOf={(a) => ownedStatusLabel(ownedPendingStatus(a) ?? undefined)} onOpen={open} /></Reveal> : null}
+                {overview.length ? (
+                  <Reveal index={4}>
+                    <View style={{ gap: 10 }}>
+                      <SectionHeader title="Обзор" subtitle="Подборки, топ и новинки" />
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+                        {overview.map((card) => (
+                          <View key={card.key} style={{ flexBasis: overviewCols === 3 ? '31.5%' : '48.5%', flexGrow: 0, minWidth: 130 }}>
+                            <CollectionCard title={card.title} subtitle={card.subtitle} count={card.count} icon={card.icon} colors={card.colors} onPress={() => openAll(card.title, card.apps, card.subtitle)} />
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  </Reveal>
+                ) : null}
+                {top.length ? (
+                  <Reveal index={5}>
+                    <RankedList title="Рекомендуем" subtitle="Что стоит попробовать" apps={top} limit={wide ? 6 : 5} onOpen={open} onInfo={setDetail} onSeeAll={() => openAll('Рекомендуем', top)} />
+                  </Reveal>
+                ) : null}
+                {fresh.length ? (
+                  <Reveal index={6}>
+                    <Shelf title="Новинки" subtitle="Недавно в магазине" apps={fresh} onOpen={open} onInfo={setDetail} onSeeAll={() => openAll('Новинки', fresh)} grid={wide ? 2 : undefined} />
+                  </Reveal>
+                ) : null}
+                {favoriteApps.length ? (
+                  <Reveal index={7}>
+                    <Shelf title="Избранное" apps={favoriteApps} onOpen={open} onInfo={setDetail} onSeeAll={() => openAll('Избранное', favoriteApps)} />
+                  </Reveal>
+                ) : null}
+                {store.isLoading && !data ? <StoreSkeleton /> : null}
+                {store.isError && !data ? (
+                  <View style={{ minHeight: 240 }}>
+                    <EmptyState title="Не удалось загрузить каталог" subtitle="Проверьте соединение и попробуйте ещё раз" actionLabel="Повторить" onAction={() => void store.refetch()} icon="cloud-offline-outline" />
+                  </View>
+                ) : null}
+                {data && !banners.length && !top.length && !fresh.length && !overview.length ? (
+                  <View style={{ minHeight: 240 }}>
+                    <EmptyState title="Магазин пока пуст" subtitle="Здесь появятся мини-приложения" icon="storefront-outline" />
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          )}
+        </View>
       </ScrollView>
       <MiniDetailSheet app={detail} onClose={() => setDetail(null)} onLaunch={(a) => { setDetail(null); open(a); }} />
+      {section ? (
+        <SectionSheet
+          title={section.title}
+          subtitle={section.subtitle}
+          apps={section.apps}
+          onClose={() => setSection(null)}
+          onOpen={(a) => { setSection(null); open(a); }}
+          onInfo={(a) => { setSection(null); setDetail(a); }}
+        />
+      ) : null}
     </>
   );
 }
 
-function RetryButton({ onPress }: { onPress: () => void }) {
+/** «Недавно открытые»: компактные плитки, статус модерации своих приложений сохраняется. */
+function RecentsRail({ apps, statusOf, onOpen }: { apps: MiniApp[]; statusOf: (a: MiniApp) => string | null; onOpen: (a: MiniApp) => void }) {
   const theme = useTheme();
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel="Повторить"
-      style={({ pressed }) => ({ height: 40, paddingHorizontal: 18, borderRadius: 20, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
-      <Ionicons name="refresh" size={16} color={theme.onAccent} />
-      <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Повторить</Text>
-    </Pressable>
-  );
-}
-
-/**
- * Полка «Мои приложения»: свои приложения с Hub (pending/rejected — с чипом статуса)
- * и локально добавленные. Карточка повторяет AppRow из StoreParts (тот не умеет чип),
- * поэтому полка своя; тап по неодобренному своему ведёт в кабинет (см. open выше).
- */
-function MyAppsShelf({ apps, ownedById, onOpen, onInfo }: { apps: MiniApp[]; ownedById: ReadonlyMap<string, MiniApp>; onOpen: (a: MiniApp) => void; onInfo: (a: MiniApp) => void }) {
-  const theme = useTheme();
-  if (!apps.length) return null;
-  return (
-    <View style={{ gap: 8 }}>
-      <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }}>Мои приложения</Text>
+    <View style={{ gap: 10 }}>
+      <SectionHeader title="Недавно открытые" />
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
         {apps.map((a) => {
-          const st = ownedById.get(a.id)?.status ?? a.status;
-          const label = ownedStatusLabel(st);
-          const bad = st === 'rejected' || st === 'suspended';
+          const stLabel = statusOf(a);
           return (
-            <Pressable key={a.id} onPress={() => onOpen(a)} accessibilityRole="button" accessibilityLabel={label ? `${a.name}: ${label.toLowerCase()}` : `Открыть ${a.name}`}
-              style={({ pressed }) => ({ width: 300, flexDirection: 'row', gap: 12, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}>
-              <AppIcon app={a} size={56} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>{a.name}</Text>
-                  {label ? (
-                    <View style={{ paddingHorizontal: 8, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: bad ? theme.surface : theme.accentSoft, borderWidth: bad ? 1 : 0, borderColor: theme.danger }}>
-                      <Text style={{ color: bad ? theme.danger : theme.accent, fontSize: 11, fontWeight: '800' }}>{label}</Text>
-                    </View>
-                  ) : null}
-                </View>
-                <Text style={{ color: theme.textDisabled, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{catLabel(a.category)}</Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 2 }} numberOfLines={1}>{a.description || 'Без описания'}</Text>
-              </View>
-              <InfoButton app={a} onInfo={onInfo} />
-              <FavoriteStar app={a} />
-              <View style={{ height: 32, paddingHorizontal: 14, borderRadius: 16, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>{label ? 'В кабинет' : 'Открыть'}</Text>
-              </View>
+            <Pressable
+              key={a.id}
+              onPress={() => onOpen(a)}
+              accessibilityRole="button"
+              accessibilityLabel={stLabel ? `${a.name}: ${stLabel.toLowerCase()}` : `Открыть ${a.name}`}
+              style={({ pressed }) => ({ width: 96, gap: 6, alignItems: 'center', padding: 10, borderRadius: 18, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line })}
+            >
+              <AppIcon app={a} size={52} />
+              <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '700', textAlign: 'center' }} numberOfLines={2}>{a.name}</Text>
+              {stLabel ? <Text style={{ color: theme.textSecondary, fontSize: 10.5, fontWeight: '700', textAlign: 'center' }}>{stLabel}</Text> : null}
             </Pressable>
           );
         })}
       </ScrollView>
     </View>
-  );
-}
-
-/**
- * Детальный лист приложения (кнопка ⓘ на карточке): иконка, название, описание,
- * заявленные права (поле scopes есть в payload магазина Hub) и запуск.
- * Издателя Hub в payload не публикует — показываем только если поле когда-нибудь появится.
- */
-function MiniDetailSheet({ app, onClose, onLaunch }: { app: MiniApp | null; onClose: () => void; onLaunch: (a: MiniApp) => void }) {
-  const theme = useTheme();
-  if (!app) return null;
-  const publisher = (app as MiniApp & { publisher?: unknown }).publisher;
-  const scopeMeta = (id: string) => MINI_SCOPES.find((m) => m.id === id);
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' }} onPress={onClose}>
-        <Pressable onPress={() => undefined} style={{ backgroundColor: theme.surface, borderTopLeftRadius: 24, borderTopRightRadius: 24, borderWidth: 1, borderColor: theme.line, padding: 20, paddingBottom: 28, maxHeight: '88%' }}>
-          <ScrollView showsVerticalScrollIndicator={false}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
-              <AppIcon app={app} size={64} />
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ color: theme.textPrimary, fontSize: 20, fontWeight: '800' }} numberOfLines={2}>{app.name}</Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 13 }}>{catLabel(app.category)}{app.launches > 0 ? ` · запусков: ${app.launches}` : ''}</Text>
-              </View>
-              <FavoriteStar app={app} />
-            </View>
-            <Text style={{ color: theme.textSecondary, fontSize: 14, lineHeight: 20, marginTop: 14 }}>
-              {app.description || 'Без описания'}
-            </Text>
-            {typeof publisher === 'string' && publisher ? (
-              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 10 }}>Разработчик: {publisher}</Text>
-            ) : null}
-            {app.status ? (
-              <View style={{ marginTop: 14, padding: 12, borderRadius: 14, borderWidth: 1, borderColor: app.status === 'pending' ? theme.line : theme.danger, backgroundColor: theme.surfacePressed, gap: 4 }}>
-                <Text style={{ color: app.status === 'approved' ? theme.success : app.status === 'pending' ? theme.textPrimary : theme.danger, fontWeight: '800' }}>
-                  {app.status === 'pending' ? 'На модерации' : app.status === 'rejected' ? 'Отклонено модератором' : app.status === 'suspended' ? 'Приостановлено' : 'Опубликовано в магазине'}
-                </Text>
-                {app.status === 'pending' ? (
-                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>
-                    Приложение видно только вам — в разделе «Мои приложения» и в кабинете разработчика. Другим пользователям оно появится в магазине после проверки администратора. Протестировать его можно из кабинета разработчика («Тест»).
-                  </Text>
-                ) : null}
-                {app.status === 'rejected' ? (
-                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>
-                    {app.reviewNote ? `Комментарий модератора: ${app.reviewNote}` : 'Исправьте замечания модератора и обновите приложение в кабинете разработчика — оно снова уйдёт на проверку.'}
-                  </Text>
-                ) : null}
-                {app.reviewNote && app.status !== 'rejected' ? (
-                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 18 }}>Комментарий модератора: {app.reviewNote}</Text>
-                ) : null}
-              </View>
-            ) : null}
-            <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 18 }}>Приложение запрашивает доступ:</Text>
-            {app.scopes.length ? (
-              <View style={{ gap: 10, marginTop: 10 }}>
-                {app.scopes.map((s) => {
-                  const m = scopeMeta(s);
-                  return (
-                    <View key={s} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
-                      <Ionicons name="shield-checkmark-outline" size={19} color={theme.accent} style={{ marginTop: 1 }} />
-                      <View style={{ flex: 1 }}>
-                        <Text style={{ color: theme.textPrimary }}>{m?.label ?? s}{m?.locked ? ' · обязательно' : ''}</Text>
-                        {m?.hint ? <Text style={{ color: theme.textSecondary, fontSize: 12 }}>{m.hint}</Text> : null}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            ) : (
-              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 8 }}>Приложение не запрашивает доступ к данным профиля.</Text>
-            )}
-          </ScrollView>
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
-            <AddButton app={app} />
-            <Pressable onPress={() => onLaunch(app)} accessibilityRole="button" accessibilityLabel={app.status && app.status !== 'approved' ? `Открыть кабинет разработчика: ${app.name}` : `Запустить ${app.name}`}
-              style={({ pressed }) => ({ flex: 1, height: 48, borderRadius: 24, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
-              <Ionicons name={app.status && app.status !== 'approved' ? 'code-slash-outline' : 'play'} size={16} color={theme.onAccent} />
-              <Text style={{ color: theme.onAccent, fontWeight: '800', fontSize: 15 }}>{app.status && app.status !== 'approved' ? 'В кабинет разработчика' : 'Запустить'}</Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-function Chip({ label, icon, count, active, small, onPress }: { label: string; icon?: string; count?: number; active: boolean; small?: boolean; onPress: () => void }) {
-  const theme = useTheme();
-  return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: active }}
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: small ? 11 : 14, minHeight: small ? 30 : 38, paddingVertical: 4, borderRadius: 19, backgroundColor: active ? theme.accent : theme.surface, borderWidth: 1, borderColor: active ? theme.accent : theme.line }}>
-      {icon ? <Ionicons name={icon as never} size={16} color={active ? theme.onAccent : theme.textSecondary} /> : null}
-      <Text style={{ color: active ? theme.onAccent : theme.textPrimary, fontWeight: '700', fontSize: small ? 12.5 : 14 }}>{label}</Text>
-      {count ? <Text style={{ color: active ? theme.onAccent : theme.textDisabled, fontSize: 12 }}>{count}</Text> : null}
-    </Pressable>
   );
 }
 

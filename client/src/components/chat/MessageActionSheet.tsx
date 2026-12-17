@@ -52,6 +52,7 @@ export function MessageActionSheet({
   message,
   pinned,
   onClose,
+  onView,
   onReply,
   onForward,
   onCopy,
@@ -73,6 +74,8 @@ export function MessageActionSheet({
   message: ViewMessage | null;
   pinned: boolean;
   onClose: () => void;
+  /** Открыть просмотр (стикер/GIF) в центральном окне предпросмотра. */
+  onView?: () => void;
   onReply: () => void;
   /** Переслать сообщение (нет — пункт скрыт). */
   onForward?: () => void;
@@ -137,9 +140,10 @@ export function MessageActionSheet({
   type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string };
   const items: Item[] = [];
   if (canRetry) items.push({ key: 'retry', icon: 'refresh-circle-outline', label: 'Повторить отправку', onPress: onRetry!, accent: true });
+  if (onView) items.push({ key: 'view', icon: 'eye-outline', label: 'Посмотреть', onPress: onView });
   items.push({ key: 'reply', icon: 'arrow-undo-outline', label: 'Ответить', onPress: onReply });
   if (onForward && !failed && !message?.pending) items.push({ key: 'forward', icon: 'arrow-redo-outline', label: 'Переслать', onPress: onForward });
-  if (onSaveGif) items.push({ key: 'gif', icon: 'add-circle-outline', label: 'В мои GIF', onPress: onSaveGif });
+  if (onSaveGif) items.push({ key: 'gif', icon: 'add-circle-outline', label: 'Добавить GIF', onPress: onSaveGif });
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });
   else if (editExpired) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit, disabled: true, hint: 'Редактирование доступно 48 часов с момента отправки' });

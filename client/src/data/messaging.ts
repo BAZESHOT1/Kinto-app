@@ -170,8 +170,34 @@ export interface AttachSendOptions {
 
 export type SendState = 'boxSending' | 'boxSent' | 'boxDelivered' | 'boxFailed';
 
+/**
+ * Дедупликация чтения ключей на время пачки: decryptMany расшифровывает
+ * десятки конвертов одним Promise.all, и каждый вызов requireKeys/loadChatKey
+ * иначе заново читал бы AsyncStorage и парсил весь словарь ключей чатов
+ * (на native это десятки лишних round-trip'ов и JSON.parse при открытии
+ * диалога). Временного кэша нет: как только чтение завершилось, следующий
+ * вызов читает заново — ротация ключей подхватывается сразу.
+ */
+let deviceKeysInFlight: Promise<DeviceKeys | null> | null = null;
 async function requireKeys(): Promise<DeviceKeys | null> {
-  return storage.loadKeys();
+  deviceKeysInFlight ??= storage.loadKeys().finally(() => {
+    deviceKeysInFlight = null;
+  });
+  return deviceKeysInFlight;
+}
+
+const chatKeyInFlight = new Map<string, Promise<Uint8Array | null>>();
+/** Тот же loadChatKey, но параллельные расшифровки одного чата делят одно чтение. */
+function loadChatKeyShared(chatId: string, keys: DeviceKeys): Promise<Uint8Array | null> {
+  const running = chatKeyInFlight.get(chatId);
+  if (running) return running;
+  const task = loadChatKey(chatId, keys)
+    .catch(() => null)
+    .finally(() => {
+      chatKeyInFlight.delete(chatId);
+    });
+  chatKeyInFlight.set(chatId, task);
+  return task;
 }
 
 function fromB64(b64: string): Uint8Array {
@@ -1389,7 +1415,7 @@ export async function decryptEnvelopeAuto(env: Envelope, chat: Chat, myUsername:
       rawKey = (await getServerChatKey(chat.id, meta.keyVersion)).key;
     } else {
       const keys = await requireKeys();
-      rawKey = keys ? await loadChatKey(chat.id, keys) : null;
+      rawKey = keys ? await loadChatKeyShared(chat.id, keys) : null;
     }
   } catch {
     rawKey = null;

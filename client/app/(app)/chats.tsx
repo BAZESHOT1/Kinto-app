@@ -8,7 +8,7 @@
  */
 import { TabSlide } from '../../src/components/transitions/TabSlide';
 import { stickerFallback, parseStickerText } from '../../src/data/stickers';
-import { usePathname } from 'expo-router';
+import { useLocalSearchParams, usePathname } from 'expo-router';
 import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -354,9 +354,9 @@ const FILTERS: { key: SearchFilter; label: string; icon: keyof typeof Ionicons.g
   { key: 'messages', label: 'Сообщения', icon: 'chatbox-ellipses' },
 ];
 
-/** Стабильный ключ основного списка чатов. */
-function chatListKey(r: ChatListRow, i: number): string {
-  return r.kind === 'section' ? `s${i}-${r.title}` : r.chat.id;
+/** Стабильный ключ основного списка чатов: секция не зависит от индекса (иначе при вставке закреплённых ключи всех строк ниже менялись и FlashList их перемонтировал). */
+function chatListKey(r: ChatListRow): string {
+  return r.kind === 'section' ? `s:${r.title}` : r.chat.id;
 }
 const rowKey = (r: SearchRow): string => {
   if (r.kind === 'section') return `s:${r.title}`;
@@ -1021,11 +1021,24 @@ export function ChatsList() {
   const haptics = useHaptics();
   const reduced = useReducedMotion();
   const insets = useLayoutInsets();
+  // Нужен и прогреву ключей выше, и черновикам/поиску ниже — держим подписку
+  // в одном месте в начале экрана.
+  const transportOnline = useStore((s) => s.transportOnline);
 
   /* Ключи серверных чатов кэшируем заранее: иначе KMesh-отправка офлайн
    * падает с chat_key_missing, и сообщение не уходит через модуль. */
+  // Зависимость — СОСТАВ списка, а не объекты: WS-патч последнего сообщения
+  // меняет chats.data на каждое событие, и эффект ниже заново обходил все чаты
+  // (kv.get на каждый direct-чат, а после 60-секундного TTL кэша ключей ещё и
+  // сетевой chatKey на каждый чат). Сами данные читаем через ref.
+  const chatIdsSignature = useMemo(
+    () => (Array.isArray(chats.data) ? chats.data.map((c) => c.id).join('\n') : ''),
+    [chats.data],
+  );
+  const chatsDataRef = useRef(chats.data);
+  chatsDataRef.current = chats.data;
   useEffect(() => {
-    const list = chats.data ?? [];
+    const list = chatsDataRef.current ?? [];
     for (const chat of list) {
       if (chat.encryption === 'e2e') continue;
       void getServerChatKey(chat.id).catch(() => undefined);
@@ -1033,7 +1046,10 @@ export function ChatsList() {
     // Ключи аккаунтов собеседников: из них выводится ключ пары для KMesh без Hub.
     const me = useStore.getState().session?.username;
     if (me && list.length) void cachePeerAccountKeys(list, me).catch(() => undefined);
-  }, [chats.data]);
+    // transportOnline в зависимостях: после офлайн-старта недокачанные ключи
+    // повторяются при появлении сети (reconnect сам по себе меняет только
+    // содержимое чатов, а состав списка остаётся прежним).
+  }, [chatIdsSignature, transportOnline]);
 
   /* -------------------------------------- скрытие поиска при скролле вниз */
   const searchAnim = useRef(new Animated.Value(0)).current; // 0 — видно, 1 — скрыто
@@ -1138,14 +1154,34 @@ export function ChatsList() {
   const chatFolders = useStore((s) => s.chatFolders);
   const setChatFolders = useStore((s) => s.setChatFolders);
   const [activeFolderId, setActiveFolderId] = useState<string>(ALL_FOLDER_ID);
-  const [foldersSheet, setFoldersSheet] = useState<{ open: boolean; initialFolderId: string | null; anchor: OverlayFrame | null }>({
+  const [foldersSheet, setFoldersSheet] = useState<{
+    open: boolean;
+    initialFolderId: string | null;
+    anchor: OverlayFrame | null;
+    /** Код папки из deep link: лист откроется сразу на импорте. */
+    importCode: string | null;
+  }>({
     open: false,
     initialFolderId: null,
     anchor: null,
+    importCode: null,
   });
-  const openFoldersSheet = useCallback((folderId: string | null = null, anchor: OverlayFrame | null = null) => {
-    setFoldersSheet({ open: true, initialFolderId: folderId, anchor });
-  }, []);
+  const openFoldersSheet = useCallback(
+    (folderId: string | null = null, anchor: OverlayFrame | null = null, importCode: string | null = null) => {
+      setFoldersSheet({ open: true, initialFolderId: folderId, anchor, importCode });
+    },
+    [],
+  );
+  // klinto://chats?folder=<код> открывает импорт папки: ссылку из шаринга
+  // можно вставить вручную или открыть как deep link.
+  const folderLinkParam = useLocalSearchParams<{ folder?: string | string[] }>().folder;
+  const handledFolderLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    const code = Array.isArray(folderLinkParam) ? folderLinkParam[0] : folderLinkParam;
+    if (!code || handledFolderLinkRef.current === code) return;
+    handledFolderLinkRef.current = code;
+    openFoldersSheet(null, null, code);
+  }, [folderLinkParam, openFoldersSheet]);
   // Строка пилюль папок: якорь для редактора при удержании пилюли (сам узел занят
   // ref'ом тура, поэтому меряем вложенную обёртку).
   const chipsAnchorRef = useRef<View>(null);
@@ -1231,7 +1267,6 @@ export function ChatsList() {
   const [deleting, setDeleting] = useState(false);
 
   const mutedChats = useStore((s) => s.mutedChats);
-  const transportOnline = useStore((s) => s.transportOnline);
   const toggleMuted = useStore((s) => s.toggleMuted);
   // Поле появится в store от параллельного агента — читаем безопасно.
   const storeHistory = useStore((s) => (s as unknown as { searchHistory?: SearchHistoryEntry[] }).searchHistory);
@@ -1515,6 +1550,10 @@ export function ChatsList() {
       void (async () => {
         for (const chat of targets) {
           if (cancelled) return;
+          // Открытый диалог важнее фонового прогрева: его первая страница
+          // сейчас расшифровывается и пишется в БД — не конкурируем за
+          // JS-поток. Эффект перевзведётся при следующем изменении списка.
+          if (useStore.getState().activeChat) return;
           preloadedRef.current.add(chat.id);
           try {
             // 24 последних сообщений достаточно, чтобы получить 8 read + 8 unread.
@@ -2299,14 +2338,29 @@ export function ChatsList() {
 
   const folderPills = useMemo(
     () =>
-      visibleFolders(chatFolders).map((f) => ({
-        id: f.id,
-        label: folderLabel(f),
-        icon: folderIcon(f),
-        count: folderCounts[f.id] ?? 0,
-      })),
+      visibleFolders(chatFolders)
+        // Системная папка без чатов («Непрочитанные» после прочтения) не занимает
+        // место в строке пилюль. В самом листе «Папки чатов» она остаётся —
+        // там её можно скрыть/показать и увидеть счётчик.
+        .filter((f) => f.kind !== 'standard' || (folderCounts[f.id] ?? 0) > 0)
+        .map((f) => ({
+          id: f.id,
+          label: folderLabel(f),
+          icon: folderIcon(f),
+          count: folderCounts[f.id] ?? 0,
+        })),
     [chatFolders, folderCounts],
   );
+
+  // Активная системная папка опустела (все прочитано) — возвращаемся к «Все»,
+  // иначе список остаётся пустым без видимой пилюли.
+  useEffect(() => {
+    if (activeFolderId === ALL_FOLDER_ID) return;
+    const folder = chatFolders.folders.find((f) => f.id === activeFolderId);
+    if (folder?.kind === 'standard' && (folderCounts[activeFolderId] ?? 0) === 0) {
+      setActiveFolderId(ALL_FOLDER_ID);
+    }
+  }, [folderCounts, activeFolderId, chatFolders.folders]);
 
   /** Строки для редактора папок: все чаты (включая архив) с готовыми подписями. */
   const folderChatOptions = useMemo(
@@ -2898,6 +2952,10 @@ export function ChatsList() {
             scrollEventThrottle={32}
             estimatedItemSize={86}
             drawDistance={900}
+            // Секции и строки чатов переиспользуются в своих пулах: без этого
+            // ячейка секции могла переехать в строку чата (и наоборот) и
+            // пересобрать всё поддерево вместо смены пропсов.
+            getItemType={(r) => r.kind}
             contentContainerStyle={{
               paddingTop: topChromeH,
               // Док плавающий. ПК — прежний резерв из layout-токенов (inset+108).
@@ -3011,8 +3069,9 @@ export function ChatsList() {
         chats={folderChatOptions}
         counts={folderCounts}
         initialFolderId={foldersSheet.initialFolderId}
+        initialImport={foldersSheet.importCode}
         onChange={setChatFolders}
-        onClose={() => setFoldersSheet((s) => ({ ...s, open: false }))}
+        onClose={() => setFoldersSheet((s) => ({ ...s, open: false, importCode: null }))}
       />
 
       <ChatContextMenu

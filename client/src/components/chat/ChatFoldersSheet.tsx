@@ -12,8 +12,10 @@
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -24,16 +26,23 @@ import { useTheme } from '../../theme/useTheme';
 import { FloatingActionOverlay, OVERLAY_CARD, type OverlayFrame } from './FloatingActionOverlay';
 import { useHaptics } from '../useHaptics';
 import { useReducedMotion } from '../useReducedMotion';
+import { copyText } from '../../utils/clipboard';
+import { useStore } from '../../state/useStore';
 import {
   ALL_FOLDER_ID,
   FOLDER_ICON_CHOICES,
   STANDARD_FOLDERS,
   createFolder,
+  decodeFolderShare,
+  encodeFolderShare,
   folderIcon,
   folderLabel,
+  matchFolder,
+  MAX_FOLDERS,
   type ChatFolder,
   type ChatFoldersConfig,
   type FolderChatType,
+  type FolderSharePayload,
 } from '../../state/chatFolders';
 
 export interface FolderChatOption {
@@ -59,6 +68,7 @@ export function ChatFoldersSheet({
   chats,
   counts,
   initialFolderId,
+  initialImport,
   onChange,
   onClose,
 }: {
@@ -71,17 +81,27 @@ export function ChatFoldersSheet({
   counts: Record<string, number>;
   /** Какая папка открыта по удержанию (null — просто список). */
   initialFolderId?: string | null;
+  /** Код/ссылка папки из deep link: сразу открыть импорт с заполненным полем. */
+  initialImport?: string | null;
   onChange: (next: ChatFoldersConfig) => void;
   onClose: () => void;
 }) {
   const theme = useTheme();
   const haptics = useHaptics();
   const reduced = useReducedMotion();
+  const pushToast = useStore((s) => s.pushToast);
   /** null — список папок; иначе редактируемая копия (ещё не применённая). */
   const [editing, setEditing] = useState<ChatFolder | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [query, setQuery] = useState('');
   const [deleteArmed, setDeleteArmed] = useState(false);
+  /** Папка, для которой открыт экран «Поделиться» (возврат — в редактор). */
+  const [shareTarget, setShareTarget] = useState<ChatFolder | null>(null);
+  /** Открыт экран импорта; raw/parsed/error — состояние поля и превью. */
+  const [importOpen, setImportOpen] = useState(false);
+  const [importRaw, setImportRaw] = useState('');
+  const [importPreview, setImportPreview] = useState<FolderSharePayload | null>(null);
+  const [importError, setImportError] = useState('');
 
   // Открытие по удержанию пилюли: своя папка сразу открывает редактор.
   useEffect(() => {
@@ -89,6 +109,11 @@ export function ChatFoldersSheet({
       setEditing(null);
       setQuery('');
       setDeleteArmed(false);
+      setShareTarget(null);
+      setImportOpen(false);
+      setImportRaw('');
+      setImportPreview(null);
+      setImportError('');
       return;
     }
     if (!initialFolderId) return;
@@ -98,6 +123,18 @@ export function ChatFoldersSheet({
       setIsNew(false);
     }
   }, [visible, initialFolderId]);
+
+  // Deep link с кодом папки: открыть импорт и сразу показать превью.
+  useEffect(() => {
+    if (!visible || !initialImport) return;
+    setEditing(null);
+    setShareTarget(null);
+    setImportOpen(true);
+    setImportRaw(initialImport);
+    const parsed = decodeFolderShare(initialImport);
+    setImportPreview(parsed);
+    setImportError(parsed ? '' : 'Код папки не распознан');
+  }, [visible, initialImport]);
 
   const totalChats = chats.length;
   const update = (next: ChatFoldersConfig) => {
@@ -146,6 +183,111 @@ export function ChatFoldersSheet({
     setDeleteArmed(false);
   };
 
+  /* -------------------------------------------------- шаринг и импорт папок ---
+   * Папка уезжает самодостаточным кодом (chatFolders.encodeFolderShare):
+   * правила на момент шаринга разворачиваются в явные chatIds, чтобы
+   * получатель увидел тот же набор чатов. Сервер ничего не хранит. */
+
+  const chatTitleById = useMemo(() => new Map(chats.map((c) => [c.id, c.title])), [chats]);
+
+  /** Явные chatIds + всё, что папка накрывает правилами на этом устройстве. */
+  const effectiveChatIds = (folder: ChatFolder): string[] => {
+    const ids = new Set(folder.chatIds ?? []);
+    for (const c of chats) {
+      if (matchFolder(folder, { id: c.id, type: c.type, unread: c.unread, muted: c.muted })) ids.add(c.id);
+    }
+    return [...ids];
+  };
+
+  const shareCode = useMemo(() => (shareTarget ? encodeFolderShare(shareTarget) : ''), [shareTarget]);
+  /** Длинный код не влезает в сообщение/QR — предупреждаем и всё равно даём текст. */
+  const shareCodeLong = shareCode.length > 1500;
+
+  const openShare = (folder: ChatFolder) => {
+    haptics.tap();
+    setShareTarget({ ...folder, chatIds: effectiveChatIds(folder) });
+  };
+
+  const copyShareCode = async () => {
+    if (!shareCode) return;
+    const ok = await copyText(shareCode);
+    haptics.tap();
+    pushToast(
+      ok
+        ? { kind: 'success', message: 'Код папки скопирован' }
+        : { kind: 'error', message: 'Не удалось скопировать код' },
+    );
+  };
+
+  const shareFolderViaOs = async () => {
+    if (!shareCode || !shareTarget) return;
+    const title = `Папка «${folderLabel(shareTarget)}» в Kinto`;
+    const message = `${title}\n${shareCode}`;
+    try {
+      if (Platform.OS === 'web') {
+        const nav = typeof navigator !== 'undefined'
+          ? (navigator as Navigator & { share?: (data: { title?: string; text?: string }) => Promise<void> })
+          : null;
+        if (nav?.share) {
+          await nav.share({ title, text: message });
+          return;
+        }
+      } else {
+        await Share.share({ title, message });
+        return;
+      }
+    } catch {
+      // Пользователь закрыл системный шеринг — это не ошибка и не повод копировать.
+      return;
+    }
+    await copyShareCode();
+  };
+
+  const openImport = (raw = '') => {
+    haptics.tap();
+    setEditing(null);
+    setShareTarget(null);
+    setImportOpen(true);
+    setImportRaw(raw);
+    setImportPreview(null);
+    setImportError('');
+  };
+
+  const checkImport = () => {
+    const parsed = decodeFolderShare(importRaw);
+    if (!parsed) {
+      setImportPreview(null);
+      setImportError('Не удалось прочитать код папки');
+      return;
+    }
+    setImportError('');
+    setImportPreview(parsed);
+    haptics.tap();
+  };
+
+  const importFolder = () => {
+    if (!importPreview) return;
+    if (config.folders.length >= MAX_FOLDERS) {
+      pushToast({ kind: 'error', message: 'Достигнут лимит папок' });
+      return;
+    }
+    const base = createFolder();
+    const folder: ChatFolder = {
+      ...base,
+      title: importPreview.title,
+      icon: importPreview.icon ?? base.icon,
+      // Дубликаты chat id схлопываются: один чат не появляется в папке дважды.
+      chatIds: [...new Set(importPreview.chatIds)],
+    };
+    update({ ...config, folders: [...config.folders, folder] });
+    setImportOpen(false);
+    setImportRaw('');
+    setImportPreview(null);
+    setImportError('');
+    haptics.tap();
+    pushToast({ kind: 'success', message: `Папка «${folderLabel(folder)}» импортирована` });
+  };
+
   const filteredChats = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = q ? chats.filter((c) => c.title.toLowerCase().includes(q)) : chats;
@@ -190,7 +332,237 @@ export function ChatFoldersSheet({
           },
         ]}
       >
-          {editing ? (
+          {shareTarget ? (
+            <>
+              <View style={styles.headRow}>
+                <Pressable
+                  onPress={() => {
+                    haptics.tap();
+                    setShareTarget(null);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Назад к папке"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="chevron-back" size={22} color={theme.textPrimary} />
+                </Pressable>
+                <Text style={[styles.title, { color: theme.textPrimary }]}>Поделиться папкой</Text>
+                <Pressable
+                  onPress={onClose}
+                  accessibilityRole="button"
+                  accessibilityLabel="Закрыть"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="close" size={22} color={theme.textPrimary} />
+                </Pressable>
+              </View>
+
+              <ScrollView style={{ flexShrink: 1 }} showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12 }}>
+                <View style={[styles.folderCard, { backgroundColor: theme.surfacePressed, borderColor: theme.line }]}>
+                  <View style={[styles.folderIcon, { backgroundColor: theme.accentSoft }]}>
+                    <Ionicons name={folderIcon(shareTarget) as keyof typeof Ionicons.glyphMap} size={18} color={theme.accent} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>
+                      {folderLabel(shareTarget)}
+                    </Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+                      {shareTarget.chatIds?.length ?? 0} чатов · код самодостаточный
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>Код или ссылка</Text>
+                <TextInput
+                  value={shareCode}
+                  editable={false}
+                  multiline
+                  selectTextOnFocus
+                  accessibilityLabel="Код папки"
+                  style={[
+                    styles.codeBox,
+                    { backgroundColor: theme.surfacePressed, borderColor: theme.line, color: theme.textPrimary },
+                  ]}
+                />
+                {shareCodeLong ? (
+                  <Text style={{ color: theme.warning, fontSize: 12, lineHeight: 16 }}>
+                    Код длинный ({shareCode.length} символов) — короткая ссылка или QR не получатся.
+                    Скопируйте код и отправьте его текстом (или файлом .txt).
+                  </Text>
+                ) : null}
+
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <Pressable
+                    onPress={() => void copyShareCode()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Копировать код папки"
+                    style={({ pressed }) => [
+                      styles.actionBtn,
+                      { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.75 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="copy-outline" size={16} color={theme.textPrimary} />
+                    <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Копировать</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void shareFolderViaOs()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Поделиться через системное меню"
+                    style={({ pressed }) => [
+                      styles.actionBtn,
+                      { backgroundColor: theme.accent, borderColor: theme.accent, opacity: pressed ? 0.8 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="share-social-outline" size={16} color={theme.onAccent} />
+                    <Text style={{ color: theme.onAccent, fontSize: 13.5, fontWeight: '800' }}>Поделиться</Text>
+                  </Pressable>
+                </View>
+
+                <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16, paddingHorizontal: 4 }}>
+                  Получатель откроет «Папки чатов» → «Импорт папки» и вставит код. Ссылка klinto://…
+                  открывает импорт сразу, если приложение установлено.
+                </Text>
+              </ScrollView>
+            </>
+          ) : importOpen ? (
+            <>
+              <View style={styles.headRow}>
+                <Pressable
+                  onPress={() => {
+                    haptics.tap();
+                    setImportOpen(false);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Назад к папкам"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="chevron-back" size={22} color={theme.textPrimary} />
+                </Pressable>
+                <Text style={[styles.title, { color: theme.textPrimary }]}>Импорт папки</Text>
+                <Pressable
+                  onPress={onClose}
+                  accessibilityRole="button"
+                  accessibilityLabel="Закрыть"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, { opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Ionicons name="close" size={22} color={theme.textPrimary} />
+                </Pressable>
+              </View>
+
+              <ScrollView
+                style={{ flexShrink: 1 }}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ gap: 12 }}
+              >
+                <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+                  Вставьте код или ссылку, которой с вами поделились. Папка создастся заново, дубликаты чатов
+                  схлопнутся.
+                </Text>
+                <TextInput
+                  value={importRaw}
+                  onChangeText={(t) => {
+                    setImportRaw(t);
+                    if (importPreview || importError) {
+                      setImportPreview(null);
+                      setImportError('');
+                    }
+                  }}
+                  multiline
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="klinto://chats?folder=… или код"
+                  placeholderTextColor={theme.textDisabled}
+                  accessibilityLabel="Код папки для импорта"
+                  style={[
+                    styles.importInput,
+                    { backgroundColor: theme.surfacePressed, borderColor: theme.line, color: theme.textPrimary },
+                  ]}
+                />
+                <Pressable
+                  onPress={checkImport}
+                  disabled={!importRaw.trim()}
+                  accessibilityRole="button"
+                  accessibilityLabel="Проверить код папки"
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.surfacePressed,
+                      borderColor: theme.line,
+                      opacity: !importRaw.trim() ? 0.45 : pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="eye-outline" size={16} color={theme.textPrimary} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Проверить код</Text>
+                </Pressable>
+
+                {importError ? (
+                  <Text style={{ color: theme.danger, fontSize: 12.5, fontWeight: '700' }}>{importError}</Text>
+                ) : null}
+
+                {importPreview ? (
+                  <View style={[styles.importPreview, { borderColor: theme.line }]}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <View style={[styles.folderIcon, { backgroundColor: theme.accentSoft }]}>
+                        <Ionicons
+                          name={(importPreview.icon ?? 'folder-outline') as keyof typeof Ionicons.glyphMap}
+                          size={16}
+                          color={theme.accent}
+                        />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '800' }}>
+                          {importPreview.title}
+                        </Text>
+                        <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }}>
+                          {importPreview.chatIds.length} чатов
+                        </Text>
+                      </View>
+                    </View>
+                    {importPreview.chatIds.length ? (
+                      <View style={{ gap: 4, marginTop: 9 }}>
+                        {importPreview.chatIds.slice(0, 6).map((id) => (
+                          <View key={id} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Ionicons name="chatbubble-outline" size={12} color={theme.textSecondary} />
+                            <Text numberOfLines={1} style={{ flex: 1, color: theme.textPrimary, fontSize: 12.5 }}>
+                              {chatTitleById.get(id) ?? 'Чат не найден на этом устройстве'}
+                            </Text>
+                          </View>
+                        ))}
+                        {importPreview.chatIds.length > 6 ? (
+                          <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>
+                            и ещё {importPreview.chatIds.length - 6}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+                    <Pressable
+                      onPress={importFolder}
+                      accessibilityRole="button"
+                      accessibilityLabel="Импортировать папку"
+                      style={({ pressed }) => [
+                        styles.actionBtn,
+                        {
+                          marginTop: 12,
+                          backgroundColor: theme.accent,
+                          borderColor: theme.accent,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="download-outline" size={16} color={theme.onAccent} />
+                      <Text style={{ color: theme.onAccent, fontSize: 13.5, fontWeight: '800' }}>Импортировать папку</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </ScrollView>
+            </>
+          ) : editing ? (
             <>
               <View style={styles.headRow}>
                 <Pressable
@@ -393,6 +765,21 @@ export function ChatFoldersSheet({
                   </ScrollView>
                 </View>
 
+                <Pressable
+                  onPress={() => openShare({ ...editing, title: editing.title?.trim() || 'Новая папка' })}
+                  accessibilityRole="button"
+                  accessibilityLabel="Поделиться папкой"
+                  style={({ pressed }) => [
+                    styles.shareBtn,
+                    { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.75 : 1 },
+                  ]}
+                >
+                  <Ionicons name="share-social-outline" size={16} color={theme.accent} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '800' }}>
+                    Поделиться папкой
+                  </Text>
+                </Pressable>
+
                 {!isNew ? (
                   <Pressable
                     onPress={deleteEditing}
@@ -483,6 +870,23 @@ export function ChatFoldersSheet({
                 >
                   <Ionicons name="add-circle-outline" size={19} color={theme.accent} />
                   <Text style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>Создать папку</Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => openImport()}
+                  accessibilityRole="button"
+                  accessibilityLabel="Импорт папки"
+                  style={({ pressed }) => [
+                    styles.createBtn,
+                    {
+                      backgroundColor: theme.surfacePressed,
+                      borderColor: theme.line,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="download-outline" size={19} color={theme.accent} />
+                  <Text style={{ color: theme.textPrimary, fontSize: 14.5, fontWeight: '700' }}>Импорт папки</Text>
                 </Pressable>
 
                 <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16, paddingHorizontal: 4, marginTop: 2 }}>
@@ -650,6 +1054,12 @@ const styles = StyleSheet.create({
   switch: { width: 38, height: 22, borderRadius: 999, borderWidth: 1, padding: 2, justifyContent: 'center', flexShrink: 0 },
   knob: { width: 16, height: 16, borderRadius: 9 },
   createBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44, borderRadius: 14, borderWidth: 1, marginTop: 8 },
+  shareBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, minHeight: 44, borderRadius: 14, borderWidth: 1, marginTop: 2 },
+  folderCard: { flexDirection: 'row', alignItems: 'center', gap: 9, padding: 10, borderRadius: 14, borderWidth: 1 },
+  codeBox: { minHeight: 88, maxHeight: 150, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 9, fontSize: 12.5, lineHeight: 17 },
+  importInput: { minHeight: 96, maxHeight: 160, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 9, fontSize: 13, lineHeight: 18 },
+  importPreview: { borderWidth: 1, borderRadius: 14, padding: 12 },
+  actionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 42, borderRadius: 14, borderWidth: 1, paddingHorizontal: 12 },
   sectionLabel: { fontSize: 12, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.4 },
   input: { height: 44, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, fontSize: 15 },
   iconChoice: { width: 40, height: 40, borderRadius: 12, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },

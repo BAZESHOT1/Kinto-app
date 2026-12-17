@@ -4,7 +4,16 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { View } from 'react-native';
 import { useTheme } from '../../theme/useTheme';
 import type { GeoNode } from '../../data/api';
-import { GEOMAP_HTML } from './geomapNativeHtml';
+// HTML карты (~878 КБ строки) грузим лениво при первом монтировании карты:
+// жадный импорт держал его в памяти с первого кадра приложения, даже если
+// карту никто не откроет.
+let geomapHtmlCache: string | null = null;
+function geomapHtml(): string {
+  if (geomapHtmlCache === null) {
+    geomapHtmlCache = (require('./geomapNativeHtml') as { GEOMAP_HTML: string }).GEOMAP_HTML;
+  }
+  return geomapHtmlCache;
+}
 
 export type GeoMapProps = {
   nodes: GeoNode[];
@@ -42,7 +51,7 @@ export function GeoMap({ nodes, radio = 'all', selectedId, me, onSelect, onTiles
   };
   return (
     <View style={{ height: height as never, width: '100%', overflow: 'hidden', backgroundColor: theme.dark ? '#0f1115' : '#e8eaed' }}>
-      <WebView key={url} ref={ref} source={{ html: GEOMAP_HTML, baseUrl: url }} onMessage={onMessage} originWhitelist={['https://*']} javaScriptEnabled domStorageEnabled
+      <WebView key={url} ref={ref} source={{ html: geomapHtml(), baseUrl: url }} onMessage={onMessage} originWhitelist={['https://*']} javaScriptEnabled domStorageEnabled
         // страница и библиотека встроены в приложение (работают без интернета); тайлы — из кэша самой страницы
         cacheEnabled
         setSupportMultipleWindows={false} style={{ backgroundColor: 'transparent' }} />

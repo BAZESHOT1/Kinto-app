@@ -14,6 +14,7 @@
  * считаются одинаково.
  */
 import { syncKv } from '../storage/kv';
+import { fromB64u, toB64u, utf8Decode, utf8Encode } from '../crypto/core';
 
 export type StandardFolderKey = 'unread' | 'groups' | 'channels';
 export type ChatFolderKind = 'all' | 'standard' | 'custom';
@@ -89,7 +90,7 @@ export const FOLDER_ICON_CHOICES = [
 ] as const;
 
 const CHAT_TYPES: readonly FolderChatType[] = ['direct', 'group', 'channel', 'saved', 'support'];
-const MAX_FOLDERS = 30;
+export const MAX_FOLDERS = 30;
 const MAX_FOLDER_CHATS = 500;
 
 function cleanTitle(v: unknown): string | undefined {
@@ -238,4 +239,69 @@ export function createFolder(): ChatFolder {
     icon: 'folder-outline',
     chatIds: [],
   };
+}
+
+/* ------------------------------------------------------------- шаринг папки ---
+ * Папка целиком помещается в код: сервер ничего не хранит, получатель
+ * импортирует её как свою. Код = base64url JSON {v,t,i,c}; ссылка ведёт на
+ * экран чатов с параметром folder, но тот же код работает и вставкой. */
+
+/** Префикс ссылки: приложение открывает чаты и предлагает импорт. */
+export const FOLDER_SHARE_LINK_PREFIX = 'klinto://chats?folder=';
+
+/** Разобранная папка из кода шаринга. */
+export interface FolderSharePayload {
+  title: string;
+  icon?: string;
+  chatIds: string[];
+}
+
+interface FolderShareWire {
+  v: 1;
+  t: string;
+  i?: string;
+  c: string[];
+}
+
+/** Кодирует папку в компактную ссылку (chatIds уже должны быть итоговыми). */
+export function encodeFolderShare(folder: ChatFolder): string {
+  const wire: FolderShareWire = {
+    v: 1,
+    t: folderLabel(folder).slice(0, 48),
+    ...(folder.icon ? { i: folder.icon } : {}),
+    c: [...new Set(folder.chatIds ?? [])].slice(0, MAX_FOLDER_CHATS),
+  };
+  return FOLDER_SHARE_LINK_PREFIX + toB64u(utf8Encode(JSON.stringify(wire)));
+}
+
+/**
+ * Разбирает ссылку или голый код (в т.ч. вставленный внутри текста).
+ * null — это не папка или код повреждён.
+ */
+export function decodeFolderShare(raw: string): FolderSharePayload | null {
+  let text = raw.trim();
+  if (!text) return null;
+  const at = text.indexOf('folder=');
+  if (at >= 0) text = text.slice(at + 'folder='.length);
+  else if (/^[a-z]+:\/\//i.test(text)) return null;
+  // Хвост после кода (пробел, перевод строки, решётка) не часть payload.
+  text = text.split(/[\s&#]/)[0] ?? '';
+  if (!text || text.length > 20000) return null;
+  try {
+    const parsed = JSON.parse(utf8Decode(fromB64u(text))) as Partial<FolderShareWire> | null;
+    if (!parsed || parsed.v !== 1 || typeof parsed.t !== 'string') return null;
+    const title = cleanTitle(parsed.t);
+    if (!title) return null;
+    const icon = cleanIcon(parsed.i);
+    const chatIds = Array.isArray(parsed.c)
+      ? [...new Set(
+          parsed.c.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200,
+          ),
+        )].slice(0, MAX_FOLDER_CHATS)
+      : [];
+    return { title, ...(icon ? { icon } : {}), chatIds };
+  } catch {
+    return null;
+  }
 }

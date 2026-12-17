@@ -60,7 +60,9 @@ export function AppShell({ children, pane, rightPane }: { children: React.ReactN
 
   const metrics = React.useMemo<ShellMetrics>(
     () => ({ insets, wide, paddingLeft, paddingRight, paddingTop, rightPaneWidth }),
-    [insets.top, insets.left, wide, paddingLeft, paddingRight, paddingTop, rightPaneWidth],
+    // Все четыре стороны: metrics.insets отдаётся потребителям целиком,
+    // и при повороте/смене safe-area нижний/правый инсет не должен застревать.
+    [insets.top, insets.right, insets.bottom, insets.left, wide, paddingLeft, paddingRight, paddingTop, rightPaneWidth],
   );
 
   return (

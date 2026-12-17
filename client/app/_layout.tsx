@@ -1291,7 +1291,9 @@ export default function RootLayout() {
   const lastNavRef = React.useRef<{ to: string; at: number }>({ to: '', at: 0 });
   useBodyBackground();
   const [ready, setReady] = React.useState(false);
-  const [mounted, setMounted] = React.useState(false);
+  // На native гидратации нет: Stack монтируется сразу, без лишнего полного
+  // рендера через эффект (на web mounted поднимается после гидратации).
+  const [mounted, setMounted] = React.useState(Platform.OS !== 'web');
   // Тема из kv применена (native — async AsyncStorage; web — синхронный localStorage, флаг поднят сразу).
   const themeReady = useThemeHydrated();
   const [skeletonDetailed, setSkeletonDetailed] = React.useState(false);
@@ -1409,6 +1411,22 @@ export default function RootLayout() {
 
   useEffect(() => {
     void (async () => {
+      // Переход http → https: забираем сессию, переданную через window.name.
+      // Делаем это до чтения сессии (как и раньше по смыслу), чтобы можно было
+      // параллелить чтение сессии и настроек темы.
+      const handoff = takeHandoffSession();
+      if (handoff && typeof handoff === 'object' && (handoff as { accessToken?: string }).accessToken) {
+        try {
+          setSession(handoff as never);
+        } catch {
+          /* ignore */
+        }
+      }
+      // Сессия и настройки темы не зависят друг от друга: на native это два
+      // независимых набора чтений AsyncStorage, и последовательный await
+      // складывал их в один критический путь до первого кадра. Запускаем
+      // чтение сессии сразу и ждём его после гидратации темы.
+      const sessionPromise = initSession();
       try {
         // Четыре независимых ключа читаем параллельно: последовательные await
         // давали четыре round-trip'а до markThemeHydrated (стартовый гейт).
@@ -1433,16 +1451,7 @@ export default function RootLayout() {
         // Стартовый гейт и native splash отпускаются только после этого флага.
         markThemeHydrated();
       }
-      // Переход http → https: забираем сессию, переданную через window.name.
-      const handoff = takeHandoffSession();
-      if (handoff && typeof handoff === 'object' && (handoff as { accessToken?: string }).accessToken) {
-        try {
-          setSession(handoff as never);
-        } catch {
-          /* ignore */
-        }
-      }
-      const s = await initSession();
+      const s = await sessionPromise;
       // Сначала поднимаем локальный кэш: интерфейс должен рисоваться сразу,
       // без ожидания сети. Затем уже догружаем серверные данные в фоне.
       await loadCaches(s?.username ?? null).catch(() => undefined);

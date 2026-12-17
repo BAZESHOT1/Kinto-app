@@ -64,12 +64,26 @@ export default function AppLayout() {
     return () => clearTimeout(timer);
   }, [pathname, ready, session, router]);
 
+  // Панель списка на ПК мемоизируем: (app)-layout перерисовывается на каждый
+  // переход, а ChatsList огромен и сам подписан на свои запросы/сторы — он
+  // обновится сам, когда данные изменятся. Стабильный элемент даёт React
+  // право пропустить перерисовку всего поддерева панели.
+  const split = wide && (pathname === '/chats' || pathname.startsWith('/chat/'));
+  const chatsPane = React.useMemo(
+    () =>
+      split ? (
+        <ErrorBoundary zone="chats">
+          <ChatsList />
+        </ErrorBoundary>
+      ) : undefined,
+    [split],
+  );
+
   if (!ready || !session) {
     // корневой layout восстанавливает сессию и выставляет ready
     return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;
   }
 
-  const split = wide && (pathname === '/chats' || pathname.startsWith('/chat/'));
   // Зона границы вокруг стека экранов следует маршруту: падение экрана чата
   // показывает локальный фолбэк, а не глобальную заглушку корня. Граница без
   // ключа: навигация между зонами в здоровом состоянии стек не перемонтирует,
@@ -90,13 +104,7 @@ export default function AppLayout() {
                 : 'global';
   return (
     <AppShell
-      pane={
-        split ? (
-          <ErrorBoundary zone="chats">
-            <ChatsList />
-          </ErrorBoundary>
-        ) : undefined
-      }
+      pane={chatsPane}
       rightPane={wide && /^\/chat\/[^/]+$/.test(pathname) ? <SideEmojiPanel /> : undefined}
     >
       <ErrorBoundary zone={zone}>
@@ -122,7 +130,11 @@ export default function AppLayout() {
  * экранный контейнер перекрывал градиент сплошным блоком в границах колонки.
  * Экраны — обычные 'card' (push) во всю ширину окна, никаких modal-inset нет.
  */
-function AppStack() {
+// memo: (app)-layout перерисовывается на каждый переход (pathname для split/zone),
+// и без memo весь <Stack> с ~28 <Stack.Screen> пересоздавался заново посреди
+// анимации перехода. Контекст метрик оболочки memo не блокирует: при смене
+// инсетов/ширины AppStack перерисовывается как обычно.
+const AppStack = React.memo(function AppStack() {
   const shell = useShellMetrics();
   const native = Platform.OS !== 'web';
   const pad = native ? { paddingTop: shell.paddingTop, paddingLeft: shell.paddingLeft, paddingRight: shell.paddingRight } : null;
@@ -138,6 +150,12 @@ function AppStack() {
           contentStyle: content,
           animation: 'slide_from_right',
           animationDuration: 240,
+          // Под экраном в стеке (список чатов под диалогом, диалог под медиа/звонком/инфо)
+          // React-дерево замораживается: WS-события и рефетчи продолжают жить в кэше
+          // react-query, но скрытый экран не перерисовывается и не отбирает JS-поток
+          // у анимации перехода и открываемого экрана. При возврате экран
+          // размораживается и дорисовывает актуальные данные одним батчем.
+          freezeOnBlur: true,
           // Обычный свайп от левого края по умолчанию. Экраны с backGesture
           // дополнительно включают полноэкранный pan в зоне 44pt от края.
           // Кастомная анимация жеста здесь выключена: с дефолтной анимацией
@@ -192,7 +210,7 @@ function AppStack() {
       {stack}
     </View>
   );
-}
+});
 
 /** ПК: панель эмодзи, стикеров и GIF закреплена справа от открытого диалога. */
 function SideEmojiPanel() {

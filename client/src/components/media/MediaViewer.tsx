@@ -45,6 +45,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';
+import { motion } from '../../theme/motion';
 import { useReducedMotion } from '../useReducedMotion';
 import { Avatar } from '../Avatar';
 import type { ViewMessage } from '../../data/messaging';
@@ -423,6 +424,26 @@ function PhotoPage({
   const [retry, setRetry] = React.useState(0);
   const [zoomed, setZoomed] = React.useState(false);
 
+  // Смена страницы: лёгкий fade/scale при активации. Первый показ не анимируем
+  // (его рисует open-анимация просмотрщика), неактивные страницы не трогаем вовсе.
+  const pageProgress = useSharedValue(1);
+  const pageWasActive = React.useRef(active);
+  React.useEffect(() => {
+    const becameActive = active && !pageWasActive.current;
+    pageWasActive.current = active;
+    if (!becameActive) return;
+    if (reduced) {
+      pageProgress.value = 1;
+      return;
+    }
+    pageProgress.value = 0;
+    pageProgress.value = withTiming(1, { duration: motion.base.duration });
+  }, [active, pageProgress, reduced]);
+  const pageStyle = useAnimatedStyle(() => ({
+    opacity: 0.72 + 0.28 * pageProgress.value,
+    transform: [{ scale: 0.985 + 0.015 * pageProgress.value }],
+  }));
+
   const scale = useSharedValue(1);
   const tx = useSharedValue(0);
   const ty = useSharedValue(0);
@@ -606,7 +627,7 @@ function PhotoPage({
   }));
 
   return (
-    <View style={{ width, height }}>
+    <Animated.View style={[{ width, height }, pageStyle]}>
       <GestureDetector gesture={gesture}>
         <View style={{ width, height, alignItems: 'center', justifyContent: 'center' }}>
           <Animated.View style={[{ width, height, alignItems: 'center', justifyContent: 'center' }, zoomStyle]}>
@@ -645,7 +666,7 @@ function PhotoPage({
           theme={theme}
         />
       ) : null}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -701,6 +722,25 @@ function VideoPage({
   const startedRef = React.useRef(false);
   const itemRef = React.useRef(item);
   itemRef.current = item;
+
+  // Та же лёгкая анимация смены страницы, что и у фото: только при активации.
+  const pageProgress = useSharedValue(1);
+  const pageWasActive = React.useRef(active);
+  React.useEffect(() => {
+    const becameActive = active && !pageWasActive.current;
+    pageWasActive.current = active;
+    if (!becameActive) return;
+    if (reduced) {
+      pageProgress.value = 1;
+      return;
+    }
+    pageProgress.value = 0;
+    pageProgress.value = withTiming(1, { duration: motion.base.duration });
+  }, [active, pageProgress, reduced]);
+  const pageStyle = useAnimatedStyle(() => ({
+    opacity: 0.72 + 0.28 * pageProgress.value,
+    transform: [{ scale: 0.985 + 0.015 * pageProgress.value }],
+  }));
 
   React.useEffect(() => {
     if (!active || uri || startedRef.current) return undefined;
@@ -760,7 +800,7 @@ function VideoPage({
   const gesture = React.useMemo(() => Gesture.Simultaneous(dismissPan, tap), [dismissPan, tap]);
 
   return (
-    <View style={{ width, height }}>
+    <Animated.View style={[{ width, height }, pageStyle]}>
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
           {uri ? (
@@ -813,7 +853,7 @@ function VideoPage({
           ) : null}
         </View>
       ) : null}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -853,6 +893,50 @@ function MediaViewerModal({
   const dismissY = useSharedValue(0);
   const dismissProgress = useSharedValue(0);
 
+  /* --- анимации открытия/закрытия и хрома --------------------------------- */
+  // Open: лёгкий spring scale 0.9→1 + fade. Close: короткий тайминг в обратную
+  // сторону, onClose вызывается после завершения. Reduced motion — мгновенно.
+  const openProgress = useSharedValue(reduced ? 1 : 0);
+  const closingRef = React.useRef(false);
+  React.useEffect(() => {
+    if (reduced) {
+      openProgress.value = 1;
+      return;
+    }
+    openProgress.value = withSpring(1, {
+      damping: motion.softSpring.damping,
+      stiffness: motion.softSpring.stiffness,
+      mass: motion.softSpring.mass,
+    });
+  }, [openProgress, reduced]);
+  const requestClose = React.useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    if (reduced) {
+      onClose();
+      return;
+    }
+    openProgress.value = withTiming(0, { duration: motion.quick.duration }, (finished) => {
+      if (finished) runOnJS(onClose)();
+    });
+  }, [onClose, openProgress, reduced]);
+
+  // Хром (верх/низ) плавно прячется по тапу, а не исчезает из дерева.
+  const chromeProgress = useSharedValue(chrome ? 1 : 0);
+  React.useEffect(() => {
+    chromeProgress.value = reduced
+      ? chrome ? 1 : 0
+      : withTiming(chrome ? 1 : 0, { duration: motion.quick.duration });
+  }, [chrome, chromeProgress, reduced]);
+
+  // Контролы видео гаснут отдельно от хрома (автоскрытие через 3 с).
+  const controlsProgress = useSharedValue(controlsShown ? 1 : 0);
+  React.useEffect(() => {
+    controlsProgress.value = reduced
+      ? controlsShown ? 1 : 0
+      : withTiming(controlsShown ? 1 : 0, { duration: motion.quick.duration });
+  }, [controlsShown, controlsProgress, reduced]);
+
   const currentItem = items[Math.min(current, items.length - 1)];
   const currentController = currentItem ? controllersRef.current.get(currentItem.id) ?? null : null;
   const videoStatus = useVideoStatus(currentItem?.kind === 'video' ? currentController : null);
@@ -885,7 +969,7 @@ function MediaViewerModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        requestClose();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         // При зуме стрелки не листают: страница зафиксирована жестом.
@@ -904,7 +988,7 @@ function MediaViewerModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentController, onClose, scrollTo]);
+  }, [currentController, requestClose, scrollTo]);
 
   const toggleChrome = React.useCallback(() => setChrome((v) => !v), []);
   const bumpControls = React.useCallback(() => {
@@ -971,13 +1055,23 @@ function MediaViewerModal({
     }
   }, [current, items, saver]);
 
-  const backdropStyle = useAnimatedStyle(() => ({ opacity: 1 - dismissProgress.value * 0.9 }));
-  const pagerDismissStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: dismissY.value }, { scale: 1 - dismissProgress.value * 0.16 }],
+  const backdropStyle = useAnimatedStyle(() => ({
+    opacity: openProgress.value * (1 - dismissProgress.value * 0.9),
   }));
-  const chromeStyle = useAnimatedStyle(() => ({
-    opacity: 1 - dismissProgress.value,
-    transform: [{ translateY: dismissProgress.value * 28 }],
+  const pagerDismissStyle = useAnimatedStyle(() => ({
+    opacity: openProgress.value,
+    transform: [
+      { translateY: dismissY.value },
+      { scale: (1 - dismissProgress.value * 0.16) * (0.9 + 0.1 * openProgress.value) },
+    ],
+  }));
+  const topChromeStyle = useAnimatedStyle(() => ({
+    opacity: openProgress.value * chromeProgress.value * (1 - dismissProgress.value),
+    transform: [{ translateY: dismissProgress.value * 28 - (1 - chromeProgress.value) * 16 }],
+  }));
+  const controlsStyle = useAnimatedStyle(() => ({
+    opacity: controlsProgress.value,
+    transform: [{ translateY: (1 - controlsProgress.value) * 10 }],
   }));
 
   const viewabilityConfig = React.useRef({ itemVisiblePercentThreshold: 55 }).current;
@@ -1030,15 +1124,28 @@ function MediaViewerModal({
   const dateLabel = viewerDate(currentItem?.createdAt);
   const caption = currentItem?.caption ?? '';
   const fileSize = currentItem?.file?.size;
-  const showVideoControls = currentItem?.kind === 'video' && controlsShown;
-  const hasBottomChrome = showVideoControls || Boolean(caption) || Boolean(senderName) || Boolean(fileSize);
+  const videoPage = currentItem?.kind === 'video';
+  const hasBottomContent = Boolean(caption) || Boolean(senderName) || Boolean(fileSize);
+  // Низ держим смонтированным и на видео без подписи: контролы гаснут анимацией,
+  // а не исчезают из дерева.
+  const hasBottomChrome = videoPage || hasBottomContent;
+  // Пустая стеклянная полоса не должна висеть, когда контролы видео скрыты:
+  // без подписи/меты опасити бара следует за контролами.
+  const bottomChromeStyle = useAnimatedStyle(() => ({
+    opacity:
+      openProgress.value *
+      chromeProgress.value *
+      (1 - dismissProgress.value) *
+      (hasBottomContent ? 1 : controlsProgress.value),
+    transform: [{ translateY: dismissProgress.value * 28 + (1 - chromeProgress.value) * 16 }],
+  }));
 
   return (
     <Modal
       visible
       transparent
       animationType={reduced ? 'none' : 'fade'}
-      onRequestClose={onClose}
+      onRequestClose={requestClose}
       statusBarTranslucent
       supportedOrientations={['portrait', 'landscape']}
     >
@@ -1072,54 +1179,59 @@ function MediaViewerModal({
           />
         </Animated.View>
 
-        {/* Верхний хром: закрыть, аватар, имя, дата, счётчик. */}
-        {chrome ? (
-          <Animated.View
-            style={[
-              styles.topBar,
-              { paddingTop: insets.top + 8, backgroundColor: theme.glass, borderBottomColor: theme.glassBorder },
-              chromeStyle,
-            ]}
-            pointerEvents="box-none"
+        {/* Верхний хром: закрыть, аватар, имя, дата, счётчик. Не размонтируется:
+            при скрытии плавно уезжает вверх и теряет фокус (fade+translate). */}
+        <Animated.View
+          style={[
+            styles.topBar,
+            { paddingTop: insets.top + 8, backgroundColor: theme.glass, borderBottomColor: theme.glassBorder },
+            topChromeStyle,
+          ]}
+          pointerEvents={chrome ? 'box-none' : 'none'}
+          accessibilityElementsHidden={!chrome}
+          importantForAccessibility={chrome ? 'auto' : 'no-hide-descendants'}
+        >
+          <Pressable
+            onPress={requestClose}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Закрыть просмотр"
+            style={({ pressed }) => [styles.roundBtn, { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 }]}
           >
-            <Pressable
-              onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Закрыть просмотр"
-              style={({ pressed }) => [styles.roundBtn, { backgroundColor: theme.surfacePressed, borderColor: theme.line, opacity: pressed ? 0.7 : 1 }]}
-            >
-              <Ionicons name="chevron-down" size={24} color={theme.textPrimary} />
-            </Pressable>
-            <Avatar name={senderName || chatTitle || '?'} size={34} avatar={currentItem?.avatar ?? null} />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={[styles.topName, { color: theme.textPrimary }]} numberOfLines={1}>
-                {senderName || chatTitle || 'Медиа'}
-              </Text>
-              {dateLabel ? (
-                <Text style={[styles.topDate, { color: theme.textSecondary }]} numberOfLines={1}>
-                  {dateLabel}
-                </Text>
-              ) : null}
-            </View>
-            <Text style={[styles.counter, { color: theme.textSecondary }]}>
-              {items.length > 1 ? `${current + 1} / ${items.length}` : ''}
+            <Ionicons name="chevron-down" size={24} color={theme.textPrimary} />
+          </Pressable>
+          <Avatar name={senderName || chatTitle || '?'} size={34} avatar={currentItem?.avatar ?? null} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={[styles.topName, { color: theme.textPrimary }]} numberOfLines={1}>
+              {senderName || chatTitle || 'Медиа'}
             </Text>
-          </Animated.View>
-        ) : null}
+            {dateLabel ? (
+              <Text style={[styles.topDate, { color: theme.textSecondary }]} numberOfLines={1}>
+                {dateLabel}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={[styles.counter, { color: theme.textSecondary }]}>
+            {items.length > 1 ? `${current + 1} / ${items.length}` : ''}
+          </Text>
+        </Animated.View>
 
-        {/* Нижний хром: контролы видео, подпись, мета. */}
-        {chrome && hasBottomChrome ? (
+        {/* Нижний хром: контролы видео (гаснут отдельно), подпись, мета. */}
+        {hasBottomChrome ? (
           <Animated.View
             style={[
               styles.bottomBar,
               { paddingBottom: insets.bottom + 10, backgroundColor: theme.glass, borderTopColor: theme.glassBorder },
-              chromeStyle,
+              bottomChromeStyle,
             ]}
-            pointerEvents="box-none"
+            pointerEvents={chrome ? 'box-none' : 'none'}
+            accessibilityElementsHidden={!chrome}
+            importantForAccessibility={chrome ? 'auto' : 'no-hide-descendants'}
           >
-            {showVideoControls ? (
-              <VideoControls controller={currentController} theme={theme} onMuted={setMuted} onInteract={bumpControls} />
+            {videoPage ? (
+              <Animated.View style={controlsStyle} pointerEvents={controlsShown ? 'auto' : 'none'}>
+                <VideoControls controller={currentController} theme={theme} onMuted={setMuted} onInteract={bumpControls} />
+              </Animated.View>
             ) : null}
             {caption ? (
               <Text style={[styles.caption, { color: theme.textPrimary }]} numberOfLines={6}>

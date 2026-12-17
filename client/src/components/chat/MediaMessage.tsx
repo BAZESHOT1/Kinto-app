@@ -1,4 +1,3 @@
-import { openPreview } from '../../state/previewBus';
 import React from 'react';
 import {
   ActivityIndicator,
@@ -151,7 +150,8 @@ type MediaImageProps = {
   uploading?: boolean;
   progressPct?: number;
   stageLabel?: string | null;
-  onPress: (uri: string) => void;
+  /** undefined — картинка некликабельна (GIF: тап ничего не делает, действия в hold-меню). */
+  onPress?: (uri: string) => void;
   width?: number;
 };
 
@@ -279,13 +279,8 @@ function MediaImageInner({
     );
   }
 
-  return (
-    <Pressable
-      onPress={() => onPress(uri)}
-      accessibilityRole="imagebutton"
-      accessibilityLabel="Открыть фотографию"
-      style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
-    >
+  const frame = (
+    <>
       <Image
         source={{ uri }}
         placeholder={blur ? { blurhash: blur, width: 32, height: 32 } : undefined}
@@ -309,6 +304,21 @@ function MediaImageInner({
           <Text style={styles.overlayStage}>{stageLabel ?? 'Отправляем'}…</Text>
         </View>
       ) : null}
+    </>
+  );
+  // GIF рендерится без Pressable: тап ничего не делает, а долгое нажатие
+  // должно доходить до внешнего пузыря (у него hold-меню с «Посмотреть»/удалением).
+  if (!onPress) {
+    return <View style={{ width, height, borderRadius: 14, overflow: 'hidden' }}>{frame}</View>;
+  }
+  return (
+    <Pressable
+      onPress={() => onPress(uri)}
+      accessibilityRole="imagebutton"
+      accessibilityLabel="Открыть фотографию"
+      style={({ pressed }) => [{ width, height, borderRadius: 14, overflow: 'hidden', opacity: pressed ? 0.92 : 1 }]}
+    >
+      {frame}
     </Pressable>
   );
 }
@@ -1118,16 +1128,18 @@ export function MediaMessage({
           uploading={uploading}
           progressPct={progressPct}
           stageLabel={stageLabel}
-          onPress={(uri) => {
-            // GIF/анимированный WebP открываем так же, как стикер: по центру, с добавлением в коллекцию.
-            if (isGifFile(item.file)) {
-              const f = item.file as { id?: string; key?: string } | undefined;
-              openPreview({ kind: 'gif', uri, mime, sender: item.senderUsername, objectId: f?.id, key: f?.key });
-            } else if (!openMediaViewer({ id: viewerItemIdForMessage(item), uri })) {
-              // Нет хоста просмотрщика (например, вложения в другом контексте) — локальный просмотр.
-              setViewerUri(uri);
-            }
-          }}
+          onPress={
+            // GIF некликабелен: тап ничего не делает, «Посмотреть»/«Добавить GIF»/удаление
+            // живут в hold-меню по долгому нажатию (как у стикеров).
+            isGifFile(item.file)
+              ? undefined
+              : (uri) => {
+                  if (!openMediaViewer({ id: viewerItemIdForMessage(item), uri })) {
+                    // Нет хоста просмотрщика (например, вложения в другом контексте) — локальный просмотр.
+                    setViewerUri(uri);
+                  }
+                }
+          }
           width={mediaW}
         />
         <MediaLightbox

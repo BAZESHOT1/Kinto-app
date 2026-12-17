@@ -8,7 +8,7 @@
  * Вложения копятся в очередь и уходят в черновик одним onPicked.
  */
 import React, { useEffect, useMemo, useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
@@ -29,6 +29,20 @@ import { MAX_ATTACH_FILES, type AttachChatType, type AttachTabId } from './attac
 
 export type { AttachChatType };
 
+/** Прямоугольник кнопки-триггера в координатах окна (как OverlayFrame). */
+export type AttachAnchor = { x: number; y: number; width: number; height: number };
+
+/** Отступ панели от краёв окна и зазор до кнопки-триггера. */
+const WIDE_MARGIN = 20;
+const WIDE_GAP = 10;
+/** Ширина плавающей панели на ПК: 4 колонки медиа-сетки и 6 вкладок без сжатия. */
+const WIDE_PANEL_W = 480;
+const WIDE_PANEL_MAX_H = 580;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
+
 export function AttachmentMenu({
   visible,
   onClose,
@@ -38,6 +52,7 @@ export function AttachmentMenu({
   pollDisabled = false,
   pollDisabledHint,
   chatType = 'direct',
+  anchor = null,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -51,12 +66,50 @@ export function AttachmentMenu({
   pollDisabledHint?: string;
   /** Тип чата: в группах/каналах у чека есть активации, у опроса — аудитория. */
   chatType?: AttachChatType;
+  /** ПК: кнопка «прикрепить» в координатах окна. Телефон не использует (нижний лист). */
+  anchor?: AttachAnchor | null;
 }) {
   const theme = useTheme();
   const wide = useIsWide();
   const reduced = useReducedMotion();
   const insets = useLayoutInsets();
   const { width: windowW, height: windowH } = useWindowDimensions();
+
+  // ПК: панель привязана к кнопке-скрепке (её прямоугольнику), а не к углу окна.
+  // Ширина фиксирована удобным для сетки значением и зажимается в окно; по
+  // вертикали предпочитаем раскрыться вверх (композер всегда снизу), а если
+  // сверху совсем нет места — вниз. Высота не выходит за выбранную сторону.
+  const panelW = Math.max(0, Math.min(WIDE_PANEL_W, windowW - WIDE_MARGIN * 2));
+  const a = anchor
+    ? {
+        x: clamp(anchor.x, 0, windowW),
+        y: clamp(anchor.y, 0, windowH),
+        width: Math.max(0, anchor.width),
+        height: Math.max(0, anchor.height),
+      }
+    : null;
+  const wideStyle: ViewStyle = (() => {
+    if (!a) {
+      // Без якоря (клавиатурный вызов и т.п.) — прежний вид у правого нижнего края.
+      return { right: WIDE_MARGIN, bottom: 92, width: panelW, maxHeight: Math.min(WIDE_PANEL_MAX_H, windowH - 150) };
+    }
+    const left = clamp(a.x, WIDE_MARGIN, Math.max(WIDE_MARGIN, windowW - WIDE_MARGIN - panelW));
+    const spaceAbove = Math.max(0, a.y - WIDE_GAP - WIDE_MARGIN);
+    const spaceBelow = Math.max(0, windowH - (a.y + a.height) - WIDE_GAP - WIDE_MARGIN);
+    // Вверх уходим, когда сверху достаточно места; иначе сравниваем стороны,
+    // но не соглашаемся на панель высотой в шапку.
+    const placeAbove = spaceAbove >= 240 || (spaceAbove >= spaceBelow && spaceAbove >= 140);
+    if (placeAbove) {
+      return {
+        left,
+        width: panelW,
+        bottom: Math.max(WIDE_MARGIN, windowH - a.y + WIDE_GAP),
+        maxHeight: Math.min(WIDE_PANEL_MAX_H, spaceAbove),
+      };
+    }
+    const top = Math.min(windowH - WIDE_MARGIN, a.y + a.height + WIDE_GAP);
+    return { left, width: panelW, top, maxHeight: Math.min(WIDE_PANEL_MAX_H, Math.max(0, windowH - top - WIDE_MARGIN)) };
+  })();
 
   const [tab, setTab] = useState<AttachTabId>('gallery');
   const [queue, setQueue] = useState<PickedFile[]>([]);
@@ -151,7 +204,7 @@ export function AttachmentMenu({
               borderColor: theme.glassBorder,
               ...theme.shadow,
               ...(wide
-                ? { width: Math.min(420, windowW - 40), maxHeight: Math.min(580, windowH - 150) }
+                ? wideStyle
                 : {
                     height: Math.round(Math.min(windowH * 0.7, windowH - insets.top - 24)),
                     paddingBottom: Math.max(insets.bottom, 8),
@@ -269,7 +322,9 @@ export function AttachmentMenu({
 const styles = StyleSheet.create({
   root: { flex: 1 },
   rootPhone: { justifyContent: 'flex-end', alignItems: 'center' },
-  rootWide: { justifyContent: 'flex-end', alignItems: 'flex-end', padding: 20, paddingBottom: 92 },
+  // Панель позиционируется абсолютно по измеренному якорю (wideStyle), корень
+  // лишь даёт ей систему координат окна.
+  rootWide: { justifyContent: 'flex-end', alignItems: 'flex-start' },
   sheet: {
     width: '100%',
     borderTopLeftRadius: 26,
@@ -279,6 +334,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   panelWide: {
+    position: 'absolute',
     borderRadius: 24,
     borderWidth: 1,
     overflow: 'hidden',

@@ -240,7 +240,7 @@ export function MediaAlbum({
       transition={reduced || !animateEnter ? { type: 'timing', duration: 0 } : { type: 'spring', damping: 24, stiffness: 260 }}
       style={[styles.row, mine && !post ? styles.rowMine : null, post && { justifyContent: 'center' as const }]}
     >
-      {!mine ? (
+      {!mine && !post ? (
         <View style={styles.albumAvatar}>
           <Avatar
             name={(asChannel ? channelTitle : sender) || '?'}
@@ -257,11 +257,11 @@ export function MediaAlbum({
           post ? { alignItems: 'center' as const } : mine ? { alignItems: 'flex-end' as const } : { alignItems: 'flex-start' as const },
         ]}
       >
-        {!mine && (asChannel || sender) ? (
+        {(asChannel || sender) && (!mine || post) ? (
           <View style={styles.whoRow}>
             {asChannel ? <Ionicons name="megaphone" size={12} color={theme.accent} /> : null}
             <Text
-              style={{ color: asChannel ? theme.accent : roleColor(theme, role), fontSize: 12.5, fontWeight: '700' }}
+              style={{ color: asChannel ? theme.accent : roleColor(theme, role), fontSize: post ? 13 : 12.5, fontWeight: '700' }}
               numberOfLines={1}
             >
               {asChannel ? channelTitle : sender}
@@ -292,7 +292,7 @@ export function MediaAlbum({
           ))}
         </View>
 
-        <View style={[styles.metaRow, mine ? { justifyContent: 'flex-end' } : null]}>
+        <View style={[styles.metaRow, post ? { justifyContent: 'center' } : mine ? { justifyContent: 'flex-end' } : null]}>
           {viewsCount != null ? (
             <>
               <Ionicons name="eye-outline" size={12} color={theme.textSecondary} />
@@ -320,7 +320,7 @@ export function MediaAlbum({
             hitSlop={6}
             style={({ pressed }) => [
               styles.commentsRow,
-              mine ? { justifyContent: 'flex-end' } : null,
+              post ? { justifyContent: 'center' } : mine ? { justifyContent: 'flex-end' } : null,
               { opacity: pressed ? 0.65 : 1 },
             ]}
           >

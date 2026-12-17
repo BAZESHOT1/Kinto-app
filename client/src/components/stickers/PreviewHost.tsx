@@ -9,30 +9,51 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import type { StickerInfo } from '../../data/api';
 import { stickerPackLink } from '../../data/stickers';
-import { closePreview, usePreview } from '../../state/previewBus';
+import { closePreview, usePreview, type PreviewItem } from '../../state/previewBus';
 import { useTheme } from '../../theme/useTheme';
 import { Glass } from '../Glass';
 import { StickerView } from './StickerView';
 
+/**
+ * Единственный подписчик шины предпросмотра. Окно получает элемент пропом:
+ * раньше PreviewModal сам подписывался на ту же шину через usePreview(), и
+ * при closePreview() успевал отрендериться с item === null, падая на
+ * item.kind («Cannot read property 'kind' of null»). Каждое падение роняло
+ * глобальную границу ошибок и перемонтировало всё поддерево приложения.
+ */
 export function PreviewHost() {
   const item = usePreview();
   if (!item) return null;
-  return <PreviewModal key={item.kind === 'sticker' ? item.sticker.id : item.kind} />;
+  const key = item.kind === 'sticker' ? `sticker:${item.sticker.id}` : item.kind === 'gif' ? `gif:${item.uri}` : `emoji:${item.emoji}`;
+  return <PreviewModal key={key} item={item} />;
 }
 
-function PreviewModal() {
+function PreviewModal({ item }: { item: PreviewItem }) {
   const theme = useTheme();
-  const item = usePreview()!;
   const qc = useQueryClient();
   const [active, setActive] = React.useState<StickerInfo | null>(item.kind === 'sticker' ? item.sticker : null);
   const [done, setDone] = React.useState(false);
   const p = useSharedValue(0);
+  // Таймер закрытия: без очистки при размонтировании он мог закрыть уже
+  // открытый следующий предпросмотр.
+  const closeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   React.useEffect(() => {
     p.value = withSpring(1, { damping: 18, stiffness: 220, mass: 0.8 });
   }, [p]);
+  React.useEffect(
+    () => () => {
+      if (closeTimer.current) clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    },
+    [],
+  );
   const close = () => {
     p.value = withTiming(0, { duration: 160 });
-    setTimeout(closePreview, 150);
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
+      closeTimer.current = null;
+      closePreview();
+    }, 150);
   };
   const cardStyle = useAnimatedStyle(() => ({ opacity: p.value, transform: [{ scale: 0.7 + 0.3 * p.value }, { translateY: (1 - p.value) * 24 }] }));
 

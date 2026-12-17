@@ -2,7 +2,7 @@ import { Plate, plateFill } from './chat/Plate';
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill, kmeshStage } from './chat/KmeshSendState';
 import React from 'react';
-import { ActivityIndicator, Alert, Animated, Linking, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Image as RNImage, Linking, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -33,7 +33,8 @@ import { openPreview } from '../state/previewBus';
 import type { InlineButton, StickerInfo } from '../data/api';
 import * as api from '../data/api';
 import { parseInlineButtons } from '../data/messaging';
-import { isEmojiOnly, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
+import { isEmojiOnly, loadStickerDataUri, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
+import { parseInlineStickers } from '../data/inlineStickers';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -103,52 +104,139 @@ function highlightChunk(text: string, query: string, accent: string, accentSoft:
   );
 }
 
+/** Кэш data-URI инлайн-стикеров: один и тот же стикер в ленте не качается повторно. */
+const inlineStickerUris = new Map<string, string>();
+
+/** Загруженный data-URI инлайн-стикера (webp). Lottie инлайнить в Text нельзя — остаётся эмодзи. */
+function useInlineStickerUri(id: string): string | null {
+  const epoch = useStickerEpoch();
+  // Пара id+uri: FlashList переиспользует пузырь под другое сообщение, и старый
+  // стикер не должен мелькать, пока грузится новый.
+  const [state, setState] = React.useState<{ id: string; uri: string | null }>(() => ({
+    id,
+    uri: inlineStickerUris.get(id) ?? null,
+  }));
+  React.useEffect(() => {
+    const hit = inlineStickerUris.get(id);
+    if (hit) {
+      setState({ id, uri: hit });
+      return;
+    }
+    setState((prev) => (prev.id === id ? prev : { id, uri: null }));
+    let alive = true;
+    void loadStickerInfo(id)
+      .then((s) => (s.format === 'webp' && !s.blocked ? loadStickerDataUri(s) : null))
+      .then((u) => {
+        if (!u) return;
+        inlineStickerUris.set(id, u);
+        if (alive) setState({ id, uri: u });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [id, epoch]);
+  return state.id === id ? state.uri : (inlineStickerUris.get(id) ?? null);
+}
+
 /**
- * Текст сообщения с подсветкой @упоминаний (акцент) и совпадений поиска.
- * Упоминания — простой regex-парсер, без серверной разметки.
+ * Мини-стикер внутри строки текста: размер ~1.3em от основного кегля (15.5 → 20).
+ * На native картинка вкладывается в Text (inline attachment), на web — настоящий
+ * <img>, чтобы остаться в строке (RNW Image внутри span ломает инлайн-поток).
+ */
+function InlineStickerToken({ id, emoji }: { id: string; emoji: string }) {
+  const uri = useInlineStickerUri(id);
+  const size = 20;
+  if (!uri) return <Text>{emoji}</Text>;
+  if (Platform.OS === 'web') {
+    return (
+      <Text>
+        {React.createElement('img', {
+          src: uri,
+          alt: emoji,
+          draggable: false,
+          style: { width: size, height: size, display: 'inline', verticalAlign: '-0.25em', objectFit: 'contain' },
+        })}
+      </Text>
+    );
+  }
+  // RN-Image (не expo-image): только он умеет inline-аттачмент внутри Text
+  // на Android; на iOS вложение тоже поддерживается.
+  return (
+    <Text>
+      <RNImage
+        source={{ uri }}
+        style={{ width: size, height: size }}
+        resizeMode="contain"
+        accessibilityLabel={`Стикер ${emoji}`}
+      />
+    </Text>
+  );
+}
+
+/**
+ * Текст сообщения с подсветкой @упоминаний (акцент), совпадений поиска и
+ * инлайн-стикеров (см. data/inlineStickers). Упоминания — простой regex-парсер.
  */
 function richText(text: string, query: string, baseColor: string, accent: string, accentSoft: string, mine: boolean, selectable = false) {
-  const chunks = text.split(MENTION_RE);
+  let firstTextChunk = true;
+  const renderChunks = (value: string, key: number) => {
+    const chunks = value.split(MENTION_RE);
+    return (
+      <React.Fragment key={key}>
+        {chunks.map((chunk, i) => {
+          const first = firstTextChunk && i === 0;
+          if (i === 0) firstTextChunk = false;
+          // Ведущая бот-команда (/start и т.п.) — акцентным полужирным, как @упоминание.
+          if (first && chunk.startsWith('/')) {
+            const cmd = /^\/[A-Za-z0-9_]+/.exec(chunk)?.[0];
+            if (cmd) {
+              return (
+                <React.Fragment key={i}>
+                  <Text
+                    style={{
+                      color: mine ? '#FFFFFF' : accent,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {cmd}
+                  </Text>
+                  {highlightChunk(chunk.slice(cmd.length), query, accent, accentSoft)}
+                </React.Fragment>
+              );
+            }
+          }
+          if (i % 2 === 1 && chunk.length > 1) {
+            return (
+              <Text
+                key={i}
+                style={{
+                  color: mine ? '#FFFFFF' : accent,
+                  backgroundColor: mine ? 'rgba(255,255,255,0.2)' : accentSoft,
+                  fontWeight: '700',
+                }}
+              >
+                {chunk}
+              </Text>
+            );
+          }
+          return <React.Fragment key={i}>{highlightChunk(chunk, query, accent, accentSoft)}</React.Fragment>;
+        })}
+      </React.Fragment>
+    );
+  };
   return (
     <Text
       selectable={selectable}
       style={[styles.text, { color: baseColor }, selectable && Platform.OS === 'web' ? ({ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default', cursor: 'text' } as object) : null]}
     >
-      {chunks.map((chunk, i) => {
-        // Ведущая бот-команда (/start и т.п.) — акцентным полужирным, как @упоминание.
-        if (i === 0 && chunk.startsWith('/')) {
-          const cmd = /^\/[A-Za-z0-9_]+/.exec(chunk)?.[0];
-          if (cmd) {
-            return (
-              <React.Fragment key={i}>
-                <Text
-                  style={{
-                    color: mine ? '#FFFFFF' : accent,
-                    fontWeight: '700',
-                  }}
-                >
-                  {cmd}
-                </Text>
-                {highlightChunk(chunk.slice(cmd.length), query, accent, accentSoft)}
-              </React.Fragment>
-            );
-          }
+      {parseInlineStickers(text).map((seg, i) => {
+        if (seg.type === 'sticker') {
+          // После стикера текст уже не «ведущий»: бот-команда в середине не подсвечивается.
+          firstTextChunk = false;
+          return <InlineStickerToken key={i} id={seg.id} emoji={seg.emoji} />;
         }
-        if (i % 2 === 1 && chunk.length > 1) {
-          return (
-            <Text
-              key={i}
-              style={{
-                color: mine ? '#FFFFFF' : accent,
-                backgroundColor: mine ? 'rgba(255,255,255,0.2)' : accentSoft,
-                fontWeight: '700',
-              }}
-            >
-              {chunk}
-            </Text>
-          );
-        }
-        return <React.Fragment key={i}>{highlightChunk(chunk, query, accent, accentSoft)}</React.Fragment>;
+        return renderChunks(seg.value, i);
       })}
     </Text>
   );
@@ -322,6 +410,16 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
   const extCheck = (item as ViewMessageExt).check;
   const [check, setCheck] = React.useState<api.KoinCheckInfo | undefined>(extCheck);
   const [busy, setBusy] = React.useState(false);
+  // Успешная активация: кнопка на пару секунд остаётся с галочкой, потом
+  // уступает место строке «Вы активировали чек».
+  const [justAccepted, setJustAccepted] = React.useState(false);
+  const acceptedTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(
+    () => () => {
+      if (acceptedTimer.current) clearTimeout(acceptedTimer.current);
+    },
+    [],
+  );
   // Realtime/история приносят новый header — он важнее локального оптимизма.
   React.useEffect(() => setCheck(extCheck), [extCheck]);
 
@@ -346,6 +444,9 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
         acceptedCount: res.accepted,
       };
       setCheck(next);
+      setJustAccepted(true);
+      if (acceptedTimer.current) clearTimeout(acceptedTimer.current);
+      acceptedTimer.current = setTimeout(() => setJustAccepted(false), 1800);
       if (chatId) {
         qc.setQueriesData<any[]>({ queryKey: ['messages', chatId] }, (prevList) =>
           Array.isArray(prevList) ? prevList.map((m) => (m?.id === item.id ? { ...m, check: next } : m)) : prevList,
@@ -376,23 +477,39 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
   const primary = item.mine ? theme.onAccent : theme.textPrimary;
   const secondary = item.mine ? (theme.dark ? 'rgba(255,255,255,0.62)' : 'rgba(26,18,6,0.68)') : theme.textSecondary;
   const accent = item.mine ? theme.onAccent : theme.accent;
+  const paper = item.mine ? 'rgba(0,0,0,0.16)' : theme.dark ? 'rgba(245,166,35,0.08)' : 'rgba(232,133,12,0.06)';
+  const paperBorder = item.mine ? 'rgba(255,255,255,0.26)' : theme.dark ? 'rgba(245,166,35,0.30)' : 'rgba(232,133,12,0.28)';
+  const perforation = item.mine ? 'rgba(255,255,255,0.30)' : theme.dark ? 'rgba(245,166,35,0.26)' : 'rgba(232,133,12,0.24)';
+  const btnBg = item.mine ? theme.onAccent : theme.accent;
+  const btnFg = item.mine ? theme.accent : theme.onAccent;
+  const acceptedTotal = acceptedCount;
 
   return (
-    <View style={[checkStyles.card, { borderColor: item.mine ? 'rgba(255,255,255,0.25)' : theme.line }]}>
+    <View style={[checkStyles.card, { backgroundColor: paper, borderColor: paperBorder }]}>
+      {/* Шапка «чека»: монета, надпись и статус-пилюля. */}
       <View style={checkStyles.head}>
-        <View style={[checkStyles.iconWrap, { backgroundColor: item.mine ? 'rgba(255,255,255,0.20)' : theme.accentSoft }]}>
-          <Ionicons name="ticket-outline" size={15} color={accent} />
-        </View>
+        <KoinCoin size={20} color={accent} fill={item.mine ? 'rgba(255,255,255,0.16)' : theme.accentSoft} />
         <Text style={[checkStyles.kicker, { color: accent }]}>KOIN-ЧЕК</Text>
-        <Text style={[checkStyles.status, { color: secondary }]}>
-          · {expired ? 'истёк' : burned ? 'сгорел' : `${remaining} из ${check.activations}`}
-        </Text>
+        <View
+          style={[
+            checkStyles.statusPill,
+            { backgroundColor: item.mine ? 'rgba(255,255,255,0.16)' : theme.dark ? 'rgba(255,255,255,0.06)' : 'rgba(16,24,40,0.05)' },
+          ]}
+        >
+          <View style={[checkStyles.statusDot, { backgroundColor: expired || burned ? secondary : theme.success }]} />
+          <Text style={[checkStyles.status, { color: secondary }]}>
+            {expired ? 'истёк' : burned ? 'сгорел' : `${remaining} из ${check.activations}`}
+          </Text>
+        </View>
       </View>
 
+      {/* Сумма одной активации: крупно, с монетой и юнитом. */}
       <View style={checkStyles.amountRow}>
+        <KoinCoin size={26} color={primary} />
         <Text style={[checkStyles.amount, { color: primary }]} numberOfLines={1} adjustsFontSizeToFit>
           {api.formatKoin(check.amountMilli)}
         </Text>
+        <Text style={[checkStyles.unit, { color: secondary }]}>KOIN</Text>
         {check.activations > 1 ? (
           <Text style={[checkStyles.mult, { color: secondary }]}>× {check.activations}</Text>
         ) : null}
@@ -404,52 +521,101 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
         </Text>
       ) : null}
 
-      {check.accepted.length ? (
-        <View style={checkStyles.acceptors}>
-          {check.accepted.map((a) => (
-            <View
-              key={a.userId}
-              style={[checkStyles.chip, { backgroundColor: item.mine ? 'rgba(255,255,255,0.18)' : theme.accentSoft }]}
-            >
-              <Ionicons name="checkmark-circle" size={12} color={accent} />
-              <Text style={[checkStyles.chipText, { color: primary }]} numberOfLines={1}>
-                @{a.username || '…'}
-              </Text>
-            </View>
-          ))}
-        </View>
-      ) : null}
+      {/* Перфорация чека: пунктирный отрыв. */}
+      <View style={[checkStyles.perforation, { borderTopColor: perforation }]} />
 
-      {canAccept ? (
+      <View style={checkStyles.bottomRow}>
+        {check.accepted.length ? (
+          <View style={checkStyles.acceptors}>
+            {check.accepted.slice(0, 4).map((a, i) => (
+              <View key={a.userId} style={[checkStyles.avatarSlot, i > 0 ? { marginLeft: -7 } : null, { borderColor: paper }]}>
+                <Avatar name={a.username || '?'} size={22} radius={11} />
+              </View>
+            ))}
+            {acceptedTotal > 4 ? (
+              <Text style={[checkStyles.moreText, { color: secondary }]}>+{acceptedTotal - 4}</Text>
+            ) : null}
+          </View>
+        ) : (
+          <Text style={[checkStyles.foot, { color: secondary }]}>
+            {item.mine ? 'Ждёт активации участников' : 'Ещё никто не принял'}
+          </Text>
+        )}
+        {remaining > 0 && !expired ? (
+          <View
+            style={[
+              checkStyles.remainingPill,
+              { backgroundColor: item.mine ? 'rgba(255,255,255,0.16)' : theme.accentSoft },
+            ]}
+          >
+            <Ionicons name="layers-outline" size={11} color={accent} />
+            <Text style={[checkStyles.remainingText, { color: accent }]}>Осталось {remaining}</Text>
+          </View>
+        ) : null}
+      </View>
+
+      {canAccept || busy || justAccepted ? (
         <Pressable
           onPress={() => void accept()}
-          disabled={busy}
+          disabled={busy || justAccepted}
           accessibilityRole="button"
           accessibilityLabel={`Принять ${api.formatKoin(check.amountMilli)}`}
-          accessibilityState={{ disabled: busy, busy }}
+          accessibilityState={{ disabled: busy || justAccepted, busy }}
           style={({ pressed }) => [
             checkStyles.acceptBtn,
-            { backgroundColor: item.mine ? theme.onAccent : theme.accent, opacity: busy ? 0.6 : pressed ? 0.85 : 1 },
+            { backgroundColor: btnBg, opacity: busy ? 0.7 : pressed ? 0.85 : 1 },
           ]}
         >
           {busy ? (
-            <ActivityIndicator size="small" color={item.mine ? theme.accent : theme.onAccent} />
+            <ActivityIndicator size="small" color={btnFg} />
+          ) : justAccepted ? (
+            <MotiView
+              from={{ scale: 0.6, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              transition={motion.spring}
+              style={checkStyles.acceptInner}
+            >
+              <Ionicons name="checkmark-circle" size={18} color={btnFg} />
+              <Text style={[checkStyles.acceptText, { color: btnFg }]}>Активирован</Text>
+            </MotiView>
           ) : (
-            <Ionicons name="wallet-outline" size={15} color={item.mine ? theme.accent : theme.onAccent} />
+            <View style={checkStyles.acceptInner}>
+              <KoinCoin size={17} color={btnFg} />
+              <Text style={[checkStyles.acceptText, { color: btnFg }]}>
+                Принять {api.formatKoin(check.amountMilli)}
+              </Text>
+            </View>
           )}
-          <Text style={[checkStyles.acceptText, { color: item.mine ? theme.accent : theme.onAccent }]}>
-            {busy ? 'Активируем…' : `Принять ${api.formatKoin(check.amountMilli)}`}
-          </Text>
         </Pressable>
       ) : alreadyAccepted && !burned && !expired ? (
         <Text style={[checkStyles.foot, { color: secondary }]}>Вы активировали чек</Text>
-      ) : item.mine && !burned && !expired ? (
-        <Text style={[checkStyles.foot, { color: secondary }]}>Ждёт активации участников</Text>
       ) : null}
 
       {expired ? (
         <Text style={[checkStyles.foot, { color: secondary }]}>Неактивированный остаток вернулся создателю</Text>
       ) : null}
+    </View>
+  );
+}
+
+/** Монета KOIN: круг с буквой K, в цветах темы (отдельного ассета монеты нет). */
+function KoinCoin({ size, color, fill }: { size: number; color: string; fill?: string }) {
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        borderWidth: Math.max(1, size * 0.08),
+        borderColor: color,
+        backgroundColor: fill ?? 'transparent',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      <Text style={{ color, fontSize: size * 0.52, fontWeight: '900', lineHeight: size * 0.62 }}>K</Text>
     </View>
   );
 }
@@ -1310,6 +1476,15 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
       alive = false;
     };
   }, [stickerId, epoch]);
+  // Якорь hold-меню: реальный кадр стикера (как у обычного пузыря), а не константа.
+  const stickerRef = React.useRef<View>(null);
+  const openMenu = React.useCallback(() => {
+    if (!onOpenMenu) return;
+    stickerRef.current?.measureInWindow((x, y, width, height) => {
+      onOpenMenu({ x, y, width, height });
+    });
+    if (!stickerRef.current) onOpenMenu({ x: 0, y: 120, width: 160, height: 160 });
+  }, [onOpenMenu]);
   return (
     <MotiView
       from={reduced || !animateEnter ? { opacity: 1, translateY: 0, scale: 1 } : { opacity: 0, translateY: item.mine ? 26 : 10, scale: item.mine ? 0.94 : 0.98 }}
@@ -1318,11 +1493,15 @@ function StickerBubble(props: BubbleProps & { stickerId: string; emoji: string }
       style={{ paddingHorizontal: 12, marginTop: BUBBLE_STICKER_MARGIN_TOP, alignItems: item.mine ? 'flex-end' : 'flex-start' }}
     >
       {forwardShown ? <ForwardHeader name={forwardShown.from_name} color={theme.accent} /> : null}
+      {/* Тап по стикеру ничего не делает (как в Telegram): «Посмотреть» живёт
+          в hold-меню по долгому нажатию. */}
       <Pressable
-        onPress={overlay ? undefined : () => sticker && openPreview({ kind: 'sticker', sticker })}
-        onLongPress={overlay ? undefined : () => onOpenMenu?.({ x: 0, y: 120, width: 160, height: 160 })}
+        ref={stickerRef}
+        onLongPress={overlay ? undefined : openMenu}
         delayLongPress={320}
+        accessibilityRole="button"
         accessibilityLabel={`Стикер ${emoji}`}
+        accessibilityHint="Долгое нажатие — действия со стикером"
       >
         {sticker ? (
           <StickerView sticker={sticker} size={160} animate={visible && !overlay} />
@@ -1379,21 +1558,54 @@ export const MessageBubble = React.memo(function MessageBubble(props: BubbleProp
   return <MessageBubbleBase {...props} />;
 });
 
-/** Карточка Koin-чека внутри пузыря: компактная, тянется по ширине на узком экране. */
+/** Карточка Koin-чека внутри пузыря: «билет» с перфорацией, тянется по ширине на узком экране. */
 const checkStyles = StyleSheet.create({
-  card: { width: 252, maxWidth: '100%', paddingVertical: 4, gap: 7 },
-  head: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  iconWrap: { width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
-  kicker: { fontSize: 11.5, fontWeight: '800', letterSpacing: 0.4, textTransform: 'uppercase' },
-  status: { fontSize: 11.5, fontWeight: '600', flexShrink: 1 },
-  amountRow: { flexDirection: 'row', alignItems: 'baseline', gap: 6 },
-  amount: { fontSize: 21, fontWeight: '800', letterSpacing: -0.3, flexShrink: 1 },
-  mult: { fontSize: 13, fontWeight: '700' },
-  note: { fontSize: 13.5, lineHeight: 18 },
-  acceptors: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
-  chip: { flexDirection: 'row', alignItems: 'center', gap: 3, borderRadius: 9, paddingHorizontal: 7, paddingVertical: 3, maxWidth: '100%' },
-  chipText: { fontSize: 11.5, fontWeight: '700', flexShrink: 1 },
-  acceptBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderRadius: 11, paddingVertical: 9, paddingHorizontal: 10, marginTop: 1 },
-  acceptText: { fontSize: 13.5, fontWeight: '800' },
+  card: {
+    width: 252,
+    maxWidth: '100%',
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 10,
+    gap: 8,
+    overflow: 'hidden',
+  },
+  head: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  kicker: { fontSize: 11, fontWeight: '800', letterSpacing: 0.6 },
+  statusPill: {
+    marginLeft: 'auto',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+  },
+  statusDot: { width: 5, height: 5, borderRadius: 3 },
+  status: { fontSize: 10.5, fontWeight: '700', flexShrink: 1 },
+  amountRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  amount: { fontSize: 26, fontWeight: '900', letterSpacing: -0.5, flexShrink: 1 },
+  unit: { fontSize: 10.5, fontWeight: '800', letterSpacing: 0.5, alignSelf: 'flex-end', marginBottom: 4 },
+  mult: { fontSize: 12.5, fontWeight: '800', alignSelf: 'flex-end', marginBottom: 3 },
+  note: { fontSize: 13, lineHeight: 17.5 },
+  perforation: { borderTopWidth: 1, borderStyle: 'dashed', marginTop: 2, marginHorizontal: -2 },
+  bottomRow: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 24 },
+  acceptors: { flexDirection: 'row', alignItems: 'center', flexShrink: 1 },
+  avatarSlot: { borderRadius: 11, borderWidth: 1.5 },
+  moreText: { fontSize: 11, fontWeight: '700', marginLeft: 3 },
+  remainingPill: {
+    marginLeft: 'auto',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  remainingText: { fontSize: 10.5, fontWeight: '800' },
+  acceptBtn: { borderRadius: 13, paddingVertical: 10, paddingHorizontal: 12, marginTop: 1, alignItems: 'center', justifyContent: 'center' },
+  acceptInner: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  acceptText: { fontSize: 14, fontWeight: '800' },
   foot: { fontSize: 11.5, fontWeight: '600' },
 });

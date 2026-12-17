@@ -4,7 +4,7 @@
  * Работает одинаково на ПК и смартфонах, не перекрывает контент снизу.
  */
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { router } from 'expo-router';
@@ -15,6 +15,14 @@ import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from './Glass';
 import { useIsWide } from '../theme/useIsWide';
+
+/** Ширина карточки меню и минимальный отступ от краёв окна. */
+const MENU_W = 268;
+const EDGE = 12;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
 
 const ACTIONS = [
   { key: 'direct', label: 'Личный чат', hint: 'Написать человеку', icon: 'chatbubbles-outline' as const, href: '/compose?mode=direct' },
@@ -31,7 +39,19 @@ export function HeaderCreateMenu() {
   const size = wide ? 48 : 38;
   const rad = 14;
   const fabRef = React.useRef<View>(null);
-  const [menuTop, setMenuTop] = React.useState<number | null>(null);
+  // Прямоугольник кнопки «+» в координатах окна: меню выравнивается по нему, а
+  // не по краю экрана (на ПК «+» живёт в левой панели списка, далеко от края).
+  const [anchor, setAnchor] = React.useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  const { width: windowW, height: windowH } = useWindowDimensions();
+
+  const menuW = Math.min(MENU_W, Math.max(0, windowW - EDGE * 2));
+  // Правый край карточки совпадает с правым краем кнопки, затем зажимается в окно.
+  const menuLeft = anchor
+    ? clamp(anchor.x + anchor.width - menuW, EDGE, Math.max(EDGE, windowW - EDGE - menuW))
+    : Math.max(EDGE, windowW - 16 - menuW);
+  const menuTop = anchor ? Math.max(EDGE, anchor.y + anchor.height + 8) : 64;
+  // Высота ограничена окном: на низком экране пункты прокручиваются, а не уезжают за край.
+  const menuMaxH = Math.max(0, windowH - EDGE - menuTop);
 
   return (
     <>
@@ -44,9 +64,12 @@ export function HeaderCreateMenu() {
         pressedScale={0.92}
         onPress={() => {
           haptics.tap();
-          fabRef.current?.measureInWindow((_x, y, _w, h) => {
-            setMenuTop(y + h + 8);
-          });
+          // Замер только при открытии: при закрытии прямоугольник уже не нужен.
+          if (!open) {
+            fabRef.current?.measureInWindow((x, y, width, height) => {
+              setAnchor({ x, y, width, height });
+            });
+          }
           setOpen((v) => !v);
         }}
         accessibilityRole="button"
@@ -85,12 +108,21 @@ export function HeaderCreateMenu() {
               styles.menu,
               {
                 borderColor: theme.glassBorder,
-                top: menuTop ?? undefined,
+                left: menuLeft,
+                top: menuTop,
+                maxHeight: menuMaxH,
+                width: menuW,
               },
               theme.shadow,
             ]}
           >
             <Glass radius={18} fill={GLASS_FILL_DOCK} pointerEvents="none" style={StyleSheet.absoluteFill} />
+            <ScrollView
+              bounces={false}
+              showsVerticalScrollIndicator={false}
+              style={{ flexGrow: 0, flexShrink: 1 }}
+              contentContainerStyle={{ gap: 2 }}
+            >
             {ACTIONS.map((action, index) => (
               <MotiView
                 key={action.key}
@@ -128,6 +160,7 @@ export function HeaderCreateMenu() {
                 </Pressable>
               </MotiView>
             ))}
+            </ScrollView>
           </MotiView>
         </Pressable>
       </Modal>
@@ -146,13 +179,9 @@ const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.16)' },
   menu: {
     position: 'absolute',
-    top: 64,
-    right: 16,
-    width: 268,
     borderRadius: 18,
     borderWidth: 1,
     padding: 6,
-    gap: 2,
   },
   item: {
     flexDirection: 'row',
