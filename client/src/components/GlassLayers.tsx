@@ -3,9 +3,8 @@
  *
  * Один и тот же вид на всех платформах:
  *  - фон: размытие (web backdrop-filter / expo-blur) ЛИБО плотная заливка;
- *  - спекулярный блик сверху, внутренний отблеск и градиентная кромка
- *    (имитация преломления) поверх фона;
- *  - тонкое внутреннее кольцо-обводка.
+ *  - тонкая кромка для определения границы поверхности: световые блики
+ *    (верхний отблеск, угловой глеам, внутреннее кольцо) убраны.
  *
  * Бюджет размытий ограничивает число одновременных backdrop-слоёв на экран:
  * док/шапка/меню бронируют слоты high, карточки настроек и списков — normal,
@@ -15,7 +14,6 @@
 import React from 'react';
 import { Platform, StyleSheet, View, type ViewProps } from 'react-native';
 import { BlurView } from 'expo-blur';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../theme/useTheme';
 import { usePerfReduced } from '../theme/perf';
 import { NATIVE_BLUR_OK } from './blurSupport';
@@ -63,31 +61,34 @@ export function useGlassBlurSlot(enabled: boolean, priority: GlassBlurPriority =
 /*
  * Тонировка и заливка жидкого стекла.
  *
- * Тёмная тема именно притемняет поверхность, а не выбеливает её: холодный
- * почти чёрный тинт (rgb 10,12,20) с прозрачностью ~35% и почти без белой
- * плёнки поверх. Светлая тема остаётся светлой (белый тинт и плотная заливка).
+ * Белая плёнка и тонировка убраны: поверхность остаётся нейтральной в обеих
+ * темах, вид делает преломление материала (UIGlassEffect на iOS 26, размытие
+ * на остальных платформах) и тонкая кромка. Заливка почти прозрачна, чтобы
+ * даже fallback без нативного стекла не выбеливал фон.
  *
  * Тинт задаётся hex-ом RRGGBBAA, а не rgba(): нативный UIColor-проп iOS
- * принимает hex, а тот же тинт уходит и в web/Android-слои.
+ * принимает hex, а тот же тинт уходит и в web/Android-слои. Полностью
+ * прозрачный тинт = «не тонировать».
  */
-export const LIQUID_TINT_DARK = '#0A0C1459'; // rgba(10,12,20,0.35)
-export const LIQUID_TINT_LIGHT = '#FFFFFF14';
-export const LIQUID_FILL_DARK = 'rgba(255,255,255,0.02)';
-export const LIQUID_FILL_LIGHT = 'rgba(255,255,255,0.48)';
+export const LIQUID_TINT_DARK = '#00000000';
+export const LIQUID_TINT_LIGHT = '#00000000';
+export const LIQUID_FILL_DARK = 'rgba(255,255,255,0.01)';
+export const LIQUID_FILL_LIGHT = 'rgba(255,255,255,0.01)';
 
 /**
- * Блики жидкого стекла: спекулярная кромка, верхний отблеск и внутреннее
- * кольцо. compact (строки списков) убирает угловой отблеск, оставляя кромку,
- * верхний блик и кольцо.
+ * Кромка жидкого стекла. Раньше здесь были спекулярный блик сверху, угловой
+ * отблеск и внутреннее кольцо; на iOS они выбеливали поверхность поверх
+ * UIGlassEffect, поэтому оставлена только самая тонкая обводка:
+ *  - тёмная тема: еле заметная белая линия (граница на чёрном фоне);
+ *  - светлая тема: тёмная полупрозрачная линия (белая была бы невидимой).
  *
- * В тёмной теме блики приглушены: белые градиенты поверх тёмной тонировки
- * снова «выбеливали» стекло. Кромка и кольцо остаются заметными, чтобы
- * граница поверхности читалась на чёрном фоне.
+ * compact/intensity сохранены в API: intensity гасит кромку, compact её не
+ * усиливает (бликов больше нет).
  */
 export function GlassHighlights({
   radius = 0,
   dark,
-  compact = false,
+  compact: _compact = false,
   intensity = 1,
 }: {
   radius?: number;
@@ -95,46 +96,19 @@ export function GlassHighlights({
   compact?: boolean;
   intensity?: number;
 }) {
-  const edge = dark
-    ? (['rgba(255,255,255,0.10)', 'rgba(255,255,255,0.015)', 'rgba(255,255,255,0.06)'] as const)
-    : (['rgba(255,255,255,0.85)', 'rgba(255,255,255,0.05)', 'rgba(16,24,40,0.08)'] as const);
-  const top = dark
-    ? `rgba(255,255,255,${0.12 * intensity})`
-    : `rgba(255,255,255,${0.5 * intensity})`;
+  const border = dark
+    ? `rgba(255,255,255,${0.06 * intensity})`
+    : `rgba(16,24,40,${0.08 * intensity})`;
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: radius, overflow: 'hidden' }]}>
-      {/* Преломление по кромке: диагональный градиент от верхнего левого угла. */}
-      <LinearGradient
-        colors={edge}
-        locations={[0, 0.45, 1]}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={StyleSheet.absoluteFill}
-      />
-      {/* Спекулярный блик сверху: яркая полоса, гаснущая к середине. */}
-      <LinearGradient
-        colors={[top, 'rgba(255,255,255,0)']}
-        start={{ x: 0.5, y: 0 }}
-        end={{ x: 0.5, y: 1 }}
-        style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '40%' }}
-      />
-      {compact ? null : (
-        /* Внутренний отблеск в верхнем левом углу. */
-        <LinearGradient
-          colors={[`rgba(255,255,255,${(dark ? 0.06 : 0.22) * intensity})`, 'rgba(255,255,255,0)']}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 0.7, y: 0.6 }}
-          style={{ position: 'absolute', left: 0, top: 0, width: '72%', height: '58%' }}
-        />
-      )}
-      {/* Тонкое внутреннее кольцо: читаемая грань стекла. */}
+      {/* Единственный слой: тонкая кромка для определения границы поверхности. */}
       <View
         style={[
           StyleSheet.absoluteFillObject,
           {
             borderRadius: Math.max(0, radius - 1),
             borderWidth: 1,
-            borderColor: dark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.55)',
+            borderColor: border,
           },
         ]}
       />
@@ -143,7 +117,7 @@ export function GlassHighlights({
 }
 
 export interface UniversalGlassSurfaceProps extends ViewProps {
-  /** Радиус скругления: по нему обрезаются размытие и блики. */
+  /** Радиус скругления: по нему обрезаются размытие и кромка. */
   radius?: number;
   /** Тема материала, если нужна не текущая (нативная ветка iOS). */
   scheme?: 'light' | 'dark';
@@ -157,7 +131,7 @@ export interface UniversalGlassSurfaceProps extends ViewProps {
   fill?: string;
   /** Приоритет в бюджете размытий. */
   priority?: GlassBlurPriority;
-  /** Выключить размытие, оставив заливку и блики (строки списков). */
+  /** Выключить размытие, оставив заливку и кромку (строки списков). */
   blur?: boolean;
   /** Прозрачный вариант нативного стекла (iOS). */
   clear?: boolean;
@@ -195,7 +169,9 @@ export function UniversalGlassSurface({
   const slot = useGlassBlurSlot(canBlur, priority);
   const showBlur = canBlur && slot;
 
-  const tintFill = fill ?? (dark ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.38)');
+  // Заливки-«плёнки» нет: с размытием поверхность почти прозрачна, вид делает
+  // blur и кромка. Без размытия ниже включается плотная подложка solidFill.
+  const tintFill = fill ?? 'rgba(255,255,255,0.01)';
   const solidFill = dark ? 'rgba(16,17,24,0.88)' : 'rgba(252,251,249,0.88)';
   const blurPx = material === 'blur' ? 14 : 24;
 
@@ -242,7 +218,7 @@ export function UniversalGlassSurface({
       {showBlur && !web ? (
         <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: tintFill }]} />
       ) : null}
-      {/* Блики имеют смысл только у ограниченной скруглённой поверхности:
+      {/* Кромка имеет смысл только у ограниченной скруглённой поверхности:
           полноэкранные подложки (radius 0) остаются чистым размытием. */}
       {radius > 0 ? <GlassHighlights radius={radius} dark={dark} compact={priority === 'low'} /> : null}
       {children}

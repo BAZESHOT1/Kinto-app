@@ -424,8 +424,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   contentZone: { gap: 10 },
-  body: { fontSize: 15, lineHeight: 21 },
-  caption: { fontSize: 13, lineHeight: 18, marginTop: -2 },
+  // Ширина карточки может расти, но строка текста остаётся читаемой:
+  // на 3 колонках ультраширокого экрана карточка шире комфортных ~70 символов.
+  body: { fontSize: 15, lineHeight: 21, maxWidth: 560 },
+  caption: { fontSize: 13, lineHeight: 18, marginTop: -2, maxWidth: 560 },
   burst: {
     position: 'absolute',
     width: 80,

@@ -265,7 +265,11 @@ final class KlintoGlassView: ExpoView {
     #if compiler(>=6.2)
     if #available(iOS 26.0, *), material == .glass, KlintoGlassView.isAvailable {
       let effect = UIGlassEffect(style: clear ? .clear : .regular)
-      effect.tintColor = glassTint
+      // Тинт применяется только если он видимый: прозрачный тинт = нейтральное
+      // стекло без белой/тёмной плёнки поверх преломления.
+      if let tint = glassTint, tint.cgColor.alpha > 0.01 {
+        effect.tintColor = tint
+      }
       effect.isInteractive = interactive
       effectView.effect = effect
       return
@@ -420,8 +424,8 @@ final class KlintoGlassContainerView: ExpoView {
   func applyTint() {
     #if compiler(>=6.2)
     if #available(iOS 26.0, *), let pill = pillGlassView, let effect = pill.effect as? UIGlassEffect {
-      // Без тинта clear-стекло почти невидимо; тёмная тема передаёт тёмный тинт.
-      effect.tintColor = glassTint
+      // Прозрачный тинт не применяем: стекло остаётся нейтральным (без плёнки).
+      effect.tintColor = (glassTint?.cgColor.alpha ?? 0) > 0.01 ? glassTint : nil
       effect.isInteractive = interactive
       // Переустанавливаем эффект: UIKit подхватывает изменённые параметры
       // надёжнее через присваивание, чем через мутацию живого объекта.
@@ -471,7 +475,9 @@ final class KlintoGlassContainerView: ExpoView {
       // Один UIGlassEffect на весь док: фон всегда непрерывная пилюля.
       let effect = UIGlassEffect(style: .clear)
       effect.isInteractive = interactive
-      effect.tintColor = glassTint
+      if let tint = glassTint, tint.cgColor.alpha > 0.01 {
+        effect.tintColor = tint
+      }
       let pill = UIVisualEffectView(effect: effect)
       pill.isUserInteractionEnabled = false
       container.contentView.addSubview(pill)

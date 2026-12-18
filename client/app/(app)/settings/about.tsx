@@ -107,7 +107,7 @@ export default function AboutScreen() {
               icon="shield-checkmark-outline"
               title="Админка"
               subtitle="Управление аккаунтами и сетью"
-              onPress={() => router.push('/admin' as never)}
+              onPress={() => router.push('/admin-web' as never)}
             />
           ) : null}
         </GlassCard>

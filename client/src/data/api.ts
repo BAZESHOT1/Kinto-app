@@ -33,6 +33,17 @@ const BASE = (process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' ? '/api'
  * Это не даёт нативному клиенту застрять на чёрном экране.
  */
 export let apiBase = BASE;
+
+/**
+ * URL отдельного админ-SPA (admin/). Живёт на том же origin, что и Hub/web:
+ * nginx проксирует /admin в Hub, который отдаёт HTML только администратору.
+ * На web - текущий origin (в т.ч. localhost при разработке), на native - origin
+ * API (apiBase без /api).
+ */
+export function adminWebUrl(): string {
+  if (typeof location !== 'undefined' && location.origin) return `${location.origin}/admin`;
+  return `${apiBase.replace(/\/api$/, '')}/admin`;
+}
 const usingCustomBase = Boolean(process.env.EXPO_PUBLIC_API_URL);
 let candidateIndex = Math.max(0, API_CANDIDATES.indexOf(BASE));
 /** Когда переключились на запасной домен: через минуту снова пробуем основной. */
@@ -117,6 +128,26 @@ export async function initSession(): Promise<Session | null> {
 
 export function getSession(): Session | null {
   return session;
+}
+
+/**
+ * Токен, переданный извне (WebView админки во фрагменте URL): только память.
+ * Хранилище и cookie не трогаем - админка не должна перезаписывать сессию
+ * основного приложения. Refresh подхватится из хранилища, если он там есть
+ * (ensureAccessToken сравнивает refreshToken с сохранённым).
+ */
+export function adoptAccessToken(token: string): void {
+  session = {
+    userId: '',
+    username: '',
+    deviceId: 'admin-webview',
+    accessToken: token,
+    refreshToken: '',
+    // Не 0: иначе ensureAccessToken() перед каждым запросом пытался бы
+    // refresh с пустым refreshToken. Точный срок неизвестен - 10 минут
+    // с запасом до 15-минутного access-token Hub.
+    accessExp: Date.now() + 10 * 60_000,
+  };
 }
 
 export async function setSession(s: Session | null): Promise<void> {
@@ -501,6 +532,153 @@ export interface AdminFleetModule {
   hopsToGw: number | null;
   rssi: number | null;
   otaState: number;
+}
+
+/** Строка каталога аккаунтов (GET /v1/admin/users/directory). */
+export interface AdminUserDirectoryRow {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string;
+  status: string;
+  suspendedReason: string | null;
+  role: string;
+  plan: string;
+  isBot: boolean;
+  createdAt: string;
+  lastSeenAt: string;
+  quotaBytes: number;
+  usedBytes: number;
+  balanceMilli: number;
+  escrowHeldMilli: number;
+  checkHeldMilli: number;
+  modulesCount: number;
+  devicesCount: number;
+  warningsCount: number;
+  chatsCount: number;
+}
+
+/** Полная карточка аккаунта (GET /v1/admin/users/:id/account). */
+export interface AdminUserAccount {
+  ok: true;
+  user: {
+    id: string;
+    username: string;
+    displayName: string;
+    email: string;
+    status: string;
+    suspendedReason: string | null;
+    role: string;
+    plan: string;
+    isBot: boolean;
+    emailVerified: boolean;
+    hasAvatar: boolean;
+    quotaBytes: number;
+    usedBytes: number;
+    createdAt: string;
+    updatedAt: string;
+    lastSeenAt: string;
+    usernameChangedAt: string;
+    nextUsernameChangeAt: string;
+    usernameChangeAvailable: boolean;
+    cooldownDays: number;
+  };
+  devices: Array<{ id: string; name: string; platform: string; createdAt: string; lastSeenAt: string; revokedAt: string | null }>;
+  sessions: Array<{
+    id: string;
+    deviceId: string;
+    deviceName: string;
+    platform: string;
+    userAgent: string;
+    ip: string;
+    createdAt: string;
+    expiresAt: string;
+    revokedAt: string | null;
+    active: boolean;
+  }>;
+  chatsOwned: Array<{ id: string; type: string; title: string; members: number; createdAt: string; updatedAt: string }>;
+  modules: Array<{
+    moduleMac: string;
+    mod6: string;
+    customName: string;
+    claimedAt: string;
+    moduleId: string | null;
+    status: string | null;
+    firmware: string | null;
+    lastSeenAt: string | null;
+    blocked: boolean;
+    blockedReason: string | null;
+    salePriceMilli: number | null;
+  }>;
+  warnings: Array<{ id: string; note: string; createdAt: string; adminUsername: string | null }>;
+  support: { chatId: string; status: string; closedAt: string | null } | null;
+  counters: { messages: number; chats: number; reportsAgainst: number; activeSessions: number };
+}
+
+/** Детали модуля kMesh для админ-карточки (GET /v1/admin/kmesh/modules/:id). */
+export interface AdminKmeshModuleDetail {
+  ok: true;
+  module: {
+    id: string;
+    hardwareId: string | null;
+    boardUuid: string;
+    publicId: string;
+    owner: { id: string; username: string | null; status: string | null };
+    status: string;
+    moduleType: string;
+    kind: string;
+    isPublic: boolean;
+    role: string;
+    transport: string;
+    blocked: boolean;
+    blockReason: string | null;
+    hardwareBanned: boolean;
+    firmware: string | null;
+    battery: number | null;
+    gateway: boolean | null;
+    neighbors: number | null;
+    lastSeenAt: string | null;
+    lastIp: string | null;
+    createdAt: string;
+    updatedAt: string;
+    firmwareUpdatedAt: string | null;
+  };
+  ownership: { moduleMac: string; mod6: string; customName: string; claimedAt: string; salePriceMilli: number | null } | null;
+  telemetry: {
+    chip: string;
+    role: string;
+    firmwareBuild: number | null;
+    firmwareVersion: string;
+    otaState: number;
+    batteryPct: number;
+    gatewayId: number | null;
+    hopsToGw: number;
+    rssi: number;
+    firstSeenAt: string;
+    lastSeenAt: string;
+  } | null;
+  presence: { gatewayId: number; lastSeenAt: string; expiresAt: string | null } | null;
+  otaJobs: Array<{
+    id: string;
+    status: string;
+    progress: number;
+    error: string | null;
+    version: string | null;
+    createdAt: string;
+    updatedAt: string;
+    completedAt: string | null;
+  }>;
+  activeRollout: {
+    id: string;
+    targetBuild: number;
+    chips: string[] | null;
+    gateways: number[] | null;
+    ifcMask: number;
+    createdAt: string;
+    applies: boolean;
+  } | null;
+  inbox: Record<string, number>;
+  audit: Array<{ action: string; meta: unknown; createdAt: string }>;
 }
 
 /** Один отчёт о BLE-трафике через модуль за день (POST /v1/koin/traffic). */
@@ -2249,10 +2427,19 @@ export interface PushPreferences {
   vibration: boolean;
 }
 
+/** Общее состояние сервера в санитизированном статусе флота. */
+export type FleetServerState = 'ok' | 'warn' | 'bad' | 'idle';
+
 /** Hub-сервер в санитизированном статусе флота (GET /v1/status/fleet). */
 export interface FleetServerStatus {
   /** Нейтральная метка «Сервер N»: адресов и имён узлов здесь нет. */
   label: string;
+  /** Этот сервер обслуживает текущую сессию пользователя. */
+  current?: boolean;
+  /** Общее состояние карточки: ok | warn | bad | idle. */
+  state?: FleetServerState;
+  /** Хотя бы один источник (Hub, БД, сборщик) ответил. */
+  reachable?: boolean;
   hub: {
     /** Онлайн ли сервер; null — данных нет (неполный/старый ответ). */
     online: boolean | null;
@@ -2265,7 +2452,82 @@ export interface FleetServerStatus {
     /** primary | streaming | lagging | running | unknown */
     state: string;
     lagMb: number | null;
+    /** Откуда роль/лаг: локальный SQL или Patroni REST. */
+    source?: 'sql' | 'patroni';
+    /** Версия Patroni, если узел ответил по REST. */
+    patroniVersion?: string | null;
+    /** Сколько членов кластера видит Patroni этого сервера. */
+    clusterMembers?: number | null;
+    /** Видит ли Patroni этого сервера лидера. */
+    seesLeader?: boolean | null;
   } | null;
+  /** Сборщик прошивок, привязанный к этому серверу (если известен). */
+  builder?: {
+    available: boolean;
+    boards: string[];
+    queue: { active: number; queued: number };
+  } | null;
+  /** Что видно с ЭТОГО Hub'а: локальная точка зрения, без догадок. */
+  seenFromHere?: {
+    hub: boolean;
+    db: boolean;
+    builder: boolean | null;
+  };
+  /** Только detail=1 у админа: реальные адреса Hub и Patroni. */
+  address?: { hub: string; patroni: string };
+}
+
+/** Сборщик прошивок в админском режиме: адрес и здоровье без санитизации. */
+export interface FleetBuilderTarget {
+  label: string;
+  url: string;
+  local: boolean;
+  available: boolean;
+  core: boolean | null;
+  freeMb: number | null;
+  boards: string[];
+  libChips: string[];
+  queue: { active: number; queued: number; board: string | null; startedAt: number | null };
+  firmware: { version: string; build: number | null } | null;
+}
+
+/** Только detail=1 у админа: локальные ресурсы, обслуживание и сервисы. */
+export interface FleetAdminDetails {
+  hostname: string;
+  publicUrl: string;
+  disk: { freeMb: number; freePct: number; totalMb: number } | null;
+  process: { uptimeSec: number; rssMb: number; heapUsedMb: number; node: string; pid: number };
+  db: {
+    connections: number | null;
+    sizeMb: number | null;
+    version: string | null;
+    replicas: number | null;
+    replicaMaxLagMb: number | null;
+  };
+  maintenance: {
+    available: boolean;
+    stateDir: string;
+    logPath: string;
+    updateLockPath: string;
+    selfHealLockPath: string;
+    lastApplyAt: string | null;
+    blockUntil: string | null;
+    blocked: boolean;
+    updateLock: { path: string; exists: boolean; modifiedAt: string | null; size: number | null };
+    selfHealLock: { path: string; exists: boolean; modifiedAt: string | null; size: number | null };
+    logTail: string[];
+    note: string;
+  };
+  parserBot: {
+    url: string;
+    online: boolean;
+    latencyMs: number | null;
+    version: string | null;
+    parsers: number | null;
+    vkConfigured: boolean;
+    checkedAt: string;
+  };
+  commands: Array<{ id: string; label: string; command: string; hint: string }>;
 }
 
 /** Санитизированный статус флота: серверы, БД и сборщик прошивок. */
@@ -2276,7 +2538,17 @@ export interface FleetStatus {
     boards: string[];
     queue: { active: number; queued: number };
   };
+  /** Сервер, который отвечает на этот запрос. */
+  session?: { current: string };
+  /** Какие серверы сейчас доступны пользователю через общий адрес. */
+  access?: { available: string[]; degraded: string[]; unavailable: string[] };
+  /** Сводка кластера БД по ответам Patroni. */
+  dbCluster?: { members: number | null; patroniReachable: number; serversSeeingLeader: number };
   checkedAt?: string;
+  /** Только detail=1: адреса и здоровье сборщиков. */
+  builderTargets?: FleetBuilderTarget[];
+  /** Только detail=1 у админа. */
+  detail?: FleetAdminDetails;
 }
 
 export const api = {
@@ -3431,6 +3703,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     }),
+  /** Карточка аккаунта: профиль, сессии/устройства, чаты, модули, предупреждения. */
+  adminUserAccount: (id: string) =>
+    req<AdminUserAccount>(`/v1/admin/users/${encodeURIComponent(id)}/account`),
+  /** Принудительный выход: без deviceId - со всех устройств, с deviceId - с одного. */
+  adminUserLogout: (id: string, opts: { deviceId?: string; reason?: string } = {}) =>
+    req<{ ok: true; sessions: number; devices: number }>(`/v1/admin/users/${encodeURIComponent(id)}/logout`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+  /** Сброс кулдауна смены username (по умолчанию 90 дней). */
+  adminUserResetUsernameCooldown: (id: string) =>
+    req<{ ok: true; cooldownDays: number }>(`/v1/admin/users/${encodeURIComponent(id)}/username-cooldown`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  /** Сообщение администратора в чат «Поддержка» пользователя (замена заметки админа). */
+  adminUserSupportMessage: (id: string, title: string, text: string) =>
+    req<{ ok: true; via: string }>(`/v1/admin/users/${encodeURIComponent(id)}/support`, {
+      method: 'POST',
+      body: JSON.stringify({ title, text }),
+    }),
 
   /* ---- резерв ключей (шифрованный на сервере) ---- */
   getBackup: () => req<{ kdfSalt: string; blob: string | null; updatedAt: string | null }>('/v1/me/backup'),
@@ -3449,6 +3742,8 @@ export const api = {
     }>('/v1/stats'),
   /** Статус всех серверов кластера без адресов: Hub/БД/сборщик (санитизировано Hub'ом). */
   fleetStatus: () => req<FleetStatus>('/v1/status/fleet'),
+  /** Только админ: тот же статус с адресами, диском, обслуживанием и сервисами (Hub проверяет роль). */
+  fleetStatusDetailed: () => req<FleetStatus>('/v1/status/fleet?detail=1'),
   /* ---- Аудиозвонки (личные и групповые): LiveKit, сервер звонка выдаёт Hub ---- */
   callStart: (body: {
     chatId?: string;
@@ -4085,6 +4380,20 @@ export const api = {
         `&sort=${encodeURIComponent(opts.sort ?? 'balance_desc')}&status=${encodeURIComponent(opts.status ?? '')}` +
         `&positive=${opts.positive ? 'true' : 'false'}`,
     ),
+  /** Каталог аккаунтов для панели «Пользователи»: фильтры, сортировка, total. */
+  adminUserDirectory: (opts: { q?: string; status?: string; role?: string; plan?: string; sort?: string; limit?: number; offset?: number } = {}) =>
+    req<{
+      users: AdminUserDirectoryRow[];
+      total: number;
+      limit: number;
+      offset: number;
+      /** Глобальные счётчики (не зависят от фильтров): всего/активные/заблокированные/админы/боты. */
+      stats: { total: number; active: number; suspended: number; admins: number; bots: number };
+    }>(
+      `/v1/admin/users/directory?q=${encodeURIComponent(opts.q ?? '')}&status=${encodeURIComponent(opts.status ?? '')}` +
+        `&role=${encodeURIComponent(opts.role ?? '')}&plan=${encodeURIComponent(opts.plan ?? '')}` +
+        `&sort=${encodeURIComponent(opts.sort ?? 'created')}&limit=${opts.limit ?? 30}&offset=${opts.offset ?? 0}`,
+    ),
   adminKoinConfig: () =>
     req<{
       ok: true;
@@ -4133,14 +4442,19 @@ export const api = {
     ),
 
   /* ---- админ: kMesh-флот ---- */
-  adminKmeshFleet: (opts: { q?: string; status?: string; limit?: number; offset?: number; sort?: string } = {}) =>
+  adminKmeshFleet: (opts: { q?: string; status?: string; limit?: number; offset?: number; sort?: string; chip?: string; ota?: string } = {}) =>
     req<{
       ok: true;
       total: number; limit: number; offset: number;
       modules: AdminFleetModule[];
+      /** Фильтр по чипу/OTA применяется после соединения с телеметрией. */
+      filtered?: boolean;
+      scanned?: number;
+      scannedTotal?: number;
     }>(
       `/v1/admin/kmesh/fleet?q=${encodeURIComponent(opts.q ?? '')}&status=${encodeURIComponent(opts.status ?? '')}` +
-        `&limit=${opts.limit ?? 50}&offset=${opts.offset ?? 0}&sort=${encodeURIComponent(opts.sort ?? '')}`,
+        `&limit=${opts.limit ?? 50}&offset=${opts.offset ?? 0}&sort=${encodeURIComponent(opts.sort ?? '')}` +
+        `&chip=${encodeURIComponent(opts.chip ?? '')}&ota=${encodeURIComponent(opts.ota ?? '')}`,
     ),
   adminKmeshMap: () =>
     req<{
@@ -4200,13 +4514,29 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
+  /** Детали модуля: реестр, телеметрия, история OTA, раскатка, аудит. */
+  adminKmeshModuleDetail: (id: string) =>
+    req<AdminKmeshModuleDetail>(`/v1/admin/kmesh/modules/${encodeURIComponent(id)}`),
   adminFirmwareOtaReleases: () =>
     req<{
       ok: true;
       releases: Array<{ chip: string; variant: number; buildNumber: number; version: string; fullSize: number; createdAt: string }>;
       patches: Array<{ chip: string; variant: number; baseBuild: number; targetBuild: number; patchSize: number; version: string; createdAt: string }>;
-      rollouts: Array<{ id: string; gateways: number[] | null; ifcMask: number; targetBuild: number; status: string; createdAt: string; stoppedAt: string | null; chips: string[] | null }>;
+      rollouts: Array<{
+        id: string; gateways: number[] | null; ifcMask: number; targetBuild: number; status: string;
+        createdAt: string; stoppedAt: string | null; chips: string[] | null;
+        progress: { targets: number; updated: number; failed: number; inProgress: number; pending: number };
+      }>;
+      gateways: Array<{ gatewayId: number; lastSeenAt: string; uplinkOk: number; uplinkFail: number; version: string; nodes: number }>;
+      otaErrors: Array<{
+        id: string; moduleId: string; status: string; error: string | null; version: string | null;
+        progress: number; updatedAt: string; hardwareId: string | null; mod6: string | null; ownerUsername: string | null;
+      }>;
+      jobCounts: Record<string, number>;
+      buildDistribution: Array<{ chip: string; buildNumber: number; count: number }>;
+      nodesSeen: number;
       signingAvailable: boolean;
+      generatedAt: string;
     }>('/v1/admin/firmware/ota/releases'),
   adminFirmwareOtaAnnounce: (input: { targetBuild?: number; chips?: string[]; gateways?: number[]; moduleId?: string; ifcMask?: number; reason?: string }) =>
     req<{ ok: true; id: string; targetBuild: number; chips: string[]; gateways: number[]; ifcMask: number }>(

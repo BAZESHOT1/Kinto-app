@@ -36,9 +36,11 @@ import { EmptyState } from '../../src/components/EmptyState';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
 import { FeedHeader } from '../../src/components/feed/FeedHeader';
 import { FeedPostCard } from '../../src/components/feed/FeedPostCard';
+import { FeedRail } from '../../src/components/feed/FeedRail';
 import { FeedSearchResults } from '../../src/components/feed/FeedSearchResults';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { getCachedFeedPage, saveFeedPage } from '../../src/components/feed/feedCache';
+import { useRecentSearches } from '../../src/components/feed/feedRecentSearches';
 import {
   FEED_QUERY_KEY,
   optimisticToggleReaction,
@@ -68,12 +70,27 @@ import {
 } from '../../src/state/feedPrefs';
 
 /**
- * Лента занимает всю ширину панели (кроме меню навигации). Читаемость держит
- * адаптивная раскладка: от 900px панели посты идут в две колонки, иначе одна.
- * Верхняя граница не нужна: две колонки на 2000px дают карточки по ~980px,
- * а медиа внутри карточки всё равно ограничено (FeedMedia).
+ * ПК-раскладка «Ленты»: сетка постов + рельс справа.
+ *
+ * Жёсткого maxWidth у страницы нет: AppShell отдаёт всю ширину панели (меню
+ * навигации и внешние отступы уже вычтены), поэтому пространство делим по
+ * полезности, а не растягиваем одну колонку:
+ *  - 2 колонки от 860px ширины списка, 3 колонки от 1260px (masonry);
+ *  - от 1200px панели справа появляется рельс (каналы/тренды/поиски);
+ *  - медиа внутри карточки ограничено по высоте (FeedMedia), текст карточки —
+ *    по длине строки, поэтому широкие карточки не превращаются в простыню.
+ * Телефон не меняется: одна колонка, рельса нет.
  */
-const TWO_COLUMN_MIN_PANE = 900;
+const TWO_COLUMN_MIN_LIST = 860;
+const THREE_COLUMN_MIN_LIST = 1260;
+/** Ширина панели, начиная с которой рельс отбирает место у сетки. */
+const RAIL_MIN_PANE = 1200;
+/** Рельс: 300px, на очень широких экранах 340px (больше строк в трендах). */
+const RAIL_WIDTH = 300;
+const RAIL_WIDTH_XL = 340;
+const RAIL_MIN_PANE_XL = 2000;
+/** Зазор между списком и рельсом (плюс собственный padding списка). */
+const RAIL_GAP = 16;
 /** Зазор между колонками: половина уходит в паддинг соседних карточек. */
 const COLUMN_GAP = 12;
 /** Оценка высоты шапки до первого onLayout: список не прыгает при монтировании. */
@@ -108,9 +125,27 @@ function FeedScreen() {
   const [manageOpen, setManageOpen] = React.useState(false);
   /** Высота шапки-оверлея: список начинается под ней, но прокручивается и сквозь неё. */
   const [headerHeight, setHeaderHeight] = React.useState(HEADER_ESTIMATE);
-  /** Реальная ширина панели (без меню навигации): от неё зависит число колонок. */
+  /** Реальная ширина панели (без меню навигации): от неё зависят колонки и рельс. */
   const [paneWidth, setPaneWidth] = React.useState(0);
-  const columns = wide && paneWidth >= TWO_COLUMN_MIN_PANE ? 2 : 1;
+  // Недавние поиски: рельс показывает их, поле в шапке пополняет.
+  const {
+    items: recentSearches,
+    remember: rememberSearch,
+    remove: removeSearch,
+    clear: clearSearches,
+  } = useRecentSearches();
+  // Рельс отнимает ширину у сетки, поэтому решение принимается по ширине панели,
+  // а число колонок — по оставшейся ширине списка.
+  const showRail = wide && paneWidth >= RAIL_MIN_PANE;
+  const railWidth = paneWidth >= RAIL_MIN_PANE_XL ? RAIL_WIDTH_XL : RAIL_WIDTH;
+  const listWidth = Math.max(0, paneWidth - (showRail ? railWidth + RAIL_GAP : 0));
+  const columns = !wide
+    ? 1
+    : listWidth >= THREE_COLUMN_MIN_LIST
+      ? 3
+      : listWidth >= TWO_COLUMN_MIN_LIST
+        ? 2
+        : 1;
   const myUsername = useStore((s) => s.session?.username ?? '');
   const transportOnline = useStore((s) => s.transportOnline);
   const me = React.useMemo(() => getCachedMe(), []);
@@ -176,6 +211,24 @@ function FeedScreen() {
   // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
   const visiblePosts = React.useMemo(() => applyFeedPrefs(posts, prefs), [posts, prefs]);
   const filteredCount = posts.length - visiblePosts.length;
+
+  /**
+   * «В тренде» для правого рельса: верхние посты текущей ленты по вовлечённости.
+   * Вес грубый, но честный: реакция важнее просмотра, комментарий идёт вдвойне.
+   * Новый запрос не нужен — данные уже в кэше ленты.
+   */
+  const trending = React.useMemo(() => {
+    const score = (post: FeedPost) =>
+      (post.reactionsTotal ?? post.reactions.reduce((sum, reaction) => sum + reaction.count, 0)) * 3 +
+      (post.views ?? 0) +
+      (post.commentsCount ?? 0) * 2;
+    return posts
+      .map((post) => ({ post, score: score(post) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4)
+      .map((entry) => entry.post);
+  }, [posts]);
 
   // Офлайн-снимок: только первая страница, и только после реального ответа
   // сети (initialDataUpdatedAt 0 отличим по dataUpdatedAt > 0).
@@ -264,10 +317,24 @@ function FeedScreen() {
     [qc],
   );
 
-  const openSearchPost = React.useCallback((hit: FeedSearchPost) => {
-    if (!hit.chatId) return;
-    router.push(`/feed/comments?post=${encodeURIComponent(hit.id)}&chat=${encodeURIComponent(hit.chatId)}` as never);
-  }, []);
+  const openSearchPost = React.useCallback(
+    (hit: FeedSearchPost) => {
+      if (!hit.chatId) return;
+      // Открытие результата — сигнал, что запрос был полезным: в недавние.
+      rememberSearch(debouncedSearch);
+      router.push(`/feed/comments?post=${encodeURIComponent(hit.id)}&chat=${encodeURIComponent(hit.chatId)}` as never);
+    },
+    [debouncedSearch, rememberSearch],
+  );
+
+  /** Переход из результатов поиска по каналу тоже запоминает запрос. */
+  const openSearchChannel = React.useCallback(
+    (chatId: string) => {
+      rememberSearch(debouncedSearch);
+      openChannel(chatId);
+    },
+    [debouncedSearch, openChannel, rememberSearch],
+  );
 
   /**
    * Реакция на пост: оптимистичный патч одной карточки, затем сверка с Hub.
@@ -333,16 +400,17 @@ function FeedScreen() {
   );
 
   const renderCard = React.useCallback(
-    (item: FeedPost, columnIndex?: number) => (
-      // В двух колонках зазор делаем паддингом ячейки: FlashList не умеет gap
-      // между колонками, а карточка должна занимать свою колонку целиком.
+    (item: FeedPost, columnIndex = 0) => (
+      // В многоколоночной сетке зазор делаем паддингом ячейки: FlashList не умеет
+      // gap между колонками, а карточка должна занимать свою колонку целиком.
+      // Крайние колонки не получают внешнего паддинга, средние делят зазор с двух сторон.
       <View
         style={
           columns > 1
             ? {
                 // Без flex: высоту ячейки задаёт сама карточка, а не оценка списка.
-                paddingLeft: columnIndex === 1 ? COLUMN_GAP / 2 : 0,
-                paddingRight: columnIndex === 0 ? COLUMN_GAP / 2 : 0,
+                paddingLeft: columnIndex === 0 ? 0 : COLUMN_GAP / 2,
+                paddingRight: columnIndex === columns - 1 ? 0 : COLUMN_GAP / 2,
               }
             : undefined
         }
@@ -485,15 +553,15 @@ function FeedScreen() {
   );
 
   return (
-    <View style={styles.screen}>
-      <View
-        style={styles.column}
-        onLayout={(e) => {
-          // Только ширина: высота меняется от клавиатуры и не влияет на колонки.
-          const w = e.nativeEvent.layout.width;
-          setPaneWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
-        }}
-      >
+    <View
+      style={styles.screen}
+      onLayout={(e) => {
+        // Только ширина: высота меняется от клавиатуры и не влияет на колонки/рельс.
+        const w = e.nativeEvent.layout.width;
+        setPaneWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+      }}
+    >
+      <View style={styles.column}>
         {/* ------------------------------------------- шапка в стиле «Чатов» --
             Прозрачный оверлей без подложки и скрима: список занимает всю
             высоту, а его контент начинается с отступа на высоту шапки, поэтому
@@ -509,6 +577,7 @@ function FeedScreen() {
             search={search}
             onSearchChange={setSearch}
             onSearchClear={clearSearch}
+            onSearchSubmit={rememberSearch}
             refreshing={refreshing}
             onRefresh={() => void onRefresh()}
             prefsCount={prefsCount}
@@ -528,20 +597,24 @@ function FeedScreen() {
               loading={feedSearch.isLoading}
               error={feedSearch.isError ? humanError(feedSearch.error) : null}
               onOpenPost={openSearchPost}
-              onOpenChannel={openChannel}
+              onOpenChannel={openSearchChannel}
             />
           </View>
         ) : columns > 1 ? (
-          // ПК: две независимые колонки (masonry), поэтому карточки разной
-          // высоты не оставляют дыр под короткими постами.
+          // ПК: masonry в 2–3 колонки, чтобы карточки разной высоты не оставляли
+          // дыр под короткими постами, а ширина панели распределялась целиком.
           <MasonryFlashList
-            key="feed-masonry"
+            key={`feed-masonry-${columns}`}
             data={visiblePosts}
             renderItem={renderMasonryPost}
-            numColumns={2}
+            numColumns={columns}
             keyExtractor={keyPost}
             getItemType={getItemType}
             estimatedItemSize={LIST_ESTIMATED_ROW}
+            // Раскладываем следующий пост в самую короткую колонку по оценке
+            // высоты: при простом круге одна колонка уезжает по высоте далеко
+            // вперёд из-за медиа-карточек, и низ страницы выглядит пустым.
+            optimizeItemArrangement
             onEndReached={loadMore}
             onEndReachedThreshold={0.6}
             onRefresh={onRefresh}
@@ -578,6 +651,24 @@ function FeedScreen() {
         )}
         <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
       </View>
+
+      {/* ПК-рельс: правая колонка появляется только когда панель достаточно
+          широка, чтобы не сузить сетку постов ниже читаемой. */}
+      {showRail ? (
+        <View style={{ marginLeft: RAIL_GAP }}>
+          <FeedRail
+            width={railWidth}
+            trending={trending}
+            recentSearches={recentSearches}
+            onOpenChannel={openChannel}
+            onSubscribe={subscribe}
+            onOpenPost={openComments}
+            onPickSearch={setSearch}
+            onRemoveSearch={removeSearch}
+            onClearSearches={clearSearches}
+          />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -672,10 +763,12 @@ export default function FeedRoute() {
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1 },
+  // ПК: список и рельс делят ширину панели в одной строке. Телефон: одна колонка.
+  screen: { flex: 1, flexDirection: 'row' },
   // Вся оставшаяся ширина панели: меню навигации и внешние отступы уже отнял
   // AppShell. Внутренний воздух дают отступы списка, а не maxWidth колонки.
-  column: { flex: 1, width: '100%' },
+  // minWidth 0 обязателен: колонка должна ужиматься, когда справа встаёт рельс.
+  column: { flex: 1, minWidth: 0 },
   // Прозрачная шапка: без фоновой полосы и скрима, список виден под ней.
   headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20, backgroundColor: 'transparent' },
   filterBanner: {

@@ -82,7 +82,7 @@ export function PCMenuDropdown({ onHide }: { onHide: () => void }) {
       <Item icon="newspaper-outline" label="Лента" onPress={() => go('/feed')} theme={theme} />
       <Item icon="radio-outline" label="Модули расширения" onPress={() => go('/modules')} theme={theme} />
       <Item icon="stats-chart-outline" label="Сеть и статистика" onPress={() => go('/settings')} theme={theme} />
-      {isAdmin ? <Item icon="shield-checkmark-outline" label="Админка" onPress={() => go('/admin')} theme={theme} /> : null}
+      {isAdmin ? <Item icon="shield-checkmark-outline" label="Админка" onPress={() => go('/admin-web')} theme={theme} /> : null}
       <Sep theme={theme} />
       {/* hold-to-confirm выход */}
       <Pressable

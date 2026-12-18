@@ -86,7 +86,7 @@ export function AppNavbar() {
   }, [chatsQuery.data, mutedChats]);
 
   const items = isAdmin
-    ? [...BASE_ITEMS, { key: 'admin', href: '/admin', label: 'Дашборд', icon: 'speedometer-outline' as const }]
+    ? [...BASE_ITEMS, { key: 'admin', href: '/admin-web', label: 'Дашборд', icon: 'speedometer-outline' as const }]
     : BASE_ITEMS;
 
   // Маленький индикатор транспорта: websocket → прямое P2P → модуль → офлайн.
@@ -123,7 +123,7 @@ export function AppNavbar() {
     pathname.startsWith('/modules') ||
     pathname.startsWith('/language')
       ? 'settings'
-      : pathname.startsWith('/admin')
+      : pathname.startsWith('/admin-web')
         ? 'admin'
         : pathname.startsWith('/feed')
           ? 'feed'
@@ -349,7 +349,7 @@ function MobileDock({
       : pathname.startsWith('/chats')
         ? 'chats'
         : pathname.startsWith('/settings') ||
-            pathname.startsWith('/admin') ||
+            pathname.startsWith('/admin-web') ||
             pathname.startsWith('/modules') ||
             pathname.startsWith('/language')
           ? 'settings'
@@ -446,7 +446,7 @@ function MobileDock({
     if (path.startsWith('/mini')) return 0;
     if (path.startsWith('/feed')) return 1;
     if (path.startsWith('/chats') || path.startsWith('/chat/')) return 2;
-    if (path.startsWith('/settings') || path.startsWith('/admin') || path.startsWith('/modules') || path.startsWith('/language')) return 3;
+    if (path.startsWith('/settings') || path.startsWith('/admin-web') || path.startsWith('/modules') || path.startsWith('/language')) return 3;
     return -1;
   };
   const navigateTo = (href: string) => {

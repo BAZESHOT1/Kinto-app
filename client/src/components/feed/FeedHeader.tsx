@@ -22,6 +22,8 @@ export interface FeedHeaderProps {
   search: string;
   onSearchChange: (text: string) => void;
   onSearchClear: () => void;
+  /** Enter в поле поиска: экран запоминает запрос в «Недавних поисках». */
+  onSearchSubmit?: (text: string) => void;
   refreshing: boolean;
   onRefresh: () => void;
   prefsCount: number;
@@ -36,6 +38,7 @@ export function FeedHeader({
   search,
   onSearchChange,
   onSearchClear,
+  onSearchSubmit,
   refreshing,
   onRefresh,
   prefsCount,
@@ -105,12 +108,15 @@ export function FeedHeader({
         </Pressable>
       </View>
 
-      {/* Поисковая пилюля: тот же стеклянный язык, что у поиска в «Чатах». */}
-      <Glass radius={21} fill={GLASS_FILL_BUTTON} style={styles.searchPill}>
+      {/* Поисковая пилюля: тот же стеклянный язык, что у поиска в «Чатах».
+          На ПК поле не растягивается на всю панель: длинная строка ввода
+          читается хуже короткой, а свободное место занимает рельс. */}
+      <Glass radius={21} fill={GLASS_FILL_BUTTON} style={[styles.searchPill, wide && styles.searchPillWide]}>
         <Ionicons name="search" size={18} color={theme.textSecondary} />
         <TextInput
           value={search}
           onChangeText={onSearchChange}
+          onSubmitEditing={() => onSearchSubmit?.(search)}
           placeholder="Поиск по постам и каналам"
           placeholderTextColor={theme.textDisabled}
           accessibilityLabel="Поиск по постам каналов и каналам"
@@ -165,5 +171,7 @@ const styles = StyleSheet.create({
     gap: 7,
     paddingHorizontal: 14,
   },
+  // ПК: комфортная длина строки ввода вместо пилюли на всю ширину панели.
+  searchPillWide: { width: '100%', maxWidth: 560 },
   searchInput: { flex: 1, paddingVertical: 0, fontSize: 15 },
 });

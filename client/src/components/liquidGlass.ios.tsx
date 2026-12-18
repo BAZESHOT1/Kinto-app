@@ -10,7 +10,6 @@ import { useStore } from '../state/useStore';
 import { useTheme } from '../theme/useTheme';
 import {
   GlassHighlights,
-  LIQUID_TINT_DARK,
   UniversalGlassSurface,
   type UniversalGlassSurfaceProps,
 } from './GlassLayers';
@@ -148,10 +147,8 @@ export function LiquidGlass({
   }
   const { intensity: _intensity, blur: _blur, ...viewProps } = rest;
   const dark = scheme ? scheme === 'dark' : theme.dark;
-  // Прямые пользователи LiquidGlass (карточки, панели, профиль) не передают
-  // тинт. В тёмной теме подставляем тёмный, иначе нативное стекло остаётся
-  // слишком светлым; светлая тема сохраняет прежний вид.
-  const effectiveTint = tint ?? (dark ? LIQUID_TINT_DARK : undefined);
+  // Тинт не подставляем: стекло нейтральное (материал .clear без плёнки).
+  const effectiveTint = tint;
   return (
     <View {...viewProps} style={style} pointerEvents={pointerEvents}>
       <NativeGlass
@@ -166,13 +163,10 @@ export function LiquidGlass({
         pointerEvents="none"
       />
       {fill ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: fill }]} /> : null}
-      {/* Усиленная спекулярная кромка и верхний блик: нативное преломление
-          остаётся у UIGlassEffect, а читаемость грани добавляем сами. Только
-          тёмная тема: в светлой белые градиенты снова «выбеливали» поверхность.
-          Строки длинных списков (low) блики не получают — важен бюджет кадров. */}
-      {radius > 0 && priority !== 'low' && dark ? (
-        <GlassHighlights radius={radius} dark intensity={0.95} />
-      ) : null}
+      {/* Световых бликов нет: нативное преломление остаётся у UIGlassEffect,
+          а границу поверхности задаёт только тонкая кромка GlassHighlights.
+          Она дешёвая (один View с border), поэтому рисуется и для строк. */}
+      {radius > 0 ? <GlassHighlights radius={radius} dark={dark} intensity={0.9} /> : null}
       {children}
     </View>
   );

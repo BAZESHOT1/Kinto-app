@@ -320,7 +320,7 @@ function SettingsScreen() {
                     icon="construct-outline"
                     title="Админка"
                     subtitle="Аккаунты, узлы, модули, чаты"
-                    onPress={() => go('/admin')}
+                    onPress={() => go('/admin-web')}
                   />
                 </GlassCard>
               </SettingsSection>

@@ -6,7 +6,9 @@
  *    отдаёт санитизированный ответ GET /v1/status/fleet: без адресов, доменов и
  *    имён узлов, только нейтральные метки «Сервер 1..N»;
  *  - по каждому серверу: Hub (онлайн, версия, задержка), база (роль, состояние,
- *    лаг реплики в МБ); отдельно — сборщик прошивок (доступен, платы, очередь);
+ *    лаг реплики), Patroni (версия, число узлов, виден ли лидер), сборщик;
+ *  - «видимость» - честная локальная точка зрения: что ЭТОТ Hub видит у соседей;
+ *  - «доступ» - какие серверы сейчас отвечают пользователю через общий адрес;
  *  - опрос идёт только пока экран в фокусе и приложение активно (15 с);
  *    кнопка в шапке обновляет вручную.
  */
@@ -87,13 +89,14 @@ const DB_STATE: Record<string, string> = {
   streaming: 'поток',
   lagging: 'отстаёт',
   running: 'работает',
+  stopped: 'остановлена',
   unknown: 'неизвестно',
 };
 
 function dbTone(server: FleetServerStatus): Tone {
   if (!server.db) return 'idle';
-  if (server.db.role === 'leader') return 'ok';
   if (server.db.state === 'lagging') return 'warn';
+  if (server.db.role === 'leader') return 'ok';
   if (server.db.role === 'replica') return 'ok';
   return 'idle';
 }
@@ -123,6 +126,56 @@ function hubValue(server: FleetServerStatus): string {
   return parts.length ? parts.join(' · ') : 'онлайн';
 }
 
+function patroniTone(server: FleetServerStatus): Tone {
+  const db = server.db;
+  if (!db) return 'idle';
+  if (db.seesLeader === false) return 'warn';
+  if (db.patroniVersion || db.clusterMembers !== null) return 'ok';
+  return 'idle';
+}
+
+function patroniValue(server: FleetServerStatus): string {
+  const db = server.db;
+  if (!db) return 'нет данных';
+  const parts: string[] = [];
+  if (db.patroniVersion) parts.push(`v${db.patroniVersion}`);
+  if (db.clusterMembers !== null && db.clusterMembers !== undefined) parts.push(`${db.clusterMembers} узл.`);
+  if (db.seesLeader === true) parts.push('лидер виден');
+  else if (db.seesLeader === false) parts.push('лидера не видит');
+  return parts.length ? parts.join(' · ') : 'нет данных';
+}
+
+function builderTone(builder: FleetServerStatus['builder']): Tone {
+  if (builder === null || builder === undefined) return 'idle';
+  if (!builder.available) return 'bad';
+  return builder.queue.active > 0 ? 'warn' : 'ok';
+}
+
+function builderValue(builder: FleetServerStatus['builder']): string {
+  if (builder === null || builder === undefined) return 'нет данных';
+  if (!builder.available) return 'недоступен';
+  return `${builder.queue.active} в работе · ${builder.queue.queued} ждут`;
+}
+
+function builderSubtitle(builder: FleetServerStatus['builder']): string {
+  if (builder === null || builder === undefined) return 'Сборщик этого сервера не сообщил о себе';
+  if (!builder.available) return 'Сборщик этого сервера не отвечает';
+  return builder.boards.length ? builder.boards.join(', ') : 'Платы не сообщены';
+}
+
+function stateTone(server: FleetServerStatus): Tone {
+  switch (server.state) {
+    case 'ok':
+      return 'ok';
+    case 'warn':
+      return 'warn';
+    case 'bad':
+      return 'bad';
+    default:
+      return server.hub.online === false ? 'bad' : 'idle';
+  }
+}
+
 function ServerCard({ server }: { server: FleetServerStatus }) {
   const theme = useTheme();
   const roleTone = dbTone(server);
@@ -130,36 +183,38 @@ function ServerCard({ server }: { server: FleetServerStatus }) {
   return (
     <GlassCard style={styles.card}>
       <View style={styles.cardHead}>
-        <View style={[styles.dot, { backgroundColor: toneColor(theme, hubTone(server)) }]} />
+        <View style={[styles.dot, { backgroundColor: toneColor(theme, stateTone(server)) }]} />
         <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800', flex: 1 }}>
           {server.label}
         </Text>
-        <View
-          style={[
-            styles.roleChip,
-            { backgroundColor: roleTone === 'ok' ? theme.accentSoft : theme.surfacePressed },
-          ]}
-        >
-          <Text
-            style={{
-              color: roleTone === 'ok' ? theme.accent : theme.textSecondary,
-              fontSize: 9.5,
-              fontWeight: '800',
-              letterSpacing: 0.4,
-            }}
+        {server.current ? (
+          <View style={[styles.roleChip, { backgroundColor: theme.accentSoft }]}>
+            <Text style={{ color: theme.accent, fontSize: 9.5, fontWeight: '800', letterSpacing: 0.4 }}>
+              ВАШ СЕРВЕР
+            </Text>
+          </View>
+        ) : (
+          <View
+            style={[
+              styles.roleChip,
+              { backgroundColor: roleTone === 'ok' ? theme.accentSoft : theme.surfacePressed },
+            ]}
           >
-            {roleLabel}
-          </Text>
-        </View>
+            <Text
+              style={{
+                color: roleTone === 'ok' ? theme.accent : theme.textSecondary,
+                fontSize: 9.5,
+                fontWeight: '800',
+                letterSpacing: 0.4,
+              }}
+            >
+              {roleLabel}
+            </Text>
+          </View>
+        )}
       </View>
       <SettingsDivider />
-      <FleetRow
-        icon="server-outline"
-        title="Hub"
-        subtitle="Версия и время ответа"
-        tone={hubTone(server)}
-        value={hubValue(server)}
-      />
+      <FleetRow icon="server-outline" title="Hub" subtitle="Версия и время ответа" tone={hubTone(server)} value={hubValue(server)} />
       <SettingsDivider />
       <FleetRow
         icon="layers-outline"
@@ -167,6 +222,124 @@ function ServerCard({ server }: { server: FleetServerStatus }) {
         subtitle="Роль, состояние и лаг репликации"
         tone={dbTone(server)}
         value={dbValue(server)}
+      />
+      <SettingsDivider />
+      <FleetRow
+        icon="git-network-outline"
+        title="Patroni"
+        subtitle="REST-статус узла и кластера"
+        tone={patroniTone(server)}
+        value={patroniValue(server)}
+      />
+      <SettingsDivider />
+      <FleetRow
+        icon="hardware-chip-outline"
+        title="Сборщик"
+        subtitle={builderSubtitle(server.builder)}
+        tone={builderTone(server.builder)}
+        value={builderValue(server.builder)}
+      />
+    </GlassCard>
+  );
+}
+
+function SessionCard({ data }: { data: FleetStatus }) {
+  const current = data.session?.current ?? data.servers.find((s) => s.current)?.label ?? 'Сервер 1';
+  const total = data.servers.length;
+  // Старый Hub мог не прислать access: честно выводим его из статусов серверов.
+  const available = data.access?.available ?? data.servers.filter((s) => s.hub.online === true && s.state !== 'warn').map((s) => s.label);
+  const degraded = data.access?.degraded ?? data.servers.filter((s) => s.hub.online === true && s.state === 'warn').map((s) => s.label);
+  const unavailable = data.access?.unavailable ?? data.servers.filter((s) => s.hub.online !== true).map((s) => s.label);
+  const reachable = available.length + degraded.length;
+  const accessTone: Tone = reachable === total ? 'ok' : reachable > 0 ? 'warn' : 'bad';
+  return (
+    <GlassCard style={styles.card}>
+      <FleetRow
+        icon="phone-portrait-outline"
+        title="Ваш сервер"
+        subtitle="Обслуживает текущую сессию"
+        tone="ok"
+        value={current}
+      />
+      <SettingsDivider />
+      <FleetRow
+        icon="lock-open-outline"
+        title="Доступ к серверам"
+        subtitle="Отвечают через общий адрес"
+        tone={accessTone}
+        value={`${reachable} из ${total}`}
+      />
+      {degraded.length ? (
+        <>
+          <SettingsDivider />
+          <FleetRow
+            icon="alert-circle-outline"
+            title="С замечаниями"
+            subtitle="Отвечают, но часть служб сбоит"
+            tone="warn"
+            value={degraded.join(', ')}
+          />
+        </>
+      ) : null}
+      {unavailable.length ? (
+        <>
+          <SettingsDivider />
+          <FleetRow
+            icon="cloud-offline-outline"
+            title="Недоступны"
+            subtitle="Не ответили на проверку"
+            tone="bad"
+            value={unavailable.join(', ')}
+          />
+        </>
+      ) : null}
+    </GlassCard>
+  );
+}
+
+function visibilityTone(server: FleetServerStatus): Tone {
+  const seen = server.seenFromHere;
+  if (!seen) return 'idle';
+  if (seen.hub && seen.db && seen.builder !== false) return 'ok';
+  if (seen.hub || seen.db) return 'warn';
+  return 'bad';
+}
+
+function visibilityValue(server: FleetServerStatus): string {
+  const seen = server.seenFromHere;
+  if (!seen) return 'нет данных';
+  const mark = (v: boolean | null) => (v === null ? '–' : v ? '✓' : '✕');
+  return `Hub ${mark(seen.hub)} · БД ${mark(seen.db)} · Сб. ${mark(seen.builder)}`;
+}
+
+function VisibilityCard({ data }: { data: FleetStatus }) {
+  const cluster = data.dbCluster;
+  const clusterValueText = cluster
+    ? cluster.members === null
+      ? 'Patroni не ответил'
+      : `${cluster.members} узл. · лидер видят ${cluster.serversSeeingLeader}/${cluster.patroniReachable}`
+    : 'нет данных';
+  return (
+    <GlassCard style={styles.card}>
+      {data.servers.map((server, index) => (
+        <React.Fragment key={server.label}>
+          {index > 0 ? <SettingsDivider /> : null}
+          <FleetRow
+            icon="eye-outline"
+            title={server.label}
+            subtitle="Что этот Hub видит у соседа"
+            tone={visibilityTone(server)}
+            value={visibilityValue(server)}
+          />
+        </React.Fragment>
+      ))}
+      <SettingsDivider />
+      <FleetRow
+        icon="git-network-outline"
+        title="Кластер БД"
+        subtitle="Что узлы Patroni видят сами"
+        tone={cluster && cluster.members !== null ? (cluster.serversSeeingLeader > 0 ? 'ok' : 'warn') : 'idle'}
+        value={clusterValueText}
       />
     </GlassCard>
   );
@@ -206,10 +379,10 @@ function BuilderCard({ builder }: { builder: FleetStatus['builder'] }) {
   );
 }
 
-function FleetSkeleton() {
+function FleetSkeleton({ cards = 2 }: { cards?: number }) {
   return (
     <>
-      {[0, 1].map((i) => (
+      {Array.from({ length: cards }, (_, i) => (
         <GlassCard key={i} style={styles.card}>
           <View style={{ padding: 14, gap: 10 }}>
             <SkeletonBlock width="36%" height={14} radius={7} />
@@ -252,9 +425,9 @@ function ClusterContent() {
 
   return (
     <>
-      <SettingsSection title="Серверы">
+      <SettingsSection title="Ваша сессия">
         {fleet.isLoading ? (
-          <FleetSkeleton />
+          <FleetSkeleton cards={1} />
         ) : fleet.isError && !fleet.data ? (
           <GlassCard style={styles.card}>
             <View style={styles.state}>
@@ -277,9 +450,23 @@ function ClusterContent() {
               </Pressable>
             </View>
           </GlassCard>
+        ) : fleet.data ? (
+          <SessionCard data={fleet.data} />
+        ) : null}
+      </SettingsSection>
+
+      {fleet.data ? (
+        <SettingsSection title="Видимость">
+          <VisibilityCard data={fleet.data} />
+        </SettingsSection>
+      ) : null}
+
+      <SettingsSection title="Серверы">
+        {fleet.isLoading ? (
+          <FleetSkeleton />
         ) : servers.length ? (
           servers.map((server) => <ServerCard key={server.label} server={server} />)
-        ) : (
+        ) : fleet.isError ? null : (
           <GlassCard style={styles.card}>
             <View style={styles.state}>
               <Ionicons name="server-outline" size={26} color={theme.textDisabled} />
@@ -293,7 +480,7 @@ function ClusterContent() {
 
       <SettingsSection title="Сборщик прошивок">
         {fleet.isLoading ? (
-          <FleetSkeleton />
+          <FleetSkeleton cards={1} />
         ) : fleet.data ? (
           <BuilderCard builder={fleet.data.builder} />
         ) : (
@@ -307,6 +494,8 @@ function ClusterContent() {
 
       <Text style={[styles.note, { color: theme.textSecondary }]}>
         Адреса серверов не показываются: Hub проверяет весь флот сам и отдаёт только версии, роли и цифры.
+        «Видимость» - честная точка зрения этого Hub'а: виден ли сосед отсюда, а не из другого сервера.
+        Все серверы Kinto доступны по общему адресу, поэтому «доступ» означает, какие из них сейчас отвечают.
         Список обновляется каждые 15 секунд, пока экран открыт и приложение активно.
         {fleet.data?.checkedAt ? ` Проверено: ${new Date(fleet.data.checkedAt).toLocaleTimeString('ru-RU')}.` : ''}
       </Text>
