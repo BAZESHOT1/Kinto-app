@@ -10,14 +10,10 @@ import { installCrashLogHandlers } from '../src/diagnostics/crashLog';
 installAppLog();
 installCrashLogHandlers();
 import React, { useEffect } from 'react';
-import { Image as BrandImage } from 'react-native';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const BRAND_LOGO = require('../assets/logo.png');
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { Stack, useLocalSearchParams, usePathname, useRouter, useSegments } from 'expo-router';
-import { MotiView } from 'moti';
 import { ThemeProvider, DefaultTheme, DarkTheme } from '@react-navigation/native';
-import { AppState, Platform, View, ActivityIndicator, StyleSheet, Text } from 'react-native';
+import { AppState, Platform, View } from 'react-native';
 
 // Native splash: удерживаем на module scope (не в компоненте — иначе уже поздно),
 // отпускает hideSplashOnce после темы+сессии+первого кадра. Web — no-op.
@@ -31,7 +27,6 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { RealtimeBatcher } from '../src/transport/realtimeQueue';
 import { useTheme, useThemeHydrated, markThemeHydrated } from '../src/theme/useTheme';
-import { SkeletonBlock, SkeletonChatList } from '../src/components/skeletons/Skeleton';
 import { ACCENTS, type AccentName } from '../src/theme/theme';
 import { useBodyBackground } from '../src/theme/useBodyBackground';
 import { NeonBackground } from '../src/components/NeonBackground';
@@ -54,7 +49,6 @@ import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 import { noteFeedReaction } from '../src/components/feed/feedQuery';
-import { APP_VERSION_LABEL } from '../src/version';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
 import { handleCallIncomingEvent, useCallStore } from '../src/call/callStore';
@@ -66,6 +60,7 @@ import { takeHandoffSession } from '../src/utils/secureContext';
 import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartup';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
+import { LaunchSplash, SPLASH_EXIT_MS } from '../src/components/splash/LaunchSplash';
 
 /**
  * Звонковый UI грузится лениво: CallHost тянет LiveKit, CallStage, групповую
@@ -1339,6 +1334,7 @@ export default function RootLayout() {
   const pathname = usePathname();
   const params = useLocalSearchParams<{ next?: string }>();
   const sessionState = useStore((s) => s.session);
+  const me = useStore((s) => s.me);
   const lastNavRef = React.useRef<{ to: string; at: number }>({ to: '', at: 0 });
   useBodyBackground();
   const [ready, setReady] = React.useState(false);
@@ -1352,6 +1348,10 @@ export default function RootLayout() {
   // Стартовый гейт: первый кадр отпускаем только когда тема и сессия готовы;
   // failsafe 4 с гарантирует, что зависший kv/сессия не запрут пользователя за splash.
   const startupReady = (ready && themeReady) || startupTimedOut;
+  // Экран запуска живёт до конца своей анимации выхода: гейт отпускает его
+  // (visible=false), а размонтирует только колбэк onExited (или failsafe).
+  const splashExiting = startupReady && mounted;
+  const [splashDone, setSplashDone] = React.useState(false);
 
   // Навигационная тема прозрачна: ЕДИНСТВЕННЫЙ фон приложения — корневой
   // View ниже (плоский theme.background) + NeonBackground поверх него, первый
@@ -1408,6 +1408,14 @@ export default function RootLayout() {
       if (inner) cancelAnimationFrame(inner);
     };
   }, [startupReady, mounted]);
+
+  // Failsafe размонтирования экрана запуска: onExited может не прийти (прерванный
+  // кадр, уход в фон), а оверлей не должен остаться поверх приложения.
+  useEffect(() => {
+    if (!splashExiting) return undefined;
+    const timer = setTimeout(() => setSplashDone(true), SPLASH_EXIT_MS + 400);
+    return () => clearTimeout(timer);
+  }, [splashExiting]);
 
   // Веб PWA: offline app-shell — регистрируем единый SW (app-sw.js, он же
   // обслуживает push) после первого кадра; ошибки глотаем, приложение без SW
@@ -1710,13 +1718,26 @@ export default function RootLayout() {
       router.replace(to as never);
     };
 
+    // Почта не подтверждена: после входа (или холодного старта с кэшем /me)
+    // держим пользователя на экране ввода кода, пока emailVerified !== true.
+    // me может быть null (сеть ещё не ответила) — тогда запуск не блокируем:
+    // /me догрузится, стор обновится и гард пересчитается.
+    const unverified = hasSession && me?.emailVerified === false;
+    const onVerify = segments[segments.length - 1] === 'verify';
+    const verifyEmail = String(me?.email ?? useStore.getState().pendingVerifyEmail ?? '');
     // После регистрации остаёмся на экране ввода кода из письма, пока почта не подтверждена.
-    const verifying = Boolean(useStore.getState().pendingVerifyEmail);
-    if (hasSession && inAuth && verifying) {
-      if (segments[segments.length - 1] !== 'verify') go(`/verify?email=${encodeURIComponent(String(useStore.getState().pendingVerifyEmail))}`);
-    } else if (hasSession && inAuth) go(nextPath);
-    else if (!hasSession && !inAuth && !isJoin && !isPublicDocs) go('/login');
-  }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify]);
+    const verifying = Boolean(useStore.getState().pendingVerifyEmail) || unverified;
+    if (hasSession && verifying && !isPublicDocs) {
+      if (!onVerify) go(`/verify${verifyEmail ? `?email=${encodeURIComponent(verifyEmail)}` : ''}`);
+    } else if (!hasSession && onVerify) {
+      // Вышли из аккаунта прямо с экрана подтверждения — возвращаемся на вход.
+      go('/login');
+    } else if (hasSession && inAuth) {
+      // С /verify уходим только когда почта действительно подтверждена:
+      // иначе холодный старт без /me успел бы мигнуть в приложение и обратно.
+      if (!onVerify || me?.emailVerified === true) go(nextPath);
+    } else if (!hasSession && !inAuth && !isJoin && !isPublicDocs) go('/login');
+  }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify, me?.emailVerified, me?.email]);
 
   return (
     <GestureHandlerRootView style={{ flex: 1, backgroundColor: theme.background }}>
@@ -1744,7 +1765,6 @@ export default function RootLayout() {
                 <Stack.Screen name="(app)" />
                 <Stack.Screen name="join/[token]" options={{ animation: 'slide_from_bottom', gestureEnabled: true, fullScreenGestureEnabled: false, customAnimationOnGesture: false }} />
               </Stack>
-              {!startupReady ? <FullSkeleton detailed={skeletonDetailed} /> : null}
               <ModuleAutoBanner />
               {callHostReady ? (
                 <ErrorBoundary zone="calls" compact>
@@ -1756,9 +1776,16 @@ export default function RootLayout() {
               <InAppNotifications />
               <ToastHost />
             </>
-          ) : (
-            <FullSkeleton detailed={skeletonDetailed} />
-          )}
+          ) : null}
+          {/* Экран запуска поверх всего: гейт (тема+сессия) только запускает
+              анимацию выхода, размонтирует оверлей onExited. */}
+          {!splashDone ? (
+            <LaunchSplash
+              detailed={skeletonDetailed}
+              visible={!splashExiting}
+              onExited={() => setSplashDone(true)}
+            />
+          ) : null}
         </ModuleProvider>
         </ErrorBoundary>
         </ThemeProvider>
@@ -1768,62 +1795,3 @@ export default function RootLayout() {
     </GestureHandlerRootView>
   );
 }
-
-function FullSkeleton({ detailed = false }: { detailed?: boolean }) {
-  const theme = useTheme();
-  if (detailed) {
-    // Долгое ожидание сессии (>600 мс): скелетон будущего списка чатов вместо центрального логотипа.
-    return (
-      <View style={[styles.skeletonRoot, { backgroundColor: theme.background }]}>
-        <View style={styles.skeletonInner}>
-          <View style={styles.skeletonHead}>
-            <BrandImage source={BRAND_LOGO} style={styles.skeletonLogo} accessibilityLabel="Kinto" />
-            <View style={{ flex: 1, gap: 8 }}>
-              <SkeletonBlock width="42%" height={15} radius={8} />
-              <SkeletonBlock width="26%" height={11} radius={6} />
-            </View>
-          </View>
-          <SkeletonChatList rows={8} />
-          <ActivityIndicator color={theme.accent} style={{ marginTop: 10 }} />
-        </View>
-      </View>
-    );
-  }
-  return (
-    <View style={[styles.center, { backgroundColor: theme.background }]}>
-      <MotiView
-        from={{ scale: 0.88, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={{ type: 'spring', damping: 14, stiffness: 170 }}
-        style={{ alignItems: 'center', gap: 12 }}
-      >
-        <MotiView
-          animate={{ scale: [1, 1.06, 1] }}
-          transition={{ type: 'timing', duration: 1600, repeat: Infinity, repeatReverse: true }}
-          style={{
-            width: 68,
-            height: 68,
-            borderRadius: 22,
-            overflow: 'hidden',
-          }}
-        >
-          <BrandImage source={BRAND_LOGO} style={{ width: 68, height: 68 }} accessibilityLabel="Kinto" />
-        </MotiView>
-        <Text style={{ color: theme.textPrimary, fontSize: 22, fontWeight: '800', letterSpacing: 0.3 }}>Kinto</Text>
-        <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>{APP_VERSION_LABEL}</Text>
-        <View style={{ marginTop: 8 }}>
-          <ActivityIndicator color={theme.accent} />
-        </View>
-        <Text style={{ color: theme.textDisabled, fontSize: 11 }}>Проверяем сессию…</Text>
-      </MotiView>
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
-  center: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
-  skeletonRoot: { ...StyleSheet.absoluteFillObject, alignItems: 'center', paddingHorizontal: 16, paddingTop: 24 },
-  skeletonInner: { width: '100%', maxWidth: 560, flex: 1 },
-  skeletonHead: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10 },
-  skeletonLogo: { width: 44, height: 44, borderRadius: 13 },
-});

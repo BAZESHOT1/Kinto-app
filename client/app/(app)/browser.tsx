@@ -11,9 +11,17 @@
  * а если её нет — закрывает окно.
  *
  * Веб: некоторые сайты (google.com и т.п.) запрещают встраивание
- * (X-Frame-Options/CSP frame-ancestors). Если браузер не прислал onLoad,
- * показываем дружелюбный экран «Открыть в новой вкладке» вместо ошибки;
- * кнопка «Открыть в браузере» в панели доступна всегда.
+ * (X-Frame-Options/CSP frame-ancestors). Детектировать запрет из JS нельзя:
+ * Chromium в обоих случаях (загруженный чужой сайт и его error-страница)
+ * присылает iframe onLoad, а contentDocument=null и location бросает
+ * SecurityError одинаково. Поэтому:
+ *  - если onLoad не пришёл вовсе (watchdog) — полноэкранный дружелюбный экран
+ *    с причиной и кнопками «Открыть в новой вкладке»/«Закрыть»/«Повторить»;
+ *  - если страница «загрузилась» — поверх кадра через 2.5с появляется
+ *    закрываемая подсказка «Не открывается? Сайт может запрещать показ внутри
+ *    приложения» с той же кнопкой: сырую error-страницу браузера она объясняет,
+ *    но не заменяет (доступа к чужому кадру у хоста нет).
+ * Кнопка «Открыть в браузере» в панели доступна всегда.
  */
 import React from 'react';
 import { ActivityIndicator, BackHandler, Linking, Platform, Pressable, Text, View } from 'react-native';
@@ -136,6 +144,21 @@ export default function BrowserScreen() {
   const [mountKey, setMountKey] = React.useState(0);
   const [ready, setReady] = React.useState(false);
   const [failed, setFailed] = React.useState<string | null>(null);
+  // Веб: запрет встраивания (X-Frame-Options/CSP frame-ancestors) неотличим от
+  // успешной загрузки чужого кадра из JS (см. шапку файла). Поэтому вместо
+  // мнимой «детекции» показываем поверх кадра закрываемую подсказку-выход.
+  const [hintDismissed, setHintDismissed] = React.useState(false);
+  const [hintDue, setHintDue] = React.useState(false);
+  React.useEffect(() => {
+    setHintDismissed(false);
+    setHintDue(false);
+  }, [url, mountKey]);
+  React.useEffect(() => {
+    setHintDue(false);
+    if (Platform.OS !== 'web' || !ready || failed || hintDismissed) return undefined;
+    const timer = setTimeout(() => setHintDue(true), 2500);
+    return () => clearTimeout(timer);
+  }, [ready, failed, hintDismissed, mountKey, url]);
 
   const close = React.useCallback(() => {
     if (router.canGoBack()) router.back();
@@ -263,10 +286,12 @@ export default function BrowserScreen() {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
             <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{host || 'Сайт'}</Text>
-            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>{errorText(failed)}</Text>
-            <Pressable onPress={openExternal} accessibilityRole="button" accessibilityLabel="Открыть в браузере" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
+            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>
+              {failed === 'blocked' ? (host ? `Сайт ${host} запрещает открытие внутри приложения.` : 'Сайт запрещает открытие внутри приложения.') : errorText(failed)}
+            </Text>
+            <Pressable onPress={openExternal} accessibilityRole="button" accessibilityLabel="Открыть в новой вкладке" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
               <Ionicons name="open-outline" size={17} color={theme.onAccent} />
-              <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Открыть в браузере</Text>
+              <Text style={{ color: theme.onAccent, fontWeight: '800' }}>{Platform.OS === 'web' ? 'Открыть в новой вкладке' : 'Открыть в браузере'}</Text>
             </Pressable>
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
               <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" style={({ pressed }) => ({ height: 44, paddingHorizontal: 20, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}>
@@ -283,6 +308,22 @@ export default function BrowserScreen() {
             <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{host || 'Сайт'}</Text>
             <ActivityIndicator color={theme.accent} />
+          </View>
+        ) : hintDue && !hintDismissed ? (
+          // Сайт мог запретить встраивание, но кадр «загрузился» (error-страница
+          // браузера): из JS это неотличимо от успеха. Подсказка даёт выход, не
+          // закрывая саму страницу на случай, что она просто загрузилась.
+          <View style={{ position: 'absolute', left: 10, right: 10, bottom: 10 + (shell.insets.bottom || 0), flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8, paddingLeft: 12, paddingRight: 6, borderRadius: 14, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line }}>
+            <Ionicons name="information-circle-outline" size={18} color={theme.textSecondary} />
+            <Text style={{ flex: 1, color: theme.textSecondary, fontSize: 12, lineHeight: 16 }}>
+              Не открывается? Сайт может запрещать показ внутри приложения.
+            </Text>
+            <Pressable onPress={openExternal} accessibilityRole="button" accessibilityLabel="Открыть в новой вкладке" hitSlop={6} style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 6, borderRadius: 10, opacity: pressed ? 0.6 : 1 })}>
+              <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 12 }}>Открыть в новой вкладке</Text>
+            </Pressable>
+            <Pressable onPress={() => setHintDismissed(true)} accessibilityRole="button" accessibilityLabel="Скрыть подсказку" hitSlop={8} style={({ pressed }) => ({ width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}>
+              <Ionicons name="close" size={16} color={theme.textSecondary} />
+            </Pressable>
           </View>
         ) : null}
       </View>

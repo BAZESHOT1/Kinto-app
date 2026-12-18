@@ -294,7 +294,17 @@ const infoUrlOf = (g: GroupSearchItem): string => {
 
 /* -------------------------------------------------------------- типы строк */
 
-type ChatListRow = { kind: 'section'; title: string; count?: number } | { kind: 'chat'; chat: Chat };
+/**
+ * Строки основного списка. Блок закреплённых собран из служебных строк
+ * (заголовок/«Ещё N»/подвал), чтобы он оставался частью одного FlashList:
+ * скролл, пагинация и свайпы работают как у обычных строк.
+ * `pinnedBlock` у чата включает подложку блока и кнопку открепления.
+ */
+type ChatListRow =
+  | { kind: 'pinnedHeader'; count: number }
+  | { kind: 'pinnedMore'; hidden: number; expanded: boolean }
+  | { kind: 'pinnedFooter' }
+  | { kind: 'chat'; chat: Chat; pinnedBlock?: boolean };
 
 interface SearchUser {
   id: string;
@@ -320,6 +330,16 @@ type SearchFilter = 'all' | 'people' | 'chats' | 'groups' | 'channels' | 'messag
  * Запись db остаётся источником для старых установок без зеркала (см. загрузку ниже).
  */
 const PINNED_SYNC_KEY = 'sg:pinned-chats-v1';
+
+/** Сколько закреплённых чатов видно в блоке до переключателя «Ещё N». */
+const PINNED_VISIBLE_LIMIT = 3;
+
+/**
+ * Подложка блока закреплённых: едва заметная полоса поверх фона приложения.
+ * Фиксированные rgba вместо токенов темы: нужна именно полупрозрачность -
+ * surface в тёмной теме заметно плотнее и превращал блок в карточку.
+ */
+const pinnedSurface = (dark: boolean): string => (dark ? 'rgba(255,255,255,0.045)' : 'rgba(16,24,40,0.035)');
 
 function loadPinnedSync(): Record<string, boolean> {
   try {
@@ -418,9 +438,18 @@ function messageFiltersCount(filters: MessageFilterState): number {
   return n;
 }
 
-/** Стабильный ключ основного списка чатов: секция не зависит от индекса (иначе при вставке закреплённых ключи всех строк ниже менялись и FlashList их перемонтировал). */
+/** Стабильный ключ основного списка чатов: служебные строки блока закреплённых не зависят от индекса (иначе при вставке строк ключи всех строк ниже менялись и FlashList их перемонтировал). */
 function chatListKey(r: ChatListRow): string {
-  return r.kind === 'section' ? `s:${r.title}` : r.chat.id;
+  switch (r.kind) {
+    case 'chat':
+      return r.chat.id;
+    case 'pinnedHeader':
+      return 'pinned:header';
+    case 'pinnedMore':
+      return 'pinned:more';
+    default:
+      return 'pinned:footer';
+  }
 }
 const rowKey = (r: SearchRow): string => {
   if (r.kind === 'section') return `s:${r.id ?? r.title}`;
@@ -630,6 +659,10 @@ function SwipeChatRow(props: {
   unread: number;
   pinned: boolean;
   muted: boolean;
+  /** Строка блока закреплённых: подложка блока в ChatRow. */
+  pinnedBlock?: boolean;
+  /** Открепить чат (кнопка в строке; сам колбэк даёт тактильный отклик). */
+  onUnpin?: () => void;
   open: boolean;
   onOpenChange: (id: string | null) => void;
   onTogglePin: () => void;
@@ -646,7 +679,7 @@ function SwipeChatRow(props: {
   /** Свайп завершён (release/terminate). */
   onSwipeEnd?: () => void;
 }) {
-  const { chat, title, myUsername, unread, pinned, muted, open, onOpenChange, onTogglePin, onToggleMute, onMarkRead, onArchive, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
+  const { chat, title, myUsername, unread, pinned, muted, pinnedBlock, onUnpin, open, onOpenChange, onTogglePin, onToggleMute, onMarkRead, onArchive, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
   const theme = useTheme();
   const haptics = useHaptics();
   const reduced = useEffectiveReduceMotion();
@@ -1208,6 +1241,8 @@ function SwipeChatRow(props: {
             unread={unread}
             pinned={pinned}
             muted={muted}
+            pinnedBlock={pinnedBlock}
+            onUnpin={onUnpin}
             onOpen={handleRowPress}
             onMenu={onMenu}
             swipeGesture={panGesture}
@@ -1215,6 +1250,69 @@ function SwipeChatRow(props: {
         </Reanimated.View>
       </View>
     </GestureDetector>
+  );
+}
+
+/* ------------------------------------------------- блок закреплённых */
+
+/**
+ * Заголовок блока закреплённых: маленькая uppercase-подпись вторичным цветом.
+ * Блок - не карточка: полупрозрачная полоса (pinnedSurface) и мягкий разделитель
+ * в подвале; строки внутри - обычный ChatRow с подложкой и кнопкой открепления.
+ */
+function PinnedSectionHeader({ theme, count }: { theme: ReturnType<typeof useTheme>; count: number }) {
+  return (
+    <View style={[styles.pinnedHeader, { backgroundColor: pinnedSurface(theme.dark) }]}>
+      <Ionicons name="pin" size={11} color={theme.textSecondary} />
+      <Text style={[styles.pinnedHeaderLabel, { color: theme.textSecondary }]}>Закреплённые</Text>
+      <View style={[styles.pinnedHeaderCount, { backgroundColor: theme.surfacePressed }]}>
+        <Text style={{ color: theme.textSecondary, fontSize: 10, fontWeight: '800' }}>{count}</Text>
+      </View>
+    </View>
+  );
+}
+
+/** Подвал блока: закрывает подложку нижними радиусами и отделяет её от списка. */
+function PinnedSectionFooter({ theme }: { theme: ReturnType<typeof useTheme> }) {
+  return (
+    <View style={[styles.pinnedFooter, { backgroundColor: pinnedSurface(theme.dark) }]}>
+      <View style={[styles.pinnedFooterLine, { backgroundColor: theme.line }]} />
+    </View>
+  );
+}
+
+/** «Ещё N» / «Свернуть»: разворачивает блок, когда закреплённых больше лимита. */
+function PinnedMoreRow({
+  theme,
+  hidden,
+  expanded,
+  onPress,
+}: {
+  theme: ReturnType<typeof useTheme>;
+  hidden: number;
+  expanded: boolean;
+  onPress: () => void;
+}) {
+  const haptics = useHaptics();
+  return (
+    <Pressable
+      onPress={() => {
+        haptics.tap();
+        onPress();
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={expanded ? 'Свернуть закреплённые чаты' : `Показать ещё ${hidden} закреплённых чатов`}
+      accessibilityState={{ expanded }}
+      style={({ pressed }) => [
+        styles.pinnedMore,
+        { backgroundColor: pressed ? theme.surfacePressed : pinnedSurface(theme.dark) },
+      ]}
+    >
+      <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={13} color={theme.textSecondary} />
+      <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
+        {expanded ? 'Свернуть' : `Ещё ${hidden}`}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -1445,6 +1543,8 @@ export function ChatsList() {
   const [error, setError] = useState('');
   const [busyUser, setBusyUser] = useState('');
   const [pinned, setPinned] = useState<Record<string, boolean>>(loadPinnedSync);
+  /** Блок закреплённых развёрнут: показывается, когда их больше PINNED_VISIBLE_LIMIT. */
+  const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [chatPage, setChatPage] = useState(chatsListScrollMemory.page);
   useEffect(() => {
     chatsListScrollMemory.page = chatPage;
@@ -2670,12 +2770,24 @@ export function ChatsList() {
     const sorted = [...filtered].sort((a, b) => activityOf(b) - activityOf(a));
     const pinnedList = sorted.filter((c) => isPinned(c.id));
     const restAll = sorted.filter((c) => !isPinned(c.id));
+    // Блок закреплённых: свёрнут после PINNED_VISIBLE_LIMIT, пока пользователь
+    // не раскрыл его («Ещё N»). Скрытые строки не монтируются вовсе.
+    const visiblePinned = pinnedExpanded ? pinnedList : pinnedList.slice(0, PINNED_VISIBLE_LIMIT);
     // Телеграм-подобная пагинация: сначала 30 строк, остальное по скроллу.
-    const rest = restAll.slice(0, Math.max(0, chatPage - pinnedList.length));
+    // Считаем видимые закреплённые: свёрнутый блок не должен съедать страницу.
+    const rest = restAll.slice(0, Math.max(0, chatPage - visiblePinned.length));
     const raw: ChatListRow[] = [];
     if (pinnedList.length) {
-      raw.push({ kind: 'section', title: 'Закреплённые', count: pinnedList.length });
-      pinnedList.forEach((chat) => raw.push({ kind: 'chat', chat }));
+      raw.push({ kind: 'pinnedHeader', count: pinnedList.length });
+      visiblePinned.forEach((chat) => raw.push({ kind: 'chat', chat, pinnedBlock: true }));
+      if (pinnedList.length > PINNED_VISIBLE_LIMIT) {
+        raw.push({
+          kind: 'pinnedMore',
+          hidden: pinnedList.length - visiblePinned.length,
+          expanded: pinnedExpanded,
+        });
+      }
+      raw.push({ kind: 'pinnedFooter' });
     }
     if (rest.length) {
       rest.forEach((chat) => raw.push({ kind: 'chat', chat }));
@@ -2687,9 +2799,13 @@ export function ChatsList() {
       const prev = prevCache.get(key);
       let kept: ChatListRow = row;
       if (prev && prev.kind === row.kind) {
-        if (row.kind === 'section' && prev.kind === 'section') {
-          if (prev.title === row.title && prev.count === row.count) kept = prev;
-        } else if (row.kind === 'chat' && prev.kind === 'chat' && prev.chat === row.chat) {
+        if (row.kind === 'pinnedHeader' && prev.kind === 'pinnedHeader') {
+          if (prev.count === row.count) kept = prev;
+        } else if (row.kind === 'pinnedMore' && prev.kind === 'pinnedMore') {
+          if (prev.hidden === row.hidden && prev.expanded === row.expanded) kept = prev;
+        } else if (row.kind === 'chat' && prev.kind === 'chat') {
+          if (prev.chat === row.chat && prev.pinnedBlock === row.pinnedBlock) kept = prev;
+        } else if (row.kind === 'pinnedFooter' && prev.kind === 'pinnedFooter') {
           kept = prev;
         }
       }
@@ -2698,7 +2814,7 @@ export function ChatsList() {
     });
     chatRowsCacheRef.current = nextCache;
     return rows;
-  }, [allChats, isPinned, chatPage, activeFolder, folderContextOf]);
+  }, [allChats, isPinned, chatPage, activeFolder, folderContextOf, pinnedExpanded]);
 
   // Layout-переход ячеек списка снят: анимации появления строк и переезда
   // соседей при вставке/закреплении перезапускались на каждый рециклинг
@@ -2904,12 +3020,26 @@ export function ChatsList() {
   const renderChatRowRef = useRef<(info: { item: ChatListRow; index: number }) => React.ReactElement | null>(() => null);
   // Без анимаций появления: строки и секции рисуются сразу (см. выше).
   renderChatRowRef.current = ({ item }) => {
-              if (item.kind === 'section') {
+              if (item.kind === 'pinnedHeader') {
+                return <PinnedSectionHeader theme={theme} count={item.count} />;
+              }
+              if (item.kind === 'pinnedMore') {
                 return (
-                  <Text style={[styles.sectionTitle, { color: theme.textSecondary }, wide ? null : { marginTop: 8 }]}>{item.title}</Text>
+                  <PinnedMoreRow
+                    theme={theme}
+                    hidden={item.hidden}
+                    expanded={item.expanded}
+                    onPress={() => setPinnedExpanded((v) => !v)}
+                  />
                 );
               }
+              if (item.kind === 'pinnedFooter') {
+                return <PinnedSectionFooter theme={theme} />;
+              }
               const chat = item.chat;
+              // Кнопка открепления - только у строк блока закреплённых и только
+              // вне мультивыбора (там тап по строке отмечает чат).
+              const onUnpin = item.pinnedBlock && !selecting ? () => togglePin(chat.id) : undefined;
               const content = wide || selecting ? (
                 <View style={styles.staticRow}>
                   <ChatRow
@@ -2921,6 +3051,8 @@ export function ChatsList() {
                     muted={mutedSet.has(chat.id)}
                     selecting={selecting}
                     selected={selected.has(chat.id)}
+                    pinnedBlock={item.pinnedBlock}
+                    onUnpin={onUnpin}
                     onToggleSelect={() => toggleSelect(chat.id)}
                     onMenu={(frame) => openChatMenu(chat, frame)}
                     onOpen={() => {
@@ -2938,6 +3070,8 @@ export function ChatsList() {
                   pinned={isPinned(chat.id)}
                   muted={mutedSet.has(chat.id)}
                   open={openRowId === chat.id}
+                  pinnedBlock={item.pinnedBlock}
+                  onUnpin={onUnpin}
                   onOpenChange={setOpenRowId}
                   onTogglePin={() => togglePin(chat.id)}
                   onToggleMute={() => toggleMuted(chat.id)}
@@ -4268,9 +4402,11 @@ export function ChatRow({
   selecting = false,
   selected = false,
   noWarmUp = false,
+  pinnedBlock = false,
   onToggleSelect,
   onMenu,
   onOpen,
+  onUnpin,
   swipeGesture,
 }: {
   chat: Chat;
@@ -4283,10 +4419,18 @@ export function ChatRow({
   selected?: boolean;
   /** Не подгружать чат при наведении (админка поддержки: наведение не должно вводить администратора в чат). */
   noWarmUp?: boolean;
+  /** Строка блока закреплённых: мягкая подложка блока вместо прозрачного фона. */
+  pinnedBlock?: boolean;
   onToggleSelect?: () => void;
   /** Меню чата; рамка строки в координатах окна приходит из долгого нажатия/правого клика. */
   onMenu?: (frame?: OverlayFrame) => void;
   onOpen: () => void;
+  /**
+   * Открепить чат: рисует кнопку-булавку с перечёркиванием справа. Колбэк сам
+   * даёт тактильный отклик (togglePin в ChatsList). Кнопка живёт ВНЕ
+   * GestureDetector строки, поэтому её тап не открывает чат.
+   */
+  onUnpin?: () => void;
   /**
    * Пан-жест свайпа родителя (SwipeChatRow): тап/лонгпресс строки объявляются
    * simultaneous с ним, иначе внутренний распознаватель блокировал бы начало
@@ -4506,6 +4650,9 @@ export function ChatRow({
   const pressOverlayStyle = useAnimatedStyle(() => ({ opacity: pressSV.value }));
 
   return (
+    // Оболочка: строка и кнопка открепления - соседи. Кнопка не вложена в
+    // доступный Pressable строки (иначе VoiceOver на iOS не увидел бы её).
+    <View>
     <Pressable
       onHoverIn={warmUp}
       accessibilityRole="button"
@@ -4523,7 +4670,13 @@ export function ChatRow({
             style={[
               styles.row,
               {
-                backgroundColor: selected || active ? theme.accentSoft : hovered ? theme.surface : 'transparent',
+                backgroundColor: selected || active
+                  ? theme.accentSoft
+                  : hovered
+                    ? theme.surface
+                    : pinnedBlock
+                      ? pinnedSurface(theme.dark)
+                      : 'transparent',
                 // Граница всегда 1px (прозрачная у неактивных): переключение подсветки
                 // не двигает содержимое строки.
                 borderWidth: 1,
@@ -4533,6 +4686,8 @@ export function ChatRow({
                 // Компактно только на мобильном: 54px аватар + 2×7 padding = 68px строка
                 // (было 74px при minHeight 74 и paddingVertical 10 из styles.row).
                 ...(mobileCompact ? { paddingVertical: 7, minHeight: 68 } : null),
+                // Место под кнопку открепления (30px + отступы) в блоке закреплённых.
+                ...(onUnpin ? { paddingRight: 46 } : null),
                 ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
               },
             ]}
@@ -4701,7 +4856,8 @@ export function ChatRow({
                 </Text>
               </View>
             ) : null}
-            {pinned ? <Ionicons name="pin" size={15} color={theme.textSecondary} /> : null}
+            {/* В блоке закреплённых булавку заменяет кнопка открепления справа. */}
+            {pinned && !onUnpin ? <Ionicons name="pin" size={15} color={theme.textSecondary} /> : null}
           </View>
         </View>
       </View>
@@ -4720,6 +4876,29 @@ export function ChatRow({
         </GestureDetector>
       )}
     </Pressable>
+    {/* Кнопка открепления - сосед доступного Pressable строки и GestureDetector:
+        её тап не попадает в тап-жест строки и не открывает чат. Абсолютная
+        позиция справа по центру; место под неё зарезервировано paddingRight
+        строки (onUnpin выше). */}
+    {onUnpin ? (
+      <View pointerEvents="box-none" style={styles.unpinHost}>
+        <Pressable
+          onPress={onUnpin}
+          accessibilityRole="button"
+          accessibilityLabel={`Открепить чат ${title}`}
+          accessibilityHint="Убирает чат из блока закреплённых"
+          hitSlop={8}
+          style={({ pressed }) => [
+            styles.unpinButton,
+            { backgroundColor: pressed ? theme.surfacePressed : 'transparent' },
+          ]}
+        >
+          <Ionicons name="pin-outline" size={15} color={theme.textSecondary} />
+          <View pointerEvents="none" style={[styles.unpinSlash, { backgroundColor: theme.textSecondary }]} />
+        </Pressable>
+      </View>
+    ) : null}
+    </View>
   );
 }
 
@@ -5248,6 +5427,62 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     minHeight: 42,
   },
+  /* ----- блок закреплённых: мягкая полоса, а не карточка ----- */
+  pinnedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 4,
+    marginTop: 4,
+    borderTopLeftRadius: 14,
+    borderTopRightRadius: 14,
+  },
+  pinnedHeaderLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.9,
+    textTransform: 'uppercase',
+    flexShrink: 1,
+  },
+  pinnedHeaderCount: {
+    minWidth: 17,
+    height: 17,
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pinnedMore: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    minHeight: 34,
+  },
+  pinnedFooter: {
+    height: 12,
+    marginBottom: 8,
+    borderBottomLeftRadius: 14,
+    borderBottomRightRadius: 14,
+    justifyContent: 'center',
+  },
+  pinnedFooterLine: { height: StyleSheet.hairlineWidth, marginHorizontal: 12 },
+  // Кнопка открепления: не перехватывает тапы вне своего сквиркла (box-none
+  // на хосте), тач-цель 30 + hitSlop 8 ≈ 46.
+  unpinHost: {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unpinButton: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  // Перечёркнутая булавка: диагональная черта поверх pin-outline.
+  unpinSlash: { position: 'absolute', width: 17, height: 1.5, borderRadius: 1, transform: [{ rotate: '-45deg' }] },
 });
 
 /** Маршрут /chats: на телефоне — список, на ПК список уже в левой панели, справа заглушка. */

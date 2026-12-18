@@ -97,6 +97,7 @@ export default function AppLayout() {
   const router = useRouter();
   const theme = useTheme();
   const session = useStore((s) => s.session);
+  const me = useStore((s) => s.me);
   const ready = useStore((s) => s.ready);
   const wide = useIsWide();
   // Профиль грузится здесь, а не только на экране чатов: от него зависят список чатов и пункт «Дашборд».
@@ -120,6 +121,20 @@ export default function AppLayout() {
     return () => clearTimeout(timer);
   }, [pathname, ready, session, router]);
 
+  // Почта не подтверждена: в приложение не пускаем даже по прямой ссылке.
+  // Корневой layout делает тот же редирект, здесь страховка для (app)-группы.
+  useEffect(() => {
+    if (!ready || !session || me?.emailVerified !== false) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        router.replace(`/verify${me?.email ? `?email=${encodeURIComponent(me.email)}` : ''}` as never);
+      } catch {
+        /* повторим при следующем изменении me/session */
+      }
+    }, 50);
+    return () => clearTimeout(timer);
+  }, [ready, session, me?.emailVerified, me?.email, router]);
+
   // Панель списка на ПК мемоизируем: (app)-layout перерисовывается на каждый
   // переход, а ChatsList огромен и сам подписан на свои запросы/сторы — он
   // обновится сам, когда данные изменятся. Стабильный элемент даёт React
@@ -137,6 +152,12 @@ export default function AppLayout() {
 
   if (!ready || !session) {
     // корневой layout восстанавливает сессию и выставляет ready
+    return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;
+  }
+
+  if (me?.emailVerified === false) {
+    // Редирект на /verify запускает эффект выше; стек не рисуем, чтобы
+    // не мелькали чаты под экраном подтверждения.
     return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;
   }
 

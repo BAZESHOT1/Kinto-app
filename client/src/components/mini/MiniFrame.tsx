@@ -14,6 +14,14 @@
  * onLoadError показывается только при настоящем сбое: ошибка загрузки кадра или
  * timeout ДО onLoad (на вебе это часто запрет встраивания X-Frame-Options/CSP
  * frame-ancestors — хост покажет дружелюбный экран «Открыть в новой вкладке»).
+ * Запрет встраивания ПОСЛЕ onLoad на вебе не детектируется: Chromium прислал
+ * load и для XFO/frame-ancestors error-страницы, и для обычного чужого сайта,
+ * а contentDocument=null / location → SecurityError у обоих одинаково
+ * (проверено headless Chromium). Поэтому браузерный режим считает такую
+ * страницу загруженной, а хост поверх кадра показывает подсказку-выход.
+ * CSP родителя при этом не наследуется: src - настоящая навигация, и чужой
+ * документ исполняет свои скрипты под своей CSP (наследование действует только
+ * для srcdoc/about:blank/blob/data - именно поэтому здесь НЕ используется srcdoc).
  * Вызовы onCall ограничены таймаутом 15 секунд, чтобы зависший хост-обработчик
  * не вешал приложение.
  * Веб не видит историю iframe (sandbox), поэтому controls.goBack() только шлёт
@@ -328,7 +336,9 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   return React.createElement('iframe', {
     ref,
     src: url,
-    title: 'Mini',
+    // Заголовок читается скринридером и виден в списке фреймов DevTools: в
+    // браузерном режиме это домен сайта, а не общее «Mini».
+    title: browserMode ? (() => { try { return new URL(url).host; } catch { return 'Сайт'; } })() : 'Mini',
     // MiniApp: без allow-top-navigation и allow-popups-to-escape-sandbox — приложение не может увести пользователя со страницы.
     // Browser mode: обычный сайт, поэтому popup'ы выходят из песочницы и alert/confirm работают; top-navigation по-прежнему запрещена.
     // allow-downloads: загрузки страницей (blob/data/URL, <a download>) браузер обрабатывает сам.

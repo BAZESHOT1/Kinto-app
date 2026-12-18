@@ -1,30 +1,63 @@
 /**
- * Единый экран входа/регистрации: стеклянная карточка, переключатель режимов,
- * показ пароля и сила пароля, «запомнить меня», восстановление доступа и
- * RU/EN для экранов авторизации.
+ * Единый auth-экран Kinto: вход, регистрация и восстановление пароля в одном
+ * визуальном языке (AuthScreen + AuthField + AuthButton).
+ *
+ * Логика не менялась: те же вызовы data/auth и data/api, те же переходы по
+ * сессии/verify-email. Переработана только презентация:
+ *  - иммерсивная оболочка с аврора-фоном и стеклянной карточкой;
+ *  - вход/регистрация переключаются пружинным сегментом, контент перетекает;
+ *  - восстановление пароля стало трёхшаговым (email → код → новый пароль)
+ *    с точками прогресса; API-вызовы прежние (resetRequest/resetConfirm);
+ *  - «Запомнить меня» хранит только идентификатор входа локально (сама сессия
+ *    персистится в data/api и этой настройкой не управляется);
+ *  - haptic-отклики: фокус полей, смена шага/вкладки, успех, ошибка, нажатие.
  */
 import React from 'react';
-import { Modal, Pressable, Text, TextInput, View } from 'react-native';
+import { Pressable, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { MotiView } from 'moti';
 import { useRouter } from 'expo-router';
-import { Btn } from '../Btn';
-import { AuthShell } from '../AuthShell';
 import { useTheme } from '../../theme/useTheme';
 import { useStore } from '../../state/useStore';
 import { login as doLogin, register as doRegister } from '../../data/auth';
 import * as api from '../../data/api';
 import { humanError } from '../../data/queries';
-import { APP_VERSION_LABEL } from '../../version';
+import { kv } from '../../crypto/storage';
+import { useHaptics } from '../useHaptics';
+import { AuthScreen } from './AuthScreen';
+import { AuthField } from './AuthField';
+import { AuthCodeField } from './AuthCodeField';
+import { AuthButton } from './AuthButton';
+import {
+  AuthCheckbox,
+  AuthLink,
+  AuthNote,
+  AuthReveal,
+  AuthSegmented,
+  AuthStepDots,
+  authText,
+} from './AuthControls';
+import { AuthStepContainer } from './AuthStepContainer';
+import { AuthStrengthMeter } from './AuthStrengthMeter';
 
 type Mode = 'login' | 'register';
 type Lang = 'ru' | 'en';
+type ResetStep = 1 | 2 | 3;
+type NoteTone = 'info' | 'error' | 'success';
+
+/** Идентификатор входа для «Запомнить меня» (не пароль и не сессия). */
+const REMEMBER_KEY = 'sg:auth-remember';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const USERNAME_RE = /^[a-z0-9_]{3,32}$/;
 
 const T = {
   ru: {
     login: 'Вход',
     register: 'Регистрация',
-    authTitle: 'Авторизация',
+    welcomeBack: 'С возвращением',
+    createAccount: 'Создайте аккаунт',
+    loginSubtitle: 'Войдите, чтобы продолжить в Kinto',
+    registerSubtitle: 'Пара минут — и вы в сети',
     identifier: 'Email или username',
     password: 'Пароль',
     newPassword: 'Пароль (минимум 8 символов)',
@@ -33,6 +66,7 @@ const T = {
     username: 'Username (a-z, 0-9, _)',
     displayName: 'Отображаемое имя',
     forgot: 'Забыли пароль?',
+    remember: 'Запомнить меня',
     submitLogin: 'Войти',
     submitRegister: 'Создать аккаунт',
     toRegister: 'Нет аккаунта? Регистрация',
@@ -53,11 +87,31 @@ const T = {
     needTerms: 'Примите условия, чтобы продолжить.',
     mismatch: 'Пароли не совпадают.',
     weak: 'Слишком простой пароль.',
+    rememberHint: 'Логин сохранится на этом устройстве',
+    back: 'Назад',
+    stepEmail: 'Шаг 1 · Email',
+    stepCode: 'Шаг 2 · Код',
+    stepPassword: 'Шаг 3 · Новый пароль',
+    codeSentTo: 'Код отправлен на',
+    codeSent: 'Код отправлен на email',
+    continue: 'Продолжить',
+    resendCode: 'Отправить код заново',
+    changeEmail: 'Изменить email',
+    backToLogin: 'Вернуться ко входу',
+    capsLock: 'Caps Lock включён',
+    showPassword: 'Показать пароль',
+    hidePassword: 'Скрыть пароль',
+    paste: 'Вставить из буфера',
+    codeTooShort: 'Введите код из письма.',
+    strength: ['Слишком короткий', 'Слабый', 'Средний', 'Надёжный', 'Отличный'],
   },
   en: {
     login: 'Sign in',
     register: 'Sign up',
-    authTitle: 'Authorization',
+    welcomeBack: 'Welcome back',
+    createAccount: 'Create your account',
+    loginSubtitle: 'Sign in to continue to Kinto',
+    registerSubtitle: 'A couple of minutes and you are in',
     identifier: 'Email or username',
     password: 'Password',
     newPassword: 'Password (min 8 characters)',
@@ -66,6 +120,7 @@ const T = {
     username: 'Username (a-z, 0-9, _)',
     displayName: 'Display name',
     forgot: 'Forgot password?',
+    remember: 'Remember me',
     submitLogin: 'Sign in',
     submitRegister: 'Create account',
     toRegister: 'No account? Sign up',
@@ -86,11 +141,27 @@ const T = {
     needTerms: 'Accept the terms to continue.',
     mismatch: 'Passwords do not match.',
     weak: 'Password is too weak.',
+    rememberHint: 'Your login stays on this device',
+    back: 'Back',
+    stepEmail: 'Step 1 · Email',
+    stepCode: 'Step 2 · Code',
+    stepPassword: 'Step 3 · New password',
+    codeSentTo: 'Code sent to',
+    codeSent: 'Code sent to your email',
+    continue: 'Continue',
+    resendCode: 'Resend code',
+    changeEmail: 'Change email',
+    backToLogin: 'Back to sign in',
+    capsLock: 'Caps Lock is on',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password',
+    paste: 'Paste from clipboard',
+    codeTooShort: 'Enter the code from the email.',
+    strength: ['Too short', 'Weak', 'Fair', 'Strong', 'Excellent'],
   },
 } as const;
 
-const USERNAME_RE = /^[a-z0-9_]{3,32}$/;
-
+/** 0–4, та же шкала, что была до редизайна. */
 function passwordScore(value: string): number {
   let score = 0;
   if (value.length >= 8) score += 1;
@@ -101,57 +172,50 @@ function passwordScore(value: string): number {
   return Math.min(4, score);
 }
 
-function Field({
-  label,
-  value,
-  onChangeText,
-  secure,
-  onToggleSecure,
-  ...rest
-}: {
-  label: string;
-  value: string;
-  onChangeText: (v: string) => void;
-  secure?: boolean;
-  onToggleSecure?: () => void;
-  [key: string]: unknown;
-}) {
+/** Компактный переключатель языка в шапке карточки. */
+function LocalePill({ lang, onPick }: { lang: Lang; onPick: (lang: Lang) => void }) {
   const theme = useTheme();
+  const haptics = useHaptics();
   return (
-    <View style={{ marginTop: 11 }}>
-      <Text style={{ color: theme.textSecondary, fontSize: 12, marginBottom: 6 }}>{label}</Text>
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          borderWidth: 1,
-          borderColor: theme.line,
-          borderRadius: 13,
-          backgroundColor: theme.surface,
-          minHeight: 48,
-        }}
-      >
-        <TextInput
-          value={value}
-          onChangeText={onChangeText}
-          secureTextEntry={secure}
-          placeholderTextColor={theme.textDisabled}
-          accessibilityLabel={label}
-          style={{
-            flex: 1,
-            color: theme.textPrimary,
-            paddingHorizontal: 14,
-            paddingVertical: 12,
-            fontSize: 16,
+    <View
+      style={{
+        flexDirection: 'row',
+        gap: 2,
+        backgroundColor: theme.surfacePressed,
+        borderRadius: 999,
+        padding: 3,
+      }}
+      accessibilityRole="tablist"
+    >
+      {(['ru', 'en'] as const).map((value) => (
+        <Pressable
+          key={value}
+          onPress={() => {
+            haptics.tap();
+            onPick(value);
           }}
-          {...(rest as object)}
-        />
-        {onToggleSecure ? (
-          <Pressable onPress={onToggleSecure} hitSlop={8} accessibilityRole="button" accessibilityLabel={secure ? 'Показать пароль' : 'Скрыть пароль'} style={{ paddingHorizontal: 12 }}>
-            <Ionicons name={secure ? 'eye-outline' : 'eye-off-outline'} size={19} color={theme.textSecondary} />
-          </Pressable>
-        ) : null}
-      </View>
+          accessibilityRole="tab"
+          accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
+          accessibilityState={{ selected: lang === value }}
+          hitSlop={5}
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: 999,
+            backgroundColor: lang === value ? theme.accentSoft : 'transparent',
+          }}
+        >
+          <Text
+            style={{
+              color: lang === value ? theme.accent : theme.textSecondary,
+              fontSize: 10.5,
+              fontWeight: '800',
+            }}
+          >
+            {value.toUpperCase()}
+          </Text>
+        </Pressable>
+      ))}
     </View>
   );
 }
@@ -159,6 +223,7 @@ function Field({
 export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
   const theme = useTheme();
   const router = useRouter();
+  const haptics = useHaptics();
   const locale = useStore((s) => s.locale);
   const setLocale = useStore((s) => s.setLocale);
   const lang: Lang = locale === 'en' ? 'en' : 'ru';
@@ -168,6 +233,8 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
   const [showPassword, setShowPassword] = React.useState(false);
+  const [loginDone, setLoginDone] = React.useState(false);
+  const [registerDone, setRegisterDone] = React.useState(false);
 
   const [identifier, setIdentifier] = React.useState('');
   const [password, setPassword] = React.useState('');
@@ -178,14 +245,57 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
   const [confirm, setConfirm] = React.useState('');
   const [terms, setTerms] = React.useState(false);
   const [available, setAvailable] = React.useState<boolean | null>(null);
+  const [remember, setRemember] = React.useState(true);
 
   const [resetOpen, setResetOpen] = React.useState(false);
-  const [resetStep, setResetStep] = React.useState<1 | 2>(1);
+  const [resetStep, setResetStep] = React.useState<ResetStep>(1);
   const [resetEmail, setResetEmail] = React.useState('');
   const [resetCode, setResetCode] = React.useState('');
   const [resetPassword, setResetPassword] = React.useState('');
   const [resetBusy, setResetBusy] = React.useState(false);
   const [resetNote, setResetNote] = React.useState('');
+  const [resetNoteTone, setResetNoteTone] = React.useState<NoteTone>('info');
+
+  const loginPassRef = React.useRef<TextInput>(null);
+  const regEmailRef = React.useRef<TextInput>(null);
+  const regUserRef = React.useRef<TextInput>(null);
+  const regNameRef = React.useRef<TextInput>(null);
+  const regPassRef = React.useRef<TextInput>(null);
+  const regConfirmRef = React.useRef<TextInput>(null);
+  const resetEmailRef = React.useRef<TextInput>(null);
+  const resetCodeRef = React.useRef<TextInput>(null);
+  const resetPassRef = React.useRef<TextInput>(null);
+
+  // Запоминаем только идентификатор входа: сессией управляет data/api.
+  React.useEffect(() => {
+    let alive = true;
+    void kv
+      .get(REMEMBER_KEY)
+      .then((raw) => {
+        if (!alive || !raw) return;
+        try {
+          const saved = JSON.parse(raw) as { identifier?: string };
+          if (saved.identifier) setIdentifier((cur) => cur || saved.identifier || '');
+        } catch {
+          /* старый формат/мусор — просто игнорируем */
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const persistRemember = React.useCallback(
+    (value: string) => {
+      if (remember) {
+        void kv.set(REMEMBER_KEY, JSON.stringify({ identifier: value })).catch(() => undefined);
+      } else {
+        void kv.remove(REMEMBER_KEY).catch(() => undefined);
+      }
+    },
+    [remember],
+  );
 
   // Автогенерация username из email, пока пользователь не изменил вручную.
   React.useEffect(() => {
@@ -209,17 +319,24 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
     }
   }, []);
 
+  /* ------------------------------------------------------------- handlers -- */
+
   const submitLogin = async () => {
     setError('');
+    setLoginDone(false);
     setBusy(true);
     try {
       await doLogin(identifier.trim(), password);
+      setLoginDone(true);
+      persistRemember(identifier.trim());
+      haptics.success();
       useStore.getState().pushToast({ kind: 'success', message: t.login });
       // Навигацию выполняет RootLayout по появлению сессии — один replace,
       // без гонки двух переходов (из-за неё нативный стек мог зависнуть).
     } catch (e) {
       const message = humanError(e);
       setError(message);
+      haptics.error();
       useStore.getState().pushToast({ kind: 'error', message });
     } finally {
       setBusy(false);
@@ -228,21 +345,27 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
 
   const submitRegister = async () => {
     setError('');
+    setRegisterDone(false);
     if (!terms) {
       setError(t.needTerms);
+      haptics.error();
       return;
     }
     if (password !== confirm) {
       setError(t.mismatch);
+      haptics.error();
       return;
     }
     if (password.length < 8) {
       setError(t.weak);
+      haptics.error();
       return;
     }
     setBusy(true);
     try {
       const res = await doRegister({ email, username, password, displayName: displayName || username });
+      setRegisterDone(true);
+      haptics.success();
       if (res.needEmailVerify) {
         useStore.getState().setPendingVerifyEmail(res.user.email);
         router.replace(`/verify?email=${encodeURIComponent(res.user.email)}` as never);
@@ -253,6 +376,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
     } catch (e) {
       const message = humanError(e);
       setError(message);
+      haptics.error();
       useStore.getState().pushToast({ kind: 'error', message });
     } finally {
       setBusy(false);
@@ -265,251 +389,566 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
     try {
       const res = await api.api.resetRequest(resetEmail.trim());
       setResetStep(2);
+      setResetNoteTone('success');
       setResetNote(res.devCode ? `${t.resetSent}: ${res.devCode}` : t.resetSent);
+      haptics.tap();
     } catch (e) {
+      setResetNoteTone('error');
       setResetNote(humanError(e));
+      haptics.error();
     } finally {
       setResetBusy(false);
     }
   };
 
+  const goToPasswordStep = () => {
+    if (resetCode.trim().length < 4) {
+      setResetNoteTone('error');
+      setResetNote(t.codeTooShort);
+      haptics.error();
+      return;
+    }
+    setResetNote('');
+    setResetStep(3);
+    haptics.tap();
+  };
+
+  const finishReset = () => {
+    setResetOpen(false);
+    setResetStep(1);
+    setResetCode('');
+    setResetPassword('');
+    setResetNote('');
+  };
+
   const confirmReset = async () => {
+    if (resetPassword.length < 8) {
+      setResetNoteTone('error');
+      setResetNote(t.weak);
+      haptics.error();
+      return;
+    }
     setResetBusy(true);
     setResetNote('');
     try {
       await api.api.resetConfirm(resetEmail.trim(), resetCode.trim(), resetPassword);
-      setResetOpen(false);
-      setResetStep(1);
-      setResetCode('');
-      setResetPassword('');
+      finishReset();
+      haptics.success();
       useStore.getState().pushToast({ kind: 'success', message: t.resetDone });
     } catch (e) {
+      setResetNoteTone('error');
       setResetNote(humanError(e));
+      haptics.error();
     } finally {
       setResetBusy(false);
     }
   };
 
+  const closeReset = () => {
+    finishReset();
+    haptics.tap();
+  };
+
+  const openReset = () => {
+    setResetEmail(identifier.includes('@') ? identifier : '');
+    setResetStep(1);
+    setResetNote('');
+    setResetNoteTone('info');
+    setResetOpen(true);
+    setError('');
+    haptics.tap();
+  };
+
+  const resetBack = () => {
+    haptics.tap();
+    if (resetStep === 1) {
+      finishReset();
+      return;
+    }
+    setResetStep((s) => (s === 3 ? 2 : 1));
+  };
+
+  /* ------------------------------------------------------------ derived --- */
+
   const score = passwordScore(password);
-  const strengthColor = score >= 4 ? theme.success : score >= 3 ? theme.warning : theme.danger;
   const loginValid = identifier.trim().length >= 3 && password.length > 0;
   const registerValid =
-    /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim()) &&
+    EMAIL_RE.test(email.trim()) &&
     USERNAME_RE.test(username) &&
     available !== false &&
     password.length >= 8 &&
     confirm === password &&
     terms;
+  const resetEmailValid = EMAIL_RE.test(resetEmail.trim());
+  const resetCodeValid = resetCode.trim().length >= 4;
+  const resetPasswordValid = resetPassword.length >= 8;
+  const stepKey = resetOpen ? `reset-${resetStep}` : mode;
+
+  /* ---------------------------------------------------------------- ui ---- */
 
   return (
-    <AuthShell maxWidth={470}>
-      <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between' }}>
-        <View>
-          <Text style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 24, letterSpacing: 0.2 }}>Kinto</Text>
-          <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 14, marginTop: 2 }}>
-            {mode === 'login' ? t.authTitle : t.register}
-          </Text>
-        </View>
-        <View style={{ flexDirection: 'row', gap: 3, backgroundColor: theme.surfacePressed, borderRadius: 999, padding: 3 }}>
-          {(['ru', 'en'] as const).map((value) => (
-            <Pressable
-              key={value}
-              onPress={() => setLocale(value)}
-              accessibilityRole="button"
-              accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
-              accessibilityState={{ selected: lang === value }}
-              style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999, backgroundColor: lang === value ? theme.accentSoft : 'transparent' }}
-            >
-              <Text style={{ color: lang === value ? theme.accent : theme.textSecondary, fontSize: 10.5, fontWeight: '800' }}>
-                {value.toUpperCase()}
+    <AuthScreen maxWidth={470}>
+      {/* Шапка карточки */}
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 12 }}>
+        <View style={{ flex: 1 }}>
+          {resetOpen ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <Pressable
+                onPress={resetBack}
+                accessibilityRole="button"
+                accessibilityLabel={t.back}
+                hitSlop={8}
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 12,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: theme.surfacePressed,
+                }}
+              >
+                <Ionicons name="chevron-back" size={19} color={theme.textPrimary} />
+              </Pressable>
+              <View style={{ flex: 1 }}>
+                <Text accessibilityRole="header" style={[authText.title, { color: theme.textPrimary }]}>
+                  {t.resetTitle}
+                </Text>
+                <Text style={[authText.subtitle, { color: theme.textSecondary }]}>
+                  {[t.stepEmail, t.stepCode, t.stepPassword][resetStep - 1]}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <>
+              <Text accessibilityRole="header" style={[authText.title, { color: theme.textPrimary }]}>
+                {mode === 'login' ? t.welcomeBack : t.createAccount}
               </Text>
-            </Pressable>
-          ))}
+              <Text style={[authText.subtitle, { color: theme.textSecondary }]}>
+                {mode === 'login' ? t.loginSubtitle : t.registerSubtitle}
+              </Text>
+            </>
+          )}
         </View>
+        {!resetOpen ? <LocalePill lang={lang} onPick={setLocale} /> : null}
       </View>
 
-      <View style={{ height: 10 }} />
-
-      <View style={{ flexDirection: 'row', backgroundColor: theme.surfacePressed, borderRadius: 14, padding: 3, marginBottom: 4 }}>
-        {(['login', 'register'] as const).map((value) => (
-          <Pressable
-            key={value}
-            onPress={() => {
+      {/* Точки прогресса восстановления / переключатель входа и регистрации */}
+      {resetOpen ? (
+        <View style={{ alignItems: 'center', marginTop: 16, marginBottom: 6 }}>
+          <AuthStepDots
+            count={3}
+            active={resetStep - 1}
+            accessibilityLabel={
+              lang === 'en' ? `Step ${resetStep} of 3` : `Шаг ${resetStep} из 3`
+            }
+          />
+        </View>
+      ) : (
+        <View style={{ marginTop: 16 }}>
+          <AuthSegmented
+            options={[
+              { value: 'login', label: t.login },
+              { value: 'register', label: t.register },
+            ]}
+            value={mode}
+            onChange={(value) => {
+              haptics.tap();
               setMode(value);
               setError('');
             }}
-            accessibilityRole="tab"
-            accessibilityLabel={value === 'login' ? t.login : t.register}
-            accessibilityState={{ selected: mode === value }}
-            style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 11, backgroundColor: mode === value ? theme.surfaceElevated : 'transparent' }}
-          >
-            <Text style={{ color: mode === value ? theme.textPrimary : theme.textSecondary, fontSize: 13, fontWeight: '700' }}>
-              {value === 'login' ? t.login : t.register}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
+          />
+        </View>
+      )}
 
-      <MotiView
-        key={mode}
-        from={{ opacity: 0, translateY: 8 }}
-        animate={{ opacity: 1, translateY: 0 }}
-        transition={{ type: 'timing', duration: 180 }}
-      >
-        {mode === 'login' ? (
+      <View style={{ height: 14 }} />
+
+      <AuthStepContainer stepKey={stepKey}>
+        {resetOpen ? (
+          resetStep === 1 ? (
+            <>
+              <AuthReveal index={0}>
+                <Text style={[authText.step, { color: theme.textSecondary, marginBottom: 12 }]}>
+                  {t.resetEmail}
+                </Text>
+              </AuthReveal>
+              <AuthReveal index={1}>
+                <AuthField
+                  ref={resetEmailRef}
+                  label={t.email}
+                  value={resetEmail}
+                  onChangeText={setResetEmail}
+                  icon="mail-outline"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="email"
+                  textContentType="emailAddress"
+                  keyboardType="email-address"
+                  inputMode="email"
+                  returnKeyType="send"
+                  onSubmitEditing={() => {
+                    if (resetEmailValid) void sendReset();
+                  }}
+                  secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+                />
+              </AuthReveal>
+              {resetNote ? <AuthNote tone={resetNoteTone} message={resetNote} /> : null}
+              <AuthReveal index={2}>
+                <AuthButton
+                  title={t.sendCode}
+                  loading={resetBusy}
+                  disabled={!resetEmailValid}
+                  onPress={() => void sendReset()}
+                  style={{ marginTop: 16 }}
+                />
+              </AuthReveal>
+              <AuthReveal index={3}>
+                <AuthLink
+                  text={t.backToLogin}
+                  onPress={closeReset}
+                  centered
+                  style={{ marginTop: 16 }}
+                />
+              </AuthReveal>
+            </>
+          ) : resetStep === 2 ? (
+            <>
+              <AuthReveal index={0}>
+                <Text style={[authText.step, { color: theme.textSecondary, marginBottom: 12 }]}>
+                  {t.codeSentTo} <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>{resetEmail}</Text>
+                </Text>
+              </AuthReveal>
+              <AuthReveal index={1}>
+                <AuthCodeField
+                  ref={resetCodeRef}
+                  label={t.resetCode}
+                  value={resetCode}
+                  onChangeText={setResetCode}
+                  pasteLabel={t.paste}
+                  onSubmitEditing={goToPasswordStep}
+                />
+              </AuthReveal>
+              {resetNote ? <AuthNote tone={resetNoteTone} message={resetNote} /> : null}
+              <AuthReveal index={2}>
+                <AuthButton
+                  title={t.continue}
+                  disabled={!resetCodeValid}
+                  onPress={goToPasswordStep}
+                  style={{ marginTop: 16 }}
+                />
+              </AuthReveal>
+              <AuthReveal index={3}>
+                <View style={{ alignItems: 'center', gap: 12, marginTop: 16 }}>
+                  <AuthLink
+                    text={t.resendCode}
+                    onPress={() => void sendReset()}
+                    disabled={resetBusy}
+                  />
+                  <AuthLink
+                    text={t.changeEmail}
+                    muted
+                    onPress={() => {
+                      haptics.tap();
+                      setResetStep(1);
+                      setResetNote('');
+                    }}
+                  />
+                </View>
+              </AuthReveal>
+            </>
+          ) : (
+            <>
+              <AuthReveal index={0}>
+                <Text style={[authText.step, { color: theme.textSecondary, marginBottom: 12 }]}>
+                  {t.resetNew}
+                </Text>
+              </AuthReveal>
+              <AuthReveal index={1}>
+                <AuthField
+                  ref={resetPassRef}
+                  label={t.newPassword}
+                  value={resetPassword}
+                  onChangeText={setResetPassword}
+                  icon="lock-closed-outline"
+                  secure={!showPassword}
+                  passwordVisible={showPassword}
+                  onToggleSecure={() => setShowPassword((v) => !v)}
+                  secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+                  capsLockLabel={t.capsLock}
+                  autoComplete="new-password"
+                  textContentType="newPassword"
+                  returnKeyType="done"
+                  onSubmitEditing={() => {
+                    if (resetPasswordValid) void confirmReset();
+                  }}
+                />
+              </AuthReveal>
+              {resetPassword ? (
+                <AuthStrengthMeter score={passwordScore(resetPassword)} label={t.strength[passwordScore(resetPassword)]} />
+              ) : null}
+              {resetNote ? <AuthNote tone={resetNoteTone} message={resetNote} /> : null}
+              <AuthReveal index={2}>
+                <AuthButton
+                  title={t.savePassword}
+                  loading={resetBusy}
+                  disabled={!resetPasswordValid}
+                  onPress={() => void confirmReset()}
+                  style={{ marginTop: 16 }}
+                />
+              </AuthReveal>
+              <AuthReveal index={3}>
+                <AuthLink
+                  text={t.changeEmail}
+                  muted
+                  centered
+                  onPress={() => {
+                    haptics.tap();
+                    setResetStep(2);
+                  }}
+                  style={{ marginTop: 16 }}
+                />
+              </AuthReveal>
+            </>
+          )
+        ) : mode === 'login' ? (
           <>
-            <Field
-              label={t.identifier}
-              value={identifier}
-              onChangeText={setIdentifier}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="username"
-              textContentType="username"
-              inputMode="email"
-            />
-            <Field
-              label={t.password}
-              value={password}
-              onChangeText={setPassword}
-              secure={!showPassword}
-              onToggleSecure={() => setShowPassword((v) => !v)}
-              autoComplete="current-password"
-              textContentType="password"
-            />
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', marginTop: 12 }}>
-              <Pressable onPress={() => { setResetEmail(identifier.includes('@') ? identifier : ''); setResetOpen(true); }} hitSlop={6} accessibilityRole="button" accessibilityLabel={t.forgot}>
-                <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>{t.forgot}</Text>
-              </Pressable>
-            </View>
-            {error ? <Text style={{ color: theme.danger, fontSize: 12.5, marginTop: 10 }}>{error}</Text> : null}
-            <View style={{ marginTop: 16 }}>
-              <Btn title={t.submitLogin} loading={busy} disabled={!loginValid} onPress={() => void submitLogin()} />
-            </View>
-            <Pressable onPress={() => { setMode('register'); setError(''); }} accessibilityRole="button" accessibilityLabel={t.toRegister} style={{ marginTop: 14, alignItems: 'center' }}>
-              <Text style={{ color: theme.accent, fontSize: 13.5 }}>{t.toRegister}</Text>
-            </Pressable>
+            <AuthReveal index={0}>
+              <AuthField
+                label={t.identifier}
+                value={identifier}
+                onChangeText={(v) => {
+                  setIdentifier(v);
+                  setError('');
+                }}
+                icon="at-outline"
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="username"
+                textContentType="username"
+                inputMode="email"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => loginPassRef.current?.focus()}
+                secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+              />
+            </AuthReveal>
+            <AuthReveal index={1}>
+              <AuthField
+                ref={loginPassRef}
+                label={t.password}
+                value={password}
+                onChangeText={(v) => {
+                  setPassword(v);
+                  setError('');
+                }}
+                icon="lock-closed-outline"
+                secure={!showPassword}
+                passwordVisible={showPassword}
+                onToggleSecure={() => setShowPassword((v) => !v)}
+                secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+                capsLockLabel={t.capsLock}
+                autoComplete="current-password"
+                textContentType="password"
+                returnKeyType="go"
+                onSubmitEditing={() => {
+                  if (loginValid) void submitLogin();
+                }}
+                containerStyle={{ marginTop: 12 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={2}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginTop: 14,
+                  marginBottom: 4,
+                }}
+              >
+                <AuthCheckbox
+                  checked={remember}
+                  onToggle={() => setRemember((v) => !v)}
+                  label={t.remember}
+                  accessibilityLabel={`${t.remember}. ${t.rememberHint}`}
+                  style={{ flexShrink: 1 }}
+                />
+                <AuthLink text={t.forgot} onPress={openReset} accessibilityLabel={t.forgot} />
+              </View>
+            </AuthReveal>
+            {error ? <AuthNote tone="error" message={error} /> : null}
+            <AuthReveal index={3}>
+              <AuthButton
+                title={t.submitLogin}
+                loading={busy}
+                success={loginDone}
+                disabled={!loginValid}
+                onPress={() => void submitLogin()}
+                style={{ marginTop: 16 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={4}>
+              <View style={{ alignItems: 'center', marginTop: 16 }}>
+                <AuthLink
+                  text={t.toRegister}
+                  centered
+                  onPress={() => {
+                    setMode('register');
+                    setError('');
+                  }}
+                />
+              </View>
+            </AuthReveal>
           </>
         ) : (
           <>
-            <Field
-              label={t.email}
-              value={email}
-              onChangeText={setEmail}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="email"
-              inputMode="email"
-              keyboardType="email-address"
-            />
-            <Field
-              label={t.username}
-              value={username}
-              onChangeText={(v) => {
-                setUsernameTouched(true);
-                setUsername(v.toLowerCase().replace(/\s/g, ''));
-                void checkName(v);
-              }}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            {available !== null ? (
-              <Text style={{ color: available ? theme.success : theme.danger, fontSize: 11.5, marginTop: 4 }}>
-                {available ? t.freeName : t.busyName}
-              </Text>
-            ) : (
-              <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginTop: 4 }}>{t.nameHint}</Text>
-            )}
-            <Field label={t.displayName} value={displayName} onChangeText={setDisplayName} autoComplete="name" />
-            <Field
-              label={t.newPassword}
-              value={password}
-              onChangeText={setPassword}
-              secure={!showPassword}
-              onToggleSecure={() => setShowPassword((v) => !v)}
-              autoComplete="new-password"
-              textContentType="newPassword"
-            />
+            <AuthReveal index={0}>
+              <AuthField
+                ref={regEmailRef}
+                label={t.email}
+                value={email}
+                onChangeText={(v) => {
+                  setEmail(v);
+                  setError('');
+                }}
+                icon="mail-outline"
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="email"
+                textContentType="emailAddress"
+                keyboardType="email-address"
+                inputMode="email"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => regUserRef.current?.focus()}
+              />
+            </AuthReveal>
+            <AuthReveal index={1}>
+              <AuthField
+                ref={regUserRef}
+                label={t.username}
+                value={username}
+                onChangeText={(v) => {
+                  setUsernameTouched(true);
+                  setUsername(v.toLowerCase().replace(/\s/g, ''));
+                  setError('');
+                  void checkName(v);
+                }}
+                icon="person-outline"
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="username-new"
+                textContentType="username"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => regNameRef.current?.focus()}
+                success={available === true}
+                hint={available === null ? t.nameHint : available ? t.freeName : t.busyName}
+                hintTone={available === true ? 'success' : available === false ? 'danger' : 'muted'}
+                containerStyle={{ marginTop: 12 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={2}>
+              <AuthField
+                ref={regNameRef}
+                label={t.displayName}
+                value={displayName}
+                onChangeText={setDisplayName}
+                icon="id-card-outline"
+                autoComplete="name"
+                textContentType="name"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => regPassRef.current?.focus()}
+                containerStyle={{ marginTop: 12 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={3}>
+              <AuthField
+                ref={regPassRef}
+                label={t.newPassword}
+                value={password}
+                onChangeText={(v) => {
+                  setPassword(v);
+                  setError('');
+                }}
+                icon="lock-closed-outline"
+                secure={!showPassword}
+                passwordVisible={showPassword}
+                onToggleSecure={() => setShowPassword((v) => !v)}
+                secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+                capsLockLabel={t.capsLock}
+                autoComplete="new-password"
+                textContentType="newPassword"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => regConfirmRef.current?.focus()}
+                containerStyle={{ marginTop: 12 }}
+              />
+            </AuthReveal>
             {password ? (
-              <View style={{ flexDirection: 'row', gap: 4, marginTop: 6 }}>
-                {[1, 2, 3, 4].map((n) => (
-                  <View key={n} style={{ flex: 1, height: 3, borderRadius: 999, backgroundColor: score >= n ? strengthColor : theme.surfacePressed }} />
-                ))}
-              </View>
+              <AuthStrengthMeter score={score} label={t.strength[score]} />
             ) : null}
-            <Field
-              label={t.confirm}
-              value={confirm}
-              onChangeText={setConfirm}
-              secure={!showPassword}
-              onToggleSecure={() => setShowPassword((v) => !v)}
-              autoComplete="new-password"
-              textContentType="newPassword"
-            />
-            <Pressable
-              onPress={() => setTerms((v) => !v)}
-              accessibilityRole="checkbox"
-              accessibilityLabel={t.terms}
-              accessibilityState={{ checked: terms }}
-              style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginTop: 13 }}
-            >
-              <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1.5, borderColor: terms ? theme.accent : theme.line, backgroundColor: terms ? theme.accent : 'transparent', alignItems: 'center', justifyContent: 'center' }}>
-                {terms ? <Ionicons name="checkmark" size={14} color={theme.onAccent} /> : null}
+            <AuthReveal index={4}>
+              <AuthField
+                ref={regConfirmRef}
+                label={t.confirm}
+                value={confirm}
+                onChangeText={setConfirm}
+                icon="shield-checkmark-outline"
+                secure={!showPassword}
+                passwordVisible={showPassword}
+                onToggleSecure={() => setShowPassword((v) => !v)}
+                secureToggleLabel={{ show: t.showPassword, hide: t.hidePassword }}
+                capsLockLabel={t.capsLock}
+                autoComplete="new-password"
+                textContentType="newPassword"
+                returnKeyType="go"
+                onSubmitEditing={() => {
+                  if (registerValid) void submitRegister();
+                }}
+                error={
+                  password.length > 0 && confirm.length >= password.length && confirm !== password
+                    ? t.mismatch
+                    : null
+                }
+                containerStyle={{ marginTop: 12 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={5}>
+              <AuthCheckbox
+                checked={terms}
+                onToggle={() => setTerms((v) => !v)}
+                label={t.terms}
+                style={{ marginTop: 14 }}
+              />
+            </AuthReveal>
+            {error ? <AuthNote tone="error" message={error} /> : null}
+            <AuthReveal index={6}>
+              <AuthButton
+                title={t.submitRegister}
+                loading={busy}
+                success={registerDone}
+                disabled={!registerValid}
+                onPress={() => void submitRegister()}
+                style={{ marginTop: 16 }}
+              />
+            </AuthReveal>
+            <AuthReveal index={7}>
+              <View style={{ alignItems: 'center', marginTop: 16 }}>
+                <AuthLink
+                  text={t.toLogin}
+                  centered
+                  onPress={() => {
+                    setMode('login');
+                    setError('');
+                  }}
+                />
               </View>
-              <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 17, flex: 1 }}>{t.terms}</Text>
-            </Pressable>
-            {error ? <Text style={{ color: theme.danger, fontSize: 12.5, marginTop: 10 }}>{error}</Text> : null}
-            <View style={{ marginTop: 15 }}>
-              <Btn title={t.submitRegister} loading={busy} disabled={!registerValid} onPress={() => void submitRegister()} />
-            </View>
-            <Pressable onPress={() => { setMode('login'); setError(''); }} accessibilityRole="button" accessibilityLabel={t.toLogin} style={{ marginTop: 14, alignItems: 'center' }}>
-              <Text style={{ color: theme.accent, fontSize: 13.5 }}>{t.toLogin}</Text>
-            </Pressable>
+            </AuthReveal>
           </>
         )}
-      </MotiView>
-
-      <Text style={{ color: theme.textDisabled, fontSize: 10.5, textAlign: 'center', marginTop: 16 }}>
-        {APP_VERSION_LABEL}
-      </Text>
-
-      <Modal visible={resetOpen} transparent animationType="fade" onRequestClose={() => setResetOpen(false)}>
-        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 }} onPress={() => setResetOpen(false)} accessibilityLabel="Закрыть восстановление доступа">
-          <Pressable
-            onPress={(e) => e.stopPropagation()}
-            style={{ backgroundColor: theme.surfaceElevated, borderColor: theme.line, borderWidth: 1, borderRadius: 18, padding: 16 }}
-          >
-            <Text style={{ color: theme.textPrimary, fontSize: 16, fontWeight: '800' }}>{t.resetTitle}</Text>
-            {resetStep === 1 ? (
-              <>
-                <Text style={{ color: theme.textSecondary, fontSize: 12.5, marginTop: 6, marginBottom: 8 }}>{t.resetEmail}</Text>
-                <Field label={t.email} value={resetEmail} onChangeText={setResetEmail} autoCapitalize="none" keyboardType="email-address" />
-                {resetNote ? <Text style={{ color: theme.warning, fontSize: 12, marginTop: 8 }}>{resetNote}</Text> : null}
-                <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
-                  <View style={{ flex: 1 }}><Btn title={t.cancel} variant="ghost" size="s" onPress={() => setResetOpen(false)} /></View>
-                  <View style={{ flex: 1 }}><Btn title={t.sendCode} size="s" loading={resetBusy} onPress={() => void sendReset()} /></View>
-                </View>
-              </>
-            ) : (
-              <>
-                {resetNote ? <Text style={{ color: theme.success, fontSize: 12, marginTop: 6, marginBottom: 4 }}>{resetNote}</Text> : null}
-                <Field label={t.resetCode} value={resetCode} onChangeText={setResetCode} keyboardType="number-pad" />
-                <Field
-                  label={t.resetNew}
-                  value={resetPassword}
-                  onChangeText={setResetPassword}
-                  secure={!showPassword}
-                  onToggleSecure={() => setShowPassword((v) => !v)}
-                />
-                <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
-                  <View style={{ flex: 1 }}><Btn title={t.cancel} variant="ghost" size="s" onPress={() => setResetOpen(false)} /></View>
-                  <View style={{ flex: 1 }}><Btn title={t.savePassword} size="s" loading={resetBusy} onPress={() => void confirmReset()} /></View>
-                </View>
-              </>
-            )}
-          </Pressable>
-        </Pressable>
-      </Modal>
-    </AuthShell>
+      </AuthStepContainer>
+    </AuthScreen>
   );
 }
