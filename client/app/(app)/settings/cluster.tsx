@@ -93,6 +93,36 @@ const DB_STATE: Record<string, string> = {
   unknown: 'неизвестно',
 };
 
+/** ISO-код страны -> эмодзи-флаг (региональные индикаторы). Пусто, если код неверный. */
+function flagEmoji(countryCode?: string | null): string {
+  const code = (countryCode ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return '';
+  return String.fromCodePoint(...Array.from(code, (ch) => 0x1f1e6 + ch.charCodeAt(0) - 65));
+}
+
+/** Подпись локации: флаг + город (или страна). Неизвестная локация - пустая строка. */
+function locationText(location?: FleetServerStatus['location']): string {
+  if (!location) return '';
+  const flag = flagEmoji(location.countryCode);
+  const label = location.city?.trim() || location.country?.trim() || '';
+  if (label) return flag ? `${flag} ${label}` : label;
+  return flag;
+}
+
+/** Маленький чип локации: флаг и город, без IP и домена. */
+function LocationChip({ location }: { location?: FleetServerStatus['location'] }) {
+  const theme = useTheme();
+  const text = locationText(location);
+  if (!text) return null;
+  return (
+    <View style={[styles.locationChip, { backgroundColor: theme.surfacePressed }]}>
+      <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 9.5, fontWeight: '800', letterSpacing: 0.3 }}>
+        {text}
+      </Text>
+    </View>
+  );
+}
+
 function dbTone(server: FleetServerStatus): Tone {
   if (!server.db) return 'idle';
   if (server.db.state === 'lagging') return 'warn';
@@ -184,9 +214,12 @@ function ServerCard({ server }: { server: FleetServerStatus }) {
     <GlassCard style={styles.card}>
       <View style={styles.cardHead}>
         <View style={[styles.dot, { backgroundColor: toneColor(theme, stateTone(server)) }]} />
-        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800', flex: 1 }}>
-          {server.label}
-        </Text>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 15, fontWeight: '800' }}>
+            {server.label}
+          </Text>
+          <LocationChip location={server.location} />
+        </View>
         {server.current ? (
           <View style={[styles.roleChip, { backgroundColor: theme.accentSoft }]}>
             <Text style={{ color: theme.accent, fontSize: 9.5, fontWeight: '800', letterSpacing: 0.4 }}>
@@ -245,6 +278,8 @@ function ServerCard({ server }: { server: FleetServerStatus }) {
 
 function SessionCard({ data }: { data: FleetStatus }) {
   const current = data.session?.current ?? data.servers.find((s) => s.current)?.label ?? 'Сервер 1';
+  const currentServer = data.servers.find((s) => s.current) ?? data.servers.find((s) => s.label === current) ?? null;
+  const currentLocation = locationText(currentServer?.location);
   const total = data.servers.length;
   // Старый Hub мог не прислать access: честно выводим его из статусов серверов.
   const available = data.access?.available ?? data.servers.filter((s) => s.hub.online === true && s.state !== 'warn').map((s) => s.label);
@@ -259,7 +294,7 @@ function SessionCard({ data }: { data: FleetStatus }) {
         title="Ваш сервер"
         subtitle="Обслуживает текущую сессию"
         tone="ok"
-        value={current}
+        value={currentLocation ? `${current} · ${currentLocation}` : current}
       />
       <SettingsDivider />
       <FleetRow
@@ -537,6 +572,7 @@ const styles = StyleSheet.create({
   valueWrap: { flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '58%' },
   dot: { width: 9, height: 9, borderRadius: 4.5 },
   roleChip: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 },
+  locationChip: { borderRadius: 999, paddingHorizontal: 7, paddingVertical: 1.5, alignSelf: 'flex-start', marginTop: 3, maxWidth: 150 },
   state: { alignItems: 'center', gap: 7, padding: 18 },
   retry: {
     flexDirection: 'row',

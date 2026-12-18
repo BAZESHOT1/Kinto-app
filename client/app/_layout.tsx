@@ -616,6 +616,9 @@ function RealtimeBridge() {
           } else if (event.type === 'koin_balance') {
             // Баланс изменился (чек активирован/возвращён): кошелёк перечитает снимок.
             void qc.invalidateQueries({ queryKey: ['koin'] });
+          } else if (event.type === 'role_changed') {
+            // Админ сменил роль аккаунту: обновляем /me, чтобы права применились без перезахода.
+            void qc.invalidateQueries({ queryKey: ['me'] });
           } else if (
             event.type === 'comment_added' ||
             event.type === 'comment_deleted' ||
@@ -742,6 +745,19 @@ function RealtimeBridge() {
           } else if (event.type === 'account_suspended' || event.type === 'account_restored') {
             useStore.setState({ accountSuspended: event.type === 'account_suspended' } as never);
             void qc.invalidateQueries({ queryKey: ['me'] });
+          } else if (event.type === 'session_revoked') {
+            // Сеанс отозван (пользователем с другого устройства или админом).
+            // Список сеансов устарел в любом случае; если отозвано именно это
+            // устройство (deviceId = null - все), немедленно выходим.
+            void qc.invalidateQueries({ queryKey: ['me-sessions'] });
+            void qc.invalidateQueries({ queryKey: ['devices'] });
+            const current = getSession();
+            const target = typeof event.deviceId === 'string' ? event.deviceId : null;
+            if (current && (!target || target === current.deviceId)) {
+              useStore.getState().pushToast({ kind: 'info', message: 'Сеанс завершён. Войдите снова.' });
+              void setSession(null);
+              useStore.getState().setSession(null);
+            }
           } else if (event.type === 'chat_updated') {
             const chatId = typeof event.chatId === 'string' ? event.chatId : '';
             if (event.chat && typeof event.chat === 'object' && chatId) {

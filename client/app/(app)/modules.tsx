@@ -275,8 +275,9 @@ export default function KmeshHomeScreen() {
   if (tab === 'map') {
     return (
       <SettingsPage title="kMesh" fullBleed>
-        <View style={{ flex: 1, paddingHorizontal: 12, paddingTop: 10 }}>
-          {tabBar}
+        <View style={{ flex: 1, paddingTop: 10 }}>
+          <View style={{ paddingHorizontal: 12 }}>{tabBar}</View>
+          {/* Карта занимает всю ширину: фильтры и карточки внутри GeoMapPanel уже с отступами. */}
           <View style={{ flex: 1 }}><GeoMapPanel /></View>
         </View>
       </SettingsPage>

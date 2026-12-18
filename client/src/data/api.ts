@@ -1704,6 +1704,33 @@ export interface DeviceKeyRow {
   wrappedKey: string;
 }
 
+/** Активный сеанс аккаунта: устройство с живым refresh-токеном (GET /v1/me/sessions). */
+export interface AccountSession {
+  /** id устройства; он же используется для отзыва сеанса. */
+  id: string;
+  deviceName: string;
+  platform: string;
+  /** IP последнего использования (в UI маскируется). */
+  ip: string;
+  userAgent: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  /** Сеанс, с которого сделан текущий запрос. */
+  current: boolean;
+}
+
+/** Запись журнала входов (GET /v1/me/login-history). */
+export interface LoginEvent {
+  id: string;
+  at: string;
+  ip: string;
+  userAgent: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  method: 'password' | 'token';
+}
+
 export interface MissingKeyDevice {
   device_id: string;
   user_id: string;
@@ -2061,6 +2088,38 @@ export interface MiniLaunch {
   expiresIn: number;
   /** Deep-link параметр запуска (Hub может вернуть эхом из запроса launch). */
   startParam?: string;
+}
+/** Аналитика MiniApp для кабинета разработчика: только обезличенные агрегаты. */
+export interface MiniAnalyticsDay {
+  day: string;
+  launches: number;
+  users: number;
+  errors: number;
+}
+export interface MiniAnalytics {
+  app: { id: string; name: string };
+  days: number;
+  series: MiniAnalyticsDay[];
+  totals: {
+    launches: number;
+    errors: number;
+    /** Уникальные пользователи за период. */
+    users: number;
+    avgLaunchesPerDay: number;
+    avgUsersPerDay: number;
+  };
+  /** DAU (сегодня) и WAU (последние 7 дней). */
+  active: { dau: number; wau: number };
+  topErrors: { code: string; count: number }[];
+  consent: { granted: { scope: string; users: number }[]; denied: { scope: string; users: number }[] };
+}
+/** Сводка за 7 дней по одному приложению (для списка кабинета). */
+export interface MiniAnalyticsSummary {
+  id: string;
+  name: string;
+  launches7d: number;
+  users7d: number;
+  errors7d: number;
 }
 
 /* ---- боты: типы и защитные нормализаторы (контракт Hub может ещё дополняться) ---- */
@@ -2505,6 +2564,12 @@ export interface FleetServerStatus {
     db: boolean;
     builder: boolean | null;
   };
+  /** Город и код страны сервера; IP/домена здесь нет. null/undefined - неизвестно. */
+  location?: {
+    city: string;
+    countryCode: string;
+    country?: string;
+  } | null;
   /** Только detail=1 у админа: реальные адреса Hub и Patroni. */
   address?: { hub: string; patroni: string };
 }
@@ -2736,6 +2801,19 @@ export const api = {
       headers: { authorization: `Bearer ${token}` },
     }),
   revokeDevice: (id: string) => req(`/v1/me/devices/${id}`, { method: 'DELETE' }),
+  /* ---- устройства и сеансы ---- */
+  listSessions: () => req<{ sessions: AccountSession[] }>('/v1/me/sessions'),
+  revokeSession: (id: string) =>
+    req<{ ok: true; revoked: number; tokens: number }>(`/v1/me/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  /** exceptCurrent=true (по умолчанию) оставляет текущее устройство. */
+  revokeOtherSessions: (exceptCurrent = true) =>
+    req<{ ok: true; revoked: number }>('/v1/me/sessions/revoke-all', {
+      method: 'POST',
+      body: JSON.stringify({ exceptCurrent }),
+    }),
+  loginHistory: (limit = 20) => req<{ events: LoginEvent[] }>(`/v1/me/login-history?limit=${limit}`),
   /** Удаление аккаунта; пароль подтверждает необратимое действие. */
   deleteAccount: (password: string) =>
     req<{ ok: true }>('/v1/me', { method: 'DELETE', body: JSON.stringify({ password }) }),
@@ -3124,6 +3202,17 @@ export const api = {
     }),
   unsubscribe: (id: string) => req(`/v1/channels/${id}/subscribe`, { method: 'DELETE' }),
 
+  /* ---- перевод сообщений ---- */
+  /** Перевод текста сервером Hub (провайдер задаётся в окружении сервера). */
+  translate: (input: { text: string; to: string; from?: string }) =>
+    req<{ text: string; to: string; from: string | null; detected: string | null; provider: string | null; cached: boolean }>(
+      '/v1/translate',
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  /** Доступен ли перевод на этом сервере (провайдер не раскрывается клиенту). */
+  translateStatus: () =>
+    req<{ available: boolean; provider: string | null; maxChars: number }>('/v1/translate/status'),
+
   /* ---- комментарии под постами каналов ---- */
   channelComments: (chatId: string, messageId: string) =>
     req<ChannelComment[]>(`/v1/chats/${chatId}/posts/${messageId}/comments`),
@@ -3478,6 +3567,13 @@ export const api = {
   ) => req<MiniCollectionAdmin>(`/v1/admin/mini/collections/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   adminMiniCollectionDelete: (id: string) => req(`/v1/admin/mini/collections/${id}`, { method: 'DELETE' }),
   miniMy: () => req<{ apps: MiniApp[] }>('/v1/mini/my'),
+  /** Сводка 7 дней по своим приложениям (запуски, люди, ошибки). */
+  miniAnalyticsSummary: () => req<{ apps: MiniAnalyticsSummary[] }>('/v1/mini/analytics/summary'),
+  /** Дневная аналитика приложения (владелец или админ), days 1…90. */
+  miniAnalytics: (id: string, days = 30) => req<MiniAnalytics>(`/v1/mini/apps/${id}/analytics?days=${days}`),
+  /** Сообщить об ошибке страницы мини-приложения: только короткий код, без текста. */
+  miniAnalyticsReport: (id: string, kind: 'js_error' | 'load_error', code: string) =>
+    req<{ ok: true }>(`/v1/mini/apps/${id}/analytics/report`, { method: 'POST', body: JSON.stringify({ kind, code }) }),
   miniCreate: (body: MiniAppInput) =>
     req<MiniApp & { secret: string }>('/v1/mini/apps', { method: 'POST', body: JSON.stringify(body) }),
   miniUpdate: (id: string, body: Partial<MiniAppInput>) =>
@@ -3758,6 +3854,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ title, text }),
     }),
+  /** Доступные роли аккаунта и число пользователей в каждой. */
+  adminUserRoles: () =>
+    req<{ roles: Array<{ id: string; label: string; count: number }>; total: number }>('/v1/admin/users/roles'),
+  /** Смена роли аккаунта: только админ по JWT; последний админ и боты защищены на Hub. */
+  adminUserRole: (id: string, role: 'user' | 'admin') =>
+    req<{ ok: true; role: string; previousRole: string; changed: boolean }>(
+      `/v1/admin/users/${encodeURIComponent(id)}/role`,
+      { method: 'PATCH', body: JSON.stringify({ role }) },
+    ),
 
   /* ---- резерв ключей (шифрованный на сервере) ---- */
   getBackup: () => req<{ kdfSalt: string; blob: string | null; updatedAt: string | null }>('/v1/me/backup'),

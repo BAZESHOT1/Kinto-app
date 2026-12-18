@@ -14,7 +14,7 @@
  * боковую панель категорий и сетки, мобильная остаётся одной колонкой.
  */
 import React from 'react';
-import { Pressable, RefreshControl, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { Animated, Pressable, RefreshControl, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
@@ -24,6 +24,7 @@ import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
+import { useAutoHideHeader } from '../../src/components/useAutoHideHeader';
 import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { Avatar } from '../../src/components/Avatar';
@@ -73,6 +74,11 @@ function MiniScreen() {
   const [detail, setDetail] = React.useState<MiniApp | null>(null);
   const [section, setSection] = React.useState<StoreSection | null>(null);
   const [searchFocused, setSearchFocused] = React.useState(false);
+  /** Высота шапки-оверлея (заголовок страницы): контент резервирует её сверху. */
+  const [headerH, setHeaderH] = React.useState(58);
+  // Умное автоскрытие шапки: вниз ≥300px — спрятать, вверх ≥400px / 5с покоя /
+  // верх списка — показать. Layout списка не меняется: заголовок лежит оверлеем.
+  const autoHideHeader = useAutoHideHeader({ headerHeight: headerH });
   const searchHistory = useMiniSearchHistory();
   const blurTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -236,6 +242,7 @@ function MiniScreen() {
   };
 
   const onScroll = (e: { nativeEvent: { contentOffset: { y: number }; layoutMeasurement: { height: number }; contentSize: { height: number } } }) => {
+    autoHideHeader.onScroll(e.nativeEvent.contentOffset.y);
     if (!searching || !results.hasNextPage || results.isFetchingNextPage) return;
     const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
     if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 320) void results.fetchNextPage();
@@ -295,35 +302,49 @@ function MiniScreen() {
 
   return (
     <>
+      {/* Шапка-оверлей: заголовок страницы закреплён сверху и уезжает при
+          прокрутке вниз; список резервирует её высоту отступом и прокручивается
+          под ней (отступ не анимируется вместе со скрытием). */}
+      <Animated.View
+        pointerEvents={autoHideHeader.hidden ? 'none' : 'box-none'}
+        onLayout={(e) => {
+          const h = e.nativeEvent.layout.height;
+          setHeaderH((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
+        }}
+        style={[
+          { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20, paddingTop: 2 },
+          autoHideHeader.animatedStyle,
+        ]}
+      >
+        <View pointerEvents="box-none" style={{ width: '100%', maxWidth: wide ? 1180 : undefined, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+          <View pointerEvents="none" style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ color: theme.textPrimary, fontSize: wide ? 34 : 30, fontWeight: '800', letterSpacing: -0.8 }}>Mini</Text>
+            <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>Магазин мини-приложений</Text>
+          </View>
+          <Pressable
+            onPress={() => router.push('/mini-dev' as never)}
+            accessibilityRole="button"
+            accessibilityLabel="Кабинет разработчика"
+            style={({ pressed }) => ({ borderRadius: 21, opacity: pressed ? 0.7 : 1 })}
+          >
+            <Glass radius={21} fill={GLASS_FILL_BUTTON} style={{ width: 42, height: 42, alignItems: 'center', justifyContent: 'center' }}>
+              <Ionicons name="code-slash-outline" size={19} color={theme.textPrimary} />
+            </Glass>
+          </Pressable>
+          <Pressable onPress={() => router.push('/settings' as never)} accessibilityRole="button" accessibilityLabel="Профиль и настройки" hitSlop={4}>
+            <Avatar name={me?.displayName ?? me?.username ?? 'K'} avatar={me?.avatar ?? null} size={42} hasModule={false} />
+          </Pressable>
+        </View>
+      </Animated.View>
       <ScrollView
-        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: 2 }}
+        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: headerH + 16 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
         scrollEventThrottle={32}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} progressViewOffset={headerH} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
       >
         <View style={{ width: '100%', maxWidth: wide ? 1180 : undefined, alignSelf: 'center', gap: 16 }}>
-          {/* ------------------------------------------------------- заголовок -- */}
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ color: theme.textPrimary, fontSize: wide ? 34 : 30, fontWeight: '800', letterSpacing: -0.8 }}>Mini</Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 1 }}>Магазин мини-приложений</Text>
-            </View>
-            <Pressable
-              onPress={() => router.push('/mini-dev' as never)}
-              accessibilityRole="button"
-              accessibilityLabel="Кабинет разработчика"
-              style={({ pressed }) => ({ borderRadius: 21, opacity: pressed ? 0.7 : 1 })}
-            >
-              <Glass radius={21} fill={GLASS_FILL_BUTTON} style={{ width: 42, height: 42, alignItems: 'center', justifyContent: 'center' }}>
-                <Ionicons name="code-slash-outline" size={19} color={theme.textPrimary} />
-              </Glass>
-            </Pressable>
-            <Pressable onPress={() => router.push('/settings' as never)} accessibilityRole="button" accessibilityLabel="Профиль и настройки" hitSlop={4}>
-              <Avatar name={me?.displayName ?? me?.username ?? 'K'} avatar={me?.avatar ?? null} size={42} hasModule={false} />
-            </Pressable>
-          </View>
 
           {/* ---------------------------------------------------------- поиск -- */}
           <View style={{ gap: 10 }}>

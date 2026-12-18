@@ -13,6 +13,7 @@ import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Keyboard,
   PanResponder,
   Platform,
@@ -62,6 +63,7 @@ import { kv } from '../../src/crypto/storage';
 import { PressableScale } from '../../src/components/chat/PressableScale';
 import { BotBadge } from '../../src/components/chat/BotBadge';
 import { MobileChatHeader } from '../../src/components/chat/MobileChatHeader';
+import { useAutoHideHeader } from '../../src/components/useAutoHideHeader';
 import { ChatsHeaderMenu } from '../../src/components/chat/ChatsHeaderMenu';
 import { ChatFoldersSheet } from '../../src/components/chat/ChatFoldersSheet';
 import {
@@ -106,6 +108,7 @@ import { crc16 } from '../../src/kmesh/v1/protocol';
 import { cachePeerAccountKeys } from '../../src/kmesh/v1/pairKey';
 import { setChatSearchActive } from '../../src/state/chatSearchState';
 import { onReadAllRequest } from '../../src/state/chatEvents';
+import { onChatsScrollToTop } from '../../src/state/chatsScrollToTop';
 import { dbGet, dbSet } from '../../src/data/db';
 import { useSearchGroupsSafe, type GroupSearchItem } from '../../src/components/chatinfo/ManageData';
 import { hasRight, visibilityLabel, normalizeVisibility } from '../../src/components/chatinfo/ManageTypes';
@@ -131,6 +134,8 @@ const HISTORY_KEY = 'sg:search-history';
  * но и не вредит (restore только web).
  */
 const chatsListScrollMemory = { offset: 0, page: 30 };
+/** Основной список не инвертирован; ветка ниже готова к включению режима. */
+const CHATS_LIST_INVERTED = false;
 
 /** Кэш/ответ API может быть повреждён — приводим к массиву без падения. */
 function asArray<T>(value: unknown): T[] {
@@ -1270,6 +1275,24 @@ export function ChatsList() {
 
   const [searchHeight, setSearchHeight] = useState(44);
   const chatsListRef = useRef<FlashList<ChatListRow> | null>(null);
+  // Ре-тап по активной вкладке «Чаты» в навбаре: как в Telegram, список
+  // возвращается к началу. Список сейчас не inverted, но режим учтён:
+  // у inverted-списка «верх» — это конец контента.
+  useEffect(
+    () =>
+      onChatsScrollToTop(() => {
+        const list = chatsListRef.current;
+        chatsListScrollMemory.offset = 0;
+        if (!list) return;
+        try {
+          if (CHATS_LIST_INVERTED) list.scrollToEnd({ animated: !reduced });
+          else list.scrollToOffset({ offset: 0, animated: !reduced });
+        } catch {
+          /* список ещё не смонтирован (скелетон) — прокручивать нечего */
+        }
+      }),
+    [reduced],
+  );
   const chatsScrollRestoredRef = useRef(false);
   // Web-only восстановление позиции списка после перемонтирования под диалогом:
   // scrollToOffset повторяем, пока FlashList не смонтируется (скелетон во время
@@ -1465,6 +1488,13 @@ export function ChatsList() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirm, setConfirm] = useState<{ ids: string[]; title: string; message: string; mode: 'delete' | 'leave' | 'mixed' } | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Умное автоскрытие верхнего стека: вниз ≥300px — спрятать, вверх ≥400px /
+  // 5с покоя / верх списка — показать. Поиск и мультивыбор держат шапку открытой.
+  const autoHideHeader = useAutoHideHeader({
+    headerHeight: topChromeH,
+    enabled: !selecting && !searchExpanded && !mobileSearchOpen,
+  });
 
   const mutedChats = useStore((s) => s.mutedChats);
   const toggleMuted = useStore((s) => s.toggleMuted);
@@ -2552,8 +2582,9 @@ export function ChatsList() {
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (openRowId) setOpenRowId(null);
       chatsListScrollMemory.offset = Math.max(0, e.nativeEvent.contentOffset.y);
+      autoHideHeader.onScroll(e.nativeEvent.contentOffset.y);
     },
-    [openRowId],
+    [autoHideHeader.onScroll, openRowId],
   );
 
   /** Контекст оценки папки: те же поля, что видит matchFolder. */
@@ -2944,8 +2975,9 @@ export function ChatsList() {
           строки ошибок/сети. Он рисуется НАД списком (zIndex), а список
           поднимается под него ровно на измеренную высоту: paddingTop контента
           держит первый ряд ниже шапки, при скролле строки уезжают под неё. */}
-      <View
-        style={styles.topChrome}
+      <Animated.View
+        style={[styles.topChrome, autoHideHeader.animatedStyle]}
+        pointerEvents={autoHideHeader.hidden ? 'none' : 'auto'}
         onLayout={(e) => {
           const h = e.nativeEvent.layout.height;
           setTopChromeH((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
@@ -3157,7 +3189,7 @@ export function ChatsList() {
           <MeshLoadingBar theme={theme} label="Обновление чатов через kMesh…" />
         </MotiView>
       ) : null}
-      </View>
+      </Animated.View>
 
       {chats.isLoading ? (
         // Скелетон без въезда: появление списка больше не анимируется.

@@ -70,6 +70,28 @@ export function patchFeedViews(qc: QueryClient, postId: string, views: number): 
   );
 }
 
+/**
+ * Свежая первая страница «Подборки» без ожидания сети: старые данные остаются
+ * на экране, пока новый ответ не придёт (аналог placeholderData).
+ *
+ *  - reset=true — пользователь у верха списка: подборка заменяется целиком,
+ *    курсор сбрасывается к началу;
+ *  - reset=false — пользователь читает глубже: обновляем только первую
+ *    страницу, остальные страницы и позиция прокрутки сохраняются.
+ *
+ * Свежая страница должна быть уже нормализована (normalizeFeedPage).
+ */
+export function replaceFeedFirstPage(qc: QueryClient, page: FeedPage, reset: boolean): void {
+  qc.setQueryData<FeedPages>(FEED_QUERY_KEY, (old) => {
+    if (!old || reset || old.pages.length <= 1) return { pages: [page], pageParams: [''] };
+    return {
+      ...old,
+      pages: [page, ...old.pages.slice(1)],
+      pageParams: ['', ...old.pageParams.slice(1)],
+    };
+  });
+}
+
 /** Есть ли пост в уже загруженном кэше ленты (для дешёвых проверок). */
 export function hasFeedPost(qc: QueryClient, postId: string): boolean {
   const data = qc.getQueryData<FeedPages>(FEED_QUERY_KEY);

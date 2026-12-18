@@ -41,6 +41,13 @@ import { isEmojiOnly, loadStickerDataUri, loadStickerInfo, parseStickerText, use
 import { parseInlineStickers } from '../data/inlineStickers';
 import { CallHistoryCard, parseCallEvent } from '../call/CallHistoryCard';
 import { linkify, openLinkSafely } from '../utils/linkify';
+import {
+  MAX_TRANSLATE_CHARS,
+  classifyTranslateError,
+  getCachedTranslation,
+  translateMessage,
+  useTranslationPrefs,
+} from '../data/translation';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -1467,6 +1474,16 @@ function MessageBubbleBase({
           </View>
           </GestureDetector>
 
+          {/* Перевод текстового сообщения: автоперевод входящих или кнопка «Перевести». */}
+          {item.kind === 'text' && item.id && item.text ? (
+            <TranslateBlock
+              messageId={item.id}
+              text={item.text}
+              mine={item.mine}
+              blocked={Boolean(overlay || secret || ext.scheme === 'e2e')}
+            />
+          ) : null}
+
           {item.kind === 'media' ? (
             <View>
               {item.files && item.files.length > 1
@@ -1664,6 +1681,192 @@ function MessageBubbleBase({
   );
 }
 
+/* ------------------------------------------------------------- перевод -- */
+
+type TranslateState = {
+  /** id сообщения, к которому относится состояние: FlashList переиспользует пузырь. */
+  id: string;
+  status: 'idle' | 'loading' | 'done' | 'same' | 'unavailable' | 'limited' | 'error';
+  text?: string;
+  /** Показывать перевод (можно скрыть и вернуть, оригинал всегда остаётся выше). */
+  shown?: boolean;
+};
+
+function initialTranslateState(id: string, text: string, target: string): TranslateState {
+  const cached = getCachedTranslation(id, target, text);
+  if (!cached) return { id, status: 'idle' };
+  // Провайдер вернул тот же текст - язык уже целевой, второй строки не нужно.
+  if (cached === text) return { id, status: 'same' };
+  return { id, status: 'done', text: cached, shown: true };
+}
+
+/**
+ * Блок перевода под текстом сообщения.
+ *
+ * Ручной режим - маленькая кнопка «Перевести». Автоперевод включается в
+ * настройках языка: переводим только входящие, только видимые сообщения
+ * (useMessageVisible), с задержкой 600 мс и из кэша «id + язык» - прокрутка
+ * истории не устраивает лавину запросов. Оригинал не скрывается никогда.
+ *
+ * В секретных (E2E) чатах блок не показывается: перевод требует отправить
+ * открытый текст на Hub, что противоречит обещанию E2E.
+ */
+function TranslateBlock({
+  messageId,
+  text,
+  mine,
+  blocked,
+}: {
+  messageId: string;
+  text: string;
+  mine: boolean;
+  /** Секретный чат, E2E-схема или копия в оверлее - перевод не предлагаем. */
+  blocked: boolean;
+}) {
+  const theme = useTheme();
+  const visible = useMessageVisible(messageId);
+  const prefs = useTranslationPrefs();
+  const tooLong = text.length > MAX_TRANSLATE_CHARS;
+  const [state, setState] = React.useState<TranslateState>(() => initialTranslateState(messageId, text, prefs.target));
+  // Номер запроса: ответ старого сообщения/языка не должен перебить новый.
+  const seq = React.useRef(0);
+
+  // Сброс при смене сообщения (рециклинг FlashList), правке текста или языка.
+  // Первый рендер уже инициализирован через useState - эффект его не дублирует.
+  const lastIdentity = React.useRef({ messageId, target: prefs.target, text });
+  React.useEffect(() => {
+    const last = lastIdentity.current;
+    if (last.messageId === messageId && last.target === prefs.target && last.text === text) return;
+    lastIdentity.current = { messageId, target: prefs.target, text };
+    seq.current += 1;
+    setState(initialTranslateState(messageId, text, prefs.target));
+  }, [messageId, text, prefs.target]);
+
+  // Пока состояние относится к другому сообщению (рециклинг), показываем «пусто».
+  const current: TranslateState = state.id === messageId ? state : { id: messageId, status: 'idle' };
+
+  const run = React.useCallback(async () => {
+    const token = ++seq.current;
+    setState({ id: messageId, status: 'loading' });
+    try {
+      const out = await translateMessage(messageId, text, prefs.target);
+      if (seq.current !== token) return;
+      setState(out === text ? { id: messageId, status: 'same' } : { id: messageId, status: 'done', text: out, shown: true });
+    } catch (error) {
+      if (seq.current !== token) return;
+      setState({ id: messageId, status: classifyTranslateError(error) });
+    }
+  }, [messageId, text, prefs.target]);
+
+  // Автоперевод выключили - уже показанные переводы сворачиваем (оригинал на месте),
+  // вернуть можно ссылкой «Показать перевод». Включение ничего не прячет.
+  const prevAuto = React.useRef(prefs.auto);
+  React.useEffect(() => {
+    const was = prevAuto.current;
+    prevAuto.current = prefs.auto;
+    if (was && !prefs.auto) {
+      setState((prev) => (prev.status === 'done' && prev.shown ? { ...prev, shown: false } : prev));
+    }
+  }, [prefs.auto]);
+
+  // Автоперевод: входящие, видимые, ещё не переведённые, с задержкой.
+  React.useEffect(() => {
+    if (!prefs.auto || mine || blocked || tooLong || !visible) return;
+    if (current.status !== 'idle') return;
+    const timer = setTimeout(() => void run(), 600);
+    return () => clearTimeout(timer);
+  }, [prefs.auto, mine, blocked, tooLong, visible, current.status, run]);
+
+  if (blocked || !text.trim()) return null;
+  if (tooLong) {
+    return (
+      <View style={styles.translateWrap}>
+        <Text style={[styles.translateHint, { color: theme.textSecondary }]}>
+          Перевод: текст длиннее {MAX_TRANSLATE_CHARS} символов
+        </Text>
+      </View>
+    );
+  }
+
+  // В авторежиме кнопку не мигаем: перевод запустится сам через полсекунды.
+  const showIdle = current.status === 'idle' && !(prefs.auto && !mine && visible);
+
+  return (
+    <View style={styles.translateWrap}>
+      {showIdle ? (
+        <Pressable
+          onPress={() => void run()}
+          accessibilityRole="button"
+          accessibilityLabel="Перевести сообщение"
+          hitSlop={6}
+          style={({ pressed }) => [styles.translateRow, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Ionicons name="language-outline" size={12} color={theme.accent} />
+          <Text style={[styles.translateAction, { color: theme.accent }]}>Перевести</Text>
+        </Pressable>
+      ) : null}
+
+      {current.status === 'loading' ? (
+        <View style={styles.translateRow}>
+          <ActivityIndicator size="small" color={theme.textSecondary} />
+          <Text style={[styles.translateHint, { color: theme.textSecondary }]}>Переводим…</Text>
+        </View>
+      ) : null}
+
+      {current.status === 'done' && current.shown ? (
+        <View style={[styles.translateBox, { borderLeftColor: theme.accent, backgroundColor: theme.accentSoft }]}>
+          <Text selectable style={[styles.translateText, { color: theme.textSecondary }]}>
+            {current.text}
+          </Text>
+          <Pressable
+            onPress={() => setState((prev) => (prev.id === messageId && prev.status === 'done' ? { ...prev, shown: false } : prev))}
+            accessibilityRole="button"
+            accessibilityLabel="Скрыть перевод"
+            hitSlop={6}
+            style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
+          >
+            <Text style={[styles.translateAction, { color: theme.accent }]}>Скрыть перевод</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {current.status === 'done' && !current.shown ? (
+        <Pressable
+          onPress={() => setState((prev) => (prev.id === messageId && prev.status === 'done' ? { ...prev, shown: true } : prev))}
+          accessibilityRole="button"
+          accessibilityLabel="Показать перевод"
+          hitSlop={6}
+          style={({ pressed }) => [styles.translateRow, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Ionicons name="language-outline" size={12} color={theme.accent} />
+          <Text style={[styles.translateAction, { color: theme.accent }]}>Показать перевод</Text>
+        </Pressable>
+      ) : null}
+
+      {current.status === 'unavailable' ? (
+        <Text style={[styles.translateHint, { color: theme.textSecondary }]}>Перевод недоступен на этом сервере</Text>
+      ) : null}
+
+      {current.status === 'limited' ? (
+        <Text style={[styles.translateHint, { color: theme.textSecondary }]}>Слишком много запросов · подождите минуту</Text>
+      ) : null}
+
+      {current.status === 'error' ? (
+        <Pressable
+          onPress={() => void run()}
+          accessibilityRole="button"
+          accessibilityLabel="Повторить перевод"
+          hitSlop={6}
+          style={({ pressed }) => [styles.translateRow, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Ionicons name="refresh-outline" size={12} color={theme.textSecondary} />
+          <Text style={[styles.translateHint, { color: theme.textSecondary }]}>Не удалось перевести · Повторить</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   systemRow: { alignItems: 'center', paddingHorizontal: 28, marginVertical: BUBBLE_SYSTEM_MARGIN_V },
   systemPress: { alignItems: 'center', maxWidth: 560 },
@@ -1742,6 +1945,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 2,
   },
+  // Перевод: компактный блок под текстом, не спорит с мета-строкой.
+  translateWrap: { marginTop: 5, gap: 4 },
+  translateRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  translateAction: { fontSize: 11.5, fontWeight: '700' },
+  translateHint: { fontSize: 11, lineHeight: 15 },
+  translateBox: { borderLeftWidth: 2, borderRadius: 8, paddingHorizontal: 7, paddingVertical: 5, gap: 3 },
+  translateText: { fontSize: 13.5, lineHeight: 18, fontStyle: 'italic' },
   // На web запрещаем выделение текста: долгое нажатие открывает реакции.
   webNoSelect: {
     userSelect: 'none',

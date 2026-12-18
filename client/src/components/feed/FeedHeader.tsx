@@ -24,6 +24,9 @@ export interface FeedHeaderProps {
   onSearchClear: () => void;
   /** Enter в поле поиска: экран запоминает запрос в «Недавних поисках». */
   onSearchSubmit?: (text: string) => void;
+  /** Фокус поля: экран держит шапку открытой, пока ввод активен. */
+  onSearchFocus?: () => void;
+  onSearchBlur?: () => void;
   refreshing: boolean;
   onRefresh: () => void;
   prefsCount: number;
@@ -39,6 +42,8 @@ export function FeedHeader({
   onSearchChange,
   onSearchClear,
   onSearchSubmit,
+  onSearchFocus,
+  onSearchBlur,
   refreshing,
   onRefresh,
   prefsCount,
@@ -117,6 +122,8 @@ export function FeedHeader({
           value={search}
           onChangeText={onSearchChange}
           onSubmitEditing={() => onSearchSubmit?.(search)}
+          onFocus={onSearchFocus}
+          onBlur={onSearchBlur}
           placeholder="Поиск по постам и каналам"
           placeholderTextColor={theme.textDisabled}
           accessibilityLabel="Поиск по постам каналов и каналам"

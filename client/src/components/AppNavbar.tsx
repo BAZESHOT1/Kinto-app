@@ -8,12 +8,14 @@ import { usePathname, router } from 'expo-router';
 import { MotiView } from 'moti';
 import Reanimated, {
   Easing,
+  runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withSequence,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useTheme } from '../theme/useTheme';
 import { useHaptics } from './useHaptics';
 import { useReducedMotion } from './useReducedMotion';
@@ -32,6 +34,7 @@ import { requestReadAll } from '../state/chatEvents';
 import { useChats } from '../data/queries';
 import { logout } from '../data/auth';
 import { setTabDirection } from './transitions/transitionState';
+import { requestChatsScrollToTop } from '../state/chatsScrollToTop';
 import { APP_VERSION } from '../version';
 
 export const SIDEBAR_WIDTH = 250;
@@ -174,6 +177,12 @@ export function AppNavbar() {
             pressedScale={0.98}
             onPress={() => {
               haptics.tap();
+              // Повторный тап по активной «Чатам» (мы уже в списке) — наверх,
+              // как в Telegram; из открытого диалога (/chat/…) обычный переход.
+              if (item.href === '/chats' && pathname.startsWith('/chats')) {
+                requestChatsScrollToTop();
+                return;
+              }
               navigateTo(item.href);
             }}
             onLongPress={item.key === 'chats' ? () => {
@@ -289,6 +298,8 @@ function MobileDock({
   const [capsuleWidth, setCapsuleWidth] = React.useState(0);
   const [chatsMenuOpen, setChatsMenuOpen] = React.useState(false);
   const [keyboardOpen, setKeyboardOpen] = React.useState(false);
+  /** Вкладка под пальцем во время драга по доку (null — драга нет). */
+  const [dragIndex, setDragIndex] = React.useState<number | null>(null);
 
   const hidden =
     searchActive ||
@@ -302,7 +313,12 @@ function MobileDock({
 
   const enter = React.useRef(new Animated.Value(0)).current;
   const [mounted, setMounted] = React.useState(() => !hidden);
-  React.useEffect(() => setChatsMenuOpen(false), [pathname]);
+  React.useEffect(() => {
+    setChatsMenuOpen(false);
+    // Маршрут сменился (в том числе после драга дока) — подсветка под
+    // пальцем больше не актуальна.
+    setDragIndex(null);
+  }, [pathname]);
   React.useEffect(() => {
     if (animReduced) {
       enter.setValue(hidden ? 0 : 1);
@@ -355,10 +371,14 @@ function MobileDock({
           ? 'settings'
           : '';
   const activeIndex = tiles.findIndex((t) => t.id === activeId);
+  const tabCount = tiles.length;
   const tileWidth =
     capsuleWidth > 0
       ? (capsuleWidth - MOBILE_CAPSULE_PADDING * 2 - MOBILE_TAB_GAP * (tiles.length - 1)) / tiles.length
       : 0;
+  /** Шаг слота вкладки и максимальный сдвиг капли внутри пилюли. */
+  const tabSlot = tileWidth + MOBILE_TAB_GAP;
+  const maxIndicatorX = Math.max(0, (tabCount - 1) * tabSlot);
 
   /*
    * Индикатор активной вкладки — «жидкая капля»: позиция едет пружиной с лёгким
@@ -370,6 +390,23 @@ function MobileDock({
   const indicatorX = useSharedValue(0);
   const indicatorStretch = useSharedValue(0);
   const indicatorDir = useSharedValue(0);
+  /*
+   * Драг по доку (жидкое стекло): пока палец держит и ведёт по капсуле,
+   * капля едет за ним (dragX), слегка вытягивается по скорости (dragStretch)
+   * и подсвечивает вкладку под пальцем (dragIndexSV → setDragIndex).
+   * На отпускании капля пружиной снапается к ближайшему слоту, а уже
+   * JS-колбэк решает, нужен ли переход на другую вкладку.
+   */
+  const dragActive = useSharedValue(0);
+  const dragX = useSharedValue(0);
+  const dragStretch = useSharedValue(0);
+  const dragDir = useSharedValue(0);
+  const dragIndexSV = useSharedValue(-1);
+  /** Последний обработчик release: жест мемоизирован и читает его через ref. */
+  const dragReleaseRef = React.useRef<(index: number) => void>(() => {});
+  const onDockDragRelease = React.useCallback((index: number) => {
+    dragReleaseRef.current(index);
+  }, []);
   const indicatorReadyRef = React.useRef(false);
   const prevActiveIndexRef = React.useRef(-1);
   React.useEffect(() => {
@@ -394,9 +431,21 @@ function MobileDock({
     );
   }, [activeIndex, tileWidth, animReduced, indicatorX, indicatorStretch, indicatorDir]);
   const indicatorStyle = useAnimatedStyle(() => {
+    const width = tileWidth || 0;
+    // Драг: капля следует за пальцем и тянется по направлению скорости.
+    if (dragActive.value === 1) {
+      const dragStretchValue = dragStretch.value;
+      return {
+        transform: [
+          { translateX: dragX.value + dragDir.value * dragStretchValue * width * 0.06 },
+          { scaleX: 1 + dragStretchValue * 0.2 },
+          { scaleY: 1 - dragStretchValue * 0.07 },
+        ],
+        borderRadius: 20 + dragStretchValue * 5,
+      };
+    }
     const stretch = indicatorStretch.value;
     const dir = indicatorDir.value;
-    const width = tileWidth || 0;
     return {
       // Центр капли смещается в сторону движения, чтобы вытягивание читалось
       // как «капля тянется вперёд», а не растёт симметрично.
@@ -410,13 +459,102 @@ function MobileDock({
   });
 
   /*
+   * Pan по доку. Порог minDistance, а не таймер: короткий тап и длинное
+   * нажатие (меню «прочитать все») должны доходить до Pressable нетронутыми.
+   * Активный жест отменяет нажатие вкладки, поэтому переход делает onEnd.
+   */
+  const dockPan = React.useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(tileWidth > 0)
+        .maxPointers(1)
+        .minDistance(8)
+        .onStart((event) => {
+          const x = Math.max(0, Math.min(capsuleWidth, event.x));
+          dragActive.value = 1;
+          dragX.value = Math.max(0, Math.min(maxIndicatorX, x - MOBILE_CAPSULE_PADDING - tileWidth / 2));
+          dragStretch.value = 0;
+          dragDir.value = 0;
+          const index = tabSlot > 0
+            ? Math.max(0, Math.min(tabCount - 1, Math.floor((x - MOBILE_CAPSULE_PADDING) / tabSlot)))
+            : 0;
+          dragIndexSV.value = index;
+          runOnJS(setDragIndex)(index);
+        })
+        .onUpdate((event) => {
+          const x = Math.max(0, Math.min(capsuleWidth, event.x));
+          dragX.value = Math.max(0, Math.min(maxIndicatorX, x - MOBILE_CAPSULE_PADDING - tileWidth / 2));
+          const stretch = Math.min(1, Math.abs(event.velocityX) / 1400);
+          dragStretch.value = stretch;
+          if (event.velocityX !== 0) dragDir.value = event.velocityX > 0 ? 1 : -1;
+          const index = tabSlot > 0
+            ? Math.max(0, Math.min(tabCount - 1, Math.floor((x - MOBILE_CAPSULE_PADDING) / tabSlot)))
+            : 0;
+          if (index !== dragIndexSV.value) {
+            dragIndexSV.value = index;
+            runOnJS(setDragIndex)(index);
+          }
+        })
+        .onEnd((event) => {
+          const index = tabSlot > 0
+            ? Math.max(0, Math.min(tabCount - 1, Math.round(dragX.value / tabSlot)))
+            : 0;
+          const target = index * tabSlot;
+          indicatorX.value = dragX.value;
+          indicatorDir.value = target >= dragX.value ? 1 : -1;
+          // Скорость пальца подхватывает пружина: снап не стартует с нуля.
+          indicatorX.value = withSpring(target, {
+            damping: 17,
+            stiffness: 230,
+            mass: 0.8,
+            velocity: Math.max(-2000, Math.min(2000, event.velocityX)),
+          });
+          indicatorStretch.value = withSequence(
+            withTiming(1, { duration: 80, easing: Easing.out(Easing.quad) }),
+            withSpring(0, { damping: 12, stiffness: 180, mass: 0.7 }),
+          );
+          dragActive.value = 0;
+          dragStretch.value = 0;
+          dragIndexSV.value = -1;
+          runOnJS(onDockDragRelease)(index);
+        })
+        .onFinalize(() => {
+          // Отмена/перехват без onEnd: возвращаем каплю к активной вкладке.
+          if (dragActive.value !== 1) return;
+          const target = Math.max(0, activeIndex) * tabSlot;
+          indicatorX.value = withSpring(target, { damping: 17, stiffness: 230, mass: 0.8 });
+          dragActive.value = 0;
+          dragStretch.value = 0;
+          dragIndexSV.value = -1;
+          runOnJS(setDragIndex)(null);
+        }),
+    [
+      activeIndex,
+      capsuleWidth,
+      dragActive,
+      dragDir,
+      dragIndexSV,
+      dragStretch,
+      dragX,
+      indicatorDir,
+      indicatorStretch,
+      indicatorX,
+      maxIndicatorX,
+      onDockDragRelease,
+      tabCount,
+      tabSlot,
+      tileWidth,
+    ],
+  );
+
+  /*
    * Подсветка активной вкладки общая для обеих веток дока: и классический
    * Glass, и нативная стеклянная пилюля iOS рисуют её этим же элементом.
    * Так форма дока и индикатора совпадает с классическим дизайном независимо
    * от варианта стекла.
    */
   const activeIndicator =
-    tileWidth > 0 && activeIndex >= 0 ? (
+    tileWidth > 0 && (activeIndex >= 0 || dragIndex !== null) ? (
       <Reanimated.View
         pointerEvents="none"
         style={[
@@ -461,6 +599,19 @@ function MobileDock({
     else router.push(href as never);
   };
 
+  // Отпускание драга: капля уже снапится на UI-потоке, здесь — переход,
+  // если ближайшая вкладка отличается от текущей (Telegram переключает
+  // вкладку на отпускании, а не в процессе ведения пальца).
+  dragReleaseRef.current = (index: number) => {
+    const tile = tiles[index];
+    if (!tile || tile.id === activeId) {
+      setDragIndex(null);
+      return;
+    }
+    haptics.tap();
+    navigateTo(tile.href);
+  };
+
   const enterTranslateY = enter.interpolate({ inputRange: [0, 1], outputRange: [16, 0] });
   // Низ — над safe-area; в ландшафте (низкая высота) зазор меньше.
   const bottomGap = windowHeight < 500 ? MOBILE_CAPSULE_BOTTOM_GAP / 2 : MOBILE_CAPSULE_BOTTOM_GAP;
@@ -468,9 +619,11 @@ function MobileDock({
   const marginLeft = Math.max(MOBILE_CAPSULE_MARGIN, insets.left || 0);
   const marginRight = Math.max(MOBILE_CAPSULE_MARGIN, insets.right || 0);
 
-  const tabs = tiles.map((tile) => {
+  const tabs = tiles.map((tile, index) => {
     const active = tile.id === activeId;
-    const color = active ? theme.accent : theme.textSecondary;
+    // Во время драга подсвечивается вкладка под пальцем, а не текущая.
+    const highlighted = dragIndex === null ? active : index === dragIndex;
+    const color = highlighted ? theme.accent : theme.textSecondary;
     return (
       <PressableScale
         key={tile.id}
@@ -479,6 +632,11 @@ function MobileDock({
         pressedScale={0.92}
         onPress={() => {
           haptics.tap();
+          // Повторный тап по активной «Чатам»: список наверх, без перехода.
+          if (tile.href === '/chats' && pathname.startsWith('/chats')) {
+            requestChatsScrollToTop();
+            return;
+          }
           navigateTo(tile.href);
         }}
         onLongPress={tile.id === 'chats' ? () => {
@@ -510,7 +668,7 @@ function MobileDock({
             adjustsFontSizeToFit
             minimumFontScale={0.8}
             maxFontSizeMultiplier={1.3}
-            style={{ color, fontSize: 11, fontWeight: active ? '700' : '500', maxWidth: '100%' }}
+            style={{ color, fontSize: 11, fontWeight: highlighted ? '700' : '500', maxWidth: '100%' }}
           >
             {tile.label}
           </Text>
@@ -527,7 +685,8 @@ function MobileDock({
         { left: marginLeft, right: marginRight, bottom: dockBottom, opacity: enter, transform: [{ translateY: enterTranslateY }] },
       ]}
     >
-      <View onLayout={(e) => setCapsuleWidth(e.nativeEvent.layout.width)} style={[styles.mobileCapsuleShadow, theme.shadow]}>
+      <GestureDetector gesture={dockPan}>
+        <View onLayout={(e) => setCapsuleWidth(e.nativeEvent.layout.width)} style={[styles.mobileCapsuleShadow, theme.shadow]}>
         {nativeDock ? (
           /* iOS 26, жидкий вариант: одна непрерывная стеклянная пилюля во всю
              капсулу (та же геометрия: радиус MOBILE_CAPSULE_RADIUS, паддинг и
@@ -536,7 +695,7 @@ function MobileDock({
              вкладку, из-за чего док распадался на «колбаски». */
           <LiquidGlassDock
             count={tiles.length}
-            activeIndex={activeIndex}
+            activeIndex={dragIndex ?? activeIndex}
             itemWidth={tileWidth}
             itemHeight={MOBILE_TAB_HEIGHT}
             gap={MOBILE_TAB_GAP}
@@ -565,7 +724,8 @@ function MobileDock({
             {tabs}
           </Glass>
         )}
-      </View>
+        </View>
+      </GestureDetector>
 
       <Modal visible={chatsMenuOpen} transparent animationType="fade" onRequestClose={() => setChatsMenuOpen(false)}>
         <Pressable style={styles.mobileMenuBackdrop} onPress={() => setChatsMenuOpen(false)} accessibilityLabel="Закрыть меню чатов">

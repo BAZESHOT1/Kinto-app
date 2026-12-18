@@ -6,21 +6,71 @@
 <title>Карта модулей</title>
 <link rel="stylesheet" href="/maplibre/maplibre-gl.css">
 <style>
+  :root {
+    --accent: #f5a623;
+    --panel: rgba(255,255,255,.94);
+    --panel-solid: #ffffff;
+    --text: #111827;
+    --muted: #4b5563;
+    --border: rgba(17,24,39,.10);
+    --shadow: 0 10px 30px rgba(17,24,39,.16);
+  }
+  body.dark {
+    --panel: rgba(24,27,33,.94);
+    --panel-solid: #181b21;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --border: rgba(255,255,255,.10);
+    --shadow: 0 10px 30px rgba(0,0,0,.55);
+  }
   html, body, #map { height: 100%; margin: 0; background: #e8eaed; }
   body.dark, body.dark #map { background: #0f1115; }
-  .empty { position: absolute; z-index: 6; left: 50%; top: 45%; transform: translate(-50%, -50%); background: rgba(255,255,255,.94); color: #111827; font: 13px sans-serif; padding: 10px 14px; border-radius: 12px; text-align: center; max-width: 76%; display: none; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
-  .dl { position: absolute; left: 8px; bottom: 8px; z-index: 5; background: rgba(255,255,255,.92); color: #111827; font: 11px sans-serif; padding: 4px 8px; border-radius: 8px; display: none; }
-  body.dark .empty, body.dark .dl { background: rgba(24,27,33,.94); color: #e5e7eb; }
+  .card {
+    position: absolute; z-index: 6; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #loading { left: 50%; top: 50%; transform: translate(-50%,-50%); display: flex; align-items: center; gap: 9px; padding: 12px 16px; }
+  .spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-top-color: transparent; animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #empty { left: 50%; top: 44%; transform: translate(-50%,-50%); padding: 14px 16px; max-width: 76%; text-align: center; display: none; line-height: 1.45; }
+  #empty b { display: block; margin-bottom: 4px; font-size: 14px; }
+  #empty span { color: var(--muted); font-size: 12.5px; }
+  #legend { left: 8px; top: 118px; padding: 9px 11px; display: none; flex-direction: column; gap: 5px; font-size: 11.5px; }
+  /* На широком экране карточка модуля занимает левый низ: легенду уводим в правый низ над подписью карты. */
+  @media (min-width: 760px) { #legend { left: auto; right: 8px; top: auto; bottom: 30px; } }
+  #legend .lg-title { font-size: 10px; font-weight: 700; letter-spacing: .06em; color: var(--muted); }
+  #legend .lg-row { display: flex; align-items: center; gap: 7px; }
+  #legend .lg-note { color: var(--muted); font-size: 10.5px; max-width: 190px; }
+  .ln { display: inline-block; width: 22px; height: 0; border-top: 3px solid var(--accent); border-radius: 2px; }
+  .ln.lora { border-top-style: dashed; border-color: #F97316; }
+  .ln.unk { border-top-style: dotted; border-color: #9CA3AF; }
+  .dl { position: absolute; left: 8px; bottom: 8px; z-index: 5; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; font: 11px sans-serif; padding: 5px 9px; display: none; box-shadow: var(--shadow); }
   .maplibregl-ctrl-top-right { top: 94px; }
   /* На телефоне нижнюю полосу занимает панель приложения: подпись карты поднимаем над ней. */
   @media (max-width: 759px) { .maplibregl-ctrl-bottom-right { bottom: 96px; } }
   body.dark .maplibregl-ctrl-group { background: #181b21; }
   body.dark .maplibregl-ctrl-group button span { filter: invert(1); }
+  body.dark .maplibregl-ctrl-attrib { background: rgba(24,27,33,.8); color: #9ca3af; }
+  .maplibregl-ctrl-attrib { font-size: 10px; }
+  .me-dot { width: 16px; height: 16px; border-radius: 50%; background: #EF4444; border: 3px solid #fff; box-shadow: 0 0 0 5px rgba(239,68,68,.22); }
+  .me-dot::after { content: ''; position: absolute; inset: -9px; border-radius: 50%; border: 2px solid rgba(239,68,68,.55); animation: me-pulse 2.2s ease-out infinite; }
+  @keyframes me-pulse { 0% { transform: scale(.55); opacity: .95; } 100% { transform: scale(1.55); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .me-dot::after, .spinner { animation: none; } }
 </style>
 </head>
 <body>
 <div id="map"></div>
-<div id="empty" class="empty">Здесь пока ничего нет. Точки появляются, когда участники карты проходят рядом с устройствами kMesh, которые были на связи за последние сутки.</div>
+<div id="loading" class="card"><span class="spinner"></span><span>Загрузка карты…</span></div>
+<div id="empty" class="card"><b>Здесь пока ничего нет</b><span>Точки появляются, когда участники карты проходят рядом с устройствами kMesh, которые были на связи за последние сутки.</span></div>
+<div id="legend" class="card">
+  <div class="lg-title">ПУТЬ ДО ШЛЮЗА</div>
+  <div class="lg-row"><span class="ln"></span>ESP-NOW</div>
+  <div class="lg-row"><span class="ln lora"></span>LoRa</div>
+  <div class="lg-row"><span class="ln unk"></span>радио неизвестно</div>
+  <div class="lg-note">Восстановлен по наблюдённым связям, а не по точному маршруту прошивки.</div>
+</div>
 <div id="dl" class="dl"></div>
 <script src="/maplibre/maplibre-gl.js"></script>
 <script>
@@ -28,19 +78,30 @@
   var DARK = /[?&]theme=dark/.test(location.search);
   var ACCENT = '#' + ((/[?&]accent=([0-9a-fA-F]{6})/.exec(location.search) || [])[1] || 'f5a623');
   if (DARK) document.body.className = 'dark';
+  document.documentElement.style.setProperty('--accent', ACCENT);
   var STYLE_URL = 'https://tiles.openfreemap.org/styles/' + (DARK ? 'dark' : 'positron'); // OpenFreeMap (https://openfreemap.org)
   var CACHE = 'kinto-map-v1', MAX_TILES = 14000;
   var NATIVE = /[?&]native=1/.test(location.search);
+  var REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var COLORS = { 0: '#8B5A2B', 1: '#E53935', 2: '#FDD835', 3: '#43A047' };
-  /* Типы устройств: шлюз, публичный модуль сети, личный модуль сети. */
-  var KIND_COLOR = { gateway: '#3B82F6', public: '#22C55E', personal: '#8B5CF6' };
+  /* Роли устройств: шлюз, стационарный ретранслятор, носимый модуль. */
+  var ROLE_COLOR = { gateway: '#3B82F6', repeater: '#22C55E', wearable: '#8B5CF6' };
   /* Маршрут до шлюза: ESP-NOW сплошной, LoRa пунктир, неизвестно - точки. */
   var PATH_COLOR = { espnow: ACCENT, lora: '#F97316', unknown: '#9CA3AF' };
   var STALE_MS = 5 * 60 * 1000, ONLINE_MS = 24 * 3600 * 1000;
+  var CLUSTER_MAX_ZOOM = 11;
   var radio = 'all';
   function kindOf(n) {
     if (n.kind === 'gateway' || n.type === 'шлюз') return 'gateway';
     return n.profile === 'public' || (!n.profile && !n.mine) ? 'public' : 'personal';
+  }
+  /* Роль для значка: Hub присылает stationary (стационарный модуль сети = ретранслятор).
+     Если поле не пришло, неизвестный модуль рисуем нейтральным сетевым значком, а не «носимым». */
+  function roleOf(n) {
+    if (kindOf(n) === 'gateway') return 'gateway';
+    if (n.stationary === true) return 'repeater';
+    if (n.stationary === false) return 'wearable';
+    return 'repeater';
   }
   var SALE_COLOR = '#F5A623';
   function salePriceOf(n) {
@@ -50,36 +111,49 @@
   function koinLabel(milli) {
     return (milli / 1000).toLocaleString('ru-RU', { maximumFractionDigits: 3 }) + ' KOIN';
   }
-  /* Значок: цветной кружок с рисунком; обводка цвета акцента - своё устройство.
+  function luminance(hex) {
+    var c = [1, 3, 5].map(function (i) {
+      var v = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  }
+  var CLUSTER_TEXT = luminance(ACCENT) > 0.5 ? '#111827' : '#ffffff';
+  /* Значок: цветной кружок с рисунком роли; обводка цвета акцента - своё устройство.
      Продаётся за KOIN: золотое кольцо + монетка «K» поверх. Размер увеличен,
      у кружка мягкая тень - метка не теряется на светлой подложке. */
-  function marker(kind, mine, sale) {
-    var S = 72, C = S / 2, c = document.createElement('canvas'); c.width = c.height = S;
+  function marker(role, mine, sale) {
+    var S = 80, C = S / 2, c = document.createElement('canvas'); c.width = c.height = S;
     var x = c.getContext('2d');
     x.save();
-    x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 7; x.shadowOffsetY = 2;
-    x.beginPath(); x.arc(C, C, 32, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
+    x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 8; x.shadowOffsetY = 2;
+    x.beginPath(); x.arc(C, C, 34, 0, 6.2832); x.fillStyle = mine ? ACCENT : '#ffffff'; x.fill();
     x.restore();
-    x.beginPath(); x.arc(C, C, mine ? 26 : 28, 0, 6.2832); x.fillStyle = KIND_COLOR[kind]; x.fill();
-    x.strokeStyle = x.fillStyle = '#ffffff'; x.lineWidth = 4; x.lineCap = 'round';
-    if (kind === 'gateway') {
-      x.beginPath(); x.moveTo(C, C - 1); x.lineTo(C - 9, C + 16); x.moveTo(C, C - 1); x.lineTo(C + 9, C + 16); x.moveTo(C - 5, C + 11); x.lineTo(C + 5, C + 11); x.stroke();
-      x.beginPath(); x.arc(C, C - 5, 4, 0, 6.2832); x.fill();
-      x.beginPath(); x.arc(C, C - 5, 11, 2.5, 3.8); x.stroke();
-      x.beginPath(); x.arc(C, C - 5, 11, -0.66, 0.66); x.stroke();
-    } else if (kind === 'public') {
-      x.beginPath(); x.arc(C, C, 5, 0, 6.2832); x.fill();
-      [11, 19].forEach(function (r) { x.beginPath(); x.arc(C, C, r, 2.45, 3.83); x.stroke(); x.beginPath(); x.arc(C, C, r, -0.69, 0.69); x.stroke(); });
+    x.beginPath(); x.arc(C, C, 29, 0, 6.2832); x.fillStyle = ROLE_COLOR[role]; x.fill();
+    x.strokeStyle = x.fillStyle = '#ffffff'; x.lineWidth = 4; x.lineCap = 'round'; x.lineJoin = 'round';
+    if (role === 'gateway') {
+      x.beginPath(); x.moveTo(C, C - 5); x.lineTo(C - 11, C + 19); x.moveTo(C, C - 5); x.lineTo(C + 11, C + 19); x.moveTo(C - 6, C + 9); x.lineTo(C + 6, C + 9); x.stroke();
+      x.beginPath(); x.arc(C, C - 10, 5, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(C, C - 10, 13, 2.5, 3.8); x.stroke();
+      x.beginPath(); x.arc(C, C - 10, 13, -0.66, 0.66); x.stroke();
+    } else if (role === 'repeater') {
+      x.beginPath(); x.moveTo(C - 10, C + 19); x.lineTo(C, C - 13); x.lineTo(C + 10, C + 19); x.moveTo(C - 5, C + 6); x.lineTo(C + 5, C + 6); x.stroke();
+      x.beginPath(); x.arc(C, C - 14, 4, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(C, C - 14, 10, 2.4, 3.9); x.stroke();
+      x.beginPath(); x.arc(C, C - 14, 10, -0.75, 0.75); x.stroke();
     } else {
-      x.fillRect(C - 11, C - 2, 22, 16);
-      x.beginPath(); x.arc(C, C - 4, 7, 3.1416, 6.2832); x.stroke();
+      x.fillRect(C - 7, C - 20, 14, 9);
+      x.fillRect(C - 7, C + 11, 14, 9);
+      x.beginPath(); x.arc(C, C, 11, 0, 6.2832); x.stroke();
+      x.beginPath(); x.arc(C, C, 3.5, 0, 6.2832); x.fill();
+      x.beginPath(); x.moveTo(C, C); x.lineTo(C, C - 6); x.moveTo(C, C); x.lineTo(C + 4, C + 2); x.stroke();
     }
     if (sale) {
-      x.beginPath(); x.arc(C, C, 32, 0, 6.2832); x.strokeStyle = SALE_COLOR; x.lineWidth = 5; x.stroke();
-      x.beginPath(); x.arc(C + 20, C - 20, 11, 0, 6.2832); x.fillStyle = SALE_COLOR; x.fill();
+      x.beginPath(); x.arc(C, C, 34, 0, 6.2832); x.strokeStyle = SALE_COLOR; x.lineWidth = 5; x.stroke();
+      x.beginPath(); x.arc(C + 21, C - 21, 11, 0, 6.2832); x.fillStyle = SALE_COLOR; x.fill();
       x.strokeStyle = '#ffffff'; x.lineWidth = 2; x.stroke();
       x.fillStyle = '#1A1206'; x.font = 'bold 14px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
-      x.fillText('K', C + 20, C - 19.5);
+      x.fillText('K', C + 21, C - 20.5);
     }
     return x.getImageData(0, 0, S, S);
   }
@@ -136,7 +210,7 @@
       var credit = document.querySelector('.maplibregl-ctrl-attrib');
       if (credit) { credit.classList.remove('maplibregl-compact-show'); credit.removeAttribute('open'); }
       [0, 1, 2, 3].forEach(function (l) { map.addImage('hatch-' + l, hatch(COLORS[l]), { pixelRatio: 2 }); });
-      Object.keys(KIND_COLOR).forEach(function (k) { [false, true].forEach(function (m) { [false, true].forEach(function (s) { map.addImage('dev-' + k + (m ? '-mine' : '') + (s ? '-sale' : ''), marker(k, m, s), { pixelRatio: 2 }); }); }); });
+      Object.keys(ROLE_COLOR).forEach(function (k) { [false, true].forEach(function (m) { [false, true].forEach(function (s) { map.addImage('dev-' + k + (m ? '-mine' : '') + (s ? '-sale' : ''), marker(k, m, s), { pixelRatio: 2 }); }); }); });
       var fc = { type: 'FeatureCollection', features: [] };
       map.addSource('cov-espnow', { type: 'geojson', data: fc });
       map.addSource('cov-lora', { type: 'geojson', data: fc });
@@ -144,8 +218,11 @@
       map.addSource('path-espnow', { type: 'geojson', data: fc });
       map.addSource('path-lora', { type: 'geojson', data: fc });
       map.addSource('path-unknown', { type: 'geojson', data: fc });
+      map.addSource('packet', { type: 'geojson', data: fc });
       map.addSource('spider-legs', { type: 'geojson', data: fc });
-      map.addSource('pts', { type: 'geojson', data: fc });
+      // Кластеризация на малом зуме: близкие метки собираются в круг со счётчиком.
+      // На большом зуме кластеры распадаются, и работает спайдерфай.
+      map.addSource('pts', { type: 'geojson', data: fc, cluster: true, clusterRadius: 46, clusterMaxZoom: CLUSTER_MAX_ZOOM, clusterMinPoints: 2 });
       var colorExpr = ['match', ['get', 'level'], 0, COLORS[0], 1, COLORS[1], 2, COLORS[2], COLORS[3]];
       // ESP-NOW - сплошная полупрозрачная заливка; слабые уровни рисуются раньше сильных (fill-sort-key)
       map.addLayer({ id: 'cov-espnow', type: 'fill', source: 'cov-espnow', layout: { 'fill-sort-key': ['get', 'level'] }, paint: { 'fill-color': colorExpr, 'fill-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.42, ['boolean', ['get', 'dim'], false], 0.07, ['boolean', ['get', 'stale'], false], 0.12, 0.22], 'fill-outline-color': 'rgba(0,0,0,0)' } });
@@ -156,45 +233,78 @@
       map.addLayer({ id: 'path-espnow', type: 'line', source: 'path-espnow', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.espnow, 'line-width': 4, 'line-opacity': 0.95 } });
       map.addLayer({ id: 'path-lora', type: 'line', source: 'path-lora', layout: { 'line-cap': 'butt', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.lora, 'line-width': 4, 'line-opacity': 0.95, 'line-dasharray': [2, 1.6] } });
       map.addLayer({ id: 'path-unknown', type: 'line', source: 'path-unknown', layout: { 'line-cap': 'butt', 'line-join': 'round' }, paint: { 'line-color': PATH_COLOR.unknown, 'line-width': 3, 'line-opacity': 0.9, 'line-dasharray': [0.6, 1.6] } });
+      // Пакет, бегущий по маршруту: маленькая точка с ореолом.
+      map.addLayer({ id: 'packet-glow', type: 'circle', source: 'packet', paint: { 'circle-radius': 11, 'circle-color': ACCENT, 'circle-opacity': 0.28, 'circle-blur': 1 } });
+      map.addLayer({ id: 'packet', type: 'circle', source: 'packet', paint: { 'circle-radius': 4.5, 'circle-color': ACCENT, 'circle-stroke-width': 2, 'circle-stroke-color': DARK ? '#0f1115' : '#ffffff' } });
       map.addLayer({ id: 'spider-legs', type: 'line', source: 'spider-legs', paint: { 'line-color': DARK ? '#e5e7eb' : '#374151', 'line-width': 1, 'line-opacity': 0.35 } });
       // Мягкое свечение под меткой: контраст на пёстрой подложке.
-      map.addLayer({ id: 'pts-glow', type: 'circle', source: 'pts', paint: {
-        'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 11, 12, 17, 16, 22],
-        'circle-color': ['get', 'kindColor'],
+      map.addLayer({ id: 'pts-glow', type: 'circle', source: 'pts', filter: ['!', ['has', 'point_count']], paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 12, 12, 19, 16, 24],
+        'circle-color': ['get', 'roleColor'],
         'circle-blur': 0.85,
         'circle-opacity': ['case', ['boolean', ['get', 'sel'], false], 0.4, ['boolean', ['get', 'stale'], false], 0.1, 0.24]
       } });
-      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', filter: ['==', ['get', 'sel'], true], paint: { 'circle-radius': 26, 'circle-color': ACCENT, 'circle-opacity': 0.28, 'circle-stroke-width': 2.5, 'circle-stroke-color': ACCENT } });
-      map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', layout: {
+      map.addLayer({ id: 'pts-halo', type: 'circle', source: 'pts', filter: ['all', ['!', ['has', 'point_count']], ['==', ['get', 'sel'], true]], paint: { 'circle-radius': 30, 'circle-color': ACCENT, 'circle-opacity': 0.28, 'circle-stroke-width': 2.5, 'circle-stroke-color': ACCENT } });
+      map.addLayer({ id: 'pts', type: 'symbol', source: 'pts', filter: ['!', ['has', 'point_count']], layout: {
         'icon-image': ['get', 'icon'], 'icon-allow-overlap': true,
-        'icon-size': ['interpolate', ['linear'], ['zoom'], 8, 0.8, 12, 0.95, 16, 1.1],
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 8, 0.75, 12, 0.92, 16, 1.06],
         'symbol-sort-key': ['get', 'sortKey']
       }, paint: { 'icon-opacity': ['get', 'opacity'] } });
       if (styleJson && styleJson.glyphs) {
-        map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 12, filter: ['!=', ['get', 'name'], ''], layout: {
+        map.addLayer({ id: 'pts-name', type: 'symbol', source: 'pts', minzoom: 12, filter: ['all', ['!', ['has', 'point_count']], ['!=', ['get', 'name'], '']], layout: {
           'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12.5,
           'text-offset': [0, 2.1], 'text-anchor': 'top', 'text-optional': true,
           'text-allow-overlap': false, 'text-ignore-placement': false, 'text-padding': 4,
           'symbol-sort-key': ['get', 'sortKey']
         }, paint: { 'text-color': DARK ? '#f3f4f6' : '#111827', 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.8, 'text-opacity': ['get', 'labelOpacity'] } });
         // Цена продажи за KOIN под меткой (только выставленные модули).
-        map.addLayer({ id: 'pts-sale', type: 'symbol', source: 'pts', filter: ['==', ['get', 'sale'], true], layout: {
+        map.addLayer({ id: 'pts-sale', type: 'symbol', source: 'pts', filter: ['all', ['!', ['has', 'point_count']], ['==', ['get', 'sale'], true]], layout: {
           'text-field': ['get', 'saleLabel'], 'text-font': ['Noto Sans Regular'], 'text-size': 11.5,
           'text-offset': [0, 3.3], 'text-anchor': 'top', 'text-optional': true,
           'text-allow-overlap': false, 'text-ignore-placement': false, 'text-padding': 3
         }, paint: { 'text-color': SALE_COLOR, 'text-halo-color': DARK ? '#0f1115' : '#ffffff', 'text-halo-width': 1.6 } });
       }
+      map.addLayer({ id: 'pts-cluster', type: 'circle', source: 'pts', filter: ['has', 'point_count'], paint: {
+        'circle-color': ACCENT,
+        'circle-opacity': 0.92,
+        'circle-radius': ['step', ['get', 'point_count'], 16, 5, 20, 15, 24, 40, 28],
+        'circle-stroke-width': 2.5,
+        'circle-stroke-color': DARK ? '#0f1115' : '#ffffff'
+      } });
+      if (styleJson && styleJson.glyphs) {
+        // Счётчик поверх круга кластера.
+        map.addLayer({ id: 'pts-cluster-count', type: 'symbol', source: 'pts', filter: ['has', 'point_count'], layout: {
+          'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Regular'], 'text-size': 12.5,
+          'text-allow-overlap': true
+        }, paint: { 'text-color': CLUSTER_TEXT } });
+      }
       map.on('click', function (e) {
-        var f = map.queryRenderedFeatures([[e.point.x - 16, e.point.y - 16], [e.point.x + 16, e.point.y + 16]], { layers: ['pts'] })[0];
+        var box = [[e.point.x - 18, e.point.y - 18], [e.point.x + 18, e.point.y + 18]];
+        var cl = map.queryRenderedFeatures(box, { layers: ['pts-cluster'] })[0];
+        if (cl) {
+          var src = map.getSource('pts');
+          var done = function (zoom) { map.easeTo({ center: cl.geometry.coordinates, zoom: Math.max(zoom + 0.25, map.getZoom() + 1), duration: 550 }); };
+          try {
+            var out = src.getClusterExpansionZoom(cl.properties.cluster_id);
+            if (out && typeof out.then === 'function') out.then(done).catch(function () {});
+            else src.getClusterExpansionZoom(cl.properties.cluster_id, function (err, zoom) { if (!err) done(zoom); });
+          } catch (x) { /* старый/новый API - просто приблизимся */ map.easeTo({ center: cl.geometry.coordinates, zoom: map.getZoom() + 2, duration: 550 }); }
+          return;
+        }
+        var f = map.queryRenderedFeatures(box, { layers: ['pts'] })[0];
         selected = f ? Number(f.properties.nodeId) : null;
         setNodes(nodesData);
         post({ type: 'select', nodeId: selected === null ? 0 : selected });
+        if (selected !== null) focusNode(selected, true);
       });
       map.on('mouseenter', 'pts', function () { map.getCanvas().style.cursor = 'pointer'; });
+      map.on('mouseenter', 'pts-cluster', function () { map.getCanvas().style.cursor = 'pointer'; });
       map.on('mouseleave', 'pts', function () { map.getCanvas().style.cursor = ''; });
+      map.on('mouseleave', 'pts-cluster', function () { map.getCanvas().style.cursor = ''; });
       // Спайдерфай зависит от экранных координат - пересобираем после зума.
       map.on('zoomend', function () { if (ready) setNodes(nodesData); });
       ready = true;
+      if (mePoint) setMe(mePoint);
       post({ type: 'ready' });
       if (pending) { setNodes(pending); pending = null; }
       setPath(pathData);
@@ -212,6 +322,8 @@
   /* @layout-start */
   function spiderfy(points) {
     if (!map || points.length < 2) return { points: points, legs: [] };
+    // На малом зуме близкие метки показывает кластер - разводить их не нужно.
+    if (map.getZoom && map.getZoom() <= CLUSTER_MAX_ZOOM) return { points: points, legs: [] };
     var screen = points.map(function (p) { return map.project(p.geometry.coordinates); });
     var used = new Array(points.length);
     var groups = [];
@@ -258,11 +370,11 @@
       var ageMs = now - beat;
       if (!isFinite(ageMs) || ageMs > ONLINE_MS) return;
       var stale = ageMs > STALE_MS;
-      var kind = kindOf(n);
+      var role = roleOf(n);
       var sp = salePriceOf(n);
       pts.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: {
-        nodeId: n.nodeId, name: n.name || '', kindColor: KIND_COLOR[kind],
-        icon: 'dev-' + kind + (n.mine ? '-mine' : '') + (sp > 0 ? '-sale' : ''),
+        nodeId: n.nodeId, name: n.name || '', roleColor: ROLE_COLOR[role],
+        icon: 'dev-' + role + (n.mine ? '-mine' : '') + (sp > 0 ? '-sale' : ''),
         opacity: stale ? 0.72 : 1, labelOpacity: stale ? 0.8 : 1,
         sel: selected === n.nodeId, stale: stale, sortKey: stale ? 1 : 2,
         sale: sp > 0, saleLabel: sp > 0 ? koinLabel(sp) : ''
@@ -280,14 +392,93 @@
     map.getSource('cov-lora').setData({ type: 'FeatureCollection', features: feat.lora });
     map.getSource('spider-legs').setData({ type: 'FeatureCollection', features: laid.legs });
     map.getSource('pts').setData({ type: 'FeatureCollection', features: laid.points });
+    document.getElementById('loading').style.display = 'none';
     document.getElementById('empty').style.display = laid.points.length ? 'none' : 'block';
     if (!fitted && laid.points.length) {
       var b = new maplibregl.LngLatBounds();
       laid.points.forEach(function (p) { b.extend(p.geometry.coordinates); });
-      map.fitBounds(b, { padding: 60, maxZoom: 15, duration: 0 }); fitted = true;
+      if (mePoint) b.extend([mePoint.lon, mePoint.lat]);
+      map.fitBounds(b, { padding: { top: 70, bottom: 90, left: 50, right: 50 }, maxZoom: 15, duration: 0 }); fitted = true;
       if (NATIVE) setTimeout(function () { prefetch(map.getCenter().lat, map.getCenter().lng, 60); }, 4000);
     }
   }
+
+  /** Плавный переход к модулю по тапу: с приближением или без. */
+  function focusNode(id, zoom) {
+    if (!map) return;
+    var n = nodesData.filter(function (x) { return x.nodeId === id; })[0];
+    if (!n) return;
+    var opts = { center: [n.lon, n.lat], duration: 650 };
+    if (zoom && map.getZoom() < 13.5) opts.zoom = 14;
+    map.easeTo(opts);
+  }
+
+  /* ---------- маршрут: линии по радио + бегущая точка пакета ---------- */
+  var packetChain = [], packetLen = 0, packetRaf = null, packetLast = 0, packetKey = '';
+  function segLen(a, b) {
+    var k = Math.cos((a[1] + b[1]) * Math.PI / 360);
+    var dx = (b[0] - a[0]) * k, dy = b[1] - a[1];
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function chainLen(ch) { var s = 0; for (var i = 1; i < ch.length; i++) s += segLen(ch[i - 1], ch[i]); return s; }
+  function pointAt(ch, d) {
+    for (var i = 1; i < ch.length; i++) {
+      var seg = segLen(ch[i - 1], ch[i]);
+      if (d <= seg) { var t = seg ? d / seg : 0; return [ch[i - 1][0] + (ch[i][0] - ch[i - 1][0]) * t, ch[i - 1][1] + (ch[i][1] - ch[i - 1][1]) * t]; }
+      d -= seg;
+    }
+    return ch[ch.length - 1];
+  }
+  /** Склеивает участки в непрерывные цепочки и берёт самую длинную для анимации. */
+  function buildChain(segments) {
+    var chains = [], EPS = 1e-7;
+    function eq(a, b) { return a && b && Math.abs(a[0] - b[0]) < EPS && Math.abs(a[1] - b[1]) < EPS; }
+    segments.forEach(function (s) {
+      if (!s || !Array.isArray(s.from) || !Array.isArray(s.to) || s.from.length < 2 || s.to.length < 2) return;
+      var a = s.from, b = s.to;
+      for (var i = 0; i < chains.length; i++) {
+        var c = chains[i], last = c[c.length - 1], first = c[0];
+        if (eq(last, a)) { c.push(b); return; }
+        if (eq(first, b)) { c.unshift(a); return; }
+        if (eq(last, b)) { c.push(a); return; }
+        if (eq(first, a)) { c.unshift(b); return; }
+      }
+      chains.push([a, b]);
+    });
+    // Первая цепочка принадлежит основному подключённому модулю (панель шлёт его первым):
+    // точку ведём по ней, а не по самому длинному чужому маршруту.
+    return chains[0] || [];
+  }
+  function setPacket(p) {
+    if (!ready || !map) return;
+    var src = map.getSource('packet');
+    if (!src) return;
+    src.setData({ type: 'FeatureCollection', features: p ? [{ type: 'Feature', geometry: { type: 'Point', coordinates: p }, properties: {} }] : [] });
+  }
+  function packetTick(ts) {
+    if (!packetChain.length || document.hidden) { packetRaf = null; return; }
+    packetRaf = requestAnimationFrame(packetTick);
+    if (ts - packetLast < 33) return; // ~30 кадров/с достаточно и бережёт WebView
+    packetLast = ts;
+    var cycle = 3600, travel = 0.78;
+    var t = (ts % cycle) / cycle;
+    if (t > travel) { setPacket(null); return; }
+    setPacket(pointAt(packetChain, (t / travel) * packetLen));
+  }
+  function stopPacket() {
+    if (packetRaf) cancelAnimationFrame(packetRaf);
+    packetRaf = null;
+    setPacket(null);
+  }
+  function startPacket() {
+    stopPacket();
+    if (!packetChain.length) return;
+    if (REDUCED) { setPacket(pointAt(packetChain, packetLen / 2)); return; }
+    packetRaf = requestAnimationFrame(packetTick);
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && packetChain.length && !packetRaf && !REDUCED) packetRaf = requestAnimationFrame(packetTick);
+  });
 
   /** Маршрут до шлюза: массивы участков {from:[lon,lat], to:[lon,lat], kind}. */
   function setPath(segments) {
@@ -305,6 +496,14 @@
     map.getSource('path-espnow').setData({ type: 'FeatureCollection', features: by.espnow });
     map.getSource('path-lora').setData({ type: 'FeatureCollection', features: by.lora });
     map.getSource('path-unknown').setData({ type: 'FeatureCollection', features: by.unknown });
+    document.getElementById('legend').style.display = all.length ? 'flex' : 'none';
+    var chain = buildChain(pathData);
+    var key = chain.join('|');
+    packetChain = chain;
+    packetLen = chainLen(chain);
+    // Тот же маршрут после опроса не перезапускает анимацию: точка продолжает бежать.
+    if (key !== packetKey) { packetKey = key; startPacket(); }
+    else if (!packetRaf && chain.length && !REDUCED) packetRaf = requestAnimationFrame(packetTick);
   }
 
   /* ---------- офлайн-кэш: z0-14 (максимальная детализация векторных тайлов OpenFreeMap - до домов), радиус 60 км ---------- */
@@ -352,10 +551,15 @@
   cachedFetch(STYLE_URL).then(function (r) { return r.json(); }).then(function (s) { styleJson = s; init(s); })
     .catch(function () { var d = document.getElementById('dl'); d.textContent = 'Без интернета: подложка не сохранена'; d.style.display = 'block'; styleJson = null; init(BLANK); });
 
-  var me = null;
+  var mePoint = null, meMarker = null;
   function setMe(p) {
-    if (!ready || !p) return;
-    if (!me) me = new maplibregl.Marker({ color: '#ef4444', scale: 0.6 }).setLngLat([p.lon, p.lat]).addTo(map); else me.setLngLat([p.lon, p.lat]);
+    if (!p || typeof p.lat !== 'number' || typeof p.lon !== 'number') return;
+    mePoint = p;
+    if (!ready) return;
+    if (!meMarker) {
+      var el = document.createElement('div'); el.className = 'me-dot'; el.title = 'Вы здесь';
+      meMarker = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat([p.lon, p.lat]).addTo(map);
+    } else meMarker.setLngLat([p.lon, p.lat]);
   }
   function onMsg(raw) {
     var m; try { m = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
@@ -363,9 +567,15 @@
     if (m.type === 'nodes') setNodes(m.nodes || []);
     else if (m.type === 'path') setPath(m.segments || []);
     else if (m.type === 'me') setMe(m);
-    else if (m.type === 'select') { selected = m.nodeId || null; setNodes(nodesData); }
+    else if (m.type === 'select') {
+      var id = Number(m.nodeId) || 0;
+      var changed = (id || null) !== selected;
+      selected = id || null;
+      setNodes(nodesData);
+      if (changed && id) focusNode(id, false);
+    }
     else if (m.type === 'radio') { radio = m.radio || 'all'; setNodes(nodesData); }
-    else if (m.type === 'focus') { var n = nodesData.filter(function (x) { return x.nodeId === m.nodeId; })[0]; if (n && map) { selected = n.nodeId; map.easeTo({ center: [n.lon, n.lat], zoom: Math.max(map.getZoom(), 15) }); setNodes(nodesData); } }
+    else if (m.type === 'focus') { selected = Number(m.nodeId) || null; setNodes(nodesData); if (selected) focusNode(selected, true); }
   }
   window.addEventListener('message', function (e) { onMsg(e.data); });
   document.addEventListener('message', function (e) { onMsg(e.data); });

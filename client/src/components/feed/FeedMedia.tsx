@@ -17,12 +17,9 @@
 import React from 'react';
 import {
   ActivityIndicator,
-  LayoutAnimation,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
-  UIManager,
   View,
   useWindowDimensions,
   type StyleProp,
@@ -32,7 +29,7 @@ import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { formatBytes, formatDuration } from './feedFormat';
-import { clampMediaAspect, feedMediaLayout } from './feedMediaLayout';
+import { feedMediaLayout, mediaAspect } from './feedMediaLayout';
 import {
   isVisualMedia,
   normalizeMediaKind,
@@ -56,6 +53,16 @@ const COLLAGE_MAX_HEIGHT = 400;
 /** Минимальная высота «тройки»: на телефоне коллаж не должен схлопнуться. */
 const TRIO_MIN_HEIGHT = 200;
 const MEDIA_GAP = 3;
+/**
+ * Нейтральная рамка, пока размеры файла неизвестны. Не «широкая» 4:3: квадрат
+ * одинаково далёк и от портрета, и от панорамы, поэтому первый кадр не выглядит
+ * увеличенным и не сжимается после загрузки.
+ */
+const DEFAULT_MEDIA_ASPECT = 1;
+/** Видео без размеров: привычный широкий постер. */
+const VIDEO_ASPECT = 16 / 9;
+/** «Тройка»: высота = 38% ширины (width/height = 1/0.38). */
+const TRIO_ASPECT = 1 / 0.38;
 
 const KIND_LABEL: Record<string, string> = {
   image: 'Фото',
@@ -87,18 +94,6 @@ function fileIcon(kind: string): keyof typeof Ionicons.glyphMap {
 
 function itemKind(media: FeedMediaData, item: FeedMediaItem): string {
   return normalizeMediaKind(item.kind ?? media.kind, item.mime);
-}
-
-/** Плавно меняем высоту карточки, когда картинка сообщила свои размеры. */
-function animateFeedLayout(): void {
-  try {
-    if (Platform.OS === 'android') {
-      UIManager.setLayoutAnimationEnabledExperimental?.(true);
-    }
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-  } catch {
-    /* старый/новый движок без LayoutAnimation: высота просто сменится */
-  }
 }
 
 function mimeFor(media: FeedMediaData, item: FeedMediaItem): string {
@@ -136,6 +131,9 @@ function syntheticMessage(
       size: media.sizeBytes ?? 0,
       ...(media.durationSec ? { duration: media.durationSec } : {}),
       ...(item.blurhash ? { blur: item.blurhash } : {}),
+      // Размеры из превью Hub: MediaViewer строит по ним рамку контента сразу.
+      ...(item.width ? { width: item.width } : {}),
+      ...(item.height ? { height: item.height } : {}),
     },
     delivered: true,
     pending: false,
@@ -254,7 +252,6 @@ function MediaTile({
   style,
   onOpen,
   onUri,
-  onAspect,
   overlayCount,
 }: {
   postId: string;
@@ -265,8 +262,6 @@ function MediaTile({
   style?: StyleProp<ViewStyle>;
   onOpen: (id: string) => void;
   onUri: (id: string, uri: string) => void;
-  /** Одиночная картинка сообщает свои пропорции, чтобы высота карточки была честной. */
-  onAspect?: (index: number, aspect: number) => void;
   /** Затемнение «+N» на последней плитке коллажа. */
   overlayCount?: number;
 }) {
@@ -326,14 +321,6 @@ function MediaTile({
             contentFit="cover"
             transition={120}
             autoplay={kind === 'gif' ? true : undefined}
-            onLoad={
-              onAspect
-                ? (event) => {
-                    const { width, height } = event.source ?? { width: 0, height: 0 };
-                    if (width > 0 && height > 0) onAspect(index, width / height);
-                  }
-                : undefined
-            }
             style={StyleSheet.absoluteFill as never}
           />
         ) : blur ? (
@@ -520,23 +507,10 @@ export const FeedMedia = React.memo(function FeedMedia({
   const { height: windowHeight } = useWindowDimensions();
   const singleCap = Math.min(SINGLE_MAX_HEIGHT, Math.max(180, windowHeight * 0.6));
   const collageCap = Math.min(COLLAGE_MAX_HEIGHT, Math.max(150, windowHeight * 0.55));
-  // Ширина витрины: от неё считаются размеры коллажа и ширина одиночного фото.
-  const [boxWidth, setBoxWidth] = React.useState(0);
   const [viewerId, setViewerId] = React.useState<string | null>(null);
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const reportUri = React.useCallback((id: string, uri: string) => {
     setUris((prev) => (prev[id] === uri ? prev : { ...prev, [id]: uri }));
-  }, []);
-  // Пропорции одиночной картинки: приходят из onLoad expo-image, поэтому
-  // карточка растёт под фото, а не режет его фиксированной высотой.
-  const [aspects, setAspects] = React.useState<Record<number, number>>({});
-  const aspectsRef = React.useRef(aspects);
-  aspectsRef.current = aspects;
-  const reportAspect = React.useCallback((index: number, aspect: number) => {
-    const next = clampMediaAspect(aspect);
-    if (aspectsRef.current[index] === next) return;
-    animateFeedLayout();
-    setAspects((prev) => ({ ...prev, [index]: next }));
   }, []);
 
   const entries = media.items.slice(0, 4);
@@ -577,13 +551,7 @@ export const FeedMedia = React.memo(function FeedMedia({
   const close = React.useCallback(() => setViewerId(null), []);
 
   return (
-    <View
-      style={{ gap: 6 }}
-      onLayout={(e) => {
-        const w = e.nativeEvent.layout.width;
-        setBoxWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
-      }}
-    >
+    <View style={{ gap: 6 }}>
       {visual ? (
         (() => {
           const layout = feedMediaLayout(tiles.length);
@@ -592,13 +560,21 @@ export const FeedMedia = React.memo(function FeedMedia({
           if (layout === 'single') {
             const item = tiles[0]!;
             const video = itemKind(media, item) === 'video';
-            const aspect = aspects[0] ?? (video ? 16 / 9 : 4 / 3);
-            // Ширина = минимум из доступной и той, при которой высота упирается
-            // в потолок: пропорции сохраняются, фото не обрезается.
-            const singleStyle =
-              boxWidth > 0
-                ? { width: Math.min(boxWidth, singleCap * aspect), alignSelf: 'center' as const, aspectRatio: aspect }
-                : { width: '100%' as const, aspectRatio: aspect };
+            // Пропорция известна ДО рендера: width/height из payload (Hub отдаёт
+            // их, когда они есть), иначе нейтральный квадрат. onLoad больше не
+            // меняет раскладку: рамка резервируется сразу и не прыгает.
+            const aspect = mediaAspect(item.width, item.height) ?? (video ? VIDEO_ASPECT : DEFAULT_MEDIA_ASPECT);
+            // maxWidth = потолок высоты * пропорция. Yoga сначала выводит
+            // высоту из ширины, затем зажимает обе стороны, но maxWidth и
+            // maxHeight согласованы с aspect, поэтому итоговая рамка всегда
+            // ровно aspect и при любой ширине колонки (без onLayout).
+            const singleStyle = {
+              width: '100%' as const,
+              maxWidth: singleCap * aspect,
+              maxHeight: singleCap,
+              alignSelf: 'center' as const,
+              aspectRatio: aspect,
+            };
             return (
               <MediaTile
                 key={tileKey(item, 0)}
@@ -609,15 +585,12 @@ export const FeedMedia = React.memo(function FeedMedia({
                 style={singleStyle}
                 onOpen={open}
                 onUri={reportUri}
-                onAspect={video ? undefined : reportAspect}
               />
             );
           }
           if (layout === 'pair') {
             // Пара квадратная на телефоне и вытянутая по ширине колонки на ПК,
-            // но не выше потолка коллажа.
-            const half = boxWidth > 0 ? (boxWidth - MEDIA_GAP) / 2 : 0;
-            const tileHeight = half > 0 ? Math.min(half, collageCap) : undefined;
+            // но не выше потолка коллажа. Ширину даёт flex, высоту - aspect.
             return (
               <View style={styles.row}>
                 {tiles.map((item, index) => (
@@ -627,7 +600,7 @@ export const FeedMedia = React.memo(function FeedMedia({
                     media={media}
                     item={item}
                     index={index}
-                    style={tileHeight ? { flex: 1, height: tileHeight } : { flex: 1, aspectRatio: 1 }}
+                    style={{ flex: 1, aspectRatio: 1, maxHeight: collageCap }}
                     onOpen={open}
                     onUri={reportUri}
                   />
@@ -636,12 +609,15 @@ export const FeedMedia = React.memo(function FeedMedia({
             );
           }
           if (layout === 'trio') {
-            const trioHeight =
-              boxWidth > 0
-                ? Math.min(Math.max(TRIO_MIN_HEIGHT, boxWidth * 0.38), collageCap)
-                : 220;
+            // Высота = 38% ширины (как раньше), зажатая между минимумом и
+            // потолком. Шириной строки управляет aspectRatio, а не измерение.
             return (
-              <View style={[styles.row, { height: trioHeight }]}>
+              <View
+                style={[
+                  styles.row,
+                  { width: '100%', aspectRatio: TRIO_ASPECT, minHeight: TRIO_MIN_HEIGHT, maxHeight: collageCap },
+                ]}
+              >
                 <MediaTile
                   key={tileKey(tiles[0]!, 0)}
                   postId={postId}
@@ -670,10 +646,8 @@ export const FeedMedia = React.memo(function FeedMedia({
             );
           }
           const hidden = Math.max(0, media.items.length - 4);
-          // Сетка 2x2: плитки квадратные на телефоне, на ПК высота плитки
+          // Сетка 2x2: плитки одинаковые от первого кадра; на ПК высота плитки
           // ограничена так, чтобы весь коллаж уложился в потолок.
-          const cellWidth = boxWidth > 0 ? (boxWidth - MEDIA_GAP) / 2 : 0;
-          const cellHeight = cellWidth > 0 ? Math.min(cellWidth, (collageCap - MEDIA_GAP) / 2) : 0;
           return (
             <View style={styles.grid}>
               {tiles.map((item, index) => (
@@ -683,7 +657,7 @@ export const FeedMedia = React.memo(function FeedMedia({
                   media={media}
                   item={item}
                   index={index}
-                  style={cellWidth > 0 ? { width: cellWidth, height: cellHeight } : styles.gridTile}
+                  style={{ flexBasis: '49.4%', aspectRatio: 1, maxHeight: (collageCap - MEDIA_GAP) / 2 }}
                   onOpen={open}
                   onUri={reportUri}
                   overlayCount={index === tiles.length - 1 && hidden > 0 ? hidden : undefined}
@@ -713,8 +687,7 @@ export const FeedMedia = React.memo(function FeedMedia({
 });
 
 const styles = StyleSheet.create({
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
-  gridTile: { width: '49.4%', aspectRatio: 1 },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: MEDIA_GAP },
   row: { flexDirection: 'row', gap: MEDIA_GAP },
   trioColumn: { flex: 1, gap: MEDIA_GAP },
   moreOverlay: {

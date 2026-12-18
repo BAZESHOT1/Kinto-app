@@ -1,10 +1,10 @@
 import React from 'react';
-import { Image as RNImage, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Image as RNImage, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../src/data/api';
-import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type BotScenario, type BotScenarioInput, type Chat, type MiniApp } from '../../src/data/api';
+import { MINI_CATEGORY_LIST, MINI_SCOPES, miniImageUrl, type BotCommand, type BotInfo, type BotScenario, type BotScenarioInput, type Chat, type MiniAnalyticsSummary, type MiniApp } from '../../src/data/api';
 import { copyText } from '../../src/utils/clipboard';
 import { prepareMiniImage } from '../../src/data/miniImage';
 import { pickImage, uploadImage } from '../../src/data/imageUpload';
@@ -30,6 +30,13 @@ export default function MiniDevScreen() {
   const theme = useTheme();
   const qc = useQueryClient();
   const mine = useQuery({ queryKey: ['mini', 'my'], queryFn: () => api.api.miniMy() });
+  // Сводка аналитики (7 дней) для списка; старый Hub без эндпоинта просто не покажет цифры.
+  const summary = useQuery({ queryKey: ['mini', 'analytics', 'summary'], queryFn: () => api.api.miniAnalyticsSummary(), retry: false });
+  const [refreshing, setRefreshing] = React.useState(false);
+  const onRefresh = React.useCallback(() => {
+    setRefreshing(true);
+    void qc.invalidateQueries({ queryKey: ['mini'] }).finally(() => setRefreshing(false));
+  }, [qc]);
   const [form, setForm] = React.useState<FormState>(emptyForm());
   const [secret, setSecret] = React.useState<{ name: string; value: string; bot?: boolean } | null>(null);
   const [error, setError] = React.useState('');
@@ -62,7 +69,10 @@ export default function MiniDevScreen() {
   };
 
   return (
-    <ScrollView contentContainerStyle={{ paddingBottom: 120, gap: 12 }}>
+    <ScrollView
+      contentContainerStyle={{ paddingBottom: 120, gap: 12 }}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+    >
       <Pressable onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }} accessibilityRole="button">
         <Ionicons name="chevron-back" size={22} color={theme.textPrimary} />
         <Text style={{ color: theme.textPrimary, fontSize: 22, fontWeight: '800' }}>Мои приложения</Text>
@@ -115,6 +125,7 @@ export default function MiniDevScreen() {
             <Pressable onPress={() => void rotate(a)}><Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Новый секрет</Text></Pressable>
             <Pressable onPress={() => setRemoving(a)}><Text style={{ color: theme.danger, fontWeight: '700' }}>Удалить</Text></Pressable>
           </View>
+          <AppAnalytics app={a} summary={summary.data?.apps.find((s) => s.id === a.id)} />
         </View>
       ))}
 
@@ -266,6 +277,131 @@ function EditApp({ app, onSaved }: { app: MiniApp; onSaved: () => void }) {
       <Pressable onPress={() => void save()} style={{ height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить</Text>
       </Pressable>
+    </View>
+  );
+}
+
+/* ---------------------------------------------------------- аналитика -- */
+
+const fmtNum = (n: number): string => (Number.isFinite(n) ? Math.round(n).toLocaleString('ru-RU') : '0');
+
+function StatBox({ label, value, tone }: { label: string; value: number; tone?: string }) {
+  const theme = useTheme();
+  return (
+    <View style={{ flex: 1, paddingVertical: 10, paddingHorizontal: 10, borderRadius: 12, backgroundColor: theme.background, borderWidth: 1, borderColor: theme.line, gap: 2 }}>
+      <Text style={{ color: tone ?? theme.textPrimary, fontWeight: '800', fontSize: 18 }} numberOfLines={1}>{fmtNum(value)}</Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>{label}</Text>
+    </View>
+  );
+}
+
+/** Простые столбики по дням: высота пропорциональна значению, нулевые дни - точка. */
+function DayBars({ values, color, label }: { values: number[]; color: string; label: string }) {
+  const theme = useTheme();
+  const max = Math.max(1, ...values);
+  const H = 42;
+  return (
+    <View style={{ gap: 4 }}>
+      <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>{label}</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: values.length > 14 ? 1 : 2, height: H }}>
+        {values.map((v, i) => (
+          <View
+            key={i}
+            accessibilityLabel={`${i + 1}: ${v}`}
+            style={{ flex: 1, height: v > 0 ? Math.max(3, Math.round((v / max) * H)) : 2, borderRadius: 2, backgroundColor: v > 0 ? color : theme.line, opacity: v > 0 ? 1 : 0.6 }}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Карточка аналитики приложения в кабинете: сводка 7 дней видна сразу,
+ * детали (период, дневной ряд, коды ошибок, согласия) - по раскрытию.
+ * Hub отдаёт только агрегаты: заголовки ошибок - коды, не тексты.
+ */
+function AppAnalytics({ app, summary }: { app: MiniApp; summary?: MiniAnalyticsSummary }) {
+  const theme = useTheme();
+  const [open, setOpen] = React.useState(false);
+  const [days, setDays] = React.useState<7 | 30>(7);
+  const q = useQuery({
+    queryKey: ['mini', 'analytics', app.id, days],
+    queryFn: () => api.api.miniAnalytics(app.id, days),
+    enabled: open,
+    retry: false,
+  });
+  const d = q.data;
+  const chip = (n: 7 | 30, label: string) => (
+    <Pressable
+      key={n}
+      onPress={() => setDays(n)}
+      accessibilityRole="button"
+      accessibilityState={{ selected: days === n }}
+      style={{ paddingHorizontal: 12, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: days === n ? theme.accent : theme.background, borderWidth: 1, borderColor: days === n ? theme.accent : theme.line }}
+    >
+      <Text style={{ color: days === n ? theme.onAccent : theme.textPrimary, fontWeight: '700', fontSize: 12.5 }}>{label}</Text>
+    </Pressable>
+  );
+  return (
+    <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: theme.line, gap: 8 }}>
+      <Pressable onPress={() => setOpen(!open)} accessibilityRole="button" accessibilityState={{ expanded: open }} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Ionicons name="stats-chart-outline" size={17} color={theme.accent} />
+        <Text style={{ color: theme.textPrimary, fontWeight: '800', flex: 1 }}>Аналитика</Text>
+        <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+          {summary ? `7 дн: ${fmtNum(summary.launches7d)} зап. · ${fmtNum(summary.users7d)} чел. · ${fmtNum(summary.errors7d)} ош.` : open ? '' : 'Показать'}
+        </Text>
+        <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={16} color={theme.textSecondary} />
+      </Pressable>
+      {open ? (
+        <View style={{ gap: 10 }}>
+          <View style={{ flexDirection: 'row', gap: 6 }}>{chip(7, '7 дней')}{chip(30, '30 дней')}</View>
+          {q.isLoading ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Загружаем аналитику…</Text> : null}
+          {q.isError ? (
+            <Pressable onPress={() => void q.refetch()} accessibilityRole="button">
+              <Text style={{ color: theme.danger, fontSize: 12.5 }}>Аналитика недоступна. Повторить</Text>
+            </Pressable>
+          ) : null}
+          {d ? (
+            <>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                <StatBox label="запуски" value={d.totals.launches} />
+                <StatBox label="люди" value={d.totals.users} />
+                <StatBox label="ошибки" value={d.totals.errors} tone={d.totals.errors ? theme.danger : undefined} />
+              </View>
+              <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>
+                В среднем за день: {d.totals.avgLaunchesPerDay} зап. · {d.totals.avgUsersPerDay} чел. Активные: {d.active.dau} сегодня · {d.active.wau} за неделю.
+              </Text>
+              <DayBars label="Запуски по дням" values={d.series.map((x) => x.launches)} color={theme.accent} />
+              {d.series.some((x) => x.errors > 0) ? <DayBars label="Ошибки по дням" values={d.series.map((x) => x.errors)} color={theme.danger} /> : null}
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>Коды ошибок</Text>
+                {d.topErrors.length ? d.topErrors.map((e) => (
+                  <View key={e.code} style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                    <Text style={{ color: theme.textPrimary, fontSize: 12.5, flex: 1 }} numberOfLines={1}>{e.code}</Text>
+                    <Text style={{ color: theme.danger, fontWeight: '800', fontSize: 12.5 }}>{fmtNum(e.count)}</Text>
+                  </View>
+                )) : <Text style={{ color: theme.textDisabled, fontSize: 12 }}>Ошибок за период нет.</Text>}
+              </View>
+              {d.consent.granted.length || d.consent.denied.length ? (
+                <View style={{ gap: 2 }}>
+                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>Согласия пользователей</Text>
+                  {d.consent.granted.length ? (
+                    <Text style={{ color: theme.textPrimary, fontSize: 12 }} numberOfLines={2}>
+                      Разрешили: {d.consent.granted.slice(0, 5).map((c) => `${c.scope} — ${c.users}`).join(', ')}
+                    </Text>
+                  ) : null}
+                  {d.consent.denied.length ? (
+                    <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={2}>
+                      Запретили: {d.consent.denied.slice(0, 5).map((c) => `${c.scope} — ${c.users}`).join(', ')}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+            </>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }

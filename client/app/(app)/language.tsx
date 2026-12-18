@@ -7,8 +7,16 @@ import { Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useStore } from '../../src/state/useStore';
 import { useTheme } from '../../src/theme/useTheme';
-import { GlassCard, SettingsPage, SettingsRow, SettingsSection } from '../../src/components/settings/SettingsUI';
+import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { SettingsDivider, StatusBadge } from '../../src/components/settings/SettingsWidgets';
+import {
+  TRANSLATE_LANGUAGES,
+  loadTranslateStatus,
+  setAutoTranslate,
+  setTranslateTarget,
+  translateLanguageLabel,
+  useTranslationPrefs,
+} from '../../src/data/translation';
 
 type LanguageOption = {
   code: string;
@@ -29,6 +37,22 @@ export default function LanguageScreen() {
   // Язык живёт в store: его подхватывает синхронизация настроек и пишет в sg:locale.
   const locale = useStore((s) => s.locale);
   const setLocale = useStore((s) => s.setLocale);
+  // Перевод сообщений: настройка устройства (не аккаунта) - живёт в data/translation.
+  const translatePrefs = useTranslationPrefs();
+  const [translateAvailable, setTranslateAvailable] = React.useState<boolean | null>(null);
+  React.useEffect(() => {
+    let alive = true;
+    loadTranslateStatus()
+      .then((status) => {
+        if (alive) setTranslateAvailable(status.available);
+      })
+      .catch(() => {
+        if (alive) setTranslateAvailable(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const selectLanguage = (option: LanguageOption) => {
     if (!option.available) return;
@@ -113,6 +137,64 @@ export default function LanguageScreen() {
         <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginTop: 8, paddingHorizontal: 4, lineHeight: 16 }}>
           Сейчас интерфейс полностью на русском. Выбор языка сохраняется на этом устройстве и
           синхронизируется с другими устройствами аккаунта; он применится, когда переводы будут готовы.
+        </Text>
+      </SettingsSection>
+
+      <SettingsSection title="Перевод сообщений">
+        <GlassCard>
+          <SettingsToggle
+            icon="language-outline"
+            title="Автоперевод входящих"
+            subtitle={`Переводить входящие на ${translateLanguageLabel(translatePrefs.target)}`}
+            value={translatePrefs.auto}
+            onValueChange={setAutoTranslate}
+          />
+        </GlassCard>
+        <GlassCard style={{ marginTop: 10 }}>
+          <View style={{ paddingHorizontal: 12, paddingVertical: 11 }}>
+            <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '700' }}>Язык перевода</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              {TRANSLATE_LANGUAGES.map((option) => {
+                const selected = option.code === translatePrefs.target;
+                return (
+                  <Pressable
+                    key={option.code}
+                    onPress={() => setTranslateTarget(option.code)}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`Язык перевода: ${option.label}`}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: selected ? theme.accent : theme.line,
+                      backgroundColor: selected ? theme.accentSoft : pressed ? theme.surfacePressed : 'transparent',
+                    })}
+                  >
+                    <Text style={{ fontSize: 13 }}>{option.flag}</Text>
+                    <Text
+                      style={{
+                        color: selected ? theme.accent : theme.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: selected ? '700' : '500',
+                      }}
+                    >
+                      {option.native}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </GlassCard>
+        <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginTop: 8, paddingHorizontal: 4, lineHeight: 16 }}>
+          {translateAvailable === false
+            ? 'Перевод недоступен на этом сервере: провайдер не настроен администратором. Настройки сохранятся и заработают, когда перевод включат.'
+            : 'Перевод выполняет сервер Hub: текст сообщения уходит на сервер и к провайдеру перевода. В секретных (E2E) чатах перевод не выполняется.'}
         </Text>
       </SettingsSection>
 

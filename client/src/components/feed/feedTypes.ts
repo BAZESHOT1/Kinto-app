@@ -44,6 +44,13 @@ export interface FeedMediaItem {
   name?: string;
   /** Вид конкретного элемента альбома (Hub кладёт kind на каждый файл). */
   kind?: string;
+  /**
+   * Реальные размеры картинки из payload вложения: Hub расшифровывает пост и
+   * может отдать их вместе с key/mime. Нужны, чтобы зарезервировать точную
+   * высоту медиа ДО загрузки файла (без прыжка вёрстки после onLoad).
+   */
+  width?: number;
+  height?: number;
 }
 
 /** Индикатор опроса в посте: вопрос необязателен. */
@@ -252,6 +259,9 @@ function normalizeMediaItem(value: unknown): FeedMediaItem | null {
   const blurhash = firstString(value.blurhash, value.blur);
   const name = firstString(value.name, value.fileName, value.filename);
   const kind = firstString(value.kind, value.type, value.mediaKind, value.media_kind);
+  // Размеры нужны только положительные: 0/NaN витрина считает «неизвестно».
+  const width = firstNumber(value.width, value.w);
+  const height = firstNumber(value.height, value.h);
   if (!objectId && !key && !url && !mime && !blurhash && !name) return null;
   return {
     ...(url ? { url } : {}),
@@ -261,6 +271,8 @@ function normalizeMediaItem(value: unknown): FeedMediaItem | null {
     ...(mime ? { mime } : {}),
     ...(name ? { name } : {}),
     ...(kind ? { kind } : {}),
+    ...(width !== undefined && width > 0 ? { width } : {}),
+    ...(height !== undefined && height > 0 ? { height } : {}),
   };
 }
 

@@ -6,6 +6,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTheme } from '../../../src/theme/useTheme';
 import {
   GlassCard,
@@ -34,7 +35,7 @@ import { SettingsInput, SettingsModal } from '../../../src/components/settings/S
 import { SettingsRowsSkeleton } from '../../../src/components/skeletons/PageSkeletons';
 import { ConfirmModal } from '../../../src/components/profile/ConfirmModal';
 import { Btn } from '../../../src/components/Btn';
-import { useChangePassword, useDevices, useRevokeDevice, humanError } from '../../../src/data/queries';
+import { useChangePassword, humanError } from '../../../src/data/queries';
 import { getSession } from '../../../src/data/api';
 import * as api from '../../../src/data/api';
 import { logout } from '../../../src/data/auth';
@@ -311,22 +312,322 @@ function AppLockSection() {
   );
 }
 
+/** Маска IP: 185.231.244.7 → 185.231.•.•, IPv6 → первые две группы. */
+function maskIp(raw: string): string {
+  const ip = (raw || '').trim();
+  if (!ip) return 'IP неизвестен';
+  const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) return `${v4[1]}.${v4[2]}.•.•`;
+  if (ip.includes(':')) {
+    const parts = ip.split(':').filter(Boolean);
+    return parts.length >= 2 ? `${parts[0]}:${parts[1]}:••••` : '••••';
+  }
+  return '••••';
+}
+
+/** Иконка и подпись по платформе устройства (значение из devices.platform). */
+function platformMeta(platform: string): { icon: keyof typeof Ionicons.glyphMap; label: string } {
+  const p = (platform || '').toLowerCase();
+  if (p.includes('ios') || p.includes('iphone') || p.includes('ipad')) {
+    return { icon: 'phone-portrait-outline', label: 'iOS' };
+  }
+  if (p.includes('android')) return { icon: 'phone-portrait-outline', label: 'Android' };
+  if (p.includes('windows')) return { icon: 'desktop-outline', label: 'Windows' };
+  if (p.includes('mac')) return { icon: 'laptop-outline', label: 'macOS' };
+  if (p.includes('linux')) return { icon: 'terminal-outline', label: 'Linux' };
+  return { icon: 'globe-outline', label: 'Веб' };
+}
+
+/** Дата и время в локальном поясе: 12.05.2026, 14:03. */
+function formatWhen(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/** Короткая подпись устройства из User-Agent (когда devices.name уже нет). */
+function browserLabel(ua: string): string {
+  const s = (ua || '').toLowerCase();
+  const os = s.includes('iphone')
+    ? 'iPhone'
+    : s.includes('ipad')
+      ? 'iPad'
+      : s.includes('android')
+        ? 'Android'
+        : s.includes('windows')
+          ? 'Windows'
+          : s.includes('mac os') || s.includes('macintosh')
+            ? 'macOS'
+            : s.includes('linux')
+              ? 'Linux'
+              : '';
+  const browser = s.includes('edg/')
+    ? 'Edge'
+    : s.includes('chrome') || s.includes('crios')
+      ? 'Chrome'
+      : s.includes('firefox') || s.includes('fxios')
+        ? 'Firefox'
+        : s.includes('safari')
+          ? 'Safari'
+          : '';
+  return [os, browser].filter(Boolean).join(' · ');
+}
+
+/**
+ * «Устройства и сеансы»: список активных сеансов аккаунта (устройство с живым
+ * refresh-токеном), отзыв одного или всех остальных. Текущее устройство
+ * подсвечено; после отзыва текущего локальная сессия сразу завершается.
+ */
+function SessionsSection() {
+  const theme = useTheme();
+  const qc = useQueryClient();
+  const router = useRouter();
+  const pushToast = useStore((s) => s.pushToast);
+  const storeDeviceId = useStore((s) => s.session?.deviceId ?? '');
+  const myDeviceId = getSession()?.deviceId ?? storeDeviceId;
+
+  const sessions = useQuery({ queryKey: ['me-sessions'], queryFn: () => api.api.listSessions() });
+  const [target, setTarget] = React.useState<api.AccountSession | null>(null);
+  const [allOpen, setAllOpen] = React.useState(false);
+
+  const revoke = useMutation({
+    mutationFn: (id: string) => api.api.revokeSession(id),
+    onSuccess: (_res, id) => {
+      const wasCurrent = id === myDeviceId;
+      setTarget(null);
+      pushToast({ kind: 'success', message: wasCurrent ? 'Вы вышли на этом устройстве' : 'Сеанс завершён' });
+      void qc.invalidateQueries({ queryKey: ['me-sessions'] });
+      void qc.invalidateQueries({ queryKey: ['devices'] });
+      void qc.invalidateQueries({ queryKey: ['me-login-history'] });
+      // Событие с сервера тоже разлогинит, но при обрыве WS это единственный
+      // надёжный способ не оставить пользователя в отозванной сессии.
+      if (wasCurrent) void logout().finally(() => router.replace('/login' as never));
+    },
+    onError: (e) => {
+      setTarget(null);
+      pushToast({ kind: 'error', message: humanError(e) });
+    },
+  });
+
+  const revokeAll = useMutation({
+    mutationFn: () => api.api.revokeOtherSessions(true),
+    onSuccess: (res) => {
+      setAllOpen(false);
+      pushToast({
+        kind: 'success',
+        message: res.revoked > 0 ? `Завершено сеансов: ${res.revoked}` : 'Других активных сеансов нет',
+      });
+      void qc.invalidateQueries({ queryKey: ['me-sessions'] });
+      void qc.invalidateQueries({ queryKey: ['me-login-history'] });
+    },
+    onError: (e) => {
+      setAllOpen(false);
+      pushToast({ kind: 'error', message: humanError(e) });
+    },
+  });
+
+  const rows = sessions.data?.sessions ?? [];
+  const otherCount = rows.filter((s) => !s.current).length;
+
+  return (
+    <>
+      <SettingsSection
+        title="Устройства и сеансы"
+        right={<Text style={{ color: theme.textDisabled, fontSize: 12 }}>{rows.length}</Text>}
+      >
+        <GlassCard>
+          <View style={{ padding: 8, gap: 8 }}>
+            {sessions.isLoading ? (
+              <SettingsRowsSkeleton rows={4} />
+            ) : sessions.isError ? (
+              <Text style={{ color: theme.danger, fontSize: 13 }}>{humanError(sessions.error)}</Text>
+            ) : rows.length === 0 ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Нет активных сеансов.</Text>
+            ) : (
+              rows.map((s) => {
+                const meta = platformMeta(s.platform);
+                return (
+                  <View
+                    key={s.id}
+                    style={[
+                      styles.device,
+                      {
+                        borderColor: s.current ? theme.accent : theme.line,
+                        backgroundColor: theme.surfacePressed,
+                      },
+                    ]}
+                  >
+                    <View style={[styles.deviceIcon, { backgroundColor: theme.accentSoft }]}>
+                      <Ionicons name={meta.icon} size={17} color={theme.accent} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text
+                          style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600', flexShrink: 1 }}
+                          numberOfLines={1}
+                        >
+                          {s.deviceName || 'Устройство'}
+                        </Text>
+                        {s.current ? (
+                          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                            <Text style={{ color: theme.accent, fontSize: 9.5, fontWeight: '700' }}>
+                              ЭТО УСТРОЙСТВО
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
+                        {meta.label} · {maskIp(s.ip)} · активность {formatWhen(s.lastUsedAt)}
+                      </Text>
+                    </View>
+                    <Btn
+                      title={s.current ? 'Выйти' : 'Завершить'}
+                      variant={s.current ? 'danger' : 'ghost'}
+                      size="s"
+                      onPress={() => setTarget(s)}
+                      accessibilityLabel={`Завершить сеанс ${s.deviceName || 'устройства'}`}
+                    />
+                  </View>
+                );
+              })
+            )}
+            {otherCount > 0 ? (
+              <View style={{ marginTop: 2 }}>
+                <Btn
+                  title="Выйти на всех остальных устройствах"
+                  variant="danger"
+                  size="s"
+                  onPress={() => setAllOpen(true)}
+                />
+              </View>
+            ) : null}
+          </View>
+        </GlassCard>
+        <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 8, paddingHorizontal: 4, lineHeight: 17 }}>
+          Завершение сеанса отзывает токены устройства: на нём потребуется повторный вход. Текущий сеанс остаётся, если
+          вы выходите «на всех остальных».
+        </Text>
+      </SettingsSection>
+
+      <ConfirmModal
+        visible={target !== null}
+        title={target?.current ? 'Выйти на этом устройстве?' : 'Завершить сеанс?'}
+        message={
+          target?.current
+            ? 'Текущее устройство будет отозвано, и приложение попросит войти заново.'
+            : `Устройство «${target?.deviceName ?? 'Устройство'}» будет отозвано, и на нём потребуется повторный вход.`
+        }
+        confirmLabel={target?.current ? 'Выйти' : 'Завершить'}
+        loading={revoke.isPending}
+        onClose={() => {
+          if (!revoke.isPending) setTarget(null);
+        }}
+        onConfirm={() => {
+          if (target) revoke.mutate(target.id);
+        }}
+      />
+
+      <ConfirmModal
+        visible={allOpen}
+        title="Выйти на всех остальных устройствах?"
+        message="Все сеансы, кроме текущего, будут завершены. На этих устройствах потребуется повторный вход."
+        confirmLabel="Выйти везде"
+        loading={revokeAll.isPending}
+        onClose={() => {
+          if (!revokeAll.isPending) setAllOpen(false);
+        }}
+        onConfirm={() => revokeAll.mutate()}
+      />
+    </>
+  );
+}
+
+/** «Журнал входов»: сворачиваемый список последних успешных входов и продлений сеанса. */
+function LoginJournalSection() {
+  const theme = useTheme();
+  const [open, setOpen] = React.useState(false);
+  const history = useQuery({
+    queryKey: ['me-login-history', 20],
+    queryFn: () => api.api.loginHistory(20),
+    enabled: open,
+  });
+  const events = history.data?.events ?? [];
+
+  return (
+    <SettingsSection
+      title="Журнал входов"
+      right={
+        <Pressable
+          onPress={() => setOpen((v) => !v)}
+          accessibilityRole="button"
+          accessibilityLabel={open ? 'Скрыть журнал входов' : 'Показать журнал входов'}
+          hitSlop={8}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+              {open ? 'Скрыть' : 'Показать'}
+            </Text>
+            <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={14} color={theme.accent} />
+          </View>
+        </Pressable>
+      }
+    >
+      {open ? (
+        <GlassCard>
+          <View style={{ padding: 8, gap: 2 }}>
+            {history.isLoading ? (
+              <SettingsRowsSkeleton rows={4} />
+            ) : history.isError ? (
+              <Text style={{ color: theme.danger, fontSize: 13 }}>{humanError(history.error)}</Text>
+            ) : events.length === 0 ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Пока нет записей.</Text>
+            ) : (
+              events.map((e) => (
+                <View key={e.id} style={[styles.journalRow, { borderColor: theme.line }]}>
+                  <Ionicons
+                    name={e.method === 'token' ? 'refresh-outline' : 'key-outline'}
+                    size={15}
+                    color={e.method === 'token' ? theme.textSecondary : theme.accent}
+                  />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
+                      {e.method === 'token' ? 'Продление сеанса' : 'Вход по паролю'}
+                    </Text>
+                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
+                      {formatWhen(e.at)} · {e.deviceName || browserLabel(e.userAgent) || 'Устройство'} ·{' '}
+                      {maskIp(e.ip)}
+                    </Text>
+                  </View>
+                </View>
+              ))
+            )}
+          </View>
+        </GlassCard>
+      ) : null}
+      <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 8, paddingHorizontal: 4, lineHeight: 17 }}>
+        Хранятся последние 50 успешных входов. Неудачные попытки не записываются.
+      </Text>
+    </SettingsSection>
+  );
+}
+
 export default function SecurityScreen() {
   const theme = useTheme();
   const router = useRouter();
   const pushToast = useStore((s) => s.pushToast);
-  const session = useStore((s) => s.session);
 
-  const token = getSession()?.accessToken ?? session?.accessToken ?? '';
-  const devices = useDevices(token);
-  const revoke = useRevokeDevice();
   const changePassword = useChangePassword();
 
   const [oldPass, setOldPass] = React.useState('');
   const [newPass, setNewPass] = React.useState('');
   const [confirmPass, setConfirmPass] = React.useState('');
   const [passError, setPassError] = React.useState('');
-  const [revokeId, setRevokeId] = React.useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deletePass, setDeletePass] = React.useState('');
   const [deleteError, setDeleteError] = React.useState('');
@@ -368,18 +669,6 @@ export default function SecurityScreen() {
     }
   }
 
-  async function confirmRevoke() {
-    if (!revokeId) return;
-    try {
-      await revoke.mutateAsync(revokeId);
-      pushToast({ kind: 'success', message: 'Устройство завершено' });
-      setRevokeId(null);
-      await devices.refetch();
-    } catch (e: unknown) {
-      pushToast({ kind: 'error', message: humanError(e) });
-    }
-  }
-
   /** Удаление аккаунта: пароль подтверждает владельца, затем сессия завершается. */
   async function confirmDeleteAccount() {
     if (!deletePass) {
@@ -400,10 +689,8 @@ export default function SecurityScreen() {
     }
   }
 
-  const deviceRows = devices.data ?? [];
-
   return (
-    <SettingsPage title="Безопасность" subtitle="Пароль, устройства и сессии, удаление аккаунта">
+    <SettingsPage title="Безопасность" subtitle="Пароль, устройства и сеансы, журнал входов, удаление аккаунта">
       {/* ------------------------------------------------------- пароль --- */}
       <SettingsSection title="Смена пароля" delay={0}>
         <GlassCard>
@@ -465,60 +752,11 @@ export default function SecurityScreen() {
       {/* ------------------------------------------------ блокировка приложения -- */}
       <AppLockSection />
 
-      {/* ---------------------------------------------------- устройства -- */}
-      <SettingsSection
-        title="Активные устройства"
-        delay={40}
-        right={<Text style={{ color: theme.textDisabled, fontSize: 12 }}>{deviceRows.length}</Text>}
-      >
-        <GlassCard>
-          <View style={{ padding: 8, gap: 8 }}>
-            {devices.isLoading ? (
-              <SettingsRowsSkeleton rows={4} />
-            ) : devices.isError ? (
-              <Text style={{ color: theme.danger, fontSize: 13 }}>{humanError(devices.error)}</Text>
-            ) : deviceRows.length === 0 ? (
-              <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Нет активных устройств.</Text>
-            ) : (
-              deviceRows.map((d) => (
-                <View
-                  key={d.id}
-                  style={[styles.device, { borderColor: theme.line, backgroundColor: theme.surfacePressed }]}
-                >
-                  <View style={[styles.deviceIcon, { backgroundColor: theme.accentSoft }]}>
-                    <Ionicons
-                      name={
-                        d.platform?.toLowerCase().includes('web')
-                          ? 'globe-outline'
-                          : d.platform?.toLowerCase().includes('android') || d.platform?.toLowerCase().includes('ios')
-                            ? 'phone-portrait-outline'
-                            : 'hardware-chip-outline'
-                      }
-                      size={17}
-                      color={theme.accent}
-                    />
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={{ color: theme.textPrimary, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
-                      {d.name || 'Устройство'}
-                    </Text>
-                    <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
-                      {d.platform || 'device'} · с {new Date(d.created_at).toLocaleDateString('ru-RU')}
-                    </Text>
-                  </View>
-                  <Btn
-                    title="Завершить"
-                    variant="danger"
-                    size="s"
-                    onPress={() => setRevokeId(d.id)}
-                    accessibilityLabel={`Завершить сессию ${d.name || 'устройства'}`}
-                  />
-                </View>
-              ))
-            )}
-          </View>
-        </GlassCard>
-      </SettingsSection>
+      {/* ------------------------------------------- устройства и сеансы -- */}
+      <SessionsSection />
+
+      {/* ---------------------------------------------------- журнал входов -- */}
+      <LoginJournalSection />
 
       {/* ---------------------------------------------------- опасная зона -- */}
       <SettingsSection title="Опасная зона" delay={80}>
@@ -583,16 +821,6 @@ export default function SecurityScreen() {
           </View>
         </View>
       </SettingsModal>
-
-      <ConfirmModal
-        visible={revokeId !== null}
-        title="Завершить сессию?"
-        message="Устройство будет отозвано, и на нём потребуется повторный вход."
-        confirmLabel="Завершить"
-        loading={revoke.isPending}
-        onClose={() => setRevokeId(null)}
-        onConfirm={() => void confirmRevoke()}
-      />
     </SettingsPage>
   );
 }
@@ -608,6 +836,15 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   deviceIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  badge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
+  journalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 6,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
   modalButtons: { flexDirection: 'row', gap: 10, marginTop: 6 },
   autoLockRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 7, paddingHorizontal: 2 },
 });
