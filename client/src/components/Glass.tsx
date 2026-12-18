@@ -21,7 +21,14 @@ import { BlurView } from './AppBlur';
 import { useTheme } from '../theme/useTheme';
 import { NATIVE_BLUR_OK } from './blurSupport';
 import { LiquidGlass, useLiquidGlass } from './liquidGlass';
-import { useGlassBlurSlot, type GlassBlurPriority } from './GlassLayers';
+import {
+  LIQUID_FILL_DARK,
+  LIQUID_FILL_LIGHT,
+  LIQUID_TINT_DARK,
+  LIQUID_TINT_LIGHT,
+  useGlassBlurSlot,
+  type GlassBlurPriority,
+} from './GlassLayers';
 import { usePerfReduced } from '../theme/perf';
 
 export const GLASS_BORDER = 'rgba(255, 255, 255, 0.10)';
@@ -36,14 +43,13 @@ export const PINNED_SURFACE = 'rgba(255, 255, 255, 0.06)';
  * Жидкое стекло: заливка заметно ниже классической (меньше «белой плёнки»),
  * зато нативная вью переключается на материал .clear, а GlassHighlights
  * усиливает кромку и верхний блик. Итог: прозрачнее, но с более сильным
- * преломлением по краю. Тинт слегка притемняет тёмную тему и выбеливает
- * светлую, чтобы текст оставался читаемым на любом фоне.
+ * преломлением по краю.
+ *
+ * Тёмная тема использует тёмную тонировку (притемняет, а не выбеливает),
+ * светлая — светлую. Константы живут в GlassLayers: их же читает нативная
+ * ветка LiquidGlass, чтобы дефолтный тинт совпадал с Glass.
  */
-export const LIQUID_FILL_DARK = 'rgba(255, 255, 255, 0.045)';
-export const LIQUID_FILL_LIGHT = 'rgba(255, 255, 255, 0.48)';
-// Нативный UIColor-проп принимает hex (RRGGBBAA), а не rgba(): 0x2E ≈ 18%, 0x14 ≈ 8%.
-export const LIQUID_TINT_DARK = '#0E10182E';
-export const LIQUID_TINT_LIGHT = '#FFFFFF14';
+export { LIQUID_FILL_DARK, LIQUID_FILL_LIGHT, LIQUID_TINT_DARK, LIQUID_TINT_LIGHT };
 
 export type GlassPriority = GlassBlurPriority;
 

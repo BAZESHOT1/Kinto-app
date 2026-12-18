@@ -29,6 +29,7 @@ import {
   type CommentBody,
   type CommentRow,
 } from './model';
+import { linkify, openLinkSafely } from '../../../utils/linkify';
 
 /** Тело комментария с ленивой расшифровкой и общим кэшем по objectId. */
 function useCommentBody(
@@ -82,6 +83,26 @@ function highlight(text: string, query: string, color: string, background: strin
       </Text>
     ) : (
       part
+    ),
+  );
+}
+
+/** Текст комментария: ссылки кликабельны, подсветка поиска сохраняется на текстовых кусках. */
+function linkedText(text: string, query: string, color: string, background: string): React.ReactNode {
+  const segments = linkify(text);
+  if (segments.length === 1 && segments[0].type === 'text') return highlight(text, query, color, background);
+  return segments.map((seg, i) =>
+    seg.type === 'link' ? (
+      <Text
+        key={i}
+        onPress={() => openLinkSafely(seg.url)}
+        accessibilityRole="link"
+        style={{ color, textDecorationLine: 'underline' }}
+      >
+        {seg.text}
+      </Text>
+    ) : (
+      <React.Fragment key={i}>{highlight(seg.text, query, color, background)}</React.Fragment>
     ),
   );
 }
@@ -223,13 +244,13 @@ export const CommentBubble = React.memo(function CommentBubble({
                     @{body.reply.username}
                   </Text>
                   <Text style={{ color: theme.textSecondary, fontSize: 12.5 }} numberOfLines={2}>
-                    {body.reply.text || '…'}
+                    {body.reply.text ? linkedText(body.reply.text, '', theme.textSecondary, theme.accentSoft) : '…'}
                   </Text>
                 </View>
               </View>
             ) : null}
             <Text style={[styles.body, { color: theme.textPrimary }]}>
-              {body ? highlight(displayCommentText(body), searchQuery ?? '', theme.accent, theme.accentSoft) : '…'}
+              {body ? linkedText(displayCommentText(body), searchQuery ?? '', theme.accent, theme.accentSoft) : '…'}
             </Text>
           </Pressable>
           {onToggleReaction ? (

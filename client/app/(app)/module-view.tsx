@@ -11,13 +11,13 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Ionicons } from '@expo/vector-icons';
 import { api, formatKoin, type KmeshModuleAccess } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
-import { espnowEnabled, forgetModuleFromCaches, IconTile, ProfilePicker, toast, useApplyConfig, useKmesh } from '../../src/components/modules/kmeshHome';
+import { espnowTruth, forgetModuleFromCaches, IconTile, ProfilePicker, toast, useApplyConfig, useKmesh } from '../../src/components/modules/kmeshHome';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { SettingsConfirm, StatusBadge, formatRelative } from '../../src/components/settings/SettingsWidgets';
 import { ModuleApiKey, ModuleFirmware, ModuleStats } from '../../src/components/modules/ModulePanels';
 import { KMeshTrafficCard } from '../../src/components/modules/KMeshTrafficCard';
 import { nodeIdFromMac } from '../../src/components/modules/ClusterMap';
-import { firmwareLabel, firmwareUpdateAvailable, moduleRoleLabel } from '../../src/components/modules/moduleUi';
+import { firmwareLabel, firmwareUpdateAvailable, gatewayHops, gatewayHopsText, moduleRoleLabel } from '../../src/components/modules/moduleUi';
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { getMeshLinkState } from '../../src/call/meshLinkState';
 import { Btn } from '../../src/components/Btn';
@@ -138,17 +138,23 @@ export default function ModuleViewScreen() {
   const battery = d.live && d.live.battery > 0 ? `${Math.round(d.live.battery)}%` : null;
   const signal = d.rssi;
   const neighbors = d.neighbors;
-  const hops = presence.data?.hops;
+  // Первый хоп и признак LoRa на пути знает только INFO подключённого модуля.
+  const link = getMeshLinkState();
+  // Hub presence точнее всего, но 0 для не-шлюза ничего не доказывает — не показываем его как ноль.
+  // Если presence молчит, из INFO достаём только «сам шлюз» (gi 254) или «шлюз — прямой сосед».
+  const hops = gatewayHops({
+    gateway: d.gateway || link?.gwIface === 254,
+    presenceHops: presence.data?.hops,
+    nb: d.live?.nb,
+  });
   const gatewayId = presence.data?.gatewayId;
   const channel = d.live?.clusterId?.replace(/^ch/, '') ?? null;
-  const espnow = espnowEnabled(d.live?.hw);
+  const espnow = espnowTruth({ hw: d.live?.hw, radioCaps: d.radioCaps });
   const updateAvailable = firmwareUpdateAvailable(latestFirmware, d.firmware);
   /** Нагрузка эфира с Hub (из присутствия узла): процент самого занятого радио. */
   const airLoad = (k.modules.data?.modules.find((m) => m.moduleMac === d.mac) as { load?: { pct: number } | null } | undefined)?.load?.pct;
   const role = moduleRoleLabel(d.gateway ? 'gateway' : d.live?.role ?? 'repeater');
   const profile = a ? (a.public ? 'Публичный' : 'Личный') : null;
-  // Первый хоп и признак LoRa на пути знает только INFO подключённого модуля.
-  const link = getMeshLinkState();
   const pathText = !link
     ? 'нет данных'
     : link.gwIface === 254
@@ -184,7 +190,7 @@ export default function ModuleViewScreen() {
             {signal != null && signal !== 0 ? <Meta icon="wifi-outline" text={`${signal} dBm`} /> : <Meta icon="wifi-outline" text="сигнал —" />}
             {battery ? <Meta icon="battery-half-outline" text={`заряд ${battery}`} /> : <Meta icon="battery-half-outline" text="заряд —" />}
             {neighbors != null ? <Meta icon="git-branch-outline" text={`${neighbors} соседей`} /> : <Meta icon="git-branch-outline" text="соседи —" />}
-            <Meta icon="git-commit-outline" text={hops != null ? `${hops} хоп${hops === 1 ? '' : hops < 5 ? 'а' : 'ов'} до шлюза` : 'хопы —'} />
+            <Meta icon="git-commit-outline" text={hops ? gatewayHopsText(hops) : 'хопы: Неизвестно'} />
           </View>
         </View>
       </GlassCard>
@@ -192,7 +198,7 @@ export default function ModuleViewScreen() {
       {/* Плитки: только реальные значения */}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
         <InfoTile label="LoRa" value={d.lora.label} icon="radio-outline" tone={d.lora.tone} />
-        <InfoTile label="ESP-NOW" value={espnow == null ? 'нет данных' : espnow ? 'включён' : 'выключен'} icon="wifi-outline" tone={espnow == null ? 'neutral' : espnow ? 'success' : 'neutral'} />
+        <InfoTile label="ESP-NOW" value={espnow.label} icon="wifi-outline" tone={espnow.tone} />
         <InfoTile label={updateAvailable ? 'Прошивка · есть новая' : 'Прошивка'} value={firmwareLabel(d.firmware)} icon="hardware-chip-outline" tone={updateAvailable ? 'accent' : 'neutral'} />
         <InfoTile label="Сборка" value={d.firmwareBuild ? `build ${d.firmwareBuild}` : 'нет данных'} icon="construct-outline" />
         {!d.gateway ? <InfoTile label="Bluetooth-клиенты" value={d.live?.clients !== undefined ? `${d.live.clients} из ${d.live.maxClients || 6}` : 'нет данных'} icon="bluetooth-outline" /> : null}
@@ -211,12 +217,12 @@ export default function ModuleViewScreen() {
         <GlassCard>
           <SettingsRow icon="globe-outline" title="Шлюз" subtitle={d.gateway ? 'Этот модуль сам выводит сеть в интернет' : gatewayId ? `#${gatewayId}` : 'Hub пока не сообщил'} />
           <SettingsRow icon="git-network-outline" title="Кластер" subtitle={d.clusterName || (gatewayId ? `шлюз ${gatewayId}` : 'шлюз пока не сообщён')} />
-          <SettingsRow icon="git-commit-outline" title="Хопы до шлюза" subtitle={hops != null ? `${hops}` : 'Hub пока не сообщил'} />
+          <SettingsRow icon="git-commit-outline" title="Хопы до шлюза" subtitle={hops ? gatewayHopsText(hops) : 'Неизвестно: Hub не сообщил'} />
           <SettingsRow icon="swap-horizontal-outline" title="Первый хоп пути" subtitle={`${pathText} · точный маршрут прошивка не отдаёт`} />
           <SettingsRow icon="radio-outline" title="Канал" subtitle={channel ? `${channel}` : d.live?.clusterId ?? 'нет данных'} />
           <SettingsRow icon="hardware-chip-outline" title="LoRa" subtitle={`${d.lora.label}${d.lora.detail ? ` · ${d.lora.detail}` : ''}`}
             right={<StatusBadge text={d.lora.label} tone={d.lora.tone} />} />
-          <SettingsRow icon="wifi-outline" title="ESP-NOW" subtitle={espnow == null ? 'модуль не сообщил' : espnow ? 'включён' : 'выключен'} />
+          <SettingsRow icon="wifi-outline" title="ESP-NOW" subtitle={`${espnow.label} · ${espnow.detail}`} />
           {airLoad != null ? <SettingsRow icon="speedometer-outline" title="Нагрузка эфира" subtitle={`${airLoad}% самого занятого радио`} /> : null}
           {d.live?.mobile ? <SettingsRow icon="phone-portrait-outline" title="Мобильный шлюз" subtitle="Телефон раздаёт интернет кластеру" /> : null}
         </GlassCard>

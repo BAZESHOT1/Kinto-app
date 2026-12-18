@@ -10,10 +10,28 @@ import { useTheme } from '../../theme/useTheme';
 export type KmeshRadio = {
   espnowRssi: number | null;
   loraRssi: number | null;
-  hasLora: boolean;
-  loraState: number;
-  espnowOn: boolean;
+  /** Есть ли LoRa-радио: true/false известно, null — модуль не сообщил. */
+  hasLora: boolean | null;
+  /** 0 — нет, 1 — работает, 2 — ошибка инициализации (как в прошивке). */
+  loraState: number | null;
+  espnowOn: boolean | null;
+  /** Есть ли ESP-NOW: radioCaps бит 0x10 или hw.i бит 0. */
+  hasEspnow?: boolean | null;
 };
+
+type RadioTone = 'success' | 'danger' | 'neutral';
+
+/**
+ * Статус одного радиоканала: отсутствие канала не красим как ошибку.
+ * Недоступен (нет радио) → Ошибка (радио есть, но не работает) → Работает.
+ */
+function radioStatus(present: boolean | null, enabled: boolean | null, failed = false): { text: string; tone: RadioTone } {
+  if (present === false) return { text: 'Недоступен', tone: 'neutral' };
+  if (failed) return { text: 'Ошибка', tone: 'danger' };
+  if (enabled === true) return { text: 'Работает', tone: 'success' };
+  if (present === true && enabled === false) return { text: 'Выключен', tone: 'neutral' };
+  return { text: 'Нет данных', tone: 'neutral' };
+}
 
 /** relay — прежний ретранслятор: теперь это тот же модуль сети. */
 export const ROLE_COLORS = { relay: '#F97316', wearable: '#F97316', gateway: '#3B82F6' } as const;
@@ -72,10 +90,10 @@ export function KmeshModuleCard({
   const theme = useTheme();
   const roleColor = ROLE_COLORS[role];
   const green = '#22C55E';
-  const red = '#EF4444';
   const sig = (v: number | null) => (v != null && v !== 0 ? `${v}dBm` : '—');
-  const loraText = !radio.hasLora ? 'нет' : radio.loraState === 2 ? 'выкл' : 'вкл';
-  const loraErr = radio.hasLora && radio.loraState === 2;
+  const lora = radioStatus(radio.hasLora, radio.loraState === 1 ? true : null, radio.loraState === 2);
+  const espnow = radioStatus(radio.hasEspnow ?? null, radio.espnowOn);
+  const toneColor = (tone: RadioTone) => (tone === 'success' ? theme.success : tone === 'danger' ? theme.danger : theme.textSecondary);
   const line = { color: theme.textPrimary, fontSize: 12.5, lineHeight: 18 } as const;
   const { width } = useWindowDimensions();
   if (width < 600) {
@@ -96,13 +114,13 @@ export function KmeshModuleCard({
             <Text style={line}>Связь: {linkText}</Text>
             <Text style={line}>Кластер: {cluster || '—'}</Text>
             <Text style={line}>Прошивка: {firmware || '—'}</Text>
-            <Text style={line}>Соседей: {neighbors ?? '—'}</Text>
+            <Text style={line}>Соседей: {neighbors ?? 'Неизвестно'}</Text>
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={line}>ESP-NOW: <Text style={{ color: radio.espnowOn ? green : red }}>{radio.espnowOn ? 'вкл' : 'выкл'}</Text></Text>
-            <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.espnowRssi)}</Text></Text>
-            <Text style={line}>LoRa: <Text style={{ color: loraText === 'вкл' ? green : red }}>{loraText}</Text>{loraErr ? ' (ошибка)' : ''}</Text>
-            {radio.hasLora ? <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.loraRssi)}</Text></Text> : null}
+            <Text style={line}>ESP-NOW: <Text style={{ color: toneColor(espnow.tone) }}>{espnow.text}</Text></Text>
+            {radio.hasEspnow !== false ? <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.espnowRssi)}</Text></Text> : null}
+            <Text style={line}>LoRa: <Text style={{ color: toneColor(lora.tone) }}>{lora.text}</Text></Text>
+            {radio.hasLora === true ? <Text style={line}>Сигнал: <Text style={{ color: green }}>{sig(radio.loraRssi)}</Text></Text> : null}
           </View>
         </View>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -150,7 +168,7 @@ export function KmeshModuleCard({
         <Text style={line}>Связь: {linkText}</Text>
         <Text style={line}>Кластер: {cluster || '—'}</Text>
         <Text style={line}>Прошивка: {firmware || '—'}</Text>
-        <Text style={line}>Соседей: {neighbors ?? '—'}</Text>
+        <Text style={line}>Соседей: {neighbors ?? 'Неизвестно'}</Text>
       </View>
       {/* правая колонка */}
       <View style={{ flex: 1.25, padding: 8, borderLeftWidth: 1, borderLeftColor: theme.line, gap: 2 }}>
@@ -160,12 +178,11 @@ export function KmeshModuleCard({
             {onDelete ? <Pill label="Удалить" onPress={onDelete} color="#fff" bg="#B91C1C" /> : null}
           </View>
         ) : null}
-        <Text style={line}>Сигнал до соседа ESP-NOW: <Text style={{ color: green }}>{sig(radio.espnowRssi)}</Text></Text>
-        {radio.hasLora ? <Text style={line}>Сигнал до соседа LORA: <Text style={{ color: green }}>{sig(radio.loraRssi)}</Text></Text> : null}
+        {radio.hasEspnow !== false ? <Text style={line}>Сигнал до соседа ESP-NOW: <Text style={{ color: green }}>{sig(radio.espnowRssi)}</Text></Text> : null}
+        {radio.hasLora === true ? <Text style={line}>Сигнал до соседа LORA: <Text style={{ color: green }}>{sig(radio.loraRssi)}</Text></Text> : null}
         <Text style={line}>
-          ESP-NOW: <Text style={{ color: radio.espnowOn ? green : red }}>{radio.espnowOn ? 'вкл' : 'выкл'}</Text>
-          {'  |  '}LORA: <Text style={{ color: loraText === 'вкл' ? green : red }}>{loraText}</Text>
-          {loraErr ? ' (ошибка)' : ''}
+          ESP-NOW: <Text style={{ color: toneColor(espnow.tone) }}>{espnow.text}</Text>
+          {'  |  '}LORA: <Text style={{ color: toneColor(lora.tone) }}>{lora.text}</Text>
         </Text>
         {extra}
       </View>

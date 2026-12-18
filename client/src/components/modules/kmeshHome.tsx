@@ -74,32 +74,69 @@ export function loraTruth(input: {
   lora?: readonly number[] | null;
 }): LoraTruth {
   const hw = input.hw ?? null;
-  const caps = Number.isFinite(Number(input.radioCaps)) ? Number(input.radioCaps) : null;
+  // null не должен превращаться в 0 (Number(null) === 0): это «неизвестно», а не «радио нет».
+  const caps = input.radioCaps != null && Number.isFinite(Number(input.radioCaps)) ? Number(input.radioCaps) : null;
   const state = input.lora?.[0] != null
     ? Number(input.lora[0])
-    : Number.isFinite(Number(input.loraState)) ? Number(input.loraState) : null;
+    : input.loraState != null && Number.isFinite(Number(input.loraState)) ? Number(input.loraState) : null;
   const hwEnabled = hw?.i != null && Number.isFinite(Number(hw.i)) ? (Number(hw.i) & 2) !== 0 : null;
   const hwBuilt = hw?.lb != null && Number.isFinite(Number(hw.lb)) ? Number(hw.lb) > 0 : null;
   let present: boolean | null = null;
   // Живой INFO важнее всего; работающее радио доказывает наличие даже при старых caps.
-  if (hwEnabled !== null) present = hwEnabled;
-  else if (state === 1) present = true;
+  if (state === 1) present = true;
+  else if (hwEnabled !== null) present = hwEnabled;
   else if (caps !== null) present = (caps & 1) !== 0;
   else if (state === 2) present = true;
   else if (hwBuilt !== null) present = hwBuilt;
+  // Отсутствие радио — не ошибка: «Недоступен» нейтрально. «Ошибка» только когда радио есть.
   if (present === false) {
-    return { present, state, label: 'нет', detail: 'В этой плате нет активного LoRa-радио', tone: 'neutral' };
+    return { present, state, label: 'Недоступен', detail: 'В этой плате нет активного LoRa-радио', tone: 'neutral' };
   }
-  if (state === 1) return { present: true, state, label: 'работает', detail: 'LoRa инициализирована и передаёт', tone: 'success' };
-  if (state === 2) return { present: true, state, label: 'ошибка', detail: 'Радио есть, но инициализация не удалась', tone: 'danger' };
-  if (present === true) return { present, state, label: 'нет данных', detail: 'Радио есть, состояние пока неизвестно', tone: 'neutral' };
-  return { present: null, state, label: 'нет данных', detail: 'Модуль не сообщил состав радио', tone: 'neutral' };
+  if (state === 1) return { present: true, state, label: 'Работает', detail: 'LoRa инициализирована и передаёт', tone: 'success' };
+  if (state === 2) return { present: true, state, label: 'Ошибка', detail: 'Радио есть, но инициализация не удалась', tone: 'danger' };
+  if (present === true) return { present, state, label: 'Нет данных', detail: 'Радио есть, состояние пока неизвестно', tone: 'neutral' };
+  return { present: null, state, label: 'Нет данных', detail: 'Модуль не сообщил состав радио', tone: 'neutral' };
 }
 
 /** ESP-NOW включён по живому INFO (hw.i, бит 0); null — неизвестно. */
 export function espnowEnabled(hw?: ModuleHw | null): boolean | null {
   if (hw?.i == null || !Number.isFinite(Number(hw.i))) return null;
   return (Number(hw.i) & 1) !== 0;
+}
+
+/** ESP-NOW: есть ли канал и включён ли он. */
+export interface EspnowTruth {
+  /** true — канал есть, false — нет, null — неизвестно. */
+  present: boolean | null;
+  enabled: boolean | null;
+  label: 'Недоступен' | 'Работает' | 'Выключен' | 'Нет данных';
+  detail: string;
+  tone: Tone;
+}
+
+/**
+ * ESP-NOW без ложной ошибки: hw.i бит 0 (включён), иначе radioCaps бит 0x10
+ * (KL_RADIO_WIFI_MESH из NODE_PRESENCE). Нет канала → «Недоступен», а не «выкл» красным.
+ */
+export function espnowTruth(input: { radioCaps?: number | null; hw?: ModuleHw | null }): EspnowTruth {
+  const enabled = espnowEnabled(input.hw);
+  const caps = input.radioCaps != null && Number.isFinite(Number(input.radioCaps)) ? Number(input.radioCaps) : null;
+  const capsPresent = caps === null ? null : (caps & 0x10) !== 0;
+  if (enabled === true) {
+    return { present: true, enabled, label: 'Работает', detail: 'ESP-NOW включён', tone: 'success' };
+  }
+  // Hub точно знает, что канала нет: это «Недоступен», а не красная ошибка.
+  if (capsPresent === false) {
+    return { present: false, enabled, label: 'Недоступен', detail: 'В этой плате нет ESP-NOW', tone: 'neutral' };
+  }
+  // Канал может быть и есть, но выключен: не выдаём это за отсутствие радио.
+  if (enabled === false) {
+    return { present: capsPresent, enabled, label: 'Выключен', detail: 'ESP-NOW выключен в настройках модуля', tone: 'neutral' };
+  }
+  if (capsPresent === true) {
+    return { present: true, enabled, label: 'Нет данных', detail: 'Радио есть, состояние пока неизвестно', tone: 'neutral' };
+  }
+  return { present: null, enabled: null, label: 'Нет данных', detail: 'Модуль не сообщил состав радио', tone: 'neutral' };
 }
 
 export interface KmeshDevice {
@@ -157,7 +194,8 @@ export function useKmesh() {
       lora: loraTruth({ radioCaps: extra.radioCaps, loraState: extra.loraState, hw: info?.hw, lora: info?.lora }),
       access: access.data?.modules.find((a) => a.mod6 === m.mod6), live: info, active: Boolean(primary && mod6Of(primary) === m.mod6),
       rssi: info?.rssi ?? extra.rssi ?? null,
-      neighbors: info?.neighbors ?? (info?.nb ? info.nb.length : null),
+      // Список соседей из INFO авторитетнее счётчика; 0 — честное «ничего не слышит».
+      neighbors: info?.nb?.length ?? info?.neighbors ?? null,
       radioCaps: extra.radioCaps, loraState: extra.loraState,
       gatewayId: (m as { gatewayId?: number }).gatewayId,
       clusterName: extra.clusterName, salePriceMilli: extra.salePriceMilli, chip: extra.chip,

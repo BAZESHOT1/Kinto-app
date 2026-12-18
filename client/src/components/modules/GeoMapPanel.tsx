@@ -383,7 +383,7 @@ export function GeoMapPanel() {
   const hb = sel ? heartbeatView(sel.lastHeartbeatAt) : null;
   const lora = sel
     ? loraTruth({
-        radioCaps: sel.hasLora ? (sel.radioCaps ?? 1) : sel.radioCaps,
+        radioCaps: sel.hasLora ? (sel.radioCaps ?? 1) : 0,
         // Состояние LoRa учитываем только если сервер подтвердил наличие радио.
         loraState: sel.hasLora ? sel.loraState : null,
       })
@@ -470,7 +470,7 @@ export function GeoMapPanel() {
           {sel.coverageRadiusM?.lora != null ? <Row label="Радиус LoRa" value={`≈ ${sel.coverageRadiusM.lora} м`} /> : null}
           {details ? (
             <>
-              <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, lora?.present === true ? `LoRa (${lora.label})` : lora?.present === false ? 'LoRa: нет' : 'LoRa: нет данных'].filter(Boolean).join(' · ')} />
+              <Row label="Радио" value={[sel.hasEspnow ? 'ESP-NOW' : null, lora?.present === true ? `LoRa (${lora.label})` : lora?.present === false ? `LoRa: ${lora.label}` : 'LoRa: нет данных'].filter(Boolean).join(' · ')} />
               <Row label="Измерений" value={`${sel.measurements} от ${sel.observers} участников`} />
               <Row label="Последнее измерение" value={ago(sel.lastMeasuredAt)} />
               <Row label="Уверенность" value={`${Math.round(sel.confidence * 100)}%`} />

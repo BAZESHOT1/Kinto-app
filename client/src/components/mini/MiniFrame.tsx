@@ -115,6 +115,16 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const failed = React.useRef(false);
   const readyOk = React.useRef(false);
   const startedAt = React.useRef(Date.now());
+  /** iframe уже прислал load: страница (или её error-документ) отрисована. */
+  const loaded = React.useRef(false);
+  /** 'ready' от SDK уже приходил. */
+  const readySeen = React.useRef(false);
+  /** SDK ответил на probe после init (страница точно использует Kinto SDK). */
+  const sdkSeen = React.useRef(false);
+  /** init сейчас в пути: повторный ready (например, ответ на probe) не должен запрашивать второй билет. */
+  const initInFlight = React.useRef(false);
+  const probeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeCount = React.useRef(0);
 
   const clearWatchdog = React.useCallback(() => {
     if (watchdog.current) {
@@ -123,14 +133,52 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     }
   }, []);
 
+  const clearProbe = React.useCallback(() => {
+    if (probeTimer.current) {
+      clearTimeout(probeTimer.current);
+      probeTimer.current = null;
+    }
+  }, []);
+
+  const post = React.useCallback((msg: Record<string, unknown>) => {
+    // targetOrigin - строго origin: запись в БД могла хранить 'https://host/'
+    // с хвостовым слэшем, а postMessage с таким targetOrigin бросает SyntaxError
+    // (и тогда init/result не уходят вовсе).
+    let target = origin;
+    try { target = new URL(origin).origin; } catch { /* кривой origin - как есть */ }
+    ref.current?.contentWindow?.postMessage({ kinto: 1, ...msg }, target);
+  }, [origin]);
+
+  /**
+   * Probe «жив ли SDK»: ready мог уйти ДО того, как хост повесил message-listener
+   * (iframe стартует в том же коммите, эффект подписки - после). Новый SDK на
+   * {type:'probe'} повторяет ready (или отвечает sdk, если init уже был). Старый
+   * SDK молчит: для него поведение не меняется, watchdog остаётся.
+   */
+  const scheduleProbe = React.useCallback(function schedule(): void {
+    if (probeTimer.current || readySeen.current || sdkSeen.current || failed.current || probeCount.current >= 2) return;
+    probeTimer.current = setTimeout(() => {
+      probeTimer.current = null;
+      if (readySeen.current || sdkSeen.current || failed.current) return;
+      probeCount.current += 1;
+      post({ type: 'probe' });
+      schedule();
+    }, 2500);
+  }, [post]);
+
   const fail = React.useCallback((reason: string) => {
     clearWatchdog();
+    clearProbe();
     // После успешного init приложение считается загруженным: поздние
     // error-события iframe (вложенные ресурсы и т.п.) оверлей не поднимают.
     if (failed.current || readyOk.current) return;
     failed.current = true;
-    live.current.onLoadError?.(reason);
-  }, [clearWatchdog]);
+    // Страница загрузилась, но SDK 'ready' так и не пришёл: это либо зависший
+    // Kinto-app, либо обычный сайт без SDK (iframe его отрисовал). Для второго
+    // хост обязан предложить честный выход «Открыть в новой вкладке», а не
+    // бесконечный «Повторить»: CSP сайта (frame-ancestors) мы из iframe не видим.
+    live.current.onLoadError?.(reason === 'timeout' && loaded.current ? 'no_sdk' : reason);
+  }, [clearWatchdog, clearProbe]);
 
   /**
    * Watchdog «ready»: при монтировании — стартовый grace, по onLoad iframe — 8с
@@ -152,17 +200,28 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   React.useEffect(() => {
     failed.current = false;
     readyOk.current = false;
+    loaded.current = false;
+    readySeen.current = false;
+    sdkSeen.current = false;
+    initInFlight.current = false;
+    probeCount.current = 0;
+    clearProbe();
     startedAt.current = Date.now();
     armWatchdog(INITIAL_WATCHDOG_MS);
-    return clearWatchdog;
-  }, [url, armWatchdog, clearWatchdog]);
+    return () => {
+      clearWatchdog();
+      clearProbe();
+    };
+  }, [url, armWatchdog, clearWatchdog, clearProbe]);
 
   React.useEffect(() => {
     const c = live.current.controlsRef;
     if (!c) return undefined;
     c.current = {
       goBack: () => {
-        ref.current?.contentWindow?.postMessage({ kinto: 1, type: 'back' }, origin);
+        let target = origin;
+        try { target = new URL(origin).origin; } catch { /* кривой origin - как есть */ }
+        ref.current?.contentWindow?.postMessage({ kinto: 1, type: 'back' }, target);
         return true;
       },
     };
@@ -170,7 +229,6 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   }, [origin]);
 
   React.useEffect(() => {
-    const send = (msg: Record<string, unknown>) => ref.current?.contentWindow?.postMessage({ kinto: 1, ...msg }, origin);
     const onMessage = async (e: MessageEvent) => {
       // origin нормализуем как URL: запись mini_apps.origin в БД может хранить
       // 'https://host/' с хвостовым слэшем, а e.origin браузера всегда 'https://host'.
@@ -181,17 +239,29 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       if (!d || d.kinto !== 1) return;
       if (d.type === 'close') onClose();
       else if (d.type === 'back-attempt') live.current.onBackAttempt?.(Boolean(d.fromHost));
-      else if (d.type === 'ready') {
+      else if (d.type === 'sdk') {
+        // Ответ на probe после init: SDK точно есть и уже инициализирован.
+        sdkSeen.current = true;
+        clearProbe();
+      } else if (d.type === 'ready') {
         // Страница доказала, что жива: watchdog готовности больше не нужен.
         // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
+        readySeen.current = true;
+        clearProbe();
         clearWatchdog();
+        // Повторный ready (ответ на probe / приложение позвало ready дважды)
+        // не должен выпускать второй launch-билет: init уже в пути.
+        if (initInFlight.current) return;
+        initInFlight.current = true;
         try {
-          send({ type: 'init', ...(await getInit()), theme });
+          post({ type: 'init', ...(await getInit()), theme });
           readyOk.current = true;
           live.current.onReady?.();
         } catch {
-          send({ type: 'init', error: 'launch_failed' });
+          post({ type: 'init', error: 'launch_failed' });
           fail('launch_failed');
+        } finally {
+          initInFlight.current = false;
         }
       } else if (d.type === 'call' && typeof d.method === 'string') {
         const params = d.params && typeof d.params === 'object' ? (d.params as Record<string, unknown>) : {};
@@ -201,12 +271,12 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
         } catch {
           result = { ok: false, error: 'internal_error' };
         }
-        send({ type: 'result', id: d.id, ...result });
+        post({ type: 'result', id: d.id, ...result });
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [origin, getInit, onCall, theme, onClose, clearWatchdog, fail]);
+  }, [origin, getInit, onCall, theme, onClose, clearWatchdog, clearProbe, post, fail]);
 
   return React.createElement('iframe', {
     ref,
@@ -221,7 +291,11 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     // только строка согласия в Kinto (намерение приложения), она не перехватывает getUserMedia/
     // geolocation.watchPosition напрямую со страницы; bridge-доступ по-прежнему проверяется хостом.
     allow: 'camera; microphone; geolocation; clipboard-write',
-    onLoad: armWatchdog,
+    onLoad: () => {
+      loaded.current = true;
+      armWatchdog();
+      scheduleProbe();
+    },
     onError: () => fail('load'),
     style: { border: 0, width: '100%', height: '100%', background: '#000' },
   });

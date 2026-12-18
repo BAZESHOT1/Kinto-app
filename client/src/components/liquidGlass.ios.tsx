@@ -10,12 +10,13 @@ import { useStore } from '../state/useStore';
 import { useTheme } from '../theme/useTheme';
 import {
   GlassHighlights,
+  LIQUID_TINT_DARK,
   UniversalGlassSurface,
   type UniversalGlassSurfaceProps,
 } from './GlassLayers';
 
 const native = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlass');
-// Контейнер «капель» живёт в отдельном нативном модуле: Expo Modules держит
+// Нативный стеклянный контейнер живёт в отдельном модуле: Expo Modules держит
 // только одну View-дефиницию на модуль.
 const nativeContainer = requireOptionalNativeModule<{ isAvailable?: boolean }>('KlintoGlassContainer');
 const iosMajor = (() => {
@@ -49,7 +50,7 @@ export const LIQUID_GLASS_SUPPORTED = Boolean(
 export const LIQUID_GLASS_RENDER = Boolean(NATIVE_GLASS_VIEW && ios26);
 /**
  * UIGlassContainerEffect доступен: несколько стеклянных элементов могут
- * сливаться в одну «каплю» (нативная анимация дока навигации).
+ * сливаться в один силуэт (нативная анимация стекла дока навигации).
  */
 export const NATIVE_GLASS_CONTAINER_VIEW = Boolean(
   NATIVE_GLASS_VIEW && nativeContainer?.isAvailable === true,
@@ -147,12 +148,16 @@ export function LiquidGlass({
   }
   const { intensity: _intensity, blur: _blur, ...viewProps } = rest;
   const dark = scheme ? scheme === 'dark' : theme.dark;
+  // Прямые пользователи LiquidGlass (карточки, панели, профиль) не передают
+  // тинт. В тёмной теме подставляем тёмный, иначе нативное стекло остаётся
+  // слишком светлым; светлая тема сохраняет прежний вид.
+  const effectiveTint = tint ?? (dark ? LIQUID_TINT_DARK : undefined);
   return (
     <View {...viewProps} style={style} pointerEvents={pointerEvents}>
       <NativeGlass
         radius={radius}
         clear={clear}
-        tint={tint}
+        tint={effectiveTint}
         scheme={scheme}
         fade={fade}
         material={material}
@@ -173,7 +178,7 @@ export function LiquidGlass({
   );
 }
 
-/** Геометрия дока для нативного контейнера «капель». */
+/** Геометрия дока для нативного стеклянного фона. */
 export interface LiquidGlassDockProps {
   /** Число вкладок в доке. */
   count: number;
@@ -185,12 +190,12 @@ export interface LiquidGlassDockProps {
   gap?: number;
   padding?: number;
   radius?: number;
-  /** Дистанция слияния капель (UIGlassContainerEffect.spacing). */
+  /** Дистанция слияния стеклянных элементов (UIGlassContainerEffect.spacing). */
   spacing?: number;
   scheme?: 'light' | 'dark';
   tint?: string;
   interactive?: boolean;
-  /** Пружинная анимация капли; false при системном «Уменьшить движение». */
+  /** Совместимость: перелёт индикатора анимирует React-слой, фон статичен. */
   animated?: boolean;
   style?: StyleProp<ViewStyle>;
   children?: React.ReactNode;
@@ -214,10 +219,10 @@ const NativeGlassContainer: React.ComponentType<{
 }> | null = NATIVE_GLASS_CONTAINER_VIEW ? requireNativeViewManager('KlintoGlassContainer') : null;
 
 /**
- * Док навигации на нативном стекле с морфингом капли: Swift-контейнер держит
- * UIGlassContainerEffect, по стеклянному элементу на вкладку и активную каплю,
- * которая переезжает пружиной между слотами. Дети (кнопки вкладок) остаются
- * обычными React-вью поверх стекла.
+ * Док навигации на нативном стекле: Swift-контейнер держит
+ * UIGlassContainerEffect с ОДНОЙ стеклянной пилюлей на весь док (та же
+ * геометрия, что у классического Glass). Дети (подсветка активной вкладки и
+ * кнопки) остаются обычными React-вью поверх стекла.
  */
 export function LiquidGlassDock({
   children,

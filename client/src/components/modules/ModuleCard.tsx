@@ -17,6 +17,7 @@ import { useTheme } from '../../theme/useTheme';
 import { motion } from '../../theme/motion';
 import type { ModuleInfo } from '../../modules/types';
 import {
+  gatewayHops,
   moduleEnvironmentLabel,
   moduleHops,
   moduleRoleLabel,
@@ -182,8 +183,14 @@ export function ModuleCard({
   const rssi = Number(module.rssi ?? 0);
   const batteryPct = Math.max(0, Math.min(100, Number(module.battery ?? 0)));
   const lastSeen = module.lastSeenAt ?? module.last_seen_at;
-  const hops = moduleHops(module);
-  const neighborsCount = Math.max(0, Number(module.neighbors ?? 0));
+  // 0 хопов бывает только у самого шлюза: для остальных это «нет данных», а не «0».
+  // Если INFO подключённого модуля видит шлюз напрямую, честно показываем 1.
+  const hops = gatewayHops({ gateway: isGateway, presenceHops: moduleHops(module), nb: localInfo?.nb })?.hops ?? null;
+  // Живой INFO авторитетнее серверной строки: соседи = длина nb, затем счётчик.
+  const neighborsCount =
+    localInfo?.nb?.length ??
+    localInfo?.neighbors ??
+    (module.neighbors != null && Number.isFinite(Number(module.neighbors)) ? Math.max(0, Number(module.neighbors)) : null);
   const localAttached =
     isWearable && localConnected && Boolean(localInfo && localInfo.hardwareId.toLowerCase() === hardwareId);
   const attached = Boolean(module.attached || localAttached);
@@ -306,9 +313,12 @@ export function ModuleCard({
                 tone={attached ? 'success' : 'neutral'}
               />
             ) : null}
-            <StatusBadge text={`${neighborsCount} соседей`} tone={neighborsCount > 0 ? 'accent' : 'neutral'} />
             <StatusBadge
-              text={hops === null ? 'до шлюза: —' : `до шлюза: ${hops} хоп${hops === 1 ? '' : hops < 5 ? 'а' : 'ов'}`}
+              text={neighborsCount != null ? `${neighborsCount} соседей` : 'соседи: нет данных'}
+              tone={neighborsCount != null && neighborsCount > 0 ? 'accent' : 'neutral'}
+            />
+            <StatusBadge
+              text={hops === null ? 'до шлюза: Неизвестно' : `до шлюза: ${hops} хоп${hops === 1 ? '' : hops < 5 ? 'а' : 'ов'}`}
               tone="neutral"
             />
           </View>
@@ -422,7 +432,7 @@ export function ModuleCard({
 
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6 }}>
                 <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '700' }}>
-                  Соседи ({neighborsCount})
+                  Соседи ({neighborsCount ?? 'нет данных'})
                 </Text>
                 <Text
                   onPress={() => void neighbors.refetch()}

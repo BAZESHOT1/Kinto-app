@@ -1,23 +1,37 @@
 /**
- * Сводка реакций поста: компактные чипсы «эмодзи + число».
+ * Сводка реакций поста: компактные чипсы «реакция + число».
  *
  * Лист memo: родительская карточка может перерисоваться (подписка, смена
  * ширины), но пока массив реакций сохраняет identity, чипсы не трогаются.
  * Если передан onToggle, чипсы становятся кнопками, а рядом появляется
  * быстрый пикер: тап по чипсу ставит/снимает мою реакцию, тап по «+» открывает
- * ряд быстрых эмодзи. Без onToggle это read-only сводка (подписчик ещё не
- * вступил в канал — Hub отклонил бы реакцию).
+ * ряд быстрых эмодзи и разрешённых стикеров-реакций. Без onToggle это
+ * read-only сводка (подписчик ещё не вступил в канал — Hub отклонил бы реакцию).
+ *
+ * Мои реакции всегда идут первыми: Hub отдаёт только топ-3 группы, и без этого
+ * только что поставленная реакция с count=1 могла не попасть в видимые чипсы
+ * (баг «нажал +, а подсветки нет»). Один пользователь = одна реакция, поэтому
+ * подсветка ровно одна; замена делает это правило видимым и в пикере.
  */
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useQuery } from '@tanstack/react-query';
 import { useTheme } from '../../theme/useTheme';
 import { QUICK_REACTIONS } from '../chat/ReactionPicker';
+import { ReactionGlyph } from '../chat/ReactionRow';
+import { StickerView } from '../stickers/StickerView';
+import * as api from '../../data/api';
 import { formatCount } from './feedFormat';
 import type { FeedReaction } from './feedTypes';
 
 /** Больше шести чипсов не влезает в одну строку на узком экране. */
 const MAX_CHIPS = 6;
+
+/** Мои реакции первыми, остальные в исходном порядке Hub. */
+function mineFirst(reactions: FeedReaction[]): FeedReaction[] {
+  return [...reactions.filter((r) => r.mine), ...reactions.filter((r) => !r.mine)];
+}
 
 export const FeedReactions = React.memo(function FeedReactions({
   reactions,
@@ -34,25 +48,32 @@ export const FeedReactions = React.memo(function FeedReactions({
   const [picker, setPicker] = React.useState(false);
   // ПК: подсветка чипса под курсором (на телефоне hover-событий нет).
   const [hovered, setHovered] = React.useState<string | null>(null);
+  // Стикеры-реакции грузятся только когда пикер открыт: это общий кэш чата.
+  const stickerReactions = useQuery({
+    queryKey: ['stickers', 'reactions'],
+    queryFn: () => api.api.stickerReactions(),
+    enabled: picker && Boolean(onToggle),
+    staleTime: 60_000,
+  });
   if (!reactions.length && !onToggle) return null;
-  const shown = reactions.slice(0, MAX_CHIPS);
+  const shown = mineFirst(reactions).slice(0, MAX_CHIPS);
   const shownSum = shown.reduce((sum, r) => sum + r.count, 0);
   const rest = total !== undefined && total > shownSum ? total - shownSum : 0;
+  const mineSet = new Set(reactions.filter((r) => r.mine).map((r) => r.emoji));
+  const chipStyle = (key: string, mine: boolean) => [
+    styles.chip,
+    {
+      backgroundColor: mine ? theme.accentSoft : hovered === key ? theme.surfacePressed : theme.surfaceElevated,
+      borderColor: mine ? theme.accent : hovered === key ? theme.textDisabled : theme.line,
+    },
+  ];
   return (
     <View style={styles.wrap}>
       <View style={styles.row} accessibilityLabel="Реакции">
         {shown.map((r) => {
-          const hover = hovered === r.emoji;
-          const chip = [
-            styles.chip,
-            {
-              backgroundColor: r.mine ? theme.accentSoft : hover ? theme.surfacePressed : theme.surfaceElevated,
-              borderColor: r.mine ? theme.accent : hover ? theme.textDisabled : theme.line,
-            },
-          ];
           const content = (
             <>
-              <Text style={{ fontSize: 12.5 }}>{r.emoji}</Text>
+              <ReactionGlyph emoji={r.emoji} playOnce={r.mine} />
               <Text style={{ color: r.mine ? theme.accent : theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
                 {formatCount(r.count)}
               </Text>
@@ -65,14 +86,14 @@ export const FeedReactions = React.memo(function FeedReactions({
               onHoverIn={() => setHovered(r.emoji)}
               onHoverOut={() => setHovered((cur) => (cur === r.emoji ? null : cur))}
               accessibilityRole="button"
-              accessibilityLabel={`Реакция ${r.emoji}, ${r.count}`}
+              accessibilityLabel={`Реакция ${r.emoji.startsWith(api.REACTION_STICKER_PREFIX) ? 'стикер' : r.emoji}, ${r.count}`}
               accessibilityHint="Поставить или снять реакцию"
-              style={({ pressed }) => [...chip, { opacity: pressed ? 0.6 : 1 }]}
+              style={({ pressed }) => [...chipStyle(r.emoji, r.mine), { opacity: pressed ? 0.6 : 1 }]}
             >
               {content}
             </Pressable>
           ) : (
-            <View key={r.emoji} style={chip}>
+            <View key={r.emoji} style={chipStyle(r.emoji, r.mine)}>
               {content}
             </View>
           );
@@ -93,32 +114,65 @@ export const FeedReactions = React.memo(function FeedReactions({
             style={({ pressed }) => [
               styles.chip,
               {
-                backgroundColor: hovered === '__add' ? theme.surfacePressed : theme.surfaceElevated,
-                borderColor: hovered === '__add' ? theme.textDisabled : theme.line,
+                backgroundColor: picker
+                  ? theme.accentSoft
+                  : hovered === '__add'
+                    ? theme.surfacePressed
+                    : theme.surfaceElevated,
+                borderColor: picker ? theme.accent : hovered === '__add' ? theme.textDisabled : theme.line,
                 opacity: pressed ? 0.6 : 1,
               },
             ]}
           >
-            <Ionicons name={picker ? 'close' : 'happy-outline'} size={13} color={theme.textSecondary} />
+            <Ionicons name={picker ? 'close' : 'happy-outline'} size={13} color={picker ? theme.accent : theme.textSecondary} />
           </Pressable>
         ) : null}
       </View>
       {picker && onToggle ? (
         <View style={[styles.row, styles.picker, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
-          {QUICK_REACTIONS.map((emoji) => (
-            <Pressable
-              key={emoji}
-              onPress={() => {
-                onToggle(emoji);
-                setPicker(false);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`Реакция ${emoji}`}
-              style={({ pressed }) => [styles.quick, { opacity: pressed ? 0.5 : 1 }]}
-            >
-              <Text style={{ fontSize: 17 }}>{emoji}</Text>
-            </Pressable>
-          ))}
+          {QUICK_REACTIONS.map((emoji) => {
+            const active = mineSet.has(emoji);
+            return (
+              <Pressable
+                key={emoji}
+                onPress={() => {
+                  onToggle(emoji);
+                  setPicker(false);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Реакция ${emoji}${active ? ', выбрана' : ''}`}
+                style={({ pressed }) => [
+                  styles.quick,
+                  active && { backgroundColor: theme.accentSoft, borderColor: theme.accent },
+                  { opacity: pressed ? 0.5 : 1 },
+                ]}
+              >
+                <Text style={{ fontSize: 17 }}>{emoji}</Text>
+              </Pressable>
+            );
+          })}
+          {stickerReactions.data?.stickers.map((st) => {
+            const emoji = `${api.REACTION_STICKER_PREFIX}${st.id}`;
+            const active = mineSet.has(emoji);
+            return (
+              <Pressable
+                key={st.id}
+                onPress={() => {
+                  onToggle(emoji);
+                  setPicker(false);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Реакция-стикер ${st.emoji}${active ? ', выбрана' : ''}`}
+                style={({ pressed }) => [
+                  styles.quick,
+                  active && { backgroundColor: theme.accentSoft, borderColor: theme.accent },
+                  { opacity: pressed ? 0.5 : 1 },
+                ]}
+              >
+                <StickerView sticker={st} size={24} animate />
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
     </View>
@@ -132,7 +186,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    height: 26,
+    minHeight: 26,
     paddingHorizontal: 9,
     borderRadius: 13,
     borderWidth: StyleSheet.hairlineWidth,
@@ -144,5 +198,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 3,
   },
-  quick: { width: 30, height: 30, alignItems: 'center', justifyContent: 'center' },
+  quick: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'transparent',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 });

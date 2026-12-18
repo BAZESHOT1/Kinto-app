@@ -137,7 +137,8 @@ export function FeedHeader({
 
 const styles = StyleSheet.create({
   wrap: { paddingTop: 2, paddingBottom: 10, gap: 10, backgroundColor: 'transparent' },
-  wrapWide: { paddingHorizontal: 12 },
+  // Тот же боковой отступ, что у списка постов: шапка и карточки на одной оси.
+  wrapWide: { paddingHorizontal: 16 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   action: {
     width: 42,

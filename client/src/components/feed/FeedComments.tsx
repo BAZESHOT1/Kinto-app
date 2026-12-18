@@ -61,7 +61,13 @@ import {
 } from '../chat/comments/model';
 import { FeedReactions } from './FeedReactions';
 import { formatCount } from './feedFormat';
-import { FEED_QUERY_KEY, optimisticToggleReaction, patchFeedCommentsCount, patchFeedReactions } from './feedQuery';
+import {
+  FEED_QUERY_KEY,
+  optimisticToggleReaction,
+  patchFeedCommentsCount,
+  patchFeedReactions,
+  readFeedPost,
+} from './feedQuery';
 import type { FeedPage, FeedPost } from './feedTypes';
 
 /** Один контроллер клавиатуры: KeyboardProvider в корне приложения. */
@@ -541,8 +547,10 @@ export function FeedCommentsScreen({
     (emoji: string) => {
       const post = feedPost.data;
       if (!post) return;
-      const mine = post.reactions.some((r) => r.emoji === emoji && r.mine);
-      const optimistic = optimisticToggleReaction(post.reactions, emoji, mine);
+      // Свежая версия из кэша ленты: быстрые тапы не решают toggle по старому.
+      const current = readFeedPost(qc, post.id) ?? post;
+      const mine = current.reactions.some((r) => r.emoji === emoji && r.mine);
+      const optimistic = optimisticToggleReaction(current.reactions, emoji, mine);
       patchFeedReactions(qc, post.id, optimistic.reactions, optimistic.total);
       void api.api
         .setReaction(post.chatId, post.id, emoji)

@@ -106,6 +106,17 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
 }
 
 export function ReactionRow({ reactions, align, onPress }: { reactions: ReactionItem[]; align: 'flex-start' | 'flex-end'; onPress?: (emoji: string) => void }) {
+  // Одна реакция на пользователя (правило Hub): у легаси-данных «моих» чипсов
+  // могло быть несколько — подсвечиваем только первый, чтобы ряд не врал.
+  const items = React.useMemo(() => {
+    let mineSeen = false;
+    return reactions.map((r) => {
+      if (!r.mine) return r;
+      if (mineSeen) return { ...r, mine: false };
+      mineSeen = true;
+      return r;
+    });
+  }, [reactions]);
   const prev = React.useRef<Map<string, ReactionItem> | null>(null);
   const [pulses, setPulses] = React.useState<Record<string, number>>({});
   const tick = React.useRef(0);
@@ -113,17 +124,17 @@ export function ReactionRow({ reactions, align, onPress }: { reactions: Reaction
     const before = prev.current;
     if (before) {
       const add: Record<string, number> = {};
-      for (const r of reactions) {
+      for (const r of items) {
         const o = before.get(r.emoji);
         if (!o || r.count > o.count || (r.mine && !o.mine)) add[r.emoji] = ++tick.current;
       }
       if (Object.keys(add).length) setPulses((p) => ({ ...p, ...add }));
     }
-    prev.current = new Map(reactions.map((r) => [r.emoji, r]));
-  }, [reactions]);
+    prev.current = new Map(items.map((r) => [r.emoji, r]));
+  }, [items]);
   return (
     <View style={[styles.row, { justifyContent: align }]}>
-      {reactions.map((r) => <ReactionChip key={r.emoji} r={r} pulse={pulses[r.emoji] ?? 0} onPress={onPress ? () => onPress(r.emoji) : undefined} />)}
+      {items.map((r) => <ReactionChip key={r.emoji} r={r} pulse={pulses[r.emoji] ?? 0} onPress={onPress ? () => onPress(r.emoji) : undefined} />)}
     </View>
   );
 }

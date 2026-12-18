@@ -195,6 +195,14 @@ export function normalizeInfo(raw: {
   const role = raw.role === 'wearable' || raw.role === 'repeater' || raw.role === 'gateway' ? raw.role : 'gateway';
   // Прошивка отдаёт gateway/border как 0/1, старые версии — как boolean.
   const truthy = (value: unknown): boolean => value === true || value === 1 || value === '1' || value === 'true';
+  // Соседи: счётчик из INFO, а если его нет — длина списка nb. Не подменяем отсутствие нулём.
+  const neighbors = (() => {
+    if (raw.neighbors != null) {
+      const n = Number(raw.neighbors);
+      if (Number.isFinite(n)) return Math.max(0, Math.trunc(n));
+    }
+    return Array.isArray(raw.nb) ? raw.nb.length : undefined;
+  })();
   return {
     hardwareId: raw.hardwareId,
     bleMac: raw.bleMac,
@@ -210,7 +218,7 @@ export function normalizeInfo(raw: {
     gateway: truthy(raw.gateway),
     queue: Math.max(0, Number(raw.queue ?? 0)),
     rssi: Number(raw.rssi ?? 0),
-    neighbors: Math.max(0, Number(raw.neighbors ?? 0)),
+    neighbors,
     clusterId: raw.cluster_id != null ? String(raw.cluster_id) : undefined,
     border: truthy(raw.border),
     handover: Number(raw.handover ?? 0),

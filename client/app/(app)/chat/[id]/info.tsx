@@ -36,6 +36,7 @@ import { canOpenManage, hasRight, normalizeVisibility, roleOf, visibilityLabel }
 import { copyText, inviteUrl, joinByChatId, manageActions, manageError } from '../../../../src/components/chatinfo/ManageData';
 import { Avatar } from '../../../../src/components/Avatar';
 import { Btn } from '../../../../src/components/Btn';
+import { LinkedText } from '../../../../src/components/LinkedText';
 import { BackgroundSetting } from '../../../../src/components/BackgroundSetting';
 import type { ChatMemberRow } from '../../../../src/components/chatinfo/MembersTab';
 import {
@@ -713,11 +714,10 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
             </View>
 
             {params.description ? (
-              <Text
+              <LinkedText
+                text={String(params.description)}
                 style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}
-              >
-                {String(params.description)}
-              </Text>
+              />
             ) : null}
 
             <Text
@@ -865,7 +865,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
           />
         ) : (
           <InfoSection>
-            {chat.description ? <InfoRow value={chat.description} label="Описание" lines={20} /> : null}
+            {chat.description ? <InfoRow value={chat.description} label="Описание" lines={20} linkify /> : null}
             {canInvite ? (
               <InfoRow
                 icon="link-outline"

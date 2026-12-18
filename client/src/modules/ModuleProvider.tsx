@@ -348,7 +348,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
             connected: true,
             gateway: Boolean(next.gateway),
             queue: Number(next.queue ?? 0),
-            neighbors: Number(next.neighbors ?? 0),
+            neighbors: Number(next.neighbors ?? next.nb?.length ?? 0),
           });
         }) ?? null;
 
@@ -1011,7 +1011,7 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         connected: true,
         gateway: Boolean(nextInfo.gateway),
         queue: Number(nextInfo.queue ?? 0),
-        neighbors: Number((nextInfo as { neighbors?: number }).neighbors ?? 0),
+        neighbors: Number(nextInfo.neighbors ?? nextInfo.nb?.length ?? 0),
         // Живой RSSI из INFO: адаптивная очередь kMesh паузит объёмные передачи на слабом сигнале.
         rssi: Number(nextInfo.rssi ?? 0),
       });

@@ -1337,11 +1337,14 @@ export function ChatsList() {
     width: interpolate(searchProgress.value, [0, 1], [88, 0]),
     marginRight: interpolate(searchProgress.value, [0, 1], [8, 0]),
   }));
+  // Ширина обёртки «+» = ширине самой кнопки (48): её собственный отступ слева
+  // (10 в HeaderCreateMenu) выходит за границу и срезается overflow: hidden.
+  // Так зазор между поиском и «+» равен gap строки (8) — как и слева от поиска.
+  // Без marginLeft: любой margin обёртки сдвигал бы «+» и ломал симметрию.
   const headerCreateStyle = useAnimatedStyle(() => ({
     opacity: 1 - searchProgress.value,
     transform: [{ scale: 1 - searchProgress.value * 0.15 }],
-    width: interpolate(searchProgress.value, [0, 1], [88, 0]),
-    marginLeft: interpolate(searchProgress.value, [0, 1], [8, 0]),
+    width: interpolate(searchProgress.value, [0, 1], [48, 0]),
   }));
   const [filter, setFilter] = useState<SearchFilter>('all');
   // Фильтры сообщений (от/тип/дата/чат) живут рядом с категорией поиска.
@@ -3241,9 +3244,10 @@ export function ChatsList() {
       )}
 
 
-      {/* Поиск поверх списка чатов: история и результаты. Подложки/размытия под
-          входом нет — только прозрачный слой, который на мобильной по тапу
-          прячет клавиатуру; само поле поиска остаётся в шапке. */}
+      {/* Поиск поверх списка чатов: история и результаты. Под входом подложки
+          нет — только прозрачный слой, который на мобильной по тапу прячет
+          клавиатуру; само поле поиска остаётся в шапке. Подложку получают
+          только результаты (см. ниже). */}
       {searchLayerVisible ? (
         <View style={[styles.searchLayer, wide ? null : styles.mobileSearchLayer, { top: headerBottom + (audioVisible ? Math.max(audioSlotH, AUDIO_CAPSULE_COLLAPSED_H) : 0) }]}>
           {/* На мобильной тап по подложке лишь прячет клавиатуру — окно поиска не закрывает (выход — кнопка «назад»). */}
@@ -3255,6 +3259,19 @@ export function ChatsList() {
           transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
           style={{ flex: 1 }}
         >
+        {/* Подложка результатов: раньше слой был прозрачным и чаты просвечивали
+            сквозь строки. Плотный фон темы (тёмная — затемнение, светлая —
+            осветление), как в поиске Telegram; поле поиска в шапке остаётся
+            без «плиты» — подложка начинается ниже неё, а по бокам выходит за
+            поля слоя, чтобы закрыть и боковые полосы списка. */}
+        <View
+          pointerEvents="none"
+          style={[
+            styles.searchResultsBackdrop,
+            wide ? null : styles.searchResultsBackdropMobile,
+            { backgroundColor: theme.background, opacity: theme.dark ? 0.95 : 0.97 },
+          ]}
+        />
         <SearchResults
           theme={theme}
           reduced={reduced}
@@ -3978,6 +3995,8 @@ function SearchResults({
   onTogglePin: (id: string) => void;
   onToggleMute: (id: string) => void;
 }) {
+  // Нижний safe-area: список результатов уходит под док и home indicator.
+  const insets = useLayoutInsets();
   if (queryTooShort) {
     return (
       <View style={{ flex: 1 }}>
@@ -4101,7 +4120,7 @@ function SearchResults({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         estimatedItemSize={72}
-        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD }}
+        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD + insets.bottom }}
         renderItem={({ item }) => {
           if (item.kind === 'section') {
             return (
@@ -4351,6 +4370,9 @@ export function ChatRow({
   const showChecks =
     Boolean(last && last.senderUsername === myUsername) &&
     (typeof last?.delivered === 'boolean' || typeof last?.read === 'boolean');
+  // Telegram: в группе при непрочитанном @упоминании вместо счётчика — "@".
+  // В личных чатах упоминание не отделяем: там и так всё адресовано тебе.
+  const hasMention = unread > 0 && chat.type !== 'direct' && Number(chat.unreadMentions ?? 0) > 0;
 
   const handleOpen = () => {
     // FLIP-переход аватарки строки в шапку диалога убран: аватарка «прыгала»
@@ -4456,7 +4478,7 @@ export function ChatRow({
       onHoverIn={warmUp}
       accessibilityRole="button"
       accessibilityLabel={`${selecting ? (selected ? 'Снять выбор с ' : 'Выбрать ') : 'Открыть '}${title}${
-        unread ? `, непрочитанных ${unread}` : ''
+        hasMention ? ', непрочитанное упоминание' : unread ? `, непрочитанных ${unread}` : ''
       }${muted ? ', без звука' : ''}${pinned ? ', закреплён' : ''}`}
       accessibilityHint={selecting ? 'Долгое нажатие — выбрать чат' : onMenu ? 'Долгое нажатие — меню чата' : undefined}
       {...(webMenu as {})}
@@ -4643,7 +4665,7 @@ export function ChatRow({
                 }}
               >
                 <Text style={{ color: muted ? theme.textSecondary : theme.onAccent, fontSize: 12, fontWeight: '700' }}>
-                  {unread > 99 ? '99+' : unread}
+                  {hasMention ? '@' : unread > 99 ? '99+' : unread}
                 </Text>
               </View>
             ) : null}
@@ -4966,9 +4988,17 @@ const styles = StyleSheet.create({
   // Телефон: корень уже выдвинут на 6px (инсет 10), поэтому слой поиска доходит
   // ровно до краёв экрана, а его контент садится на те же 10px, что шапка/строки.
   mobileSearchLayer: { left: -10, right: -10, paddingHorizontal: 10 },
+  // Подложка результатов поиска: full-bleed по горизонтали в пределах слоя
+  // (слой уже вынесен за поля на 16/10px, см. searchLayer), вертикально — вся
+  // высота слоя (доходит до низа экрана и под док). Цвет и прозрачность
+  // задаются на месте: theme.background, 0.95 в тёмной / 0.97 в светлой теме.
+  searchResultsBackdrop: { position: 'absolute', top: 0, bottom: 0, left: -16, right: -16 },
+  searchResultsBackdropMobile: { left: -10, right: -10 },
   headerTitle: { height: 44, justifyContent: 'center', overflow: 'hidden' },
   headerTitleText: { fontSize: 28, fontWeight: '700', letterSpacing: -0.6 },
-  headerCreate: { height: 48, justifyContent: 'center', overflow: 'hidden', alignItems: 'flex-end' },
+  // Ширина = ширине кнопки «+» (48): внутренний отступ кнопки не участвует в
+  // раскладке ряда, поэтому зазоры слева и справа от поиска одинаковые (gap: 8).
+  headerCreate: { width: 48, height: 48, justifyContent: 'center', overflow: 'hidden', alignItems: 'flex-end' },
   searchHost: { flex: 1, position: 'relative', zIndex: 40 },
   headerHistory: { position: 'absolute', top: 46, left: 0, right: 0, zIndex: 50 },
   searchOverlay: {

@@ -426,7 +426,10 @@ export function parseModuleInfo(payload: Uint8Array): ModuleInfoPayload | null {
     gateway: source.gateway === true || Number(source.gateway) === 1,
     queue: num(source.queue, 0),
     rssi: num(source.rssi, 0),
-    neighbors: num(source.neighbors, 0),
+    // Отсутствие счётчика не подменяем нулём: карточки должны честно показать «нет данных».
+    neighbors: source.neighbors != null && Number.isFinite(Number(source.neighbors))
+      ? Math.max(0, Math.trunc(Number(source.neighbors)))
+      : undefined,
     cluster_id: source.cluster_id != null ? String(source.cluster_id) : undefined,
     border: source.border === true || Number(source.border) === 1,
     handover: num(source.handover, 0),

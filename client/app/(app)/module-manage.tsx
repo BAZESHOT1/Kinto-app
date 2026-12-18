@@ -18,7 +18,7 @@ import * as api from '../../src/data/api';
 import { ConnectionTestPanel } from '../../src/components/modules/ConnectionTestPanel';
 import { bestRssi, type RemoteModuleSnapshot } from '../../src/components/modules/connectionTest';
 import { fetchRemoteSnapshot } from '../../src/components/modules/useConnectionTest';
-import { espnowEnabled, heartbeatView, IconTile, loraTruth } from '../../src/components/modules/kmeshHome';
+import { espnowTruth, heartbeatView, IconTile, loraTruth } from '../../src/components/modules/kmeshHome';
 import { firmwareLabel, moduleRoleLabel } from '../../src/components/modules/moduleUi';
 
 export default function ModuleManageScreen() {
@@ -99,7 +99,7 @@ export default function ModuleManageScreen() {
   };
 
   const lora = loraTruth({ hw: live?.hw, lora: live?.lora });
-  const espnow = espnowEnabled(live?.hw);
+  const espnow = espnowTruth({ hw: live?.hw });
   const heartbeat = heartbeatView(row?.lastSeenAt ?? row?.last_seen_at ?? null, Boolean(live));
   const mod6 = mac.replace(/[^0-9a-f]/gi, '').slice(-6).toUpperCase() || '—';
 
@@ -119,7 +119,7 @@ export default function ModuleManageScreen() {
           </View>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
             <StatusBadge text={`LoRa: ${lora.label}`} tone={lora.tone} />
-            <StatusBadge text={`ESP-NOW: ${espnow == null ? 'нет данных' : espnow ? 'вкл' : 'выкл'}`} tone="neutral" />
+            <StatusBadge text={`ESP-NOW: ${espnow.label}`} tone={espnow.tone} />
             <StatusBadge text={`прошивка ${firmwareLabel(live?.firmware ?? row?.firmware)}`} tone="neutral" />
           </View>
           {live ? <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 17 }}>{lora.detail}. Заряд {live.battery > 0 ? `${Math.round(live.battery)}%` : 'не сообщён'}.</Text> : null}

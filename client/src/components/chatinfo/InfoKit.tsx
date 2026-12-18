@@ -13,6 +13,7 @@ import { Avatar } from '../Avatar';
 import { PressableScale } from '../profile/PressableScale';
 import { GlassCard, useGlassSurface } from '../profile/Glass';
 import type { AvatarInfo } from '../../data/api';
+import { linkify, openLinkSafely } from '../../utils/linkify';
 
 type IconName = keyof typeof Ionicons.glyphMap;
 
@@ -188,6 +189,7 @@ export function InfoRow({
   trailingText,
   onPress,
   lines = 4,
+  linkify: withLinks = false,
 }: {
   value: string;
   label?: string;
@@ -198,6 +200,8 @@ export function InfoRow({
   trailingText?: string;
   onPress?: () => void;
   lines?: number;
+  /** Значение — пользовательский текст: URL внутри становится кликабельным. */
+  linkify?: boolean;
 }) {
   const theme = useTheme();
   const color = danger ? theme.danger : accent ? theme.accent : theme.textPrimary;
@@ -212,7 +216,22 @@ export function InfoRow({
       {icon ? <Ionicons name={icon} size={21} color={danger ? theme.danger : theme.accent} /> : null}
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text style={{ color, fontSize: 15, lineHeight: 20 }} numberOfLines={lines}>
-          {value}
+          {withLinks
+            ? linkify(value).map((seg, i) =>
+                seg.type === 'link' ? (
+                  <Text
+                    key={i}
+                    onPress={() => openLinkSafely(seg.url)}
+                    accessibilityRole="link"
+                    style={{ color: theme.accent, textDecorationLine: 'underline' }}
+                  >
+                    {seg.text}
+                  </Text>
+                ) : (
+                  <React.Fragment key={i}>{seg.text}</React.Fragment>
+                ),
+              )
+            : value}
         </Text>
         {label ? <Text style={{ color: theme.textSecondary, fontSize: 12, marginTop: 1 }}>{label}</Text> : null}
       </View>

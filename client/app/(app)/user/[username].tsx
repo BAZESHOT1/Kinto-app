@@ -26,6 +26,7 @@ import * as api from '../../../src/data/api';
 import type { Chat, UserProfile } from '../../../src/data/api';
 import { useStore } from '../../../src/state/useStore';
 import { useCallStore } from '../../../src/call/callStore';
+import { LinkedText } from '../../../src/components/LinkedText';
 
 const EDIT_LABELS: Record<EditField, string> = {
   displayName: 'Имя',
@@ -339,7 +340,10 @@ function UserProfileScreen() {
             {botDescription && botDescription !== shown.bio ? (
               <GlassCard padding={12}>
                 <Text style={{ color: theme.textSecondary, fontSize: 12, fontWeight: '700' }}>Описание</Text>
-                <Text style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 20, marginTop: 4 }}>{botDescription}</Text>
+                <LinkedText
+                  text={botDescription}
+                  style={{ color: theme.textPrimary, fontSize: 14, lineHeight: 20, marginTop: 4 }}
+                />
               </GlassCard>
             ) : null}
             {botMiniAppId ? (

@@ -18,6 +18,7 @@ import { PressableScale } from '../../src/components/profile/PressableScale';
 import { GlassCard } from '../../src/components/profile/Glass';
 import { Avatar } from '../../src/components/Avatar';
 import { Btn } from '../../src/components/Btn';
+import { LinkedText } from '../../src/components/LinkedText';
 import { SkeletonBlock, SkeletonCircle } from '../../src/components/skeletons/Skeleton';
 import { useStore } from '../../src/state/useStore';
 import {
@@ -262,9 +263,10 @@ export default function JoinByInviteScreen() {
                 </View>
 
                 {preview?.description ? (
-                  <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}>
-                    {preview.description}
-                  </Text>
+                  <LinkedText
+                    text={preview.description}
+                    style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}
+                  />
                 ) : (
                   <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 12, textAlign: 'center' }}>
                     {meta.text}: {visibility === 'closed' ? 'вступление по заявке.' : visibility === 'private' ? 'вступление по приглашению.' : 'вступить может каждый.'}

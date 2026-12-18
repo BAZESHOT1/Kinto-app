@@ -83,8 +83,28 @@
  *   appeal(escrowId, reason)   — покупатель открывает спор по сделке
  *   setSalePrice(mac, milli)   — выставить свой модуль на продажу (0 — снять)
  *   myModulesSale()            — мои модули с ценами продажи, если Hub их отдаёт этим методом
+ *   invoices(params?)          — счета к оплате (pending/paid/…)
+ *   payInvoice(invoiceId)      — подтвердить оплату счёта своим балансом
+ *   cancelInvoice(invoiceId)   — отменить неоплаченный счёт
+ *   subscriptions()            — мои подписки (боты и мини)
+ *   topupRequests(params?)     — заявки на пополнение
+ *   requestTopup(milli, note?)  — попросить пополнение (подтверждает поддержка)
  * Параметры шлются дублирующими именами (camel + snake_case): диспетчер Hub может
  * читать любой вариант; суммы — только целые милии KOIN (1 KOIN = 1000 милии).
+ *
+ * Платежи и подписки мини-приложения (Kinto.pay.*, Kinto.subscriptions.*):
+ *   pay.create({amountMilli, description, payload, clientId?, expiresInSec?})
+ *                              — СОЗДАТЬ счёт пользователю; деньги не двигаются
+ *   pay.status(invoiceId)      — состояние счёта (pending/paid/canceled/expired)
+ *   pay.cancel(invoiceId)      — отменить свой счёт
+ *   pay.list(params?)          — счета приложения
+ *   subscriptions.plans()      — тарифы приложения
+ *   subscriptions.current()    — моя подписка
+ * Создание счёта не даёт приложению права списать баланс: оплату пользователь
+ * подтверждает сам в Kinto (кошелёк/хост), приложение узнаёт статус pay.status.
+ * Оформление и отмена подписок доступны только кошельку (wallet.subscribe,
+ * wallet.cancelSubscription): приложение не может списать деньги без согласия.
+ * События об оплате приходят серверу приложения через GET /mini/v1/payments.
  *
  * Чаты: Kinto.openChat(chatId) — закрыть мини-экран и открыть чат в Kinto
  * (хост навигирует на /chat/<id>, кадр мини остаётся в пуле скрытым);
@@ -161,6 +181,12 @@
       if (d.ok) p.resolve(d.data); else p.reject(KintoError(d.error || 'error', d.scope));
     } else if (d.type === 'back') {
       onBackFromHost();
+    } else if (d.type === 'probe') {
+      // Хост проверяет, что SDK жив: 'ready' мог потеряться до подписки хоста.
+      // До init повторяем ready (хост ответит init), после init подтверждаем
+      // присутствие одним 'sdk' — второй ready выпустил бы лишний билет.
+      if (state) post({ type: 'sdk' });
+      else post({ type: 'ready' });
     }
   });
 
@@ -282,7 +308,60 @@
           priceMilli: m, price_milli: m, salePriceMilli: m, sale_price_milli: m
         });
       },
-      myModulesSale: function () { return call('wallet.myModulesSale'); }
+      myModulesSale: function () { return call('wallet.myModulesSale'); },
+      invoices: function (params) { return call('wallet.invoices', params || {}); },
+      payInvoice: function (invoiceId) {
+        return call('wallet.payInvoice', { invoiceId: String(invoiceId || ''), invoice_id: String(invoiceId || '') });
+      },
+      cancelInvoice: function (invoiceId) {
+        return call('wallet.cancelInvoice', { invoiceId: String(invoiceId || ''), invoice_id: String(invoiceId || '') });
+      },
+      subscriptions: function () { return call('wallet.subscriptions'); },
+      plans: function (merchantKind, merchantId) {
+        return call('wallet.plans', { merchantKind: String(merchantKind || ''), merchantId: String(merchantId || '') });
+      },
+      subscribe: function (merchantKind, merchantId, plan) {
+        return call('wallet.subscribe', {
+          merchantKind: String(merchantKind || ''), merchantId: String(merchantId || ''), plan: String(plan || '')
+        });
+      },
+      cancelSubscription: function (subscriptionId) {
+        return call('wallet.cancelSubscription', { subscriptionId: String(subscriptionId || '') });
+      },
+      resumeSubscription: function (subscriptionId) {
+        return call('wallet.resumeSubscription', { subscriptionId: String(subscriptionId || '') });
+      },
+      topupRequests: function (params) { return call('wallet.topupRequests', params || {}); },
+      requestTopup: function (amountMilli, note) {
+        var m = Math.round(Number(amountMilli) || 0);
+        var cid = newClientId('topup');
+        return call('wallet.requestTopup', {
+          amountMilli: m, amount_milli: m, note: String(note || ''),
+          clientId: cid, client_id: cid
+        });
+      }
+    },
+    // Платежи мини-приложения. pay.create только создаёт счёт: списать баланс
+    // пользователя приложение не может — оплату подтверждает сам пользователь
+    // в Kinto, статус узнаётся pay.status (или серверным /mini/v1/payments).
+    pay: {
+      create: function (params) {
+        var p = {};
+        if (params) for (var k in params) { if (Object.prototype.hasOwnProperty.call(params, k)) p[k] = params[k]; }
+        // Идемпотентность: повтор того же вызова не создаст второй счёт.
+        if (!p.clientId) p.clientId = newClientId('inv');
+        return call('pay.create', p);
+      },
+      status: function (invoiceId) { return call('pay.status', { invoiceId: String(invoiceId || '') }); },
+      cancel: function (invoiceId) { return call('pay.cancel', { invoiceId: String(invoiceId || '') }); },
+      list: function (params) { return call('pay.list', params || {}); }
+    },
+    // Подписки на услуги мини-приложения (тот же движок, что у ботов).
+    // Только чтение: оформить/отменить подписку может лишь кошелёк, где
+    // пользователь подтверждает списание (Kinto.wallet.subscribe и т.п.).
+    subscriptions: {
+      plans: function () { return call('subscriptions.plans'); },
+      current: function () { return call('subscriptions.current'); }
     },
     // Открыть чат в Kinto из мини-приложения (напр. чат сделки с продавцом).
     // Хост навигирует на /chat/<id> и прячет кадр (пул keep-alive не уничтожает):

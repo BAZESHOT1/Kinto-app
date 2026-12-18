@@ -17,7 +17,7 @@ export const LIQUID_GLASS_SUPPORTED = false;
 export const NATIVE_GLASS_VIEW = false;
 /** Рендер нативной вью: только iOS (здесь — нет). */
 export const LIQUID_GLASS_RENDER = false;
-/** Нативного контейнера «капель» вне iOS нет. */
+/** Нативного стеклянного контейнера вне iOS нет. */
 export const NATIVE_GLASS_CONTAINER_VIEW = false;
 
 export interface LiquidGlassDiagnostics {
@@ -63,7 +63,7 @@ export function LiquidGlass({ interactive: _interactive, ...props }: LiquidGlass
   return <UniversalGlassSurface {...props} />;
 }
 
-/** Геометрия дока для нативного контейнера «капель» (на других платформах не нужна). */
+/** Геометрия дока для нативного стеклянного фона (на других платформах не нужна). */
 export interface LiquidGlassDockProps {
   count: number;
   activeIndex: number;
@@ -76,7 +76,7 @@ export interface LiquidGlassDockProps {
   scheme?: 'light' | 'dark';
   tint?: string;
   interactive?: boolean;
-  /** Пружинная анимация капли; false при системном «Уменьшить движение». */
+  /** Совместимость: перелёт индикатора анимирует React-слой, фон статичен. */
   animated?: boolean;
   style?: StyleProp<ViewStyle>;
   children?: React.ReactNode;

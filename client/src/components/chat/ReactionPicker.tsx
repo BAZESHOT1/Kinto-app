@@ -159,7 +159,7 @@ export function ReactionPicker({
                     accessibilityLabel={`Реакция-стикер ${st.emoji}`}
                     style={styles.gridCell}
                   >
-                    <StickerView sticker={st} size={38} />
+                    <StickerView sticker={st} size={38} animate />
                   </PressableScale>
                 ))}
               </>

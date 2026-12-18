@@ -281,7 +281,7 @@ function MobileDock({
   const { height: windowHeight } = useWindowDimensions();
   const searchActive = useChatSearchActive();
   const motionScale = useMotionScale();
-  // На iOS 26 в жидком варианте док рисует нативный контейнер капель.
+  // На iOS 26 в жидком варианте фон дока рисует нативная стеклянная пилюля.
   const nativeDock = useNativeGlassDock();
   const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
   const animReduced = reduced || motionScale === 0;
@@ -409,6 +409,24 @@ function MobileDock({
     };
   });
 
+  /*
+   * Подсветка активной вкладки общая для обеих веток дока: и классический
+   * Glass, и нативная стеклянная пилюля iOS рисуют её этим же элементом.
+   * Так форма дока и индикатора совпадает с классическим дизайном независимо
+   * от варианта стекла.
+   */
+  const activeIndicator =
+    tileWidth > 0 && activeIndex >= 0 ? (
+      <Reanimated.View
+        pointerEvents="none"
+        style={[
+          styles.mobileIndicator,
+          { width: tileWidth, backgroundColor: theme.accentSoft, borderColor: theme.glassBorder },
+          indicatorStyle,
+        ]}
+      />
+    ) : null;
+
   if (hidden && !mounted) return null;
 
   const userMatch = /^\/user\/([^/]+)(?:\/edit)?/.exec(pathname);
@@ -511,10 +529,11 @@ function MobileDock({
     >
       <View onLayout={(e) => setCapsuleWidth(e.nativeEvent.layout.width)} style={[styles.mobileCapsuleShadow, theme.shadow]}>
         {nativeDock ? (
-          /* iOS 26, жидкий вариант: нативный UIGlassContainerEffect держит
-             стеклянные элементы вкладок и каплю активной вкладки. Капля
-             переезжает пружиной между слотами и по пути сливается с соседями
-             (нативный морфинг), поэтому Reanimated-индикатор здесь не нужен. */
+          /* iOS 26, жидкий вариант: одна непрерывная стеклянная пилюля во всю
+             капсулу (та же геометрия: радиус MOBILE_CAPSULE_RADIUS, паддинг и
+             зазоры, что у классического Glass) плюс общая подсветка активной
+             вкладки. Раньше здесь был отдельный стеклянный элемент на каждую
+             вкладку, из-за чего док распадался на «колбаски». */
           <LiquidGlassDock
             count={tiles.length}
             activeIndex={activeIndex}
@@ -523,15 +542,14 @@ function MobileDock({
             gap={MOBILE_TAB_GAP}
             padding={MOBILE_CAPSULE_PADDING}
             radius={MOBILE_CAPSULE_RADIUS}
-            // Дистанция слияния капель: вкладки в доке почти вплотную, а
-            // переезжающая капля успевает оторваться и слиться заново.
             spacing={16}
             scheme={theme.dark ? 'dark' : 'light'}
             tint={theme.dark ? LIQUID_TINT_DARK : LIQUID_TINT_LIGHT}
-            // «Уменьшить движение» уважаем: капля меняет место без перелёта.
+            interactive
             animated={!reduced}
             style={styles.mobileCapsule}
           >
+            {activeIndicator}
             {tabs}
           </LiquidGlassDock>
         ) : (
@@ -543,16 +561,7 @@ function MobileDock({
             priority="high"
             style={styles.mobileCapsule}
           >
-            {tileWidth > 0 && activeIndex >= 0 ? (
-              <Reanimated.View
-                pointerEvents="none"
-                style={[
-                  styles.mobileIndicator,
-                  { width: tileWidth, backgroundColor: theme.accentSoft, borderColor: theme.glassBorder },
-                  indicatorStyle,
-                ]}
-              />
-            ) : null}
+            {activeIndicator}
             {tabs}
           </Glass>
         )}

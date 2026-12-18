@@ -1163,6 +1163,13 @@ function RealtimeBridge() {
     useStore.getState().setPushEvent({ kind: 'message', payload: env });
     const meId = getSession()?.userId;
     const mine = Boolean(meId && env.senderUserId === meId);
+    // @упоминание меня: Hub видит его в pushText и кладёт username'ы в конверт.
+    // Такое уведомление обходит заглушение чата (поведение Telegram).
+    const myName = useStore.getState().me?.username ?? '';
+    const mentioned =
+      Boolean(myName) &&
+      Array.isArray(env.mentions) &&
+      env.mentions.some((u) => String(u).toLowerCase() === myName.toLowerCase());
 
     // �нкрементальный патч истории: оптимистичное сообщение заменяем по id/clientId.
     const messages = queryClient.getQueryData<any[]>(['messages', env.chatId]);
@@ -1216,6 +1223,13 @@ function RealtimeBridge() {
               updatedAt: env.createdAt,
               lastSeq: Math.max(c.lastSeq ?? 0, env.seq),
               unread: active ? 0 : mine || !isNew ? c.unread ?? 0 : (c.unread ?? 0) + 1,
+              unreadMentions: active
+                ? 0
+                : mine || !isNew
+                  ? c.unreadMentions ?? 0
+                  : mentioned
+                    ? (c.unreadMentions ?? 0) + 1
+                    : c.unreadMentions ?? 0,
             };
           })
         : prev,
@@ -1248,7 +1262,8 @@ function RealtimeBridge() {
       const mutedUser = useStore
         .getState()
         .mutedUsers.includes(String(env.senderUsername ?? '').toLowerCase());
-      if (!mine && !muted && !mutedUser) {
+      // Упоминание нельзя заглушить: доставляем даже в мьюте.
+      if (!mine && (!muted || mentioned) && !mutedUser) {
         const title =
           chat?.type === 'direct'
             ? String(env.senderUsername || chat?.title || 'Сообщение')
@@ -1280,8 +1295,9 @@ function RealtimeBridge() {
 
     // квитанция не требует ключа: серверные и E2E-чаты доставляются одинаково
     if (env.senderUserId && meId && env.senderUserId !== meId) {
-      // Тихое «дин» и лёгкая вибрация для входящих, кроме приглушённых чатов.
-      if (!useStore.getState().mutedChats.includes(env.chatId)) {
+      // Тихое «дин» и лёгкая вибрация для входящих, кроме приглушённых чатов
+      // (упоминание звучит и в мьюте).
+      if (!useStore.getState().mutedChats.includes(env.chatId) || mentioned) {
         const mutedUser = useStore
           .getState()
           .mutedUsers.includes(String(env.senderUsername ?? '').toLowerCase());

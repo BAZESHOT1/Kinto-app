@@ -52,8 +52,18 @@ const tabOptions = {
   animation: 'none',
 } as const;
 
-/** Кадр мини-приложения рисует MiniAppHost поверх стека: стек не анимирует и не жестикулирует. */
-const miniAppOptions = { animation: 'none', gestureEnabled: false, fullScreenGestureEnabled: false } as const;
+/**
+ * Кадр мини-приложения рисует MiniAppHost поверх стека: стек не анимирует и не жестикулирует.
+ * Web: transparentModal оставляет экран под мини-приложением видимым. Иначе
+ * NativeStackView (web fallback) прячет его display:none, и FlashList скрытого
+ * экрана измеряется в 0 («FlashList's rendered size is not usable»).
+ */
+const miniAppOptions = {
+  animation: 'none',
+  gestureEnabled: false,
+  fullScreenGestureEnabled: false,
+  ...(Platform.OS === 'web' ? { presentation: 'transparentModal' as const } : null),
+} as const;
 
 /**
  * Звонок открывает глобальный CallHost и сразу уходит назад: анимация модалки

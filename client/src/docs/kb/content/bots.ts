@@ -222,6 +222,7 @@ curl https://hub.kintoapp.xyz/api/v1/bot/me -H "Authorization: Bearer kbt_..."
 - \`member_joined\` - участник вошёл в чат.
 - \`member_left\` - участник вышел.
 - \`member_removed\` - участника удалили.
+- \`payment\` - событие по счёту или подписке бота (оплата, отмена, продление, ошибка списания; см. «Платежи бота»).
 
 Список \`allowedUpdates\` фильтрует эти типы; \`null\` означает все. Фильтр применяется и к polling, и к webhook.
 
@@ -766,6 +767,100 @@ curl https://hub.kintoapp.xyz/api/v1/bots/my -H "Authorization: Bearer <токе
 \`\`\`
 
 Ошибки: 403 \`not_owner\`, \`session_required\`; 404 \`bot\`, \`mini_app\`; 409 \`mini_already_linked\`, \`bot_already_linked\`; 400 \`invalid_mini_app\`.`,
+      },
+      {
+        id: 'bot-payments',
+        title: 'Платежи бота: счета и подписки',
+        tags: ['платежи', 'payments', 'invoice', 'счёт', 'подписка', 'subscription', 'koin', 'пополнение', 'createInvoice', 'payment'],
+        body: `# Платежи бота
+
+Бот принимает оплату в KOIN: выставляет счёт пользователю, ведёт подписки и получает события через обновление \`payment\`. Все суммы - целые **милии KOIN** (1 KOIN = 1000 милии). Деньги двигаются только на Hub и только с подтверждения пользователя: бот не может списать чужой баланс или начислить себе KOIN.
+
+## Счёт (invoice)
+
+\`POST /bot/createInvoice\`
+
+\`\`\`json
+{
+  "chatId": "uuid direct-чата с ботом",
+  "amountMilli": 50000,
+  "description": "Подписка на месяц",
+  "payload": { "order": 42 },
+  "clientId": "order-42",
+  "expiresInSec": 86400
+}
+\`\`\`
+
+- Плательщик - пользователь, у которого уже есть direct-чат с ботом: можно передать \`chatId\`, \`userId\` или \`username\`. Иначе \`bot_not_started\`/\`payer_required\`.
+- \`amountMilli\` (или \`amountKoin\`) - от 1 до 1 000 000 000 милии (1 млн KOIN).
+- \`description\` - до 200 символов, \`payload\` - любой JSON до 4 КБ (вернётся в событии оплаты).
+- \`clientId\` - обязательный ключ идемпотентности: повтор с тем же \`clientId\` возвращает тот же счёт (\`duplicate: true\`).
+- \`expiresInSec\` - от 60 секунд до 30 дней (по умолчанию сутки).
+- Ответ: \`201 { ok, invoice }\` или \`200\` для повтора.
+
+Создание счёта **не двигает деньги**: счёт \`pending\`, пока пользователь сам не подтвердит оплату в Kinto.
+
+- \`GET /bot/invoices?status=&limit=&offset=\` - счета бота.
+- \`GET /bot/invoices/:invoiceId\` - один счёт.
+- \`POST /bot/invoices/:invoiceId/cancel\` - отменить неоплаченный счёт.
+
+## Оплата пользователем
+
+Пользователь видит счёт в Kinto (событие \`koin_invoice\` в реальном времени, а также в кошельке) и подтверждает:
+
+- \`GET /koin/invoices?status=\` - счета к оплате;
+- \`GET /koin/invoices/:id\`;
+- \`POST /koin/invoices/:id/pay\` - оплатить с баланса (повтор идемпотентен, \`duplicate: true\`);
+- \`POST /koin/invoices/:id/cancel\`.
+
+Оплата - две записи ledger с общим ref (списание у плательщика, зачисление получателю), поэтому повтор кнопки не задваивает деньги. Не хватает баланса - HTTP 402 \`insufficient_funds\`; истёк срок - \`invoice_expired\`; чужой счёт - \`not_payer\`.
+
+## Событие payment
+
+Приходит в \`getUpdates\`/webhook, если \`payment\` разрешён в \`allowedUpdates\`:
+
+\`\`\`json
+{
+  "update_id": 900,
+  "payment": {
+    "type": "invoice_paid",
+    "invoiceId": "uuid",
+    "amountMilli": 50000,
+    "description": "Подписка на месяц",
+    "payload": { "order": 42 },
+    "payer": { "id": "uuid", "username": "alice" },
+    "at": "2026-12-18T10:00:00.000Z"
+  }
+}
+\`\`\`
+
+Типы: \`invoice_paid\`, \`invoice_canceled\`, \`invoice_expired\`, \`subscription_started\`, \`subscription_renewed\`, \`subscription_failed\`, \`subscription_canceled\`, \`subscription_resumed\`.
+
+## Подписки
+
+Тарифы задаёт владелец бота сессией:
+
+\`\`\`http
+PUT /bot-subscriptions/:botId/plans
+{ "plan": "pro", "label": "Pro", "amountMilli": 100000, "periodDays": 30, "maxUnits": 15, "features": { "parsers": 15 } }
+\`\`\`
+
+- \`GET /bot-subscriptions/:botId/plans\` - все тарифы (включая скрытые); \`active: false\` скрывает тариф из каталога.
+- \`GET /bot-subscriptions/:botId/subscribers\` - подписчики бота (владелец).
+- Пользователь оформляет подписку из кабинета/Kinto: \`GET /bot-subscriptions/:botId\`, \`POST …/subscribe {plan}\`, \`…/cancel\`, \`…/resume\`, \`…/retry\`.
+- Продление автоматическое: за день до конца периода Hub списывает сумму с баланса подписчика в пользу владельца бота (или самого бота). Не удалось - статус \`past_due\`, 3 дня льготного доступа и повторные попытки; затем \`expired\`.
+- Отмена выключает автопродление: подписка доживает оплаченный период.
+
+## Пополнение баланса
+
+Реального платёжного шлюза (карты) пока нет. Пользователь создаёт заявку \`POST /koin/topup-requests {amountMilli, note}\`, поддержка проверяет её и администратор подтверждает (\`POST /admin/koin/topup-requests/:id/resolve {action: "approve"|"reject"}\`) - только тогда KOIN зачисляются. Пополнить иначе можно переводом от другого пользователя (\`POST /koin/transfer\`) или получив Koin-чек в чате.
+
+## Безопасность
+
+- Бот не может инициировать списание: счёт оплачивает пользователь.
+- Суммы, срок и плательщик проверяются на Hub; баланс никогда не уходит в минус.
+- Получатель платежа фиксируется при создании счёта - бот не может его подменить.
+- Один \`clientId\` = один счёт; секреты и токены в счёт не попадают.`,
       },
       {
         id: 'bots-limits',

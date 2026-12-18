@@ -19,6 +19,20 @@ export function moduleInfoFromV1(payload: Uint8Array, previousBattery?: number):
     }
     const roleNum = Number(raw.role ?? 0);
     const role = roleNum === 2 ? 'gateway' : roleNum === 1 ? 'repeater' : 'wearable';
+    // Соседи из INFO: nb = [[id, rssi, flags, rssi LoRa, rssi ESP-NOW], ...]. Число хопов
+    // прошивка в INFO не шлёт (только gi — первый хоп и lp — LoRa на пути), поэтому
+    // hops сюда не подставляем: UI берёт их из presence Hub или честно пишет «Неизвестно».
+    const nb = Array.isArray(raw.nb)
+      ? (raw.nb as unknown[])
+          .filter((entry): entry is unknown[] => Array.isArray(entry) && entry.length >= 2)
+          .map((entry) => entry.map((value) => Number(value)))
+          .filter((entry) => entry.every((value) => Number.isFinite(value)))
+          .slice(0, 16)
+      : undefined;
+    const neighbors =
+      raw.neighbors != null && Number.isFinite(Number(raw.neighbors))
+        ? Math.max(0, Math.trunc(Number(raw.neighbors)))
+        : nb?.length;
     const hardwareId =
       typeof raw.hardwareId === 'string' && raw.hardwareId
         ? raw.hardwareId
@@ -41,7 +55,8 @@ export function moduleInfoFromV1(payload: Uint8Array, previousBattery?: number):
       name: typeof raw.name === 'string' ? raw.name : undefined,
       // Канал соты = кластер, в котором сейчас модуль.
       cluster_id: raw.ch != null ? `ch${raw.ch}` : undefined,
-      nb: Array.isArray(raw.nb) ? (raw.nb as number[][]).slice(0, 16) : undefined,
+      nb,
+      neighbors,
       lora: Array.isArray(raw.lo) && raw.lo.length >= 1 ? [Number(raw.lo[0]), Number(raw.lo[1] ?? 0)] : undefined,
       hw: raw.hw && typeof raw.hw === 'object' ? (raw.hw as ModuleHw) : undefined,
       ...(raw.acc != null

@@ -322,22 +322,17 @@ final class KlintoGlassView: ExpoView {
 }
 
 /**
- * Нативный контейнер «капель» для дока навигации (iOS 26+).
+ * Нативный стеклянный фон дока навигации (iOS 26+).
  *
- * UIGlassContainerEffect объединяет несколько UIGlassEffect-элементов в один
- * силуэт: пока элементы далеко, это отдельные капли; когда они сближаются,
- * контейнер сам перерисовывает их как одну жидкость с перешейком. Поэтому
- * анимация здесь обычная UIKit-овская (frame + spring), а морфинг капли
- * делает система: переезд активного элемента между вкладками выглядит как
- * отрыв и слияние капли, а не как подсветка-капсула.
+ * Док рисуется ОДНОЙ непрерывной пилюлей во всю капсулу — с тем же радиусом,
+ * что и классический Glass в AppNavbar, а не набором капсул под каждой
+ * кнопкой. Вкладки и подсветка активной вкладки лежат поверх стекла обычными
+ * React-вью, поэтому форма дока не зависит от числа кнопок.
  *
- * Схема:
- *  - по одному прозрачному UIGlassEffect на каждую вкладку (образуют док);
- *  - один более плотный «капля»-элемент с tintColor акцента: он лежит ровно
- *    поверх активной вкладки и переезжает пружиной между слотами;
- *  - всё это живёт в contentView одного UIVisualEffectView с
- *    UIGlassContainerEffect, иначе стекло не может сливаться (нельзя
- *    смешивать стекло со стеклом из разных контейнеров).
+ * UIGlassContainerEffect сохранён как контейнер: он нужен, чтобы стекло
+ * могло сливаться с будущими стеклянными элементами (например, каплей
+ * активной вкладки), если их снова добавят. Сейчас внутри ровно один
+ * UIGlassEffect на всю пилюлю.
  */
 final class KlintoGlassContainerView: ExpoView {
   static var isAvailable: Bool {
@@ -353,11 +348,11 @@ final class KlintoGlassContainerView: ExpoView {
 
   private var containerEffectView: UIVisualEffectView?
   private var fallbackView: UIVisualEffectView?
-  private var tabGlassViews: [UIVisualEffectView] = []
-  private var dropletGlassView: UIVisualEffectView?
+  /** Единственный стеклянный элемент: пилюля на весь док. */
+  private var pillGlassView: UIVisualEffectView?
   private var installed = false
-  /** Кадр капли, к которому уже привели анимацию (или поставили без неё). */
-  private var dropletFrame: CGRect = .zero
+  // Геометрия вкладок хранится для совместимости props: фону она не нужна,
+  // но AppNavbar передаёт её при смене ширины экрана и числа вкладок.
   private var activeIndexValue = -1
   private var itemCountValue = 0
 
@@ -399,17 +394,11 @@ final class KlintoGlassContainerView: ExpoView {
   }
 
   func setItemCount(_ count: Int) {
-    let next = max(0, count)
-    guard next != itemCountValue else { return }
-    itemCountValue = next
-    if installed { rebuildGlass() }
+    itemCountValue = max(0, count)
   }
 
   func setActiveIndex(_ index: Int) {
-    guard index != activeIndexValue else { return }
     activeIndexValue = index
-    guard installed else { return }
-    moveDroplet(animated: animateTransitions)
   }
 
   func applySpacing() {
@@ -425,50 +414,20 @@ final class KlintoGlassContainerView: ExpoView {
     overrideUserInterfaceStyle = style
     containerEffectView?.overrideUserInterfaceStyle = style
     fallbackView?.overrideUserInterfaceStyle = style
-    for glass in tabGlassViews { glass.overrideUserInterfaceStyle = style }
-    dropletGlassView?.overrideUserInterfaceStyle = style
+    pillGlassView?.overrideUserInterfaceStyle = style
   }
 
   func applyTint() {
     #if compiler(>=6.2)
-    if #available(iOS 26.0, *) {
-      // Тот же тинт у фоновых вкладок: без него clear-стекло почти невидимо.
-      for glass in tabGlassViews {
-        guard let effect = glass.effect as? UIGlassEffect else { continue }
-        effect.tintColor = glassTint
-        glass.effect = effect
-      }
-      if let droplet = dropletGlassView, let effect = droplet.effect as? UIGlassEffect {
-        effect.tintColor = glassTint
-        effect.isInteractive = interactive
-        // Переустанавливаем эффект: UIKit подхватывает изменённые параметры
-        // надёжнее через присваивание, чем через мутацию живого объекта.
-        droplet.effect = effect
-      }
+    if #available(iOS 26.0, *), let pill = pillGlassView, let effect = pill.effect as? UIGlassEffect {
+      // Без тинта clear-стекло почти невидимо; тёмная тема передаёт тёмный тинт.
+      effect.tintColor = glassTint
+      effect.isInteractive = interactive
+      // Переустанавливаем эффект: UIKit подхватывает изменённые параметры
+      // надёжнее через присваивание, чем через мутацию живого объекта.
+      pill.effect = effect
     }
     #endif
-  }
-
-  /** Геометрия слота вкладки: ширина из props либо поровну из bounds. */
-  private func slotWidth() -> CGFloat {
-    let count = max(1, itemCountValue)
-    if itemWidth > 0 { return itemWidth }
-    return max(0, (bounds.width - edgePadding * 2 - itemGap * CGFloat(count - 1)) / CGFloat(count))
-  }
-
-  private func slotFrame(index: Int, width: CGFloat) -> CGRect {
-    let height = itemHeight > 0 ? itemHeight : max(0, bounds.height - edgePadding * 2)
-    return CGRect(
-      x: edgePadding + CGFloat(index) * (width + itemGap),
-      y: edgePadding,
-      width: width,
-      height: height
-    )
-  }
-
-  private func activeFrame(width: CGFloat? = nil) -> CGRect {
-    guard activeIndexValue >= 0, activeIndexValue < tabGlassViews.count else { return .zero }
-    return slotFrame(index: activeIndexValue, width: width ?? slotWidth())
   }
 
   private func installIfNeeded() {
@@ -505,31 +464,18 @@ final class KlintoGlassContainerView: ExpoView {
 
   private func rebuildGlass() {
     guard let container = containerEffectView else { return }
-    for glass in tabGlassViews { glass.removeFromSuperview() }
-    tabGlassViews.removeAll()
-    dropletGlassView?.removeFromSuperview()
-    dropletGlassView = nil
-    dropletFrame = .zero
+    pillGlassView?.removeFromSuperview()
+    pillGlassView = nil
     #if compiler(>=6.2)
     if #available(iOS 26.0, *) {
-      for _ in 0..<itemCountValue {
-        let effect = UIGlassEffect(style: .clear)
-        effect.isInteractive = false
-        effect.tintColor = glassTint
-        let glass = UIVisualEffectView(effect: effect)
-        glass.isUserInteractionEnabled = false
-        container.contentView.addSubview(glass)
-        tabGlassViews.append(glass)
-      }
-      if itemCountValue > 0 {
-        let effect = UIGlassEffect(style: .regular)
-        effect.isInteractive = interactive
-        effect.tintColor = glassTint
-        let droplet = UIVisualEffectView(effect: effect)
-        droplet.isUserInteractionEnabled = false
-        container.contentView.addSubview(droplet)
-        dropletGlassView = droplet
-      }
+      // Один UIGlassEffect на весь док: фон всегда непрерывная пилюля.
+      let effect = UIGlassEffect(style: .clear)
+      effect.isInteractive = interactive
+      effect.tintColor = glassTint
+      let pill = UIVisualEffectView(effect: effect)
+      pill.isUserInteractionEnabled = false
+      container.contentView.addSubview(pill)
+      pillGlassView = pill
       applyScheme()
       applyCorners()
       applySpacing()
@@ -541,11 +487,9 @@ final class KlintoGlassContainerView: ExpoView {
   private func applyCorners() {
     #if compiler(>=6.2)
     if #available(iOS 26.0, *) {
-      let tabRadius = max(0, (itemHeight > 0 ? itemHeight : bounds.height - edgePadding * 2) / 2)
-      for glass in tabGlassViews {
-        glass.cornerConfiguration = .corners(radius: .fixed(Double(tabRadius)))
-      }
-      dropletGlassView?.cornerConfiguration = .corners(radius: .fixed(Double(tabRadius)))
+      // Радиус пилюли = радиус капсулы дока (в AppNavbar это
+      // MOBILE_CAPSULE_RADIUS), поэтому форма совпадает с классическим Glass.
+      pillGlassView?.cornerConfiguration = .corners(radius: .fixed(Double(cornerRadius)))
       containerEffectView?.cornerConfiguration = .corners(radius: .fixed(Double(cornerRadius)))
     }
     #endif
@@ -557,48 +501,7 @@ final class KlintoGlassContainerView: ExpoView {
     fallbackView?.frame = bounds
     guard containerEffectView != nil else { return }
     applyCorners()
-    let width = slotWidth()
-    for (index, glass) in tabGlassViews.enumerated() {
-      glass.frame = slotFrame(index: index, width: width)
-    }
-    moveDroplet(animated: false)
-  }
-
-  /**
-   * Ставит каплю на активный слот. При смене вкладки кадр меняется пружиной:
-   * капля стартует поверх старого слота (слита с ним), уезжает и сливается с
-   * новым, а контейнер сам рисует перешеек между ними.
-   */
-  private func moveDroplet(animated: Bool) {
-    guard let droplet = dropletGlassView else { return }
-    let target = activeFrame()
-    guard !target.isEmpty else {
-      droplet.frame = .zero
-      dropletFrame = .zero
-      return
-    }
-    if animated, !dropletFrame.isEmpty, dropletFrame != target {
-      droplet.layer.removeAllAnimations()
-      droplet.frame = dropletFrame
-      UIView.animate(
-        withDuration: 0.5,
-        delay: 0,
-        usingSpringWithDamping: 0.78,
-        initialSpringVelocity: 0.4,
-        options: [.allowUserInteraction, .beginFromCurrentState]
-      ) {
-        droplet.frame = target
-      }
-      dropletFrame = target
-      return
-    }
-    // Без анимации не дёргаем каплю посреди пружины: layout приходит часто,
-    // а цель уже та же, к которой летит анимация.
-    if !animated, droplet.layer.animationKeys()?.isEmpty == false, dropletFrame == target {
-      return
-    }
-    droplet.frame = target
-    dropletFrame = target
+    pillGlassView?.frame = bounds
   }
 
   private func teardown() {
@@ -606,11 +509,8 @@ final class KlintoGlassContainerView: ExpoView {
     containerEffectView = nil
     fallbackView?.removeFromSuperview()
     fallbackView = nil
-    for glass in tabGlassViews { glass.removeFromSuperview() }
-    tabGlassViews.removeAll()
-    dropletGlassView?.removeFromSuperview()
-    dropletGlassView = nil
-    dropletFrame = .zero
+    pillGlassView?.removeFromSuperview()
+    pillGlassView = nil
     installed = false
   }
 }

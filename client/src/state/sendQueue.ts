@@ -91,6 +91,8 @@ export interface SendStatusItem {
   kmeshLabel?: string;
   kmeshSent?: number;
   kmeshTotal?: number;
+  /** Очередь уже начала реальную отправку (нейтральный этап «sending» без kMesh-подписи). */
+  sendStarted?: boolean;
   /** Число повторов, которое sendQueue пишет в оптимистичный пузырь. */
   sendRetries?: number;
 }
@@ -167,6 +169,11 @@ export function deriveSendStatus(item: SendStatusItem): SendStatusView {
   const key = item.clientId ?? item.id;
   const retries = Math.max(0, Number(item.sendRetries ?? 0));
   let mapped = statusFromLabel(item.kmeshLabel);
+  // Отправка уже началась, но это не kMesh (HTTP/Hub): тот же этап «sending»
+  // (стрелка передачи), без kMesh-подписи и заливки.
+  if (item.sendStarted && !item.kmeshLabel && !item.delivered && !item.read) {
+    mapped = { stage: 'sending', progress: Math.max(mapped.progress, 0.3), caption: '' };
+  }
   if (item.delivered) mapped = { stage: 'delivered', progress: 1, caption: '' };
   if (item.read) mapped = { stage: 'read', progress: 1, caption: '' };
   // Активность по сегментам (onSendProgress отдаёт байты ТЕКУЩЕГО кадра, не всего
@@ -427,7 +434,7 @@ export function mergeQueuedSends(chatId: string, messages: ViewMessage[]): ViewM
   return [...messages, ...extra].sort(byCreatedAt);
 }
 
-function patchQueuedOptimistic(q: QueuedSend, patch: Partial<ViewMessage> & { sendRetries?: number }): void {
+function patchQueuedOptimistic(q: QueuedSend, patch: Partial<ViewMessage> & { sendRetries?: number; sendStarted?: boolean }): void {
   if (!boundQc) return;
   boundQc.setQueryData<ViewMessage[]>(messagesKey(q.chatId), (prev) => {
     if (!Array.isArray(prev)) return prev;
@@ -557,7 +564,19 @@ async function drainOnce(): Promise<void> {
     try {
       // Сразу показываем начало отправки: раньше пузырь висел «в очереди» всю
       // реальную передачу и перескакивал в «доставлено» одним прыжком.
-      patchQueuedOptimistic(q, { pending: true, failed: false, kmeshLabel: 'Отправка…' });
+      // kmeshLabel ставим ТОЛЬКО когда попытка действительно идёт через kMesh
+      // (нет интернета, но есть модуль/шлюз): этот label включает kMesh-подпись
+      // и заливку в пузыре. На обычной HTTP-отправке (и на web, где kMesh нет)
+      // он врал «kMesh · передаётся» каждой отправке; undefined снимает старый.
+      const meshAttempt = !useStore.getState().transportOnline && canSendViaMesh();
+      patchQueuedOptimistic(q, {
+        pending: true,
+        failed: false,
+        kmeshLabel: meshAttempt ? 'Отправка…' : undefined,
+        // Нейтральный признак начатой отправки: стрелка передачи без «kMesh ·».
+        sendStarted: !meshAttempt,
+        ...(meshAttempt ? {} : { kmeshSent: 0, kmeshTotal: 0 }),
+      });
       const sentAt = Date.now();
       const vm = await sendMessage(q.chatId, { text: q.text }, 'text', myUsername, {
         clientId: q.clientId,

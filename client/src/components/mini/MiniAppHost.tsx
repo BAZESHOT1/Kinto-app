@@ -154,8 +154,20 @@ function capEntries(all: MiniAppDesc[]): MiniAppDesc[] {
   return entries;
 }
 
+/**
+ * Снять фокус перед тем, как экран под мини-приложением станет aria-hidden
+ * (Screen из @react-navigation/elements ставит aria-hidden={!focused}): Chrome
+ * блокирует aria-hidden на предке сфокусированного элемента и пишет warning.
+ */
+function blurFocusedElement(): void {
+  if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+  const el = document.activeElement as HTMLElement | null;
+  if (el && el !== document.body && typeof el.blur === 'function') el.blur();
+}
+
 /** Экран /mini-app смонтирован: показать/ создать кадр приложения (LRU вверх). */
 export function activateMiniApp(desc: MiniAppDesc) {
+  blurFocusedElement();
   const key = poolKeyOf(desc);
   const existing = poolState.entries.find((e) => poolKeyOf(e) === key);
   const merged: MiniAppDesc = {
@@ -175,6 +187,7 @@ export function activateMiniApp(desc: MiniAppDesc) {
 export function deactivateMiniApp(id: string) {
   // Маршрут знает только id приложения; активной при этом может быть его офлайн-запись.
   if (poolState.activeId !== id && poolState.activeId !== `${id}:offline`) return;
+  blurFocusedElement();
   setPool({ ...poolState, activeId: null });
 }
 
@@ -211,6 +224,7 @@ function reactivateOnlineMiniApp(id: string) {
 /** Свернуть активное приложение в нижний док: кадр остаётся смонтированным и работает. */
 function minimizeMiniApp(key: string) {
   if (!poolState.entries.some((e) => poolKeyOf(e) === key)) return;
+  blurFocusedElement();
   setPool({
     entries: poolState.entries,
     activeId: poolState.activeId === key ? null : poolState.activeId,
@@ -281,6 +295,11 @@ function miniRouteParams(e: MiniAppDesc): { id: string; name?: string; iconUrl?:
 /** Человеческий текст ошибки кадра по технической причине из MiniFrame. */
 function frameErrorText(reason: string | null): string {
   if (!reason) return 'Не удалось загрузить приложение';
+  if (reason === 'no_sdk') {
+    return Platform.OS === 'web'
+      ? 'Сайт не подключился к Kinto. Если это обычный сайт без поддержки мини-приложений, откройте его в новой вкладке.'
+      : 'Страница загрузилась, но не подключилась к Kinto. Если это обычный сайт без kinto-mini.js, это ожидаемо — приложение всё равно открыто.';
+  }
   if (reason === 'timeout') return 'Приложение не ответило вовремя. Проверьте соединение и попробуйте снова.';
   if (reason === 'load') return 'Нет соединения с приложением. Проверьте интернет и повторите.';
   if (reason === 'render_gone') return 'Системе не хватило памяти для приложения. Закройте лишние приложения и повторите.';
@@ -376,19 +395,48 @@ export function MiniAppHost() {
       {s.entries.map((e) => {
         const key = poolKeyOf(e);
         return (
-          <View
-            key={key}
-            style={s.activeId === key
-              ? { flex: 1 }
-              : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
-          >
+          <MiniSlot key={key} active={s.activeId === key}>
             <ErrorBoundary zone="mini" compact>
               <MiniEntry desc={e} active={s.activeId === key} />
             </ErrorBoundary>
-          </View>
+          </MiniSlot>
         );
       })}
       <MiniDock state={s} />
+    </View>
+  );
+}
+
+/**
+ * Слот кадра в пуле. Неактивный кадр остаётся смонтированным (keep-alive), но на
+ * web получает DOM-атрибут inert: скрытый iframe с opacity 0 иначе остаётся в
+ * порядке табуляции и в дереве доступности, а его фокус удерживается в контейнере,
+ * который React Navigation помечает aria-hidden (Chrome: «Blocked aria-hidden on
+ * an element because its descendant retained focus»). Перед скрытием снимаем фокус.
+ */
+function MiniSlot({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const ref = React.useRef<View | null>(null);
+  React.useEffect(() => {
+    if (Platform.OS !== 'web') return undefined;
+    const node = ref.current as unknown as HTMLElement | null;
+    if (!node) return undefined;
+    if (active) {
+      node.removeAttribute('inert');
+      return undefined;
+    }
+    const el = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (el && el !== document.body && node.contains(el) && typeof el.blur === 'function') el.blur();
+    node.setAttribute('inert', '');
+    return () => node.removeAttribute('inert');
+  }, [active]);
+  return (
+    <View
+      ref={ref}
+      style={active
+        ? { flex: 1 }
+        : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
+    >
+      {children}
     </View>
   );
 }
@@ -655,6 +703,8 @@ function MiniGateSheet({ request, onDone }: {
 /** Мутации денег в Koin: по kMesh разрешено только чтение (см. docs/koin-kmesh.md). */
 const MONEY_METHODS = new Set([
   'wallet.transfer', 'wallet.buyModule', 'wallet.confirmHandover', 'wallet.appeal', 'wallet.setSalePrice',
+  // Платежи: подтверждение счёта и оформление подписки списывают баланс.
+  'wallet.payInvoice', 'wallet.subscribe',
 ]);
 const METHODS = new Set([
   'user.get', 'modules.list', 'permissions.get', 'messages.send', 'messages.history',
@@ -668,6 +718,12 @@ const METHODS = new Set([
   'wallet.me', 'wallet.history', 'wallet.transfer', 'wallet.buyModule',
   'wallet.confirmHandover', 'wallet.appeal', 'wallet.myEscrows', 'wallet.market',
   'wallet.setSalePrice', 'wallet.myModulesSale', 'openChat',
+  // Платежи/подписки: мини создаёт счёт (деньги не двигает), кошелёк оплачивает.
+  'pay.create', 'pay.status', 'pay.cancel', 'pay.list',
+  'subscriptions.plans', 'subscriptions.current',
+  'wallet.invoices', 'wallet.payInvoice', 'wallet.cancelInvoice', 'wallet.subscriptions',
+  'wallet.plans', 'wallet.subscribe', 'wallet.cancelSubscription', 'wallet.resumeSubscription',
+  'wallet.topupRequests', 'wallet.requestTopup',
 ]);
 
 /**
@@ -1439,6 +1495,16 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setReady(false);
   }, [failed, info, id]);
 
+  /**
+   * Web: кадр мог не загрузиться из-за CSP сайта (frame-ancestors), и тогда iframe
+   * навсегда покажет «refused to connect». Открываем тот же URL верхним окном:
+   * обычный сайт без Kinto SDK работает как обычная вкладка.
+   */
+  const openInNewTab = React.useCallback(() => {
+    if (Platform.OS !== 'web' || !info?.url || typeof window === 'undefined') return;
+    window.open(info.url, '_blank', 'noopener,noreferrer');
+  }, [info]);
+
   const displayName = appName || desc.name || 'Мини-приложение';
   const iconApp = { name: displayName, iconUrl: desc.iconUrl };
 
@@ -1490,6 +1556,13 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
                 ? (desc.offline ? 'Не удалось загрузить приложение офлайн' : 'Не удалось запустить приложение. Проверьте соединение и повторите.')
                 : frameErrorText(frameError)}
             </Text>
+            {Platform.OS === 'web' && info ? (
+              <Pressable onPress={openInNewTab} accessibilityRole="button" accessibilityLabel="Открыть сайт в новой вкладке браузера"
+                style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
+                <Ionicons name="open-outline" size={17} color={theme.onAccent} />
+                <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Открыть в новой вкладке</Text>
+              </Pressable>
+            ) : null}
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
               <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть приложение"
                 style={({ pressed }) => ({ height: 44, paddingHorizontal: 20, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}>

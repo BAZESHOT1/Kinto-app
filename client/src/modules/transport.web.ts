@@ -412,8 +412,8 @@ export class WebSerialModuleTransport extends BaseModuleConnection {
       meshRole: typeof raw.meshRole === 'string' ? raw.meshRole : this.info.meshRole,
       firmware: typeof raw.firmware === 'string' ? raw.firmware : this.info.firmware,
       gateway: raw.gateway === true || Number(raw.gateway) === 1 ? true : this.info.gateway,
-      neighbors: Number.isFinite(Number(raw.neighbors))
-        ? Math.max(0, Number(raw.neighbors))
+      neighbors: raw.neighbors != null && Number.isFinite(Number(raw.neighbors))
+        ? Math.max(0, Math.trunc(Number(raw.neighbors)))
         : this.info.neighbors,
       border: raw.border === true || Number(raw.border) === 1 ? true : this.info.border,
     });
@@ -832,8 +832,8 @@ export class WebBluetoothModuleTransport extends BaseModuleConnection {
       rssi: Number.isFinite(Number(raw.rssi)) ? Number(raw.rssi) : this.info.rssi,
       battery: Number.isFinite(Number(raw.battery)) ? Number(raw.battery) : this.info.battery,
       gateway: raw.gateway === true || Number(raw.gateway) === 1 ? true : this.info.gateway,
-      neighbors: Number.isFinite(Number(raw.neighbors))
-        ? Math.max(0, Number(raw.neighbors))
+      neighbors: raw.neighbors != null && Number.isFinite(Number(raw.neighbors))
+        ? Math.max(0, Math.trunc(Number(raw.neighbors)))
         : this.info.neighbors,
       border: raw.border === true || Number(raw.border) === 1 ? true : this.info.border,
     });

@@ -1114,7 +1114,9 @@ export class NativeBleTransport implements ModuleConnection {
       meshRole: typeof raw.meshRole === 'string' ? raw.meshRole : this.info.meshRole,
       gateway: bool(raw.gateway, this.info.gateway),
       firmware: typeof raw.firmware === 'string' ? raw.firmware : this.info.firmware,
-      neighbors: Number.isFinite(Number(raw.neighbors)) ? Math.max(0, Number(raw.neighbors)) : this.info.neighbors,
+      neighbors: raw.neighbors != null && Number.isFinite(Number(raw.neighbors))
+        ? Math.max(0, Math.trunc(Number(raw.neighbors)))
+        : this.info.neighbors,
       border: bool(raw.border, this.info.border),
     };
     this.applyInfo(next);

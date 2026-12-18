@@ -21,6 +21,7 @@ import { bubblePalette } from '../bubbleTokens';
 import { ReactionGlyph } from '../ReactionRow';
 import { SkeletonBlock } from '../../skeletons/Skeleton';
 import { fmtTime, fmtViews } from './model';
+import { LinkedText } from '../../LinkedText';
 
 /** Миниатюра медиа поста: картинка, видео/голос с длительностью или документ. */
 function PostMedia({ post }: { post: ViewMessage }) {
@@ -233,12 +234,11 @@ export function PostCard({
         <>
           {post.text ? (
             <View>
-              <Text
+              <LinkedText
+                text={post.text}
                 style={{ color: theme.textPrimary, fontSize: 14.5, lineHeight: 20, marginTop: 7 }}
                 numberOfLines={expanded || !longText ? undefined : 4}
-              >
-                {post.text}
-              </Text>
+              />
               {longText ? (
                 <Pressable
                   onPress={() => setExpanded((v) => !v)}

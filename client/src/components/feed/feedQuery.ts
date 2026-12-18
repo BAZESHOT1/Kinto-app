@@ -77,6 +77,17 @@ export function hasFeedPost(qc: QueryClient, postId: string): boolean {
   return data.pages.some((page) => page.posts.some((post) => post.id === postId));
 }
 
+/** Свежий пост из кэша: колбэки карточки не должны решать toggle по устаревшему props. */
+export function readFeedPost(qc: QueryClient, postId: string): FeedPage['posts'][number] | undefined {
+  const data = qc.getQueryData<FeedPages>(FEED_QUERY_KEY);
+  if (!data) return undefined;
+  for (const page of data.pages) {
+    const post = page.posts.find((p) => p.id === postId);
+    if (post) return post;
+  }
+  return undefined;
+}
+
 /**
  * Realtime-событие реакции на сообщение:
  *  - если Hub прислал готовые агрегаты (event.reactions) — патчим один пост;
@@ -100,19 +111,31 @@ export function noteFeedReaction(
 /**
  * Оптимистичное переключение реакции поста: возвращает новое состояние
  * (для отката вызывающий сохраняет предыдущее) и не трогает сеть.
+ *
+ * Правило: у пользователя ОДНА реакция на пост. Постановка другой реакции
+ * снимает мою прежнюю (её счётчик уменьшается, группа с нулём исчезает),
+ * поэтому подсветка всегда ровно на одном чипсе и совпадает с ответом Hub.
  */
 export function optimisticToggleReaction(
   reactions: FeedReaction[],
   emoji: string,
   mine: boolean,
 ): { reactions: FeedReaction[]; total: number } {
-  const existing = reactions.find((r) => r.emoji === emoji);
-  const next = mine
-    ? existing && existing.count > 1
-      ? reactions.map((r) => (r.emoji === emoji ? { ...r, count: r.count - 1, mine: false } : r))
-      : reactions.filter((r) => r.emoji !== emoji)
-    : existing
-      ? reactions.map((r) => (r.emoji === emoji ? { ...r, count: r.count + 1, mine: true } : r))
-      : [...reactions, { emoji, count: 1, mine: true }];
+  let next: FeedReaction[];
+  if (mine) {
+    // Снятие моей реакции: группа уменьшается или исчезает.
+    next = reactions.flatMap((r) => {
+      if (r.emoji !== emoji) return [r];
+      return r.count > 1 ? [{ ...r, count: r.count - 1, mine: false }] : [];
+    });
+  } else {
+    // Постановка: заменяет любую мою прежнюю реакцию.
+    next = reactions.flatMap((r) => {
+      if (r.emoji === emoji) return [{ ...r, count: r.count + 1, mine: true }];
+      if (!r.mine) return [r];
+      return r.count > 1 ? [{ ...r, count: r.count - 1, mine: false }] : [];
+    });
+    if (!reactions.some((r) => r.emoji === emoji)) next = [...next, { emoji, count: 1, mine: true }];
+  }
   return { reactions: next, total: next.reduce((sum, r) => sum + r.count, 0) };
 }

@@ -221,11 +221,14 @@ export async function fetchRemoteSnapshot(args: {
     .sort()
     .pop() ?? null;
 
-  const hops = typeof presence?.hops === 'number' && Number.isFinite(presence.hops)
-    ? presence.hops
-    : topo && args.topoRootNodeId
-      ? hopsFromTopology(args.topoRootNodeId, nodeId, topo.links)
-      : null;
+  // presence 0 у не-корня ничего не доказывает (поле могли не заполнить): берём только > 0,
+  // иначе считаем расстояние по карте связей. Нет данных — честный null, а не «0 хопов».
+  const presenceHops = typeof presence?.hops === 'number' && Number.isFinite(presence.hops) && presence.hops > 0
+    ? Math.trunc(presence.hops)
+    : null;
+  const hops = presenceHops ?? (topo && args.topoRootNodeId
+    ? hopsFromTopology(args.topoRootNodeId, nodeId, topo.links)
+    : null);
 
   const firmware = (found?.fwVersion ?? '')
     || (found?.fwBuild ? `сборка ${found.fwBuild}` : '');

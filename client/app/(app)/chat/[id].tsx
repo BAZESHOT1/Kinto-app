@@ -704,6 +704,59 @@ const INPUT_MIN = 52;
  */
 const SEARCH_MAX_OLDER_PAGES = 12;
 
+/**
+ * Круглая плашка "@" над композером: непрочитанное упоминание. Тап плавно
+ * ведёт к сообщению (scrollToMessage), плашка гаснет когда оно показано.
+ */
+function MentionPill({
+  visible,
+  bottomOffset,
+  onPress,
+}: {
+  visible: boolean;
+  bottomOffset: number;
+  onPress: () => void;
+}) {
+  const theme = useTheme();
+  const reduced = useReducedMotion();
+  return (
+    <MotiView
+      animate={{
+        opacity: visible ? 1 : 0,
+        scale: visible || reduced ? 1 : 0.7,
+        translateY: visible || reduced ? 0 : 8,
+      }}
+      transition={reduced ? { type: 'timing', duration: 0 } : { type: 'timing', duration: 160 }}
+      pointerEvents={visible ? 'auto' : 'none'}
+      accessibilityElementsHidden={!visible}
+      importantForAccessibility={visible ? 'auto' : 'no-hide-descendants'}
+      style={{ position: 'absolute', right: 14, bottom: bottomOffset, zIndex: 21 }}
+    >
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel="Непрочитанное упоминание: перейти к сообщению"
+        style={({ pressed }) => ({
+          width: 42,
+          height: 42,
+          borderRadius: 21,
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: theme.accent,
+          opacity: pressed ? 0.8 : 1,
+          shadowColor: '#000',
+          shadowOpacity: 0.25,
+          shadowRadius: 10,
+          shadowOffset: { width: 0, height: 4 },
+          elevation: 6,
+        })}
+      >
+        <Text style={{ color: theme.onAccent, fontSize: 20, fontWeight: '800' }}>@</Text>
+      </Pressable>
+    </MotiView>
+  );
+}
+
 export default function ChatScreenRoute() {
   const routeParams = useLocalSearchParams<{ id: string }>();
   const wideScreen = useIsWide();
@@ -984,6 +1037,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
    * непрочитанных и лента сдвигалась на её высоту (прыжок в момент открытия/чтения).
    */
   const [unreadDividerId, setUnreadDividerId] = useState<string | null>(null);
+  /**
+   * Непрочитанное @упоминание (chatInfo.mentionSeq/mentionMessageId): круглая
+   * плашка "@" над композером, тап ведёт к сообщению. Снимается, когда
+   * сообщение реально попало во вьюпорт (тогда же уходит квитанция чтения).
+   */
+  const [mentionTarget, setMentionTarget] = useState<{ chatId: string; id: string; seq: number } | null>(null);
+  const mentionTargetRef = useRef<{ chatId: string; id: string; seq: number } | null>(null);
+  mentionTargetRef.current = mentionTarget;
+  /** Уже просмотренные упоминания: устаревший chatInfo (до invalidate) не воскрешает плашку. */
+  const dismissedMentionsRef = useRef<Set<string>>(new Set());
   const [flashIds, setFlashIds] = useState<Record<string, true>>({});
   /** Идёт переход к сообщению вне загруженного окна (пагинация к цели). */
   const [seeking, setSeeking] = useState(false);
@@ -1223,6 +1286,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     lastReadSnapshotRef.current = Number(chat.lastReadSeq ?? 0) || 0;
     lastReadSnapshotDoneRef.current = true;
   }
+
+  // Непрочитанное упоминание из chatInfo: плашка "@" живёт до просмотра
+  // сообщения. Повторные обновления чата не воскрешают уже снятую плашку.
+  useEffect(() => {
+    if (!chat || chat.id !== chatId) return;
+    const seq = Number(chat.mentionSeq ?? 0) || 0;
+    const id = chat.mentionMessageId ?? '';
+    setMentionTarget((prev) => {
+      if (prev && prev.chatId === chatId) return prev;
+      if (!(seq > 0 && id) || dismissedMentionsRef.current.has(id)) return null;
+      return { chatId, id, seq };
+    });
+  }, [chatId, chat, chat?.mentionSeq, chat?.mentionMessageId]);
 
   /* ------------------------------------- открытие поиска из /chat/<id>?search=1 */
   useEffect(() => {
@@ -2196,6 +2272,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     // Снимок для проверки приземления settle перед reveal (waitForOpenLanding):
     // reveal — только когда цель реально попала во вьюпорт (или offset стабилизировался у цели).
     viewableIdsRef.current = new Set(visibleIds.filter((id): id is string => Boolean(id)));
+    // Упоминание прочитано, как только его сообщение реально показано:
+    // плашка "@" снимается (квитанцию чтения отправит обычный viewable-путь).
+    {
+      const mention = mentionTargetRef.current;
+      if (mention && mention.chatId === chatIdRef.current && viewableIdsRef.current.has(mention.id)) {
+        dismissedMentionsRef.current.add(mention.id);
+        setMentionTarget(null);
+      }
+    }
     let vMin = Infinity;
     let vMax = -1;
     for (const v of info.viewableItems) {
@@ -2455,6 +2540,21 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     if (!pushEvent || pushEvent.kind !== 'message') return;
     const env = pushEvent.payload as api.Envelope;
     if (env.chatId !== chatId) return;
+    // Новое упоминание меня при открытом чате: "@" показываем сразу, не ждём
+    // перезагрузки chatInfo. Плашку снимет viewable, когда сообщение увидено.
+    const mentionedMe =
+      Boolean(myUsername) &&
+      Array.isArray(env.mentions) &&
+      env.mentions.some((u) => String(u).toLowerCase() === myUsername.toLowerCase());
+    if (
+      mentionedMe &&
+      env.id &&
+      Number(env.seq) > 0 &&
+      env.senderUserId !== session?.userId &&
+      !dismissedMentionsRef.current.has(env.id)
+    ) {
+      setMentionTarget((prev) => prev ?? { chatId, id: env.id, seq: Number(env.seq) });
+    }
     void (async () => {
       // Своё сообщение RealtimeBridge уже вставил/подтвердил по clientId в кэше
       // ленты: полный рефетч после каждой отправки не нужен (сеть + расшифровка).
@@ -5905,6 +6005,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               belowCountRef.current = 0;
               setBelowCount(0);
               scrollToEnd(true);
+            }}
+          />
+          {/* "@" непрочитанного упоминания: стоит над кнопкой «вниз», тап
+              плавно ведёт к упомянутому сообщению (scrollToMessage). */}
+          <MentionPill
+            visible={!searchActive && Boolean(mentionTarget && mentionTarget.chatId === chatId)}
+            bottomOffset={
+              effectiveBottomH + 14 + (!searchActive && (awayFromBottom || belowCount > 0) ? 50 : 0)
+            }
+            onPress={() => {
+              if (mentionTarget) scrollToMessage(mentionTarget.id);
             }}
           />
         </View>

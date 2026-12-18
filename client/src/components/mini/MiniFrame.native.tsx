@@ -9,6 +9,8 @@
  * публичный метод SDK заново шлёт ready тем же мостом. onError/onHttpError(>=400,
  * только главный кадр)/onRenderProcessGone/onContentProcessDidTerminate до первого
  * успешного init -> onLoadError; вызовы onCall ограничены таймаутом 15 секунд.
+ * Обычный сайт без Kinto SDK (window.Kinto нет после загрузки) не считается ошибкой:
+ * после двух зондов watchdog снимается, сплэш убирается, страница работает как сайт.
  * canGoBack отслеживается через onNavigationStateChange и отдаётся хосту через
  * controls.goBack()/onNavState — так Android hardware back сначала уходит в историю
  * приложения (см. MiniAppHost).
@@ -99,6 +101,10 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const loadEnded = React.useRef(false);
   const probeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const probeCount = React.useRef(0);
+  /** Зондов без window.Kinto: после двух страница считается обычным сайтом без SDK. */
+  const sdkMissing = React.useRef(0);
+  /** Обычный сайт без Kinto SDK: watchdog снят, сплэш убран, страница просто работает. */
+  const plainSite = React.useRef(false);
 
   const clearWatchdog = React.useCallback(() => {
     if (watchdog.current) {
@@ -122,13 +128,15 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
    * launch-эндпоинт повторными ready, если первый уже обрабатывается (readySeen).
    */
   const scheduleProbe = React.useCallback(function schedule(): void {
-    if (probeTimer.current || readySeen.current || failed.current || probeCount.current >= 2) return;
+    if (probeTimer.current || readySeen.current || failed.current || plainSite.current || probeCount.current >= 2) return;
     probeTimer.current = setTimeout(() => {
       probeTimer.current = null;
-      if (readySeen.current || failed.current) return;
+      if (readySeen.current || failed.current || plainSite.current) return;
       probeCount.current += 1;
+      // Если SDK есть — повторяем ready (потерянное событие моста). Если нет —
+      // сообщаем хосту: обычный сайт без интеграции не должен ждать ready.
       ref.current?.injectJavaScript(
-        '(function(){try{if(window.Kinto&&typeof window.Kinto.ready==="function"){window.Kinto.ready().catch(function(){});}}catch(e){}})();true;',
+        '(function(){try{if(window.Kinto&&typeof window.Kinto.ready==="function"){window.Kinto.ready().catch(function(){});return;}if(window.ReactNativeWebView&&typeof window.ReactNativeWebView.postMessage==="function"){window.ReactNativeWebView.postMessage(JSON.stringify({kinto:1,type:"probe",hasSdk:false}));}}catch(e){}})();true;',
       );
       schedule();
     }, 2500);
@@ -158,7 +166,9 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
    */
   const armWatchdog = React.useCallback((ms: number = READY_WATCHDOG_MS) => {
     clearWatchdog();
-    if (failed.current || readyOk.current) return;
+    // Обычный сайт без SDK уже признан загруженным: поздние onLoadEnd
+    // (навигация внутри SPA) не должны снова включать ожидание ready.
+    if (failed.current || readyOk.current || plainSite.current) return;
     const remaining = MAX_LOAD_MS - (Date.now() - startedAt.current);
     if (remaining <= 0) {
       fail('timeout');
@@ -174,6 +184,8 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     loadEnded.current = false;
     canGoBack.current = false;
     probeCount.current = 0;
+    sdkMissing.current = 0;
+    plainSite.current = false;
     startedAt.current = Date.now();
     lastProgress.current = 0;
     armWatchdog(INITIAL_WATCHDOG_MS);
@@ -199,7 +211,7 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   };
 
   const onMessage = async (e: WebViewMessageEvent) => {
-    let d: { kinto?: number; type?: string; id?: unknown; method?: unknown; params?: unknown; fromHost?: unknown } | null = null;
+    let d: { kinto?: number; type?: string; id?: unknown; method?: unknown; params?: unknown; fromHost?: unknown; hasSdk?: unknown } | null = null;
     try {
       d = JSON.parse(e.nativeEvent.data);
     } catch {
@@ -227,7 +239,19 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     }
     if (d.type === 'close') onClose();
     else if (d.type === 'back-attempt') live.current.onBackAttempt?.(Boolean(d.fromHost));
-    else if (d.type === 'ready') {
+    else if (d.type === 'probe' && d.hasSdk === false) {
+      // Два зонда (2.5с и 5с после загрузки) без window.Kinto: это обычный сайт,
+      // добавленный как мини-приложение без интеграции. ready не придёт никогда:
+      // снимаем watchdog и убираем сплэш, иначе честно загруженная страница
+      // закрывалась бы ошибкой «не ответило вовремя» через 12–30с.
+      sdkMissing.current += 1;
+      if (sdkMissing.current >= 2 && !readySeen.current && !failed.current) {
+        plainSite.current = true;
+        clearProbe();
+        clearWatchdog();
+        live.current.onReady?.();
+      }
+    } else if (d.type === 'ready') {
       // Страница доказала, что жива: watchdog готовности больше не нужен.
       // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
       readySeen.current = true;

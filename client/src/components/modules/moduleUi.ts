@@ -71,14 +71,54 @@ export function moduleStatusView(module: {
 /**
  * Хопы до шлюза: показываем только если сервер реально прислал число.
  * Ничего не додумываем — иначе карта и карточки начнут врать.
+ * null/'' пропускаем: Number(null) === 0 раньше превращал «нет данных» в «0 хопов».
  */
 export function moduleHops(module: object): number | null {
   const raw = module as Record<string, unknown>;
   for (const key of ['hops', 'hopCount', 'hopsToGateway', 'hops_to_gateway']) {
-    const value = Number(raw[key]);
-    if (Number.isFinite(value) && value >= 0) return Math.trunc(value);
+    const value = raw[key];
+    if (value == null || value === '') continue;
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n);
   }
   return null;
+}
+
+/** Хопы до шлюза и откуда они взялись: от самого шлюза, presence Hub или INFO. */
+export interface GatewayHops {
+  hops: number;
+  source: 'self' | 'presence' | 'neighbor';
+}
+
+/**
+ * Хопы до шлюза без выдуманных нулей. Presence Hub точнее всего, но 0 для
+ * не-шлюза ничего не доказывает (поле могли не заполнить) — его не показываем.
+ * Тогда смотрим INFO: модуль сам шлюз (0) или слышит шлюз напрямую (1).
+ * Иначе null → «Неизвестно». Число хопов прошивка в INFO пока не шлёт:
+ * есть только gi (первый хоп) и lp (LoRa на пути).
+ */
+export function gatewayHops(input: {
+  gateway?: boolean;
+  presenceHops?: number | null;
+  nb?: readonly number[][] | null;
+}): GatewayHops | null {
+  if (input.gateway) return { hops: 0, source: 'self' };
+  const presence = Number(input.presenceHops);
+  if (input.presenceHops != null && Number.isFinite(presence) && presence > 0) {
+    return { hops: Math.trunc(presence), source: 'presence' };
+  }
+  if (Array.isArray(input.nb) && input.nb.some((n) => Array.isArray(n) && n.length >= 3 && (Number(n[2]) & 1) !== 0)) {
+    return { hops: 1, source: 'neighbor' };
+  }
+  return null;
+}
+
+/** Подпись хопов: «Неизвестно» вместо ложного нуля; 0 честно только для шлюза. */
+export function gatewayHopsText(value: GatewayHops | null): string {
+  if (!value) return 'Неизвестно';
+  if (value.hops === 0) return '0 · сам шлюз';
+  const word = value.hops === 1 ? 'хоп' : value.hops < 5 ? 'хопа' : 'хопов';
+  return `${value.hops} ${word} до шлюза${value.source === 'neighbor' ? ' (напрямую)' : ''}`;
 }
 
 /** Оценка качества связи из RSSI (0…100), только для реальных значений. */

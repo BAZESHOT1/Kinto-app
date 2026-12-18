@@ -24,7 +24,7 @@ import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FlashList } from '@shopify/flash-list';
+import { FlashList, MasonryFlashList, type MasonryListRenderItemInfo } from '@shopify/flash-list';
 import * as api from '../../src/data/api';
 import { getCachedMe } from '../../src/data/cache';
 import { humanError } from '../../src/data/queries';
@@ -45,6 +45,7 @@ import {
   patchFeedChannel,
   patchFeedReactions,
   patchFeedViews,
+  readFeedPost,
 } from '../../src/components/feed/feedQuery';
 import {
   normalizeFeedPage,
@@ -66,8 +67,15 @@ import {
   useFeedPrefs,
 } from '../../src/state/feedPrefs';
 
-/** Колонка ленты: длинные строки читаются до ~760px, на ПК остаётся по центру. */
-const FEED_MAX_WIDTH = 760;
+/**
+ * Лента занимает всю ширину панели (кроме меню навигации). Читаемость держит
+ * адаптивная раскладка: от 900px панели посты идут в две колонки, иначе одна.
+ * Верхняя граница не нужна: две колонки на 2000px дают карточки по ~980px,
+ * а медиа внутри карточки всё равно ограничено (FeedMedia).
+ */
+const TWO_COLUMN_MIN_PANE = 900;
+/** Зазор между колонками: половина уходит в паддинг соседних карточек. */
+const COLUMN_GAP = 12;
 /** Оценка высоты шапки до первого onLayout: список не прыгает при монтировании. */
 const HEADER_ESTIMATE = 106;
 const LIST_ESTIMATED_ROW = 280;
@@ -100,6 +108,9 @@ function FeedScreen() {
   const [manageOpen, setManageOpen] = React.useState(false);
   /** Высота шапки-оверлея: список начинается под ней, но прокручивается и сквозь неё. */
   const [headerHeight, setHeaderHeight] = React.useState(HEADER_ESTIMATE);
+  /** Реальная ширина панели (без меню навигации): от неё зависит число колонок. */
+  const [paneWidth, setPaneWidth] = React.useState(0);
+  const columns = wide && paneWidth >= TWO_COLUMN_MIN_PANE ? 2 : 1;
   const myUsername = useStore((s) => s.session?.username ?? '');
   const transportOnline = useStore((s) => s.transportOnline);
   const me = React.useMemo(() => getCachedMe(), []);
@@ -264,8 +275,11 @@ function FeedScreen() {
    */
   const toggleReaction = React.useCallback(
     (post: FeedPost, emoji: string) => {
-      const mine = post.reactions.some((r) => r.emoji === emoji && r.mine);
-      const optimistic = optimisticToggleReaction(post.reactions, emoji, mine);
+      // Свежая карточка из кэша: два быстрых тапа не должны решать toggle
+      // по устаревшему props (иначе второй тап повторит первый).
+      const current = readFeedPost(qc, post.id) ?? post;
+      const mine = current.reactions.some((r) => r.emoji === emoji && r.mine);
+      const optimistic = optimisticToggleReaction(current.reactions, emoji, mine);
       patchFeedReactions(qc, post.id, optimistic.reactions, optimistic.total);
       void api.api
         .setReaction(post.chatId, post.id, emoji)
@@ -318,19 +332,43 @@ function FeedScreen() {
     [withUndo],
   );
 
-  const renderPost = React.useCallback(
-    ({ item }: { item: FeedPost }) => (
-      <FeedPostCard
-        post={item}
-        onOpenChannel={openChannel}
-        onOpenComments={openComments}
-        onSubscribe={subscribe}
-        onShowLess={showLess}
-        onHideChannel={hideChannel}
-        onToggleReaction={toggleReaction}
-      />
+  const renderCard = React.useCallback(
+    (item: FeedPost, columnIndex?: number) => (
+      // В двух колонках зазор делаем паддингом ячейки: FlashList не умеет gap
+      // между колонками, а карточка должна занимать свою колонку целиком.
+      <View
+        style={
+          columns > 1
+            ? {
+                // Без flex: высоту ячейки задаёт сама карточка, а не оценка списка.
+                paddingLeft: columnIndex === 1 ? COLUMN_GAP / 2 : 0,
+                paddingRight: columnIndex === 0 ? COLUMN_GAP / 2 : 0,
+              }
+            : undefined
+        }
+      >
+        <FeedPostCard
+          post={item}
+          onOpenChannel={openChannel}
+          onOpenComments={openComments}
+          onSubscribe={subscribe}
+          onShowLess={showLess}
+          onHideChannel={hideChannel}
+          onToggleReaction={toggleReaction}
+        />
+      </View>
     ),
-    [hideChannel, openChannel, openComments, showLess, subscribe, toggleReaction],
+    [columns, hideChannel, openChannel, openComments, showLess, subscribe, toggleReaction],
+  );
+
+  const renderPost = React.useCallback(
+    ({ item }: { item: FeedPost }) => renderCard(item),
+    [renderCard],
+  );
+
+  const renderMasonryPost = React.useCallback(
+    ({ item, columnIndex }: MasonryListRenderItemInfo<FeedPost>) => renderCard(item, columnIndex),
+    [renderCard],
   );
 
   // Пул рециклинга по типу контента: медиа-карточки и текстовые не мешают
@@ -394,6 +432,14 @@ function FeedScreen() {
     <View style={{ height: 8 }} />
   );
 
+  /** Общие отступы списка: контент стартует под шапкой, viewport — на весь экран. */
+  const listContentStyle = {
+    paddingBottom: CONTENT_BOTTOM_PAD,
+    paddingTop: headerHeight + 2,
+    // ПК: воздух по краям панели (на телефоне отступы даёт AppShell).
+    paddingHorizontal: wide ? 16 : 0,
+  };
+
   // Баннеры живут в списке (ListHeaderComponent), а не над ним: так список
   // занимает всю высоту и уезжает под прозрачную шапку вместе с ними.
   const listBanners = (
@@ -440,7 +486,14 @@ function FeedScreen() {
 
   return (
     <View style={styles.screen}>
-      <View style={styles.column}>
+      <View
+        style={styles.column}
+        onLayout={(e) => {
+          // Только ширина: высота меняется от клавиатуры и не влияет на колонки.
+          const w = e.nativeEvent.layout.width;
+          setPaneWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+        }}
+      >
         {/* ------------------------------------------- шапка в стиле «Чатов» --
             Прозрачный оверлей без подложки и скрима: список занимает всю
             высоту, а его контент начинается с отступа на высоту шапки, поэтому
@@ -468,7 +521,7 @@ function FeedScreen() {
         </View>
 
         {searchActive ? (
-          <View style={{ flex: 1, paddingTop: headerHeight, paddingHorizontal: wide ? 12 : 0 }}>
+          <View style={{ flex: 1, paddingTop: headerHeight, paddingHorizontal: wide ? 16 : 0 }}>
             <FeedSearchResults
               query={debouncedSearch}
               data={feedSearch.data}
@@ -478,8 +531,32 @@ function FeedScreen() {
               onOpenChannel={openChannel}
             />
           </View>
+        ) : columns > 1 ? (
+          // ПК: две независимые колонки (masonry), поэтому карточки разной
+          // высоты не оставляют дыр под короткими постами.
+          <MasonryFlashList
+            key="feed-masonry"
+            data={visiblePosts}
+            renderItem={renderMasonryPost}
+            numColumns={2}
+            keyExtractor={keyPost}
+            getItemType={getItemType}
+            estimatedItemSize={LIST_ESTIMATED_ROW}
+            onEndReached={loadMore}
+            onEndReachedThreshold={0.6}
+            onRefresh={onRefresh}
+            refreshing={refreshing}
+            progressViewOffset={headerHeight}
+            ListHeaderComponent={listBanners}
+            ListEmptyComponent={empty}
+            ListFooterComponent={posts.length ? footer : null}
+            contentContainerStyle={listContentStyle}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          />
         ) : (
           <FlashList
+            key="feed-list"
             data={visiblePosts}
             renderItem={renderPost}
             keyExtractor={keyPost}
@@ -494,13 +571,7 @@ function FeedScreen() {
             ListHeaderComponent={listBanners}
             ListEmptyComponent={empty}
             ListFooterComponent={posts.length ? footer : null}
-            contentContainerStyle={{
-              paddingBottom: CONTENT_BOTTOM_PAD,
-              // Контент стартует под шапкой, но viewport списка — на весь экран.
-              paddingTop: headerHeight + 2,
-              // ПК: воздух по краям колонки (на телефоне отступы даёт AppShell).
-              paddingHorizontal: wide ? 12 : 0,
-            }}
+            contentContainerStyle={listContentStyle}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           />
@@ -602,7 +673,9 @@ export default function FeedRoute() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  column: { flex: 1, width: '100%', maxWidth: FEED_MAX_WIDTH, alignSelf: 'center' },
+  // Вся оставшаяся ширина панели: меню навигации и внешние отступы уже отнял
+  // AppShell. Внутренний воздух дают отступы списка, а не maxWidth колонки.
+  column: { flex: 1, width: '100%' },
   // Прозрачная шапка: без фоновой полосы и скрима, список виден под ней.
   headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20, backgroundColor: 'transparent' },
   filterBanner: {

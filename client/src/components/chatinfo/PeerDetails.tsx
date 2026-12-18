@@ -69,7 +69,7 @@ export function PeerDetails({
   const roles = profile?.modulesByRole;
   const featured = profile?.featuredChat ?? null;
 
-  const field = (key: EditField, label: string, value: string, shown: string, empty: string) =>
+  const field = (key: EditField, label: string, value: string, shown: string, empty: string, withLinks = false) =>
     shown || onEdit ? (
       <InfoRow
         key={key}
@@ -78,6 +78,7 @@ export function PeerDetails({
         trailing={onEdit ? 'pencil-outline' : undefined}
         onPress={onEdit ? () => onEdit(key, value) : undefined}
         lines={12}
+        linkify={withLinks}
       />
     ) : null;
 
@@ -103,7 +104,7 @@ export function PeerDetails({
         {onEdit
           ? field('displayName', 'Имя', profile?.displayName ?? '', profile?.displayName ?? '', 'Не указано')
           : null}
-        {field('bio', 'О себе', bio, bio, 'Добавьте пару слов о себе')}
+        {field('bio', 'О себе', bio, bio, 'Добавьте пару слов о себе', true)}
         {field('status', 'Статус', status, status, 'Короткий статус')}
         {/* У бота нет человеческих полей: день рождения и адрес не показываем. */}
         {isBot ? null : field('birthday', 'День рождения', birthday ?? '', birthday ? birthdayLabel(birthday) : '', 'Не указан')}

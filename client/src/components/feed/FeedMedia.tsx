@@ -24,6 +24,7 @@ import {
   Text,
   UIManager,
   View,
+  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -43,6 +44,18 @@ import type { ViewMessage } from '../../data/messaging';
 import { useDataSaverActive } from '../../data/dataSaver';
 import { MediaViewer, type MediaViewerItem } from '../media/MediaViewer';
 import { MediaDownloadButton, useMediaDownload, type MediaLoader } from '../chat/MediaMessage';
+
+/**
+ * Потолки медиа в ленте: карточка не должна превращаться в простыню на ПК,
+ * где ширина поста теперь занимает всю панель. Высота одиночного фото
+ * ограничена 420px (и 60% высоты окна), коллаж целиком - 400px (55%).
+ * Ширина при этом подстраивается под пропорции, а не растягивается.
+ */
+const SINGLE_MAX_HEIGHT = 420;
+const COLLAGE_MAX_HEIGHT = 400;
+/** Минимальная высота «тройки»: на телефоне коллаж не должен схлопнуться. */
+const TRIO_MIN_HEIGHT = 200;
+const MEDIA_GAP = 3;
 
 const KIND_LABEL: Record<string, string> = {
   image: 'Фото',
@@ -502,6 +515,13 @@ export const FeedMedia = React.memo(function FeedMedia({
   channelName?: string;
 }) {
   const theme = useTheme();
+  // Потолки зависят от высоты окна: на низком ноутбуке медиа не занимает
+  // весь экран целиком.
+  const { height: windowHeight } = useWindowDimensions();
+  const singleCap = Math.min(SINGLE_MAX_HEIGHT, Math.max(180, windowHeight * 0.6));
+  const collageCap = Math.min(COLLAGE_MAX_HEIGHT, Math.max(150, windowHeight * 0.55));
+  // Ширина витрины: от неё считаются размеры коллажа и ширина одиночного фото.
+  const [boxWidth, setBoxWidth] = React.useState(0);
   const [viewerId, setViewerId] = React.useState<string | null>(null);
   const [uris, setUris] = React.useState<Record<string, string>>({});
   const reportUri = React.useCallback((id: string, uri: string) => {
@@ -557,7 +577,13 @@ export const FeedMedia = React.memo(function FeedMedia({
   const close = React.useCallback(() => setViewerId(null), []);
 
   return (
-    <View style={{ gap: 6 }}>
+    <View
+      style={{ gap: 6 }}
+      onLayout={(e) => {
+        const w = e.nativeEvent.layout.width;
+        setBoxWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+      }}
+    >
       {visual ? (
         (() => {
           const layout = feedMediaLayout(tiles.length);
@@ -566,6 +592,13 @@ export const FeedMedia = React.memo(function FeedMedia({
           if (layout === 'single') {
             const item = tiles[0]!;
             const video = itemKind(media, item) === 'video';
+            const aspect = aspects[0] ?? (video ? 16 / 9 : 4 / 3);
+            // Ширина = минимум из доступной и той, при которой высота упирается
+            // в потолок: пропорции сохраняются, фото не обрезается.
+            const singleStyle =
+              boxWidth > 0
+                ? { width: Math.min(boxWidth, singleCap * aspect), alignSelf: 'center' as const, aspectRatio: aspect }
+                : { width: '100%' as const, aspectRatio: aspect };
             return (
               <MediaTile
                 key={tileKey(item, 0)}
@@ -573,7 +606,7 @@ export const FeedMedia = React.memo(function FeedMedia({
                 media={media}
                 item={item}
                 index={0}
-                style={{ width: '100%', aspectRatio: aspects[0] ?? (video ? 16 / 9 : 4 / 3) }}
+                style={singleStyle}
                 onOpen={open}
                 onUri={reportUri}
                 onAspect={video ? undefined : reportAspect}
@@ -581,6 +614,10 @@ export const FeedMedia = React.memo(function FeedMedia({
             );
           }
           if (layout === 'pair') {
+            // Пара квадратная на телефоне и вытянутая по ширине колонки на ПК,
+            // но не выше потолка коллажа.
+            const half = boxWidth > 0 ? (boxWidth - MEDIA_GAP) / 2 : 0;
+            const tileHeight = half > 0 ? Math.min(half, collageCap) : undefined;
             return (
               <View style={styles.row}>
                 {tiles.map((item, index) => (
@@ -590,7 +627,7 @@ export const FeedMedia = React.memo(function FeedMedia({
                     media={media}
                     item={item}
                     index={index}
-                    style={{ flex: 1, aspectRatio: 1 }}
+                    style={tileHeight ? { flex: 1, height: tileHeight } : { flex: 1, aspectRatio: 1 }}
                     onOpen={open}
                     onUri={reportUri}
                   />
@@ -599,8 +636,12 @@ export const FeedMedia = React.memo(function FeedMedia({
             );
           }
           if (layout === 'trio') {
+            const trioHeight =
+              boxWidth > 0
+                ? Math.min(Math.max(TRIO_MIN_HEIGHT, boxWidth * 0.38), collageCap)
+                : 220;
             return (
-              <View style={[styles.row, styles.trio]}>
+              <View style={[styles.row, { height: trioHeight }]}>
                 <MediaTile
                   key={tileKey(tiles[0]!, 0)}
                   postId={postId}
@@ -629,6 +670,10 @@ export const FeedMedia = React.memo(function FeedMedia({
             );
           }
           const hidden = Math.max(0, media.items.length - 4);
+          // Сетка 2x2: плитки квадратные на телефоне, на ПК высота плитки
+          // ограничена так, чтобы весь коллаж уложился в потолок.
+          const cellWidth = boxWidth > 0 ? (boxWidth - MEDIA_GAP) / 2 : 0;
+          const cellHeight = cellWidth > 0 ? Math.min(cellWidth, (collageCap - MEDIA_GAP) / 2) : 0;
           return (
             <View style={styles.grid}>
               {tiles.map((item, index) => (
@@ -638,7 +683,7 @@ export const FeedMedia = React.memo(function FeedMedia({
                   media={media}
                   item={item}
                   index={index}
-                  style={styles.gridTile}
+                  style={cellWidth > 0 ? { width: cellWidth, height: cellHeight } : styles.gridTile}
                   onOpen={open}
                   onUri={reportUri}
                   overlayCount={index === tiles.length - 1 && hidden > 0 ? hidden : undefined}
@@ -670,9 +715,8 @@ export const FeedMedia = React.memo(function FeedMedia({
 const styles = StyleSheet.create({
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
   gridTile: { width: '49.4%', aspectRatio: 1 },
-  row: { flexDirection: 'row', gap: 3 },
-  trio: { height: 220 },
-  trioColumn: { flex: 1, gap: 3 },
+  row: { flexDirection: 'row', gap: MEDIA_GAP },
+  trioColumn: { flex: 1, gap: MEDIA_GAP },
   moreOverlay: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',

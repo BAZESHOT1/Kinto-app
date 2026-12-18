@@ -1442,6 +1442,14 @@ export interface Chat {
   membersCount?: number;
   ownerUsername?: string | null;
   unread: number;
+  /** Непрочитанные @упоминания (в списке чатов вместо счётчика показывается "@"). */
+  unreadMentions?: number;
+  /** seq самого старого непрочитанного упоминания (0/нет — нет упоминаний). */
+  mentionSeq?: number;
+  /** seq самого нового непрочитанного упоминания. */
+  lastMentionSeq?: number;
+  /** id сообщения для mentionSeq: плашка "@" в чате скроллит к нему. */
+  mentionMessageId?: string | null;
   /** Чат находится в архиве у текущего пользователя. */
   archived: boolean;
   pinnedMessageId?: string | null;
@@ -1474,6 +1482,8 @@ export interface Envelope {
   poll?: PollHeader;
   /** Koin-чек (kind='koin_check'): состояние из header.check (Hub ведёт accepted/status). */
   check?: KoinCheckInfo;
+  /** @упоминания в сообщении (username'ы): Hub видит их только в открытом pushText/тексте ботов. */
+  mentions?: string[];
   /** Расшифровка голосового с Hub (серверные чаты; пустое/отсутствует — нет). */
   transcript?: MessageTranscript;
   /** Инлайн-кнопки бота (kind любого): нормализованные Hub строки кнопок; основной источник — header.inlineButtons. */

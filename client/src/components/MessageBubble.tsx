@@ -3,7 +3,7 @@ import { BUBBLE_PAD_H, BUBBLE_RADIUS, BUBBLE_RADIUS_JOINED, bubblePalette } from
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill } from './chat/KmeshSendState';
 import React from 'react';
-import { ActivityIndicator, Alert, Animated, Image as RNImage, Linking, Platform, Pressable, Text, View, StyleSheet } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Image as RNImage, Linking, Platform, Pressable, Text, View, StyleSheet, type TextStyle } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -40,6 +40,7 @@ import { parseInlineButtons } from '../data/messaging';
 import { isEmojiOnly, loadStickerDataUri, loadStickerInfo, parseStickerText, useStickerEpoch } from '../data/stickers';
 import { parseInlineStickers } from '../data/inlineStickers';
 import { CallHistoryCard, parseCallEvent } from '../call/CallHistoryCard';
+import { linkify, openLinkSafely } from '../utils/linkify';
 
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
@@ -109,49 +110,99 @@ function highlightChunk(text: string, query: string, accent: string, accentSoft:
   );
 }
 
-/** Кэш data-URI инлайн-стикеров: один и тот же стикер в ленте не качается повторно. */
+/**
+ * Обычный текст с кликабельными ссылками (общий linkify) и подсветкой поиска:
+ * highlight остаётся на текстовых кусках, ссылка не разбивается.
+ */
+function renderLinked(text: string, query: string, accent: string, accentSoft: string): React.ReactNode {
+  const segments = linkify(text);
+  if (segments.length === 1 && segments[0].type === 'text') return highlightChunk(text, query, accent, accentSoft);
+  return segments.map((seg, i) =>
+    seg.type === 'link' ? (
+      <Text
+        key={i}
+        onPress={() => openLinkSafely(seg.url)}
+        accessibilityRole="link"
+        accessibilityLabel={`Открыть ссылку ${seg.text}`}
+        style={{ color: accent, textDecorationLine: 'underline' }}
+      >
+        {seg.text}
+      </Text>
+    ) : (
+      <React.Fragment key={i}>{highlightChunk(seg.text, query, accent, accentSoft)}</React.Fragment>
+    ),
+  );
+}
+
+/** Кэши инлайн-стикеров: info и data-URI переживают рециклинг пузырей и не качаются повторно. */
+const inlineStickerInfos = new Map<string, StickerInfo>();
 const inlineStickerUris = new Map<string, string>();
 
-/** Загруженный data-URI инлайн-стикера (webp). Lottie инлайнить в Text нельзя — остаётся эмодзи. */
-function useInlineStickerUri(id: string): string | null {
+/**
+ * Данные инлайн-стикера: info (нужен Lottie) и data-URI (только webp).
+ * Пара id+значение: FlashList переиспользует пузырь под другое сообщение, и
+ * старый стикер не должен мелькать, пока грузится новый.
+ */
+function useInlineSticker(id: string): { info: StickerInfo | null; uri: string | null } {
   const epoch = useStickerEpoch();
-  // Пара id+uri: FlashList переиспользует пузырь под другое сообщение, и старый
-  // стикер не должен мелькать, пока грузится новый.
-  const [state, setState] = React.useState<{ id: string; uri: string | null }>(() => ({
+  const [state, setState] = React.useState<{ id: string; info: StickerInfo | null; uri: string | null }>(() => ({
     id,
+    info: inlineStickerInfos.get(id) ?? null,
     uri: inlineStickerUris.get(id) ?? null,
   }));
   React.useEffect(() => {
-    const hit = inlineStickerUris.get(id);
-    if (hit) {
-      setState({ id, uri: hit });
-      return;
-    }
-    setState((prev) => (prev.id === id ? prev : { id, uri: null }));
+    const cachedInfo = inlineStickerInfos.get(id) ?? null;
+    const cachedUri = inlineStickerUris.get(id) ?? null;
+    setState((prev) =>
+      prev.id === id && prev.info === cachedInfo && prev.uri === cachedUri
+        ? prev
+        : { id, info: cachedInfo, uri: cachedUri },
+    );
+    // Всё, что нужно, уже в кэше (Lottie-байты StickerView грузит сам).
+    if (cachedInfo && (cachedInfo.format !== 'webp' || cachedUri || cachedInfo.blocked)) return undefined;
     let alive = true;
-    void loadStickerInfo(id)
-      .then((s) => (s.format === 'webp' && !s.blocked ? loadStickerDataUri(s) : null))
-      .then((u) => {
-        if (!u) return;
-        inlineStickerUris.set(id, u);
-        if (alive) setState({ id, uri: u });
-      })
-      .catch(() => undefined);
+    void (async () => {
+      try {
+        const info = cachedInfo ?? (await loadStickerInfo(id));
+        inlineStickerInfos.set(id, info);
+        if (alive) setState((prev) => (prev.id === id ? { ...prev, info } : prev));
+        if (info.format === 'webp' && !info.blocked && !inlineStickerUris.has(id)) {
+          const uri = await loadStickerDataUri(info);
+          inlineStickerUris.set(id, uri);
+          if (alive) setState((prev) => (prev.id === id ? { ...prev, uri } : prev));
+        }
+      } catch {
+        /* остаётся эмодзи-фолбэк */
+      }
+    })();
     return () => {
       alive = false;
     };
   }, [id, epoch]);
-  return state.id === id ? state.uri : (inlineStickerUris.get(id) ?? null);
+  return state.id === id
+    ? { info: state.info, uri: state.uri }
+    : { info: inlineStickerInfos.get(id) ?? null, uri: inlineStickerUris.get(id) ?? null };
 }
 
+/** Размер инлайн-стикера = 1.3em от кегля текста сообщения (15.5 → 20). */
+const INLINE_STICKER_SIZE = 20;
+
 /**
- * Мини-стикер внутри строки текста: размер ~1.3em от основного кегля (15.5 → 20).
- * На native картинка вкладывается в Text (inline attachment), на web — настоящий
- * <img>, чтобы остаться в строке (RNW Image внутри span ломает инлайн-поток).
+ * Мини-стикер внутри строки текста. Webp вкладывается в Text (inline
+ * attachment); Lottie в Text вложить нельзя, поэтому он рисуется отдельной
+ * вью 1.3em — родитель раскладывает текст и стикеры во flex-wrap-строку.
+ * Пока грузится или не показывается — эмодзи-ассоциация.
  */
 function InlineStickerToken({ id, emoji }: { id: string; emoji: string }) {
-  const uri = useInlineStickerUri(id);
-  const size = 20;
+  const { info, uri } = useInlineSticker(id);
+  const size = INLINE_STICKER_SIZE;
+  if (info && !info.blocked && info.format !== 'webp') {
+    return (
+      <View style={{ width: size, height: size }}>
+        <StickerView sticker={info} size={size} animate />
+      </View>
+    );
+  }
   if (!uri) return <Text>{emoji}</Text>;
   if (Platform.OS === 'web') {
     return (
@@ -179,9 +230,17 @@ function InlineStickerToken({ id, emoji }: { id: string; emoji: string }) {
   );
 }
 
+/** Высота строки текста сообщения (styles.text.lineHeight). */
+const TEXT_LINE_HEIGHT = 21;
+
 /**
  * Текст сообщения с подсветкой @упоминаний (акцент), совпадений поиска и
  * инлайн-стикеров (см. data/inlineStickers). Упоминания — простой regex-парсер.
+ *
+ * Обычный текст (без стикеров) идёт прежним путём: один Text, всё внутри него.
+ * Если в тексте есть стикер, Lottie уже нельзя вложить в Text — раскладываем
+ * сегменты во wrapping flex-строку: Text-юниты по словам (чтобы перенос работал
+ * между ними) + Lottie-вью 1.3em. Webp-стикер остаётся инлайн-вложением в Text.
  */
 function richText(text: string, query: string, baseColor: string, accent: string, accentSoft: string, mine: boolean, selectable = false) {
   let firstTextChunk = true;
@@ -211,10 +270,17 @@ function richText(text: string, query: string, baseColor: string, accent: string
               );
             }
           }
-          if (i % 2 === 1 && chunk.length > 1) {
+          // @username: упоминание только на границе слова (foo@bar.com не ссылка
+          // на профиль bar) и всегда ведёт на профиль пользователя.
+          const prev = chunks[i - 1] ?? '';
+          if (i % 2 === 1 && chunk.length > 1 && !/[A-Za-z0-9_@]$/.test(prev)) {
+            const username = chunk.slice(1);
             return (
               <Text
                 key={i}
+                onPress={() => router.push(`/user/${username}` as never)}
+                accessibilityRole="link"
+                accessibilityLabel={`Профиль ${chunk}`}
                 style={{
                   color: accent,
                   backgroundColor: accentSoft,
@@ -225,25 +291,74 @@ function richText(text: string, query: string, baseColor: string, accent: string
               </Text>
             );
           }
-          return <React.Fragment key={i}>{highlightChunk(chunk, query, accent, accentSoft)}</React.Fragment>;
+          return <React.Fragment key={i}>{renderLinked(chunk, query, accent, accentSoft)}</React.Fragment>;
         })}
       </React.Fragment>
     );
   };
+
+  const segments = parseInlineStickers(text);
+  const hasSticker = segments.some((seg) => seg.type === 'sticker');
+  const textStyle = [
+    styles.text,
+    { color: baseColor },
+    selectable && Platform.OS === 'web'
+      ? ({ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default', cursor: 'text' } as TextStyle)
+      : null,
+  ];
+
+  if (!hasSticker) {
+    return (
+      <Text selectable={selectable} style={textStyle}>
+        {segments.map((seg, i) => {
+          if (seg.type === 'sticker') {
+            // После стикера текст уже не «ведущий»: бот-команда в середине не подсвечивается.
+            firstTextChunk = false;
+            return <InlineStickerToken key={i} id={seg.id} emoji={seg.emoji} />;
+          }
+          return renderChunks(seg.value, i);
+        })}
+      </Text>
+    );
+  }
+
+  // Юниты по словам: слово вместе с хвостовыми пробелами. Пробелы остаются в
+  // конце строки при переносе, а не теряются между флекс-элементами.
+  const words = (line: string) => line.match(/\s+|\S+\s*/g) ?? [];
+  const renderFlowText = (value: string, key: number) => {
+    const lines = value.split('\n');
+    return (
+      <React.Fragment key={key}>
+        {lines.map((line, li) => (
+          <React.Fragment key={li}>
+            {li > 0 ? (
+              // Полноширинный разрыв заставляет поток перенестись; пустая строка
+              // сохраняет свою высоту, иначе текст склеился бы.
+              <View
+                style={{ width: '100%', height: line === '' || lines[li - 1] === '' ? TEXT_LINE_HEIGHT : 0 }}
+              />
+            ) : null}
+            {words(line).map((unit, ui) => (
+              <Text key={ui} selectable={selectable} style={[...textStyle, styles.inlineFlowUnit]}>
+                {renderChunks(unit, ui)}
+              </Text>
+            ))}
+          </React.Fragment>
+        ))}
+      </React.Fragment>
+    );
+  };
+
   return (
-    <Text
-      selectable={selectable}
-      style={[styles.text, { color: baseColor }, selectable && Platform.OS === 'web' ? ({ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default', cursor: 'text' } as object) : null]}
-    >
-      {parseInlineStickers(text).map((seg, i) => {
+    <View style={styles.inlineFlow}>
+      {segments.map((seg, i) => {
         if (seg.type === 'sticker') {
-          // После стикера текст уже не «ведущий»: бот-команда в середине не подсвечивается.
           firstTextChunk = false;
           return <InlineStickerToken key={i} id={seg.id} emoji={seg.emoji} />;
         }
-        return renderChunks(seg.value, i);
+        return renderFlowText(seg.value, i);
       })}
-    </Text>
+    </View>
   );
 }
 
@@ -701,12 +816,15 @@ function SendStatusIcon({
   readColor,
   size = 14,
   onRetry,
+  mesh,
 }: {
   status: SendStatusView;
   color: string;
   readColor: string;
   size?: number;
   onRetry?: () => void;
+  /** Идёт реальная передача через kMesh: только тогда подпись говорит о kMesh. */
+  mesh?: boolean;
 }) {
   const theme = useTheme();
   const reduced = useEffectiveReduceMotion();
@@ -783,9 +901,9 @@ function SendStatusIcon({
       : status.stage === 'delivered'
         ? 'Доставлено'
         : status.stage === 'hub'
-          ? 'Передано на шлюз, ждём подтверждения Hub'
+          ? (mesh ? 'Передано на шлюз, ждём подтверждения Hub' : 'Отправлено, ждём подтверждения Hub')
           : status.stage === 'sending'
-            ? 'Передаётся по kMesh'
+            ? (mesh ? 'Передаётся по kMesh' : 'Отправляется')
             : 'В очереди на отправку';
 
   if (onRetry) {
@@ -1031,8 +1149,10 @@ function MessageBubbleBase({
   // подпись и заливка двигаются только вперёд.
   const sendStatus = item.mine ? deriveSendStatus(item) : null;
   // Заливку и подпись показываем только на реальном kMesh-пути: обычная
-  // HTTP-отправка остаётся с одними часиками.
-  const meshSending = Boolean(item.mine && item.pending && (kmeshTotal || kmeshLabel || viaModule));
+  // HTTP-отправка остаётся с одними часиками. На web kMesh не существует вовсе:
+  // устаревший kmeshLabel из кэша/очереди не должен рисовать «kMesh · передаётся».
+  const meshPossible = Platform.OS !== 'web';
+  const meshSending = Boolean(meshPossible && item.mine && item.pending && (kmeshTotal || kmeshLabel || viaModule));
   const mesh = meshSending && sendStatus
     ? { progress: sendStatus.progress, caption: sendStatus.caption ?? 'передаётся' }
     : null;
@@ -1450,7 +1570,7 @@ function MessageBubbleBase({
               </>
             ) : null}
             {mesh ? <KmeshCaption text={mesh.caption} color={item.mine ? tickSent : theme.textSecondary} /> : null}
-            {!mesh && item.mine && kmeshLabel ? <Ionicons name="radio-outline" size={10} color={tickSent} accessibilityLabel="Отправлено через kMesh" /> : null}
+            {meshPossible && !mesh && item.mine && kmeshLabel ? <Ionicons name="radio-outline" size={10} color={tickSent} accessibilityLabel="Отправлено через kMesh" /> : null}
             {viewsCount != null ? (
               <>
                 <Ionicons name="eye-outline" size={12} color={item.mine ? mineSub : theme.textSecondary} />
@@ -1486,6 +1606,7 @@ function MessageBubbleBase({
                   status={sendStatus}
                   color={tickSent}
                   readColor={tickRead}
+                  mesh={Boolean(mesh)}
                   onRetry={sendStatus.failed && !item.pending && onRetryUpload ? onRetryUpload : undefined}
                 />
               </>
@@ -1575,6 +1696,9 @@ const styles = StyleSheet.create({
   whoRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
   who: { fontSize: 12.5, fontWeight: '700' },
   text: { fontSize: 15.5, lineHeight: 21 },
+  // Поток текста с Lottie-стикерами: Text-юниты по словам переносятся как слова.
+  inlineFlow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
+  inlineFlowUnit: { flexShrink: 1 },
   forwardRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
   forwardText: { fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
   quote: {
