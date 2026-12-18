@@ -363,6 +363,26 @@
       plans: function () { return call('subscriptions.plans'); },
       current: function () { return call('subscriptions.current'); }
     },
+    // Парсер-бот: доступно только мини-приложению «Kinto Parser» (гейт на
+    // стороне Hub по идентичности приложения, не по scope). CRUD парсеров,
+    // список каналов и подписка оплачиваются/отменяются по явному нажатию.
+    parser: {
+      config: function () { return call('parser.config'); },
+      list: function () { return call('parser.list'); },
+      channels: function () { return call('parser.channels'); },
+      create: function (params) { return call('parser.create', params || {}); },
+      update: function (parserId, patch) {
+        var p = { parserId: String(parserId || '') };
+        if (patch) for (var k in patch) { if (Object.prototype.hasOwnProperty.call(patch, k)) p[k] = patch[k]; }
+        return call('parser.update', p);
+      },
+      remove: function (parserId) { return call('parser.delete', { parserId: String(parserId || '') }); },
+      check: function (parserId) { return call('parser.check', { parserId: String(parserId || '') }); },
+      subscribe: function (plan) { return call('parser.subscribe', { plan: String(plan || 'pro') }); },
+      cancelSubscription: function () { return call('parser.cancelSubscription'); },
+      resumeSubscription: function () { return call('parser.resumeSubscription'); },
+      retrySubscription: function () { return call('parser.retrySubscription'); }
+    },
     // Открыть чат в Kinto из мини-приложения (напр. чат сделки с продавцом).
     // Хост навигирует на /chat/<id> и прячет кадр (пул keep-alive не уничтожает):
     // chatId — id чата; username участника — хост создаст прямой чат сам.

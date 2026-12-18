@@ -43,7 +43,7 @@ import {
   updateOutboxState,
   type OutboxItem,
 } from './db';
-import { compressImage, uploadBytesWithProgress, type UploadStage } from './uploader';
+import { compressImage, mediaKindOf, uploadBytesWithProgress, type CompressResult, type UploadStage } from './uploader';
 import { sendViaMesh, sendTextViaMesh, canSendViaMesh, isMeshCongested } from '../modules/meshLink';
 import { getCachedMessages, loadCachedMessages } from './cache';
 import { indexMessages, matchesSearchFilters, searchIndexHasChat, searchIndexedMessages, type MessageSearchFilters } from './messageSearchIndex';
@@ -81,6 +81,30 @@ function assertMediaTransport(): void {
 
 export type { OutboxItem } from './db';
 
+/**
+ * Дополнительные метаданные вложения, которые Hub/клиент добавляют к file:
+ * миниатюра отдельным объектом, реальные размеры после конвертации и признак
+ * «сервер ещё должен обработать». Поля лежат внутри зашифрованного payload.
+ */
+export interface MediaProcessMeta {
+  /** Hub перекодировал объект: id/mime/size в file уже указывают на сжатый вариант. */
+  processed?: boolean;
+  /** Клиент не смог сжать/перекодировать: Hub должен обработать после загрузки. */
+  needsServerProcess?: boolean;
+  /** MIME до конвертации (HEIC/AVIF/TIFF/MOV…). */
+  originalMime?: string;
+  /** Почему сервер не обработал (unsupported_format, video_too_long, ffmpeg_failed…). */
+  serverReason?: string;
+  /** Отдельный объект-миниатюра: тот же ключ файла, дешёвое превью для ленты и пузыря. */
+  thumb?: { id: string; mime: string; width?: number; height?: number };
+  width?: number;
+  height?: number;
+  duration?: number;
+}
+
+/** Вложение с метаданными обработки (runtime-поля поверх MessagePayload['file']). */
+export type MediaFile = NonNullable<MessagePayload['file']> & MediaProcessMeta;
+
 export interface ViewMessage {
   id: string;
   seq: number;
@@ -92,6 +116,8 @@ export interface ViewMessage {
   file?: MessagePayload['file'];
   /** Несколько вложений в одном сообщении (до 10). */
   files?: MessagePayload['files'];
+  /** Метаданные обработки первого вложения (миниатюра, размеры после сервера). */
+  media?: MediaProcessMeta;
   /** Пересланное сообщение: исходный отправитель. */
   forward?: MessagePayload['forward'];
   /** Подпись пользователя к пересылке (показывается под контентом оригинала). */
@@ -179,6 +205,8 @@ export interface AttachSendOptions {
   asChannel?: boolean;
   /** ISO плановой отправки: вместо sendMessage конверт уходит в POST /scheduled (только онлайн). */
   scheduledAt?: string;
+  /** Не сжимать и не перекодировать: отправить вложение как файл в исходном формате. */
+  preserveOriginal?: boolean;
 }
 
 export type SendState = 'boxSending' | 'boxSent' | 'boxDelivered' | 'boxFailed';
@@ -1789,6 +1817,75 @@ function bytesToDataUri(bytes: Uint8Array, mime: string): string | undefined {
   }
 }
 
+/* ------------------------------------------ серверная доводка медиа ------- */
+
+interface ServerMediaResult {
+  processed?: boolean;
+  objectId?: string;
+  originalObjectId?: string;
+  mime?: string;
+  size?: number;
+  width?: number;
+  height?: number;
+  duration?: number;
+  thumb?: { objectId?: string; mime?: string; width?: number; height?: number };
+  reason?: string;
+  detail?: string;
+  originalDeleted?: boolean;
+}
+
+/**
+ * Попросить Hub обработать уже загруженный объект (универсальный кодек +
+ * миниатюра). Ключ файла идёт только в этом запросе по TLS и не сохраняется
+ * ни в БД, ни в логах. null - офлайн/нет сессии/сервер отказал: вложение
+ * уходит оригиналом.
+ */
+async function processUploadedMediaOnServer(
+  objectId: string,
+  fileKeyB64: string,
+  file: { name: string; mime: string },
+  timeoutMs: number,
+  patch: { clientId?: string; chatId?: string } = {},
+): Promise<ServerMediaResult | null> {
+  if (!useStore.getState().transportOnline) return null;
+  // ensureAccessToken обновит истекающий токен (иначе долгая загрузка видео
+  // упёрлась бы в 401 и серверная обработка молча не случилась).
+  const token = await api.ensureAccessToken().catch(() => null);
+  if (!token || !fileKeyB64) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${api.apiBase}/v1/objects/${encodeURIComponent(objectId)}/process`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'x-sg-file-key': fileKeyB64,
+      },
+      body: JSON.stringify({ mime: file.mime, name: file.name, ...patch }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerMediaResult;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Выбрать из вложения только реально заполненные метаданные обработки. */
+function mediaMetaOf(file: MediaProcessMeta | undefined): MediaProcessMeta | undefined {
+  if (!file) return undefined;
+  const meta: MediaProcessMeta = {};
+  const keys = ['processed', 'needsServerProcess', 'originalMime', 'serverReason', 'thumb', 'width', 'height', 'duration'] as const;
+  for (const key of keys) {
+    const value = file[key];
+    if (value !== undefined) (meta as Record<string, unknown>)[key] = value;
+  }
+  return Object.keys(meta).length ? meta : undefined;
+}
+
 /**
  * Отправка медиа с оптимистичным превью и прогрессом:
  * сжатие → шифрование → раскладка по узлам → регистрация сообщения.
@@ -1848,7 +1945,11 @@ export async function attachManyAndSendWithProgress(
     } else {
       assertMediaTransport();
     }
-    const prepared: NonNullable<MessagePayload['files']> = [];
+    // Дополнительные метаданные вложения (миниатюра, размеры, признак серверной
+    // обработки) едут внутри шифруемого payload: базовый MessagePayload их не
+    // знает, но JSON сохраняет поля, а получатель читает их как MediaFile.
+    type PreparedFile = NonNullable<MessagePayload['files']>[number] & MediaProcessMeta;
+    const prepared: PreparedFile[] = [];
     // Офлайн (или принудительно для теста): файлы уходят чанками по kMesh на Hub,
     // а не uploadBytesWithProgress (тот по HTTP не пройдёт без интернета).
     const wantMeshFile = !opts.scheduledAt && (opts.forceMeshFile === true || !useStore.getState().transportOnline);
@@ -1856,23 +1957,31 @@ export async function attachManyAndSendWithProgress(
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i]!;
       if (opts.signal?.aborted) throw abortError();
+      // Вкладка «Файл»: фото/видео отправляются как файл - без сжатия и
+      // перекодирования, в исходном формате (явное требование).
+      const asFile = opts.preserveOriginal === true || (file as { asFile?: boolean }).asFile === true;
       callbacks.onStage?.('compress');
       callbacks.onProgress?.(i / files.length);
       const preview = bytesToDataUri(file.bytes, file.mime);
       if (preview && i === 0) callbacks.onPreview?.(preview);
 
-      let compressed: { bytes: Uint8Array; mime: string } = { bytes: file.bytes, mime: file.mime };
-      // GIF из панели не сжимаем: пережатие убило бы анимацию.
-      if (file.mime.toLowerCase().startsWith('image/') && !file.gif) {
-        try {
-          const res = await compressImage(file.bytes, file.mime, { avatar: opts.avatar });
-          compressed = { bytes: res.bytes, mime: res.mime };
-          if (res.bytes !== file.bytes && i === 0) {
-            const p = bytesToDataUri(res.bytes, res.mime);
-            if (p) callbacks.onPreview?.(p);
-          }
-        } catch {
-          compressed = { bytes: file.bytes, mime: file.mime };
+      // compressImage: фото - сжатие (2048 px, JPEG/WebP), видео - passthrough с
+      // needsServerProcess, GIF/файлы - без изменений. Никогда не бросает.
+      let compressed = {
+        bytes: file.bytes,
+        mime: file.mime,
+        savedBytes: 0,
+        savedPct: 0,
+      } as CompressResult;
+      if (!asFile) {
+        compressed = await compressImage(file.bytes, file.mime, {
+          avatar: opts.avatar,
+          name: file.name,
+          signal: opts.signal,
+        });
+        if (compressed.bytes !== file.bytes && i === 0) {
+          const p = bytesToDataUri(compressed.bytes, compressed.mime);
+          if (p) callbacks.onPreview?.(p);
         }
       }
       if (file.mime === MESH_VOICE_MIME) {
@@ -1914,16 +2023,61 @@ export async function attachManyAndSendWithProgress(
           signal: opts.signal,
         });
       }
+
+      // Серверная дожимка: клиент не умеет формат (HEIC на Android/web, AVIF,
+      // TIFF) или это видео. Hub перекодирует объект, сделает миниатюру и
+      // вернёт новые id/размеры; исходник он удалит. Если сервер не смог -
+      // отправляем оригинал, честно пометив needsServerProcess.
+      let finalId = uploaded.objectId;
+      let finalMime = compressed.mime;
+      let finalSize = compressed.bytes.length;
+      let finalDuration = file.duration;
+      const media: MediaProcessMeta = {};
+      if (compressed.needsServerProcess && !asFile) {
+        callbacks.onStage?.('compress');
+        const processed = await processUploadedMediaOnServer(
+          uploaded.objectId,
+          fileKeyB64,
+          { name: file.name, mime: compressed.mime },
+          // Видео: миниатюра + до двух попыток перекодирования на сервере.
+          mediaKindOf(compressed.mime, file.name) === 'video' ? 210_000 : 45_000,
+          { clientId, chatId },
+        );
+        if (processed?.processed && processed.objectId) {
+          finalId = processed.objectId;
+          finalMime = processed.mime ?? finalMime;
+          finalSize = processed.size ?? finalSize;
+          finalDuration = processed.duration ?? finalDuration;
+          media.processed = true;
+          media.originalMime = compressed.originalMime;
+        } else {
+          media.needsServerProcess = true;
+          media.originalMime = compressed.originalMime;
+          if (processed?.reason) media.serverReason = processed.reason;
+        }
+        if (processed?.thumb?.objectId) {
+          media.thumb = {
+            id: processed.thumb.objectId,
+            mime: processed.thumb.mime ?? 'image/jpeg',
+            ...(processed.thumb.width ? { width: processed.thumb.width } : {}),
+            ...(processed.thumb.height ? { height: processed.thumb.height } : {}),
+          };
+        }
+        if (processed?.width) media.width = processed.width;
+        if (processed?.height) media.height = processed.height;
+        if (processed?.duration) media.duration = processed.duration;
+      }
       prepared.push({
-        id: uploaded.objectId,
+        id: finalId,
         key: fileKeyB64,
         name: file.name,
-        mime: compressed.mime,
-        size: compressed.bytes.length,
-        duration: file.duration,
+        mime: finalMime,
+        size: finalSize,
+        duration: finalDuration,
         ...(file.peaks?.length ? { peaks: file.peaks } : {}),
         ...(file.gif ? { gif: true } : {}),
         ...sketch,
+        ...media,
       });
       // Своё голосовое: байты записи остаются локально под id объекта, чтобы
       // проигрывание/расшифровка не тянули его у себя же по kMesh.
@@ -1966,8 +2120,12 @@ export async function attachManyAndSendWithProgress(
         await clearMeshEncryptedCached(clientId, idx).catch(() => undefined);
       }
     }
-    callbacks.onDone?.(message);
-    return message;
+    // Метаданные обработки первого вложения - и на верхнем уровне ViewMessage,
+    // чтобы пузырю не нужно было доставать их из file через cast.
+    const media = mediaMetaOf(prepared[0]);
+    const enriched: ViewMessage = media ? { ...message, media } : message;
+    callbacks.onDone?.(enriched);
+    return enriched;
   } catch (e) {
     const err = e instanceof Error ? e : new Error(String(e));
     callbacks.onError?.(err);
@@ -2001,19 +2159,22 @@ export async function attachAndSendWithProgressLegacy(
     const originalPreview = bytesToDataUri(file.bytes, file.mime);
     if (originalPreview) callbacks.onPreview?.(originalPreview);
 
-    let compressed: { bytes: Uint8Array; mime: string } = { bytes: file.bytes, mime: file.mime };
-    if (file.mime.toLowerCase().startsWith('image/')) {
-      try {
-        const res = await compressImage(file.bytes, file.mime, { avatar: opts.avatar });
-        compressed = { bytes: res.bytes, mime: res.mime };
-        // Превью из сжатых байтов меньше по размеру — обновляем, если получилось.
-        if (res.bytes !== file.bytes) {
-          const preview = bytesToDataUri(res.bytes, res.mime);
-          if (preview) callbacks.onPreview?.(preview);
-        }
-      } catch {
-        // не удалось сжать — отправляем оригинал
-        compressed = { bytes: file.bytes, mime: file.mime };
+    let compressed = {
+      bytes: file.bytes,
+      mime: file.mime,
+      savedBytes: 0,
+      savedPct: 0,
+    } as CompressResult;
+    if (!opts.preserveOriginal) {
+      compressed = await compressImage(file.bytes, file.mime, {
+        avatar: opts.avatar,
+        name: file.name,
+        signal: opts.signal,
+      });
+      // Превью из сжатых байтов меньше по размеру — обновляем, если получилось.
+      if (compressed.bytes !== file.bytes) {
+        const preview = bytesToDataUri(compressed.bytes, compressed.mime);
+        if (preview) callbacks.onPreview?.(preview);
       }
     }
     if (opts.signal?.aborted) throw abortError();
@@ -2030,19 +2191,58 @@ export async function attachAndSendWithProgressLegacy(
       signal: opts.signal,
     });
 
+    // Серверная доводка - та же, что в пакетной отправке (см. выше).
+    let finalId = uploaded.objectId;
+    let finalMime = compressed.mime;
+    let finalSize = compressed.bytes.length;
+    let finalDuration = file.duration;
+    const media: MediaProcessMeta = {};
+    if (compressed.needsServerProcess && !opts.preserveOriginal) {
+      callbacks.onStage?.('compress');
+      const processed = await processUploadedMediaOnServer(
+        uploaded.objectId,
+        toB64u(encrypted.rawKey),
+        { name: file.name, mime: compressed.mime },
+        mediaKindOf(compressed.mime, file.name) === 'video' ? 210_000 : 45_000,
+        { clientId, chatId },
+      );
+      if (processed?.processed && processed.objectId) {
+        finalId = processed.objectId;
+        finalMime = processed.mime ?? finalMime;
+        finalSize = processed.size ?? finalSize;
+        finalDuration = processed.duration ?? finalDuration;
+        media.processed = true;
+        media.originalMime = compressed.originalMime;
+      } else {
+        media.needsServerProcess = true;
+        media.originalMime = compressed.originalMime;
+        if (processed?.reason) media.serverReason = processed.reason;
+      }
+      if (processed?.thumb?.objectId) {
+        media.thumb = {
+          id: processed.thumb.objectId,
+          mime: processed.thumb.mime ?? 'image/jpeg',
+          ...(processed.thumb.width ? { width: processed.thumb.width } : {}),
+          ...(processed.thumb.height ? { height: processed.thumb.height } : {}),
+        };
+      }
+      if (processed?.width) media.width = processed.width;
+      if (processed?.height) media.height = processed.height;
+      if (processed?.duration) media.duration = processed.duration;
+    }
+
     // payload с размерами уже сжатого файла; конверт сообщения грузится
     // существующим путём sendMessage — повторной загрузки файла нет.
-    const payload: MessagePayload = {
-      text: '',
-      file: {
-        id: uploaded.objectId,
-        key: toB64u(encrypted.rawKey),
-        name: file.name,
-        mime: compressed.mime,
-        size: compressed.bytes.length,
-        duration: file.duration,
-      },
+    const fileMeta: MediaFile = {
+      id: finalId,
+      key: toB64u(encrypted.rawKey),
+      name: file.name,
+      mime: finalMime,
+      size: finalSize,
+      duration: finalDuration,
+      ...media,
     };
+    const payload: MessagePayload = { text: '', file: fileMeta };
     // Своё голосовое остаётся локально под id объекта (см. rememberSelfVoice).
     if (isVoiceAttachment(file)) {
       rememberSelfVoice(`f:${uploaded.objectId}`, {
@@ -2062,8 +2262,10 @@ export async function attachAndSendWithProgressLegacy(
       message.delivered ||
       (await listOutbox().catch(() => [] as OutboxItem[])).some((i) => i.clientId === clientId || i.id === clientId);
     if (durable) await clearPersistedBytes(clientId).catch(() => undefined);
-    callbacks.onDone?.(message);
-    return message;
+    const legacyMedia = mediaMetaOf(media);
+    const enriched: ViewMessage = legacyMedia ? { ...message, media: legacyMedia } : message;
+    callbacks.onDone?.(enriched);
+    return enriched;
   } catch (e) {
     const err = e instanceof Error ? e : new Error(String(e));
     callbacks.onError?.(err);

@@ -22,7 +22,9 @@ export const PARSER_KB: KbGroup = {
 
 ## Где настроить
 
-Mini → «Мои приложения» → карточка **«Парсер-бот Reddit/VK»** (или сразу экран «Парсер-бот»). Там список парсеров, форма добавления и подписка.
+Основной интерфейс — **мини-приложение «Kinto Parser»**: кнопка **«Открыть настройки парсеров»** в чате @kinto_parser_bot (или прямая ссылка \`/parser-app/\`). Там список парсеров, форма добавления/редактирования, включение-выключение, проверка сейчас, удаление и подписка.
+
+Экран **«Парсер-бот»** в Mini → «Мои приложения» остаётся deep link'ом на те же настройки.
 
 ## Чат с ботом
 
@@ -42,13 +44,13 @@ Mini → «Мои приложения» → карточка **«Парсер-�
 
 ## Источники
 
-- **Reddit**: ссылка вида \`https://www.reddit.com/r/<сабреддит>\`. Используется публичный JSON ленты \`/new.json\`, без логина.
+- **Reddit**: ссылка вида \`https://www.reddit.com/r/<сабреддит>\`; принимаются и короткие формы \`r/<сабреддит>\`, \`/r/<сабреддит>/\`, а также \`old.reddit.com\`. Публичная лента читается без логина: сначала JSON \`/new.json\`, при блокировке (403/429) — old.reddit.com, затем RSS \`.rss\`.
 - **VK**: ссылка на сообщество \`https://vk.com/<сообщество>\`, \`club123\` или \`public123\`. Нужен серверный токен VK: без него VK-парсеры честно показывают «нужен токен VK» и не запускаются.
 
 ## Настройки парсера
 
 - **Шаблон подписи**: \`{{title}}\`, \`{{text}}\`, \`{{url}}\`, \`{{source}}\`, \`{{author}}\`, \`{{date}}\`.
-- **Клонировать медиа**: картинка поста скачивается и загружается объектом в Kinto. Если выключено или не получилось (большой файл, сеть) — публикуется текст со ссылкой.
+- **Клонировать медиа**: картинка или видео поста скачиваются и загружаются объектом в Kinto. Поддерживаются прямые видеоформаты (mp4/webm — Reddit v.redd.it, VK при наличии прямого файла) в пределах серверного лимита (по умолчанию 8 МБ). HLS (m3u8) не скачивается — пост уйдёт текстом со ссылкой. Если медиа выключено или не получилось (большой файл, сеть), публикуется текст со ссылкой.
 - **Интервал**: минимум 15 минут, максимум 7 дней.
 - **Включить/выключить** и **«Проверить сейчас»** для внеочередного запуска.
 
@@ -65,10 +67,11 @@ Mini → «Мои приложения» → карточка **«Парсер-�
 
 В карточке парсера видно последнюю проверку, следующую, число ошибок подряд и короткий журнал. Частые причины:
 
-- \`reddit_rate_limited\` / \`reddit_forbidden\` — Reddit ограничил запросы или скрыл сабреддит;
+- \`reddit_403\` / \`reddit_429\` / \`reddit_unreachable\` — Reddit заблокировал IP сервера или ограничил запросы; в тексте ошибки перечислены статусы попыток (JSON, old.reddit, RSS). Попробуйте позже или другой источник;
+- \`reddit_subreddit_not_found\` — сабреддита нет или он закрыт;
 - \`hub_403:no_publish_permission\` — у бота отобрали право публикации в канале;
 - \`bot_can_post_disabled\` — в карточке бота выключен canPost;
-- \`media_too_large\` — картинка больше серверного лимита, пост уйдёт текстом;
+- \`media_too_large\` — картинка/видео больше серверного лимита, пост уйдёт текстом;
 - \`vk_*\` / «нужен токен VK» — проблема токена или доступности VK API.
 
 При ошибке сервис отступает: 1 минута, затем всё дольше, до часа. Уважайте правила Reddit и VK: парсер не обходит закрытые сообщества и не постит чаще интервала.`,
@@ -90,20 +93,37 @@ export const PARSER_ADMIN_KB: KbGroup = {
 ## Архитектура
 
 - \`services/parser-bot/server.mjs\` — отдельный Node-сервис без npm-зависимостей (только built-ins): опрос Reddit/VK, дедупликация, клонирование медиа, публикация через Bot API Hub.
-- \`services/hub/src/routes/parserBot.ts\` — API Hub для клиента (\`/v1/parser-bot/*\`, \`/v1/bot-subscriptions/*\`), сев @kinto_parser_bot, подписки и переключатели прав ботов-участников.
+- \`services/hub/src/routes/parserBot.ts\` — API Hub для клиента (\`/v1/parser-bot/*\`, \`/v1/bot-subscriptions/*\`), сев @kinto_parser_bot, сев его mini app, подписки и переключатели прав ботов-участников.
+- \`services/hub/parser-app/index.html\` — single-file mini app «Kinto Parser» (раздаётся Hub'ом: \`GET /parser-app/\`, \`registerParserAppStatic\`).
+- \`services/hub/src/routes/mini.ts\` — bridge-методы \`parser.*\` (только для parser mini app, гейт \`isParserMiniApp\`).
 - \`services/hub/sql/121_parser_bot.sql\` — \`bot_subscription_plans\`, \`bot_subscriptions\`, \`chat_members.bot_permissions\`.
-- \`client/app/(app)/parser.tsx\` — экран; вход из Mini → «Мои приложения».
+- \`client/app/(app)/parser.tsx\` — экран-deep link; вход из Mini → «Мои приложения».
+- \`client/nginx.conf\` — \`location ^~ /parser-app/\` проксирует статику в Hub (зеркало father/wallet); service worker (\`app-sw.js\`) не перехватывает этот путь.
 
 Hub проксирует конфиги парсеров в сервис по \`PARSER_BOT_URL\` с заголовком \`x-parser-secret\` и \`x-parser-user\` (id пользователя). Наружу порт сервиса не публикуется.
 
+## Владелец бота и mini app
+
+- Владелец @kinto_parser_bot — пользователь **imbirok**: \`ensureParserBot()\` выполняет идемпотентный \`UPDATE bots SET owner_id = <imbirok> WHERE bot_user_id = <бот> AND owner_id IS NULL\`, поэтому рестарт не перезаписывает уже назначенного владельца. Доход от подписки идёт владельцу.
+- Mini app «Kinto Parser» сидируется в \`ensureParserBot()\` (зеркало father/wallet): \`mini_apps.bot_id = @kinto_parser_bot\`, \`owner_id\` = владелец бота, \`status='approved'\`, \`scopes='{}'\` (bridge гейтится по идентичности приложения), \`secret_hash = bots.token_hash\`, \`bots.mini_app_id\` синхронизируется.
+- Bridge-методы: \`parser.config\`, \`parser.list\`, \`parser.channels\`, \`parser.create\`, \`parser.update\`, \`parser.delete\`, \`parser.check\`, \`parser.subscribe\`, \`parser.cancelSubscription\`, \`parser.resumeSubscription\`, \`parser.retrySubscription\`. Они делегируют тем же функциям \`parserBot.ts\`, что и HTTP-роуты (проверка канала/лимита не дублируется).
+
 ## Чат-движок
 
-У @kinto_parser_bot нет polling/webhook-сессии (сервис parser-bot не читает \`bot_updates\`), поэтому direct-сообщения и нажатия callback-кнопок обрабатывает Hub: \`registerParserBotEngine()\` (parserBot.ts) → хук ядра ботов \`registerParserBotHandler\` (bots.ts), вызов из \`index.ts\` рядом с севом бота. Ответы пишутся от имени бота через \`storeServerText\` (как у @kintobots_app и @koin_bot), member-апдейты боту не создаются. Кнопка «Открыть настройки парсеров» открывает mini app бота, если он привязан, иначе ведёт на \`https://kintoapp.xyz/parser\`.
+У @kinto_parser_bot нет polling/webhook-сессии (сервис parser-bot не читает \`bot_updates\`), поэтому direct-сообщения и нажатия callback-кнопок обрабатывает Hub: \`registerParserBotEngine()\` (parserBot.ts) → хук ядра ботов \`registerParserBotHandler\` (bots.ts), вызов из \`index.ts\` рядом с севом бота. Ответы пишутся от имени бота через \`storeServerText\` (как у @kintobots_app и @koin_bot), member-апдейты боту не создаются. Кнопка «Открыть настройки парсеров» открывает mini app бота, если он привязан, иначе ведёт на \`<publicUrl>/parser-app/\`.
 
 ## Env
 
 Hub: \`PARSER_BOT_URL\` (http://parser-bot:8090), \`PARSER_BOT_INTERNAL_SECRET\`, \`PARSER_BOT_TOKEN\`.
-Сервис: \`PORT\`, \`DATA_DIR\` (/data), \`HUB_URL\` (http://hub:8080), \`PARSER_BOT_TOKEN\` (тот же, что в Hub), \`PARSER_BOT_INTERNAL_SECRET\` (тот же), \`VK_API_TOKEN\` (без него VK-источники пропускаются), \`VK_API_VERSION\`, \`REDDIT_USER_AGENT\`, \`POLL_TICK_MS\`, \`MEDIA_MAX_MB\`.
+Сервис: \`PORT\`, \`DATA_DIR\` (/data), \`HUB_URL\` (http://hub:8080), \`PARSER_BOT_TOKEN\` (тот же, что в Hub), \`PARSER_BOT_INTERNAL_SECRET\` (тот же), \`VK_API_TOKEN\` (без него VK-источники пропускаются), \`VK_API_VERSION\`, \`REDDIT_USER_AGENT\`, \`REDDIT_CLIENT_ID\`/\`REDDIT_CLIENT_SECRET\` (опционально: OAuth Reddit вместо публичного JSON), \`POLL_TICK_MS\`, \`MEDIA_MAX_MB\` (лимит скачивания и картинок, и видео).
+
+## Reddit: цепочка фолбэков и видео
+
+- Reddit блокирует datacenter-IP: JSON \`/r/<sub>/new.json\` может вернуть 403/429. Если заданы \`REDDIT_CLIENT_ID\`/\`REDDIT_CLIENT_SECRET\`, первым пробуется OAuth (\`oauth.reddit.com\`), затем \`www.reddit.com\` JSON → \`old.reddit.com\` JSON → \`www\` RSS \`.rss\` → \`old\` RSS. Ошибка содержит фактический статус (\`reddit_403\`, \`reddit_429\`, \`reddit_unreachable\`) и список попыток, а не абстрактный \`reddit_forbidden\`.
+- RSS парсится регулярками (без зависимостей): id \`t3_…\`, title, content HTML → текст, картинка из \`<img>\`; видео в RSS нет.
+- Публичные redlib-зеркала намеренно не используются (доступность/легальность не гарантированы). Если IP заблокирован полностью: OAuth-пара \`REDDIT_CLIENT_ID/SECRET\` или другой egress-IP.
+- Видео: Reddit \`media.reddit_video.fallback_url\` (прямой mp4, у репостов — \`crosspost_parent_list\`), VK \`video.files.mp4_*\` при наличии. Скачивается с лимитом \`MEDIA_MAX_MB\`, шифруется и уходит в \`sendMedia\` как \`video/*\`. HLS (\`hls_url\`/m3u8) без ffmpeg в сервисе не скачивается: пост публикуется текстом со ссылкой, причина в журнале. Размер/тип проверяются по факту (content-length не доверяем).
+- Смоук без сети: \`node services/parser-bot/test/smoke.mjs\` (JSON-фикстура, RSS-фикстура, шаблон, разбор ссылок).
 
 Токен @kinto_parser_bot задаётся \`PARSER_BOT_TOKEN\` при первом старте (Hub кладёт в bots только sha256). Смена токена = ротация в BotFather/кабинете и обновление env в обоих контейнерах.
 

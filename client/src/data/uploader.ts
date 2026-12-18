@@ -1,9 +1,17 @@
 /**
- * Клиентский upload-менеджер: сжатие изображений до шифрования и раскладка
- * байтов по репликам узлов с реальным прогрессом.
+ * Клиентский upload-менеджер: сжатие медиа до шифрования и раскладка байтов
+ * по репликам узлов с реальным прогрессом.
  *
  * Важно: сжатие выполняется ДО вызова encryptFileBytes в messaging.ts,
  * поэтому E2EE-контракт не меняется — узлы по-прежнему видят только шифротекст.
+ *
+ * Универсальные форматы: фото (JPEG/PNG/WebP/GIF/HEIC/HEIF/AVIF/BMP/TIFF) и
+ * видео (MP4/MOV/M4V/WebM/MKV/AVI/3GP). Фото сжимаются на клиенте через
+ * expo-image-manipulator (native) или canvas (web); если платформа не умеет
+ * декодировать формат (HEIC на Android/web, AVIF на старом native, TIFF на web),
+ * возвращается ОРИГИНАЛ с флагом needsServerProcess — его дожмёт Hub
+ * (services/hub/src/mediaProcess.ts). Видео клиент не перекодирует: оно всегда
+ * помечается needsServerProcess, сервер сожмёт в H.264 MP4 или оставит как есть.
  */
 import { Image as RNImage, Platform } from 'react-native';
 import { ApiError } from './api';
@@ -24,25 +32,97 @@ export interface CompressResult {
   height?: number;
   savedBytes: number;
   savedPct: number;
+  /** Клиент не смог перекодировать: Hub должен обработать объект после загрузки. */
+  needsServerProcess?: boolean;
+  /** MIME до конвертации (HEIC, AVIF, TIFF, видео…). */
+  originalMime?: string;
+  /** image | video | gif | other: от этого зависит, что делать дальше. */
+  kind?: MediaKind;
 }
 
 export interface CompressOptions {
   maxDim?: number;
   quality?: number;
   avatar?: boolean;
+  /** Отмена между шагами манипулятора. */
+  signal?: AbortSignal;
+  /** Имя файла: уточняет MIME, когда пикер отдал application/octet-stream. */
+  name?: string;
+}
+
+/** Категория вложения: определяет сжатие, иконку и серверную обработку. */
+export type MediaKind = 'image' | 'video' | 'gif' | 'file';
+
+/* ------------------------------------------------- универсальные форматы -- */
+
+const IMAGE_EXT: Record<string, string> = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg', jfif: 'image/jpeg',
+  png: 'image/png', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif',
+  heic: 'image/heic', heif: 'image/heif', bmp: 'image/bmp', tif: 'image/tiff',
+  tiff: 'image/tiff', jxl: 'image/jxl', dng: 'image/x-adobe-dng', svg: 'image/svg+xml',
+  apng: 'image/apng',
+};
+
+const VIDEO_EXT: Record<string, string> = {
+  mp4: 'video/mp4', m4v: 'video/x-m4v', mov: 'video/quicktime',
+  webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+  '3gp': 'video/3gpp', '3g2': 'video/3gpp2', mpg: 'video/mpeg',
+  mpeg: 'video/mpeg', ts: 'video/mp2t', flv: 'video/x-flv', wmv: 'video/x-ms-wmv',
+};
+
+/** MIME по расширению имени (пикеры часто отдают application/octet-stream). */
+export function mediaMimeFromName(name: string): string {
+  const ext = (name.split('?')[0]?.split('.').pop() ?? '').toLowerCase();
+  return IMAGE_EXT[ext] ?? VIDEO_EXT[ext] ?? '';
+}
+
+/** Нормализовать MIME: пустой/octet-stream заменяется по расширению. */
+export function normalizeMediaMime(mime: string | undefined | null, name = ''): string {
+  const m = (mime ?? '').split(';')[0]!.trim().toLowerCase();
+  if (m && m !== 'application/octet-stream' && m !== 'binary/octet-stream') return m;
+  return mediaMimeFromName(name) || m || 'application/octet-stream';
+}
+
+/** Категория вложения по MIME с запасным определением по имени. */
+export function mediaKindOf(mime: string | undefined | null, name = ''): MediaKind {
+  const m = normalizeMediaMime(mime, name);
+  if (m === 'image/gif' || m === 'image/apng') return 'gif';
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  const byExt = mediaMimeFromName(name);
+  if (byExt === 'image/gif' || byExt === 'image/apng') return 'gif';
+  if (byExt.startsWith('image/')) return 'image';
+  if (byExt.startsWith('video/')) return 'video';
+  return 'file';
+}
+
+/** Анимированное фото: пережатие убило бы анимацию — отправляем как есть. */
+export function isAnimatedImage(bytes: Uint8Array, mime: string): boolean {
+  const m = normalizeMediaMime(mime);
+  if (m === 'image/gif' || m === 'image/apng') return true;
+  // WebP: RIFF....WEBP + чанк ANIM (анимированный).
+  if (m === 'image/webp' && bytes.length > 16) {
+    const ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+      // ANIM-чанк обычно в первых килобайтах.
+      const head = ascii(12, Math.min(bytes.length, 512));
+      return head.includes('ANIM');
+    }
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ сжатие */
 
-/** GIF/видео/аудио и SVG не пережимаем: анимация/вектор могут потеряться. */
+/** GIF/APNG/SVG не пережимаем: анимация/вектор потерялись бы. */
 function shouldPassthrough(mime: string): boolean {
   const m = (mime || '').toLowerCase();
   if (!m.startsWith('image/')) return true;
   return m === 'image/gif' || m === 'image/svg+xml' || m === 'image/apng';
 }
 
-function passthrough(bytes: Uint8Array, mime: string): CompressResult {
-  return { bytes, mime, savedBytes: 0, savedPct: 0 };
+function passthrough(bytes: Uint8Array, mime: string, extra: Partial<CompressResult> = {}): CompressResult {
+  return { bytes, mime, savedBytes: 0, savedPct: 0, ...extra };
 }
 
 function resultOf(
@@ -51,9 +131,11 @@ function resultOf(
   mime: string,
   width?: number,
   height?: number,
+  originalMime = mime,
 ): CompressResult {
-  // Если сжатие не дало выигрыша — честно возвращаем оригинал.
-  if (next.length >= original.length) return passthrough(original, mime);
+  // Если сжатие не дало выигрыша — честно возвращаем оригинал С ЕГО MIME
+  // (нельзя подписать HEIC-байты как WebP только потому, что цель была WebP).
+  if (next.length >= original.length) return passthrough(original, originalMime, { width, height });
   const savedBytes = original.length - next.length;
   return {
     bytes: next,
@@ -138,26 +220,34 @@ async function compressWeb(
     }
     if (!out) return null;
     const next = new Uint8Array(await out.arrayBuffer());
-    return resultOf(bytes, next, out.type || outMime, targetW, targetH);
+    return resultOf(bytes, next, out.type || outMime, targetW, targetH, mime);
   } catch {
     return null;
   }
 }
 
+/** Расширение временного файла: манипулятор определяет формат по содержимому, имя лишь помогает. */
 function extForMime(mime: string): string {
-  const m = mime.toLowerCase();
-  if (m.includes('png')) return 'png';
-  if (m.includes('webp')) return 'webp';
-  if (m.includes('gif')) return 'gif';
-  return 'jpg';
+  const m = normalizeMediaMime(mime);
+  const known: Record<string, string> = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+    'image/heic': 'heic', 'image/heif': 'heif', 'image/avif': 'avif', 'image/bmp': 'bmp',
+    'image/tiff': 'tiff', 'image/svg+xml': 'svg',
+  };
+  return known[m] ?? 'img';
 }
 
-/** Native: динамический import expo-image-manipulator, иначе — оригинал. */
+/**
+ * Native: expo-image-manipulator. Сначала WebP (меньше размер), при отказе
+ * платформы - JPEG. Любая ошибка (неподдерживаемый декодер, HEIC на Android)
+ * возвращает null: вызывающий оставит оригинал и пометит needsServerProcess.
+ */
 async function compressNative(
   bytes: Uint8Array,
   mime: string,
   maxDim: number,
   quality: number,
+  signal?: AbortSignal,
 ): Promise<CompressResult | null> {
   let tempPath: string | null = null;
   try {
@@ -177,26 +267,43 @@ async function compressNative(
       deleteAsync: (uri: string, opts?: { idempotent?: boolean }) => Promise<void>;
     };
     if (!fs.cacheDirectory) return null;
+    if (signal?.aborted) return null;
 
     const encoding = fs.EncodingType?.Base64 ?? 'base64';
-    tempPath = `${fs.cacheDirectory}sg-compress-${Date.now()}.${extForMime(mime)}`;
+    tempPath = `${fs.cacheDirectory}sg-compress-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${extForMime(mime)}`;
     await fs.writeAsStringAsync(tempPath, toB64(bytes), { encoding });
 
     // Не апскейлим маленькие изображения: ресайз только если реально больше maxDim.
     const size = await new Promise<{ width: number; height: number }>((resolve, reject) => {
       RNImage.getSize(tempPath as string, (width, height) => resolve({ width, height }), reject);
     });
+    if (signal?.aborted) return null;
     const actions: { resize: { width: number } }[] = [];
     if (Math.max(size.width, size.height) > maxDim) {
       actions.push({ resize: { width: Math.round((size.width * maxDim) / Math.max(size.width, size.height)) } });
     }
 
-    const format = manipulator.SaveFormat?.WEBP ?? 'webp';
-    const res = await manipulator.manipulateAsync(tempPath, actions, { compress: quality, format });
+    // WebP может быть недоступен конкретной платформе - тогда JPEG.
+    const formats = [manipulator.SaveFormat?.WEBP, manipulator.SaveFormat?.JPEG].filter(
+      (f): f is NonNullable<typeof f> => f !== undefined,
+    );
+    if (!formats.length) formats.push('jpeg');
+    let res: { uri: string; width: number; height: number } | null = null;
+    let outMime = 'image/jpeg';
+    for (const format of formats) {
+      try {
+        res = await manipulator.manipulateAsync(tempPath, actions, { compress: quality, format });
+        outMime = format === manipulator.SaveFormat?.WEBP ? 'image/webp' : 'image/jpeg';
+        break;
+      } catch {
+        /* следующий формат */
+      }
+    }
+    if (!res) return null;
     const outB64 = await fs.readAsStringAsync(res.uri, { encoding });
     const next = fromB64(outB64);
     await fs.deleteAsync(res.uri, { idempotent: true }).catch(() => undefined);
-    return resultOf(bytes, next, 'image/webp', res.width, res.height);
+    return resultOf(bytes, next, outMime, res.width, res.height, mime);
   } catch {
     return null;
   } finally {
@@ -214,26 +321,44 @@ async function compressNative(
 }
 
 /**
- * Сжать изображение до шифрования. Никогда не бросает: при любой проблеме
- * возвращает исходные байты (важно для отправки медиа в офлайне/на старых webview).
+ * Подготовить вложение до шифрования: сжать фото, отметить видео для сервера.
+ *
+ * Никогда не бросает. Для неподдерживаемого формата возвращает ОРИГИНАЛ с
+ * needsServerProcess=true - Hub дожмёт его после загрузки (если может), а
+ * сообщение всё равно уйдёт.
  */
 export async function compressImage(
   bytes: Uint8Array,
   mime: string,
   opts: CompressOptions = {},
 ): Promise<CompressResult> {
-  if (!bytes.length || shouldPassthrough(mime)) return passthrough(bytes, mime);
+  const normalized = normalizeMediaMime(mime, opts.name);
+  const kind = mediaKindOf(normalized, opts.name);
+  if (!bytes.length) return passthrough(bytes, normalized, { kind });
+
+  // Видео не перекодируем на клиенте (нет кроссплатформенного энкодера без
+  // новых зависимостей): его обработает Hub после загрузки.
+  if (kind === 'video') {
+    return passthrough(bytes, normalized, { kind, needsServerProcess: true, originalMime: normalized });
+  }
+  if (kind === 'file') return passthrough(bytes, normalized, { kind });
+  if (kind === 'gif' || isAnimatedImage(bytes, normalized)) {
+    return passthrough(bytes, normalized, { kind: 'gif' });
+  }
+  if (shouldPassthrough(normalized)) return passthrough(bytes, normalized, { kind: 'image' });
+  if (opts.signal?.aborted) return passthrough(bytes, normalized, { kind: 'image' });
 
   const avatar = Boolean(opts.avatar);
-  const maxDim = opts.maxDim ?? (avatar ? 512 : 1920);
-  const quality = opts.quality ?? (avatar ? 0.85 : 0.82);
+  // Как у Telegram: большая сторона фотографии не больше 2048 px.
+  const maxDim = opts.maxDim ?? (avatar ? 512 : 2048);
+  const quality = opts.quality ?? (avatar ? 0.85 : 0.8);
 
-  if (Platform.OS === 'web') {
-    const res = await compressWeb(bytes, mime, maxDim, quality);
-    return res ?? passthrough(bytes, mime);
-  }
-  const res = await compressNative(bytes, mime, maxDim, quality);
-  return res ?? passthrough(bytes, mime);
+  const res = Platform.OS === 'web'
+    ? await compressWeb(bytes, normalized, maxDim, quality)
+    : await compressNative(bytes, normalized, maxDim, quality, opts.signal);
+  if (res) return { ...res, kind: 'image' };
+  // Декодер платформы не справился: не блокируем отправку, а просим Hub.
+  return passthrough(bytes, normalized, { kind: 'image', needsServerProcess: true, originalMime: normalized });
 }
 
 /* -------------------------------------------------------------- загрузка */

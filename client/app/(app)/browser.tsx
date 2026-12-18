@@ -23,15 +23,77 @@ import { MiniFrame, type MiniFrameControls, type MiniInit, type MiniRpcResult } 
 import { useShellMetrics } from '../../src/components/AppShell';
 import { useTheme } from '../../src/theme/useTheme';
 
+/**
+ * Достроить схему, если её нет: бот или текст может отдать «kintoapp.xyz/path»,
+ * а без схемы URL не разбирается (или трактуется как относительный путь кадра).
+ * Голый домен и protocol-relative адрес идут по https.
+ */
+function withScheme(raw: string): string {
+  const value = raw.trim();
+  if (!value) return '';
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value);
+  if (scheme) {
+    const name = scheme[1].toLowerCase();
+    // http(s) уже со схемой; чужую схему (mailto:, javascript:, data:) не трогаем - safeUrl её отклонит.
+    if (name === 'http' || name === 'https') return value;
+    // «example.com:8080» - это хост с портом, а не схема: достраиваем https.
+    if (/^\d+(?:[/?#]|$)/.test(value.slice(scheme[0].length))) return `https://${value}`;
+    return value;
+  }
+  if (value.startsWith('//')) return `https:${value}`;
+  // Одиночный слэш - относительный путь: в кадре он приклеился бы к домену как хост.
+  if (value.startsWith('/')) return '';
+  return `https://${value}`;
+}
+
 /** Безопасный http(s)-адрес из параметра маршрута; '' для мусора и опасных схем. */
 function safeUrl(raw: string): string {
   try {
-    const u = new URL(raw);
+    const u = new URL(withScheme(raw));
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
     return u.href;
   } catch {
     return '';
   }
+}
+
+/**
+ * Домены веб-клиента Kinto: ссылку на них открываем экраном приложения, а не кадром.
+ * hub.* и get.* сюда НЕ входят: это API/страница загрузки, у них нет маршрутов клиента.
+ */
+const WEB_APP_HOSTS = new Set(['kintoapp.xyz', 'www.kintoapp.xyz']);
+
+/** Пути веб-сервера, которые не являются экранами приложения (API, статика, мини-приложения). */
+const NON_SCREEN_PATHS = [
+  /^\/api(?:\/|$)/,
+  /^\/_expo(?:\/|$)/,
+  /^\/father-app(?:\/|$)/,
+  /^\/wallet-app(?:\/|$)/,
+  /^\/kinto-mini\.js$/,
+  /^\/app-sw\.js$/,
+  /^\/geomap\.html$/,
+  /^\/kb\.md$/,
+];
+
+/**
+ * Маршрут приложения для ссылки на наш веб-клиент; null - чужой или технический адрес.
+ * Своя оболочка запрещает встраивание (X-Frame-Options DENY, CSP frame-ancestors 'none'),
+ * поэтому kintoapp.xyz внутри iframe/WebView показывает «отказано в подключении»:
+ * правильное поведение - закрыть встроенный браузер и открыть экран роутером.
+ */
+function inAppWebRoute(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (!WEB_APP_HOSTS.has(u.hostname.toLowerCase())) return null;
+  if (NON_SCREEN_PATHS.some((re) => re.test(u.pathname))) return null;
+  // Файл-ассет (/favicon.ico, /manifest.json) - не экран приложения.
+  if ((u.pathname.split('/').pop() ?? '').includes('.')) return null;
+  return `${u.pathname}${u.search}${u.hash}`;
 }
 
 /** Человеческий текст сбоя кадра в браузерном режиме (без страшных подробностей). */
@@ -53,6 +115,13 @@ export default function BrowserScreen() {
   const theme = useTheme();
   const shell = useShellMetrics();
   const url = safeUrl(String(params.url ?? ''));
+  // Ссылка на наш веб-клиент: кадр не нужен, переходим на экран приложения (см. inAppWebRoute).
+  const internalRoute = React.useMemo(() => inAppWebRoute(url), [url]);
+  React.useEffect(() => {
+    if (!internalRoute) return;
+    // replace, а не push: запись /browser в истории не должна оставаться под экраном.
+    router.replace(internalRoute as never);
+  }, [internalRoute]);
   const origin = React.useMemo(() => {
     try { return new URL(url).origin; } catch { return ''; }
   }, [url]);
@@ -154,6 +223,18 @@ export default function BrowserScreen() {
           <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center' })}>
             <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Закрыть</Text>
           </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  if (internalRoute) {
+    return (
+      <View style={{ flex: 1, backgroundColor: theme.background }}>
+        {toolbar}
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 }}>
+          <ActivityIndicator color={theme.accent} />
+          <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>Открываем в Kinto…</Text>
         </View>
       </View>
     );

@@ -101,6 +101,7 @@ import { motion } from '../../../src/theme/motion';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
 import { ChatHeader, type ChatChannel } from '../../../src/components/chat/ChatHeader';
 import { BotCommandsSuggester, type BotCommandGroup } from '../../../src/components/chat/BotCommandsSuggester';
+import { MentionSuggest, useMentionSuggest } from '../../../src/components/chat/MentionSuggest';
 import { clearPendingBotStart, getPendingBotStart, setPendingBotStart, type PendingBotStart } from '../../../src/data/botStart';
 import { ChatMenu } from '../../../src/components/chat/ChatMenu';
 import { ChatSearchBar } from '../../../src/components/chat/ChatSearchBar';
@@ -692,6 +693,13 @@ const OLDER_PREFETCH_SETTLE_MS = 48;
  */
 const LIST_INVERTED = Platform.OS !== 'web';
 
+/**
+ * Зазор между хвостом ленты и нижней зоной (композер + панели) на открытии и
+ * при автоскролле к новому. Резерв низа списка = высота нижней зоны + этот
+ * зазор: новейшее сообщение должно быть НАД полем ввода, а не под ним.
+ */
+const OPEN_BOTTOM_GAP = 12;
+
 /** Максимальная высота многострочного ввода. */
 const INPUT_MAX = 120;
 /** Одна строка: такая же высота, как у кнопок по краям поля ввода. */
@@ -795,7 +803,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const effectiveBottomH = bottomH > 0 ? bottomH : BOTTOM_H_FALLBACK;
   const topHRawRef = useRef(0);
   const topHRef = useRef(0); // последний закоммиченный topH (порог троттлинга)
-  const bottomHRawRef = useRef(0);
+  const bottomHRawRef = useRef(readBottomHEstimate()); // последний сырой замер низа (без порога коммита) + стартовый кэш
+  /** Нижняя зона реально замерилась в этой сессии (кэш/фолбэк больше не нужны). */
+  const bottomMeasuredRef = useRef(false);
   const bottomHRef = useRef(readBottomHEstimate()); // последний закоммиченный bottomH (порог троттлинга + revealList)
   /** Панель эмодзи открыта: её слот входит в bottomH и не должен попадать в кэш следующего открытия. */
   const panelOpenRef = useRef(false);
@@ -810,6 +820,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const commitBottomH = useCallback((h: number) => {
     const v = Math.round(h);
     bottomHRawRef.current = v;
+    bottomMeasuredRef.current = true;
     if (Math.abs(v - bottomHRef.current) >= 2) {
       bottomHRef.current = v;
       setBottomH(v);
@@ -1201,6 +1212,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   const sendScale = useRef(new Animated.Value(1)).current;
   const lastScrollYRef = useRef(0);
+  /** Хотя бы одно onScroll пришло: только тогда lastScrollYRef — факт, а не догадка. */
+  const scrollEventSeenRef = useRef(false);
   /**
    * Позиция ленты на момент ухода с экрана (инфо/медиа/звонок поверх диалога).
    * Обновляется из onScroll только пока экран в фокусе; при возврате
@@ -1783,6 +1796,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     viewableUpdatedAtRef.current = 0;
     prevIdsRef.current = null;
     lastScrollYRef.current = 0;
+    scrollEventSeenRef.current = false;
     atBottomRef.current = true;
     lastAtBottomAtRef.current = 0;
     distanceFromBottomRef.current = 0;
@@ -2061,6 +2075,19 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const botCommandGroups: BotCommandGroup[] = botCommandGroupsQuery.data ?? [];
   /** Автоподсказка команд: текст ровно вида /префикс (пробел закрывает подсказку). */
   const slashPrefix = !editing && /^\/[a-z0-9_]*$/i.test(text) ? text.slice(1) : null;
+  /**
+   * Автоподсказка @упоминаний: каретка из TextInput, участники текущего чата,
+   * затем глобальный поиск Hub. Вся логика токена и вставки живёт в
+   * MentionSuggest; здесь только связка с состоянием композера.
+   */
+  const mention = useMentionSuggest({
+    text,
+    setText,
+    members: chat?.members ?? [],
+    myUsername,
+    enabled: !editing,
+    inputRef,
+  });
 
   const [pendingStart, setPendingStart] = useState<PendingBotStart | null>(null);
   useEffect(() => {
@@ -3074,15 +3101,20 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   function progScrollToEnd(animated: boolean) {
     markProgrammaticScroll(animated);
     if (LIST_INVERTED) {
-      // «Конец ленты» в inverted — новейшее сообщение = индекс 0 (НЕ scrollToEnd:
-      // тот в data-координатах уводит к самому старому).
-      listRef.current?.scrollToIndex({ index: 0, animated, viewPosition: 0 });
+      // «Конец ленты» в inverted — data-старт, offset 0 (НЕ scrollToEnd: тот в
+      // data-координатах уводит к самому старому). Именно scrollToOffset, а не
+      // scrollToIndex(0): FlashList добавляет к индексу window-коррекцию
+      // (+высота header-спейсера = резерв под композер) и новейшее встаёт
+      // кромкой ПОД полем ввода.
+      listRef.current?.scrollToOffset({ offset: 0, animated });
     } else {
       // Web: scrollToEnd у FlashList мог молча не сработать до измерения контента,
       // а atBottomRef инициализирован true и «подтверждал» несуществующий низ.
-      // Идём тем же scrollToIndex к последней строке с viewPosition 1.
-      const last = Math.max(0, listDataRef.current.length - 1);
-      listRef.current?.scrollToIndex({ index: last, animated, viewPosition: 1 });
+      // Максимальный offset (клампится скролл-вью) включает нижний спейсер
+      // paddingBottom: хвост встаёт на резерв НАД композером. scrollToIndex к
+      // последней строке с viewPosition 1 ставил её кромку ровно к нижней кромке
+      // вьюпорта — то есть ПОД полем ввода (спейсер оставался ниже вьюпорта).
+      listRef.current?.scrollToOffset({ offset: 1e7, animated });
     }
   }
   function progScrollToIndex(index: number, animated: boolean, viewPosition = 0.45) {
@@ -3117,21 +3149,41 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // onContentSizeChange) больше нет: позиционированием владеет только settle ниже.
 
   /**
+   * Нижний резерв на открытии: свежий сырой замер нижней зоны (или стартовый
+   * кэш/консервативный фолбэк) + зазор. Замер низа приходит из onLayout
+   * композера и может опоздать к settle; без него новейшее сообщение
+   * открывается ПОД полем ввода.
+   */
+  function openBottomReserve(): number {
+    const h = bottomHRawRef.current > 0 ? bottomHRawRef.current : BOTTOM_H_FALLBACK;
+    return h + OPEN_BOTTOM_GAP;
+  }
+
+  /**
    * Гарантированное приземление у низа ленты: на экране всегда самые новые
    * сообщения (inverted-список читается снизу вверх, от новых к старым).
-   *  - native inverted: offset 0 и есть новейшее — возвращаемся туда;
-   *  - web (хронологический): прыжок к последней строке и проверка, что хвост
-   *    реально во viewable (atBottomRef стартует true и не является доказательством).
+   *  - native inverted: offset 0 и есть новейшее — возвращаемся туда; резерв
+   *    под композер держит paddingTop-спейсер у data-старта (визуальный низ),
+   *    поэтому «проскроллить чуть сильнее» здесь = обеспечить этот резерв;
+   *  - web (хронологический): максимальный offset включает нижний спейсер и
+   *    ставит хвост на резерв выше низа, плюс проверка, что хвост реально во
+   *    viewable (atBottomRef стартует true и не является доказательством).
    */
   async function landAtBottom(): Promise<boolean> {
     if (LIST_INVERTED) {
-      // Уже у низа: скролл и 80-мс ожидание не нужны (settle зовёт landAtBottom
-      // дважды, на native это было до ~160 мс скрытой ленты).
-      if (lastScrollYRef.current <= 2) return true;
-      markProgrammaticScroll(false);
-      listRef.current?.scrollToOffset({ offset: 0, animated: false });
-      await sleepMs(80);
-      return lastScrollYRef.current <= 2;
+      // lastScrollYRef до первого onScroll ещё 0, и «уже у низа» было бы
+      // догадкой: FlashList/RLV может применить initialOffset (высота
+      // header-спейсера = резерв под композер) уже после settle-эффекта и
+      // увести ленту на кромку низа под поле ввода. Подтверждённый 0
+      // пропускаем, неподтверждённый догоняем.
+      if (scrollEventSeenRef.current && lastScrollYRef.current <= 2) return true;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        markProgrammaticScroll(false);
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        await sleepMs(80);
+        if (lastScrollYRef.current <= 2) return true;
+      }
+      return false;
     }
     const tailIndex = Math.max(0, listDataRef.current.length - 1);
     const atTail = () => {
@@ -3143,11 +3195,15 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     while (Date.now() < deadline) {
       if (openPositionDoneRef.current) return false;
       if (chatIdRef.current !== chatId || userScrolledRef.current) return false;
-      if (atTail()) return true;
+      // Первую попытку не пропускаем даже при видимом хвосте: стартовый
+      // initialRenderIndex ставит последнюю строку к кромке низа без нижнего
+      // спейсера, и atTail() уже true, хотя до конца контента ещё резерв.
+      // После неё хвост видим И остаток до низа нулевой — приземлились.
+      if (attempt > 0 && atTail() && distanceFromBottomRef.current <= 1) return true;
       markProgrammaticScroll(false);
-      if (attempt % 2 === 0) listRef.current?.scrollToIndex({ index: tailIndex, animated: false, viewPosition: 1 });
-      // Заведомо больше контента: скролл-вью clamпит к максимуму, это гарантированный низ.
-      else listRef.current?.scrollToOffset({ offset: Math.max(lastContentHRef.current, 1e7), animated: false });
+      // Заведомо больше контента: скролл-вью клампит к максимуму, это
+      // гарантированный низ ВМЕСТЕ с нижним спейсером (см. комментарий выше).
+      listRef.current?.scrollToOffset({ offset: 1e7, animated: false });
       attempt += 1;
       await sleepMs(90);
     }
@@ -3230,6 +3286,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
     setUnreadDividerId(totalUnread > 0 && firstUnread > 0 ? msgs[firstUnread]?.id ?? null : null);
     setUnreadReady(true);
 
+    // Нижний резерв должен быть реальным уже на приземлении: стартовое
+    // значение — кэш прошлого открытия (мог быть снят с открытой клавиатурой
+    // или панелью и оказаться меньше композера) либо консервативный фолбэк.
+    // Ждём первый замер нижней зоны максимум ~300 мс: лента ещё скрыта, зато
+    // новейшее сообщение не открывается ПОД полем ввода.
+    const reserveAtSettleStart = openBottomReserve();
+    for (let i = 0; i < 6 && !bottomMeasuredRef.current; i += 1) {
+      if (chatIdRef.current !== chatId || userScrolledRef.current) break;
+      await sleepMs(50);
+    }
+
     // Всегда низ ленты: самые новые сообщения. Непрочитанные размечены разделителем
     // и счётчиком, но не двигают открытие.
     await landAtBottom();
@@ -3248,6 +3315,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       return;
     }
     await landAtBottom();
+    // Композер мог замериться (или измениться) во время settle: резерв низа
+    // другой — подтверждаем позицию ещё раз, уже после флаша нового padding.
+    // Иначе хвост остаётся под полем ввода, особенно на web, где низ =
+    // максимальный offset контента.
+    if (openBottomReserve() !== reserveAtSettleStart) await landAtBottom();
     finishOpen();
   }
   settleRef.current = settleInitialPosition;
@@ -3373,6 +3445,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
     const prevY = lastScrollYRef.current;
     lastScrollYRef.current = y;
+    scrollEventSeenRef.current = true;
     // Пользовательский это скролл или следствие программного (settle/seek/
     // автоскролл/компенсация unshift'а хвоста)? События внутри окон
     // подавляются и продлевают окно скользяще (кап 3 с от старта): без этого
@@ -5825,7 +5898,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               key={chatId}
               ref={listRef}
               inverted={LIST_INVERTED}
-              initialScrollIndex={initialIndexRef.current?.index}
+              // Inverted: хвост — это data-индекс 0, он и так первый по умолчанию,
+              // а initialScrollIndex={0} заставлял FlashList/RLV применить
+              // initialOffset = высота header-спейсера (резерв под композер) и
+              // уехать на кромку низа ПОД поле ввода. Web: индекс последней строки.
+              initialScrollIndex={LIST_INVERTED ? undefined : initialIndexRef.current?.index}
               showsVerticalScrollIndicator={false}
               data={listData}
               keyExtractor={chatRowKey}
@@ -5852,8 +5929,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 // после flip'а визуальный верх = paddingBottom, визуальный низ = paddingTop —
                 // значения просто поменяны местами против не-inverted варианта (web ниже).
                 // Историю не прячем: сверху/снизу резерв под оверлеи (новейшее сообщение не оказывается под полем ввода).
-                paddingTop: LIST_INVERTED ? effectiveBottomH + 12 : topReserve + 12,
-                paddingBottom: LIST_INVERTED ? topReserve + 12 : effectiveBottomH + 12,
+                paddingTop: LIST_INVERTED ? effectiveBottomH + OPEN_BOTTOM_GAP : topReserve + 12,
+                paddingBottom: LIST_INVERTED ? topReserve + 12 : effectiveBottomH + OPEN_BOTTOM_GAP,
                 ...({ maxWidth: contentWidth.chat, width: '100%', alignSelf: 'center' } as object),
               }}
               extraData={listExtraData}
@@ -6188,6 +6265,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
         {showBotStartCta ? null : (
         <>
+        {/* Подсказка @упоминаний: та же колонка, что композер, поэтому стоит
+            ровно над полем ввода и вместе с ним поднимается клавиатурой. */}
+        {mention.suggest.visible ? (
+          <MentionSuggest
+            candidates={mention.suggest.candidates}
+            activeIndex={mention.suggest.activeIndex}
+            loading={mention.suggest.loading}
+            onPick={mention.suggest.pick}
+            onActiveIndexChange={mention.suggest.setActiveIndex}
+          />
+        ) : null}
         <View
           style={[
             styles.composer,
@@ -6245,8 +6333,14 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
           <TextInput
             ref={inputRef}
             value={text}
-            onChangeText={setText}
-            onBlur={() => stopTypingSignal()}
+            onChangeText={mention.onChangeText}
+            onFocus={mention.onFocus}
+            onBlur={() => {
+              stopTypingSignal();
+              mention.onBlur();
+            }}
+            onSelectionChange={mention.onSelectionChange}
+            selection={mention.selection}
             multiline
             numberOfLines={1}
             {...(Platform.OS === 'web' ? ({ rows: 1 } as object) : null)}
@@ -6270,6 +6364,8 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
               setInputHeight(Math.min(INPUT_MAX, Math.max(INPUT_MIN, Platform.OS === 'web' ? h : h + 28)));
             }}
             onKeyPress={(e) => {
+              // Стрелки/Enter/Escape при открытой подсказке упоминаний забирает она.
+              if (mention.handleKeyPress(e)) return;
               // Enter отправляет, Shift+Enter переносит строку (web).
               if (Platform.OS !== 'web') return;
               const ne = e.nativeEvent as unknown as { key?: string; shiftKey?: boolean };

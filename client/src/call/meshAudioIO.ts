@@ -2,7 +2,7 @@
  * Платформенный ввод-вывод PCM 16 кГц для голоса через E-kMesh.
  * Web и Windows (браузерная оболочка): Web Audio. iOS/Android: см. meshAudioIO.native.ts.
  */
-import { effectiveNoiseSuppression, getAudioPrefs } from './audioPrefs';
+import { getAudioPrefs } from './audioPrefs';
 
 export interface MeshAudioIO {
   /** Начать захват микрофона: onPcm получает куски по 320 отсчётов (20 мс, 16 кГц, Int16). */
@@ -32,13 +32,14 @@ export function createMeshAudioIO(): MeshAudioIO {
       if (!AC || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) throw new Error('mesh_audio_unsupported');
       // Контекст на 16 кГц: браузер сам ресемплирует микрофон и вывод.
       ctx = new AC({ sampleRate: 16000 });
-      // Те же настройки микрофона, что у звонка: NS/AEC/AGC из «Звука звонка», а не жёстко включённые.
-      // Моно — обязательно для голосового кодека; ideal не ломает стерео-микрофоны.
+      // Эхо и автоусиление берём из «Звука звонка», а шумодав браузера здесь выключен:
+      // PCM-путь уже чистит своя цепочка (meshVoice → createVoiceChain), двойное
+      // подавление делает голос глуше. Моно обязательно для голосового кодека.
       const prefs = getAudioPrefs();
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: prefs.echoCancellation,
-          noiseSuppression: effectiveNoiseSuppression(prefs),
+          noiseSuppression: false,
           autoGainControl: prefs.autoGainControl,
           channelCount: { ideal: 1 },
         },

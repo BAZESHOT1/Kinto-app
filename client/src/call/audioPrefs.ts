@@ -18,8 +18,13 @@ export type AudioPrefs = {
   micGain: number;
   /** Идентификатор выбранного микрофона (web/Windows); пусто — по умолчанию. */
   micDeviceId: string;
-  /** Лёгкая обработка голоса: фильтр гула, мягкая компрессия, присутствие (web/Windows). */
+  /** Лёгкая обработка голоса: фильтр гула, присутствие (web/Windows). */
   voiceChain: boolean;
+  /**
+   * Автокомпрессия (по умолчанию включена): компрессор −18 дБ 3:1, де-эссер на 4–8 кГц,
+   * лимитер −1 dBFS и AGC. Защищает от перегруза на громком голосе и выравнивает уровень.
+   */
+  autoCompression: boolean;
   /** Субтитры звонка (web: локальный Whisper по кускам микрофона). */
   captions: boolean;
 };
@@ -32,6 +37,7 @@ export const DEFAULT_AUDIO_PREFS: AudioPrefs = {
   micGain: 1,
   micDeviceId: '',
   voiceChain: true,
+  autoCompression: true,
   captions: false,
 };
 
@@ -58,8 +64,8 @@ export function onAudioPrefsChanged(fn: () => void): () => void {
 }
 
 export function getAudioPrefs(): AudioPrefs {
-  const { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, captions } = useAudioPrefs.getState();
-  return { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, captions };
+  const { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, autoCompression, captions } = useAudioPrefs.getState();
+  return { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, autoCompression, captions };
 }
 
 /** Шумоподавление WebRTC: старое булево и новый режим должны оба разрешать его. */
@@ -86,6 +92,7 @@ void Promise.resolve(kv.get(KEY))
       if (typeof parsed.micGain === 'number' && parsed.micGain >= 0 && parsed.micGain <= 2) patch.micGain = parsed.micGain;
       if (typeof parsed.micDeviceId === 'string') patch.micDeviceId = parsed.micDeviceId;
       if (typeof parsed.voiceChain === 'boolean') patch.voiceChain = parsed.voiceChain;
+      if (typeof parsed.autoCompression === 'boolean') patch.autoCompression = parsed.autoCompression;
       if (typeof parsed.captions === 'boolean') patch.captions = parsed.captions;
       useAudioPrefs.setState({ ...patch, loaded: true });
     } catch {

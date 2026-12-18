@@ -154,10 +154,17 @@ export function CallAudioSheet({ visible, onClose }: { visible: boolean; onClose
                   <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 6 }}>«Авто» переключается между «Шумом» и «Голосом» по уровню фона.</Text>
                 )}
               </View>
+              <Row
+                icon="options-outline"
+                title="Автокомпрессия"
+                hint="Выравнивает громкость, срезает гул и басы, защищает высокие от перегруза"
+                value={prefs.autoCompression}
+                onChange={(v) => prefs.set({ autoCompression: v })}
+              />
               <Row icon="ear-outline" title="Эхоподавление" hint="Убирает эхо динамика в микрофоне" value={prefs.echoCancellation} onChange={(v) => prefs.set({ echoCancellation: v })} />
               <Row icon="trending-up-outline" title="Автоусиление (AGC)" hint="Выравнивает громкость; голос может звучать «плоско»" value={prefs.autoGainControl} onChange={(v) => prefs.set({ autoGainControl: v })} />
               {web ? (
-                <Row icon="musical-notes-outline" title="Обработка голоса" hint="Фильтр гула, мягкая компрессия, чёткость" value={prefs.voiceChain} onChange={(v) => prefs.set({ voiceChain: v })} />
+                <Row icon="musical-notes-outline" title="Обработка голоса" hint="Фильтр гула, чёткость и присутствие" value={prefs.voiceChain} onChange={(v) => prefs.set({ voiceChain: v })} />
               ) : null}
             </View>
 

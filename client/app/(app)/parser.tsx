@@ -17,9 +17,12 @@ import { KbButton } from '../../src/components/kb/KbButton';
 
 /** Быстрая проверка ссылки источника: null — не Reddit/VK. */
 function sourceKind(raw: string): 'reddit' | 'vk' | null {
+  const s = raw.trim();
+  // Короткие формы Reddit и old.reddit.com сервис принимает так же.
+  if (/^\/?r\/[A-Za-z0-9_]{2,21}\/?$/i.test(s)) return 'reddit';
   try {
-    const u = new URL(raw.trim());
-    const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase().replace(/^(?:www|m|old|new|np)\./, '');
     if (host === 'reddit.com') return /^\/r\/[A-Za-z0-9_]{2,21}(\/|$)/.test(u.pathname) ? 'reddit' : null;
     if (host === 'vk.com' || host === 'vkontakte.ru') return u.pathname.replace(/\/+$/, '') ? 'vk' : null;
   } catch {
@@ -252,7 +255,7 @@ export default function ParserBotScreen() {
       </Pressable>
 
       <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
-        @{cfg.data?.botUsername ?? 'kinto_parser_bot'} следит за Reddit и VK и публикует новые посты в ваш канал или группу. Добавьте бота в канал и выдайте право публикации.
+        @{cfg.data?.botUsername ?? 'kinto_parser_bot'} следит за Reddit и VK и публикует новые посты в ваш канал или группу. Основной интерфейс — мини-приложение «Kinto Parser» (кнопка у бота); этот экран остаётся deep link'ом. Добавьте бота в канал и выдайте право публикации.
       </Text>
 
       <KbButton title="Документация парсер-бота" section="parser-bot" />
@@ -408,7 +411,7 @@ export default function ParserBotScreen() {
             <View style={{ flex: 1 }}>
               <Text style={{ color: theme.textPrimary }}>Клонировать медиа</Text>
               <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>
-                Картинка скачивается и загружается объектом в Kinto. Выключено или не получилось — публикуется текст со ссылкой.
+                Картинки и видео скачиваются и загружаются объектом в Kinto. Выключено или не получилось (размер, HLS) — публикуется текст со ссылкой.
               </Text>
             </View>
           </Pressable>

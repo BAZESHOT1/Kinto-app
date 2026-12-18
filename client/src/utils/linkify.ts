@@ -15,8 +15,10 @@
  *    входит в ссылку.
  *
  * Открытие: kintoapp.xyz/klinto.app маршруты, которые у клиента есть, идут
- * внутри приложения; остальное — системный браузер. Для http:// (без SSL)
- * сначала показываем предупреждение «Небезопасная ссылка».
+ * внутри приложения; остальное по умолчанию открывается во встроенном
+ * браузере Kinto (/browser) с кнопкой «Открыть в браузере». Внешний браузер
+ * остаётся явным выбором: openLinkSafely(url, { inBrowser: false }).
+ * Для http:// (без SSL) сначала показываем предупреждение «Небезопасная ссылка».
  */
 import { Alert, Linking, Platform } from 'react-native';
 import { router } from 'expo-router';
@@ -153,8 +155,9 @@ function openExternal(url: string): void {
 
 /**
  * Открыть ссылку во встроенном браузере Kinto (/browser): тот же кадр WebView/iframe
- * с кнопкой «Открыть в браузере», без согласия и моста MiniApp. Для ссылок из
- * сообщений ботов, чтобы обычный url-переход не выбрасывал пользователя из Kinto.
+ * с кнопкой «Открыть в браузере», без согласия и моста MiniApp. Так открываются
+ * все ссылки из чатов (сообщения, подписи, комментарии, описания), чтобы обычный
+ * url-переход не выбрасывал пользователя из Kinto.
  */
 export function openInAppBrowser(rawUrl: string): void {
   const url = normalizeLinkUrl(rawUrl);
@@ -163,20 +166,21 @@ export function openInAppBrowser(rawUrl: string): void {
 }
 
 /**
- * Открыть ссылку: свои маршруты — внутри приложения, чужие — наружу (или во
- * встроенный браузер Kinto при opts.inBrowser).
+ * Открыть ссылку: свои маршруты — внутри приложения, чужие — во встроенном
+ * браузере Kinto (/browser) по умолчанию или наружу при opts.inBrowser=false.
  * http:// (без SSL) сначала подтверждается: «Небезопасная ссылка».
  */
 export function openLinkSafely(rawUrl: string, opts?: { inBrowser?: boolean }): void {
   const url = normalizeLinkUrl(rawUrl);
   if (!url || !/^https?:\/\//i.test(url)) return;
+  const inBrowser = opts?.inBrowser ?? true;
   const open = () => {
     const route = inAppRouteFor(url);
     if (route) {
       router.push(route as never);
       return;
     }
-    if (opts?.inBrowser) {
+    if (inBrowser) {
       openInAppBrowser(url);
       return;
     }

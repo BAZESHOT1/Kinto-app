@@ -9,6 +9,7 @@
 - [Администрирование / Где что лежит в репозитории](#admin-repo-map)
 - [Hub / Архитектура Hub](#admin-hub-architecture)
 - [Hub / Маршруты Hub](#admin-hub-routes)
+- [Hub / Обработка фото и видео (ffmpeg)](#admin-media-processing)
 - [Hub / Фоновые задачи](#admin-hub-background)
 - [Hub / Аутентификация, сессии и realtime](#admin-hub-auth-realtime)
 - [База данных / PostgreSQL в Hub](#admin-db-overview)
@@ -224,6 +225,51 @@ docker ps --format '{{.Names}} {{.Status}}'
 ## Realtime
 
 WebSocket `/ws?token=<access>` (см. `admin-hub-auth-realtime`).
+
+<a id="admin-media-processing"></a>
+
+## Обработка фото и видео (ffmpeg)
+
+## Где код
+
+- `services/hub/src/mediaProcess.ts` - форматы, лимиты, вызовы ffmpeg/ffprobe, матрица возможностей сборки.
+- `services/hub/src/routes/objects.ts` - маршруты `POST /v1/objects/:id/process` и `GET /v1/media/capabilities` (в блоке после `commit`).
+- Клиент: `client/src/data/uploader.ts` (сжатие фото, определение форматов), `client/src/data/messaging.ts` (вызов обработки и метаданные вложения), `client/src/components/chat/attach/*` (нормализация MIME и флаг «как файл»).
+
+## Как работает
+
+1. Клиент сжимает фото сам (2048 px, JPEG/WebP). Если формат не декодируется или это видео - после загрузки объекта вызывает `POST /objects/:id/process` с ключом файла в `x-sg-file-key`.
+2. Hub скачивает шифротекст с живой реплики, расшифровывает его в памяти, гоняет ffmpeg и шифрует результат тем же ключом.
+3. Новые объекты (сжатое медиа + миниатюра 320 px) раскладываются обычным путём: `pickNodes` → `putFragment` → `fragments`; место в квоте пересчитывается.
+4. Исходный объект удаляется с узлов и из БД, если на него нет ссылок (`messages`, `scheduled_messages`, стикеры, аватарки, фоны). Иначе он остаётся - защита от гонки «сообщение уже ушло со старым objectId».
+5. Ключ файла не сохраняется; на диск попадают только временные открытые байты в `TMP_DIR`, удаляются в `finally`.
+
+## Реальная поддержка форматов
+
+ffmpeg установлен в образе (`Dockerfile`: `apk add --no-cache curl ffmpeg`), но набор кодеков зависит от сборки Alpine. HEIC/HEIF - это контейнер ISOBMFF (`mov`) + HEVC-декодер; AVIF - тот же контейнер + AV1; WebM - `matroska` + VP9/Opus. Проверяйте на сервере:
+
+```bash
+docker exec klinto-hub ffmpeg -version
+docker exec klinto-hub ffmpeg -decoders 2>/dev/null | grep -E 'hevc|av1|vp9|webp|tiff'
+docker exec klinto-hub ffmpeg -encoders 2>/dev/null | grep -E 'libx264|aac|libwebp'
+```
+
+Или авторизованно: `GET /api/v1/media/capabilities` - тот же разбор, что видит код.
+
+На проверенной сборке (ffmpeg 8.0.1, Alpine) реально декодируются HEIC (настоящий .heic), AVIF, WebM/VP9, MOV/HEVC, TIFF, BMP и WebP; кодируются libx264, AAC и libwebp. Это проверено прогоном файлов через контейнер, а не только списком кодеков.
+
+## Лимиты и защита CPU
+
+- Вход до `HUB_MAX_UPLOAD_MB` (по умолчанию 25 МБ).
+- Видео: не длиннее 180 секунд, таймаут перекодирования 120 с; фото - 25 с, миниатюра - 20 с.
+- Не больше 2 параллельных ffmpeg-заданий на процесс Hub, остальные ждут.
+- 12 запросов обработки в минуту на пользователя.
+
+## Диагностика
+
+- Логи: `media_processed`, `media_process_skipped`, `media_original_kept`, `media_thumb_store_failed`, `media_fragment_delete_failed`.
+- Причина отказа приходит клиенту как `reason`: `unsupported_format`, `video_too_long`, `ffmpeg_failed`, `ffmpeg_unavailable`, `already_optimal`.
+- «Пустое» место на узлах после обработки: проверьте, что удаление фрагментов прошло (`docker logs klinto-hub | grep media_`).
 
 <a id="admin-hub-background"></a>
 
@@ -1927,20 +1973,37 @@ Bridge слушает `127.0.0.1:8787` и даёт браузеру: списо�
 ## Архитектура
 
 - `services/parser-bot/server.mjs` — отдельный Node-сервис без npm-зависимостей (только built-ins): опрос Reddit/VK, дедупликация, клонирование медиа, публикация через Bot API Hub.
-- `services/hub/src/routes/parserBot.ts` — API Hub для клиента (`/v1/parser-bot/*`, `/v1/bot-subscriptions/*`), сев @kinto_parser_bot, подписки и переключатели прав ботов-участников.
+- `services/hub/src/routes/parserBot.ts` — API Hub для клиента (`/v1/parser-bot/*`, `/v1/bot-subscriptions/*`), сев @kinto_parser_bot, сев его mini app, подписки и переключатели прав ботов-участников.
+- `services/hub/parser-app/index.html` — single-file mini app «Kinto Parser» (раздаётся Hub'ом: `GET /parser-app/`, `registerParserAppStatic`).
+- `services/hub/src/routes/mini.ts` — bridge-методы `parser.*` (только для parser mini app, гейт `isParserMiniApp`).
 - `services/hub/sql/121_parser_bot.sql` — `bot_subscription_plans`, `bot_subscriptions`, `chat_members.bot_permissions`.
-- `client/app/(app)/parser.tsx` — экран; вход из Mini → «Мои приложения».
+- `client/app/(app)/parser.tsx` — экран-deep link; вход из Mini → «Мои приложения».
+- `client/nginx.conf` — `location ^~ /parser-app/` проксирует статику в Hub (зеркало father/wallet); service worker (`app-sw.js`) не перехватывает этот путь.
 
 Hub проксирует конфиги парсеров в сервис по `PARSER_BOT_URL` с заголовком `x-parser-secret` и `x-parser-user` (id пользователя). Наружу порт сервиса не публикуется.
 
+## Владелец бота и mini app
+
+- Владелец @kinto_parser_bot — пользователь **imbirok**: `ensureParserBot()` выполняет идемпотентный `UPDATE bots SET owner_id = <imbirok> WHERE bot_user_id = <бот> AND owner_id IS NULL`, поэтому рестарт не перезаписывает уже назначенного владельца. Доход от подписки идёт владельцу.
+- Mini app «Kinto Parser» сидируется в `ensureParserBot()` (зеркало father/wallet): `mini_apps.bot_id = @kinto_parser_bot`, `owner_id` = владелец бота, `status='approved'`, `scopes='{}'` (bridge гейтится по идентичности приложения), `secret_hash = bots.token_hash`, `bots.mini_app_id` синхронизируется.
+- Bridge-методы: `parser.config`, `parser.list`, `parser.channels`, `parser.create`, `parser.update`, `parser.delete`, `parser.check`, `parser.subscribe`, `parser.cancelSubscription`, `parser.resumeSubscription`, `parser.retrySubscription`. Они делегируют тем же функциям `parserBot.ts`, что и HTTP-роуты (проверка канала/лимита не дублируется).
+
 ## Чат-движок
 
-У @kinto_parser_bot нет polling/webhook-сессии (сервис parser-bot не читает `bot_updates`), поэтому direct-сообщения и нажатия callback-кнопок обрабатывает Hub: `registerParserBotEngine()` (parserBot.ts) → хук ядра ботов `registerParserBotHandler` (bots.ts), вызов из `index.ts` рядом с севом бота. Ответы пишутся от имени бота через `storeServerText` (как у @kintobots_app и @koin_bot), member-апдейты боту не создаются. Кнопка «Открыть настройки парсеров» открывает mini app бота, если он привязан, иначе ведёт на `https://kintoapp.xyz/parser`.
+У @kinto_parser_bot нет polling/webhook-сессии (сервис parser-bot не читает `bot_updates`), поэтому direct-сообщения и нажатия callback-кнопок обрабатывает Hub: `registerParserBotEngine()` (parserBot.ts) → хук ядра ботов `registerParserBotHandler` (bots.ts), вызов из `index.ts` рядом с севом бота. Ответы пишутся от имени бота через `storeServerText` (как у @kintobots_app и @koin_bot), member-апдейты боту не создаются. Кнопка «Открыть настройки парсеров» открывает mini app бота, если он привязан, иначе ведёт на `<publicUrl>/parser-app/`.
 
 ## Env
 
 Hub: `PARSER_BOT_URL` (http://parser-bot:8090), `PARSER_BOT_INTERNAL_SECRET`, `PARSER_BOT_TOKEN`.
-Сервис: `PORT`, `DATA_DIR` (/data), `HUB_URL` (http://hub:8080), `PARSER_BOT_TOKEN` (тот же, что в Hub), `PARSER_BOT_INTERNAL_SECRET` (тот же), `VK_API_TOKEN` (без него VK-источники пропускаются), `VK_API_VERSION`, `REDDIT_USER_AGENT`, `POLL_TICK_MS`, `MEDIA_MAX_MB`.
+Сервис: `PORT`, `DATA_DIR` (/data), `HUB_URL` (http://hub:8080), `PARSER_BOT_TOKEN` (тот же, что в Hub), `PARSER_BOT_INTERNAL_SECRET` (тот же), `VK_API_TOKEN` (без него VK-источники пропускаются), `VK_API_VERSION`, `REDDIT_USER_AGENT`, `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET` (опционально: OAuth Reddit вместо публичного JSON), `POLL_TICK_MS`, `MEDIA_MAX_MB` (лимит скачивания и картинок, и видео).
+
+## Reddit: цепочка фолбэков и видео
+
+- Reddit блокирует datacenter-IP: JSON `/r/<sub>/new.json` может вернуть 403/429. Если заданы `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, первым пробуется OAuth (`oauth.reddit.com`), затем `www.reddit.com` JSON → `old.reddit.com` JSON → `www` RSS `.rss` → `old` RSS. Ошибка содержит фактический статус (`reddit_403`, `reddit_429`, `reddit_unreachable`) и список попыток, а не абстрактный `reddit_forbidden`.
+- RSS парсится регулярками (без зависимостей): id `t3_…`, title, content HTML → текст, картинка из `<img>`; видео в RSS нет.
+- Публичные redlib-зеркала намеренно не используются (доступность/легальность не гарантированы). Если IP заблокирован полностью: OAuth-пара `REDDIT_CLIENT_ID/SECRET` или другой egress-IP.
+- Видео: Reddit `media.reddit_video.fallback_url` (прямой mp4, у репостов — `crosspost_parent_list`), VK `video.files.mp4_*` при наличии. Скачивается с лимитом `MEDIA_MAX_MB`, шифруется и уходит в `sendMedia` как `video/*`. HLS (`hls_url`/m3u8) без ffmpeg в сервисе не скачивается: пост публикуется текстом со ссылкой, причина в журнале. Размер/тип проверяются по факту (content-length не доверяем).
+- Смоук без сети: `node services/parser-bot/test/smoke.mjs` (JSON-фикстура, RSS-фикстура, шаблон, разбор ссылок).
 
 Токен @kinto_parser_bot задаётся `PARSER_BOT_TOKEN` при первом старте (Hub кладёт в bots только sha256). Смена токена = ротация в BotFather/кабинете и обновление env в обоих контейнерах.
 

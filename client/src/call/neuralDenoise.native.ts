@@ -7,7 +7,7 @@
  *  - WebRTC APM из @livekit/react-native-webrtc: noiseSuppression + echoCancellation +
  *    high-pass + AGC (включаются ограничениями микрофона в room.ts, режим AVAudioSession
  *    voiceChat на iOS);
- *  - в kMesh-звонках - спектральный шумодав приложения перед кодеком (noiseControl.ts).
+ *  - в kMesh-звонках - винеровский статистический шумодав приложения перед кодеком (noiseControl.ts).
  *
  * Чтобы включить DeepFilterNet3 на телефоне, нужен нативный модуль инференса, например
  * onnxruntime-react-native или react-native-fast-tflite, и модель в его формате:
@@ -23,7 +23,7 @@ export { NEURAL_MODEL, neuralStatusText, useNeuralDenoise } from './neuralDenois
 export const NEURAL_MODE_AVAILABLE = false;
 
 export const NEURAL_MODE_HINT =
-  'На телефоне нейросеть пока недоступна: работает системный шумодав WebRTC, а в kMesh-звонках - спектральный шумодав приложения. Для DeepFilterNet нужен нативный рантайм (ONNX Runtime Mobile или LiteRT).';
+  'На телефоне нейросеть пока недоступна: работает системный шумодав WebRTC, а в kMesh-звонках - винеровский шумодав приложения. Для DeepFilterNet нужен нативный рантайм (ONNX Runtime Mobile или LiteRT).';
 
 /** На телефоне нейроузла нет: звонок остаётся на WebRTC APM и спектральном шумодаве. */
 export function createNeuralDenoiseNode(): Promise<NeuralDenoiseHandle | null> {

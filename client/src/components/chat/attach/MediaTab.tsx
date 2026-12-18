@@ -76,7 +76,7 @@ function WebGallery({ queue, onAdd, onRemove, onOpenCamera, onError }: MediaTabP
   const tileWidth: DimensionValue = wide ? '23%' : '31%';
   // data-URI для превью считаем один раз на изменение очереди, а не на каждый рендер.
   const previews = React.useMemo(
-    () => queue.map((f) => (mimeGroup(f.mime) === 'image' ? bytesToDataUri(f.bytes, f.mime) : null)),
+    () => queue.map((f) => (mimeGroup(f.mime, f.name) === 'image' ? bytesToDataUri(f.bytes, f.mime) : null)),
     [queue],
   );
 
@@ -128,7 +128,9 @@ function WebGallery({ queue, onAdd, onRemove, onOpenCamera, onError }: MediaTabP
       <WebInput
         ref={galleryRef}
         type="file"
-        accept="image/*,video/*"
+        // Явные расширения - для пикеров, которые игнорируют image/*,video/*
+        // (часть Android/десктопных браузеров не знает HEIC/AVIF/MKV).
+        accept="image/*,video/*,.heic,.heif,.avif,.webp,.gif,.bmp,.tif,.tiff,.mov,.m4v,.mkv,.avi,.3gp,.webm"
         multiple
         hidden
         onChange={() => void readWebInput(galleryRef.current).then((files) => files.length && onAdd(files))}
@@ -376,10 +378,10 @@ function NativeGallery({ queue, onAdd, onRemove, onOpenCamera, onError }: MediaT
   }, []);
 
   const previews = React.useMemo(
-    () => queue.map((f) => (mimeGroup(f.mime) === 'image' ? bytesToDataUri(f.bytes, f.mime) : null)),
+    () => queue.map((f) => (mimeGroup(f.mime, f.name) === 'image' ? bytesToDataUri(f.bytes, f.mime) : null)),
     [queue],
   );
-  const bigVideo = queue.find((f) => mimeGroup(f.mime) === 'video' && f.bytes.length > VIDEO_HINT_BYTES);
+  const bigVideo = queue.find((f) => mimeGroup(f.mime, f.name) === 'video' && f.bytes.length > VIDEO_HINT_BYTES);
 
   const renderItem = React.useCallback(
     ({ item, index }: { item: Asset; index: number }) => {
@@ -757,7 +759,7 @@ function QueueStrip({ queue, previews, onRemove }: { queue: PickedFile[]; previe
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.queueStrip}>
       {queue.map((f, i) => {
-        const group = mimeGroup(f.mime);
+        const group = mimeGroup(f.mime, f.name);
         return (
           <Pressable
             key={`${f.name}-${i}`}
@@ -875,7 +877,7 @@ function QueueTile({
   reduced: boolean;
 }) {
   const theme = useTheme();
-  const group = mimeGroup(file.mime);
+  const group = mimeGroup(file.mime, file.name);
   return (
     <MotiView
       from={reduced ? { opacity: 1 } : { opacity: 0, scale: 0.94 }}

@@ -9,7 +9,7 @@ import { onKmeshDataPayload } from '../kmesh/v1/events';
 import { sendKmeshDataPayload } from '../kmesh/v1/runtime';
 import { getAudioPrefs } from './audioPrefs';
 import { beginMeshCall, createMeshQualityMeter, endMeshCall, reportMeshQuality } from './callQuality';
-import { createNoiseGate, useNoiseControl } from './noiseControl';
+import { createVoiceChain, useNoiseControl } from './noiseControl';
 import { createMeshAudioIO } from './meshAudioIO';
 import { createPlayout, createVoiceLeveler } from './voiceDsp';
 import { createCallMode, type CallRate } from './meshCodec';
@@ -59,8 +59,13 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
   let pendingIdx = 0;
   let floor = SILENCE_MAX / 3;
   const level = createVoiceLeveler();
-  // Шумоподавление до кодека: на kMesh нет WebRTC-цепочки, чистим кадры сами (см. noiseControl.ts).
-  const gate = createNoiseGate(() => getAudioPrefs().noiseMode, MESH_RATE);
+  // Обработка до кодека: на kMesh нет WebRTC-цепочки, гоняем кадры через полную цепочку
+  // (ФВЧ → шумодав → гейт → компрессор → де-эссер → лимитер → AGC, см. noiseControl.ts).
+  const gate = createVoiceChain(() => getAudioPrefs().noiseMode, MESH_RATE, {
+    compression: getAudioPrefs().autoCompression,
+    // Один AGC на звонок: если системный автоусилитель включён, наш не дублирует его.
+    agc: !getAudioPrefs().autoGainControl,
+  });
   const meter = createMeshQualityMeter();
   let noiseAt = 0;
   // Диагностика раз в 5 с (только счётчики и уровни, без звука).
@@ -113,7 +118,9 @@ export async function startMeshVoice(params: MeshParams, onRemoteAudio?: () => v
         hang = HANGOVER_MS;
         stat.voiced += 1;
       } else hang -= pcm.length / 16;
-      // Шумодав до кодека: «Шум» давит фон, «Голос» только срезает гул, «Выкл» пропускает как есть.
+      // Цепочка до кодека: «Шум» давит фон, «Голос» срезает гул и выравнивает уровень, «Выкл» пропускает как есть.
+      // Переключатель автокомпрессии читаем на ходу: настройки звонка применяются без перезапуска.
+      gate.setOptions({ compression: getAudioPrefs().autoCompression, agc: !getAudioPrefs().autoGainControl });
       gate.process(pcm);
       const nowMs = Date.now();
       if (nowMs - noiseAt >= 1000) {

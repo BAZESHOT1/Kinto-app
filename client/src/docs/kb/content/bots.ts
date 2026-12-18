@@ -36,13 +36,51 @@ export const BOT_KB: KbGroup[] = [
 
 ## Методы по токену бота
 
-- \`sendMessage\`, \`sendMedia\` - отправить текст или файл.
-- \`editMessage\`, \`editMessageButtons\`, \`deleteMessage\` - править и удалять свои сообщения.
-- \`setReplyKeyboard\`, \`removeReplyKeyboard\` - reply-клавиатура.
-- \`answerCallbackQuery\` - ответ на нажатие inline-кнопки.
-- \`getUpdates\`, \`setWebhook\`, \`deleteWebhook\`, \`getWebhookInfo\` - приём обновлений.
-- \`setWelcomeMessage\`, \`setAvatar\`, \`deleteAvatar\`, \`setMyCommands\`, \`getMyCommands\`, \`deleteMyCommands\` - профиль и команды.
-- \`GET /bot/me\` - карточка бота.
+Отправка:
+
+- \`sendMessage\`, \`sendMedia\` - текст или файл.
+- \`sendPhoto\`, \`sendVideo\`, \`sendAudio\`, \`sendVoice\`, \`sendVideoNote\`, \`sendSticker\`, \`sendAnimation\`, \`sendDocument\` - типовые алиасы \`sendMedia\` с проверкой MIME.
+- \`sendMediaGroup\` - альбом из 2-10 файлов одним сообщением.
+- \`sendPoll\` - опрос в группе или канале.
+- \`sendChatAction\` - «печатает…» и другие действия.
+
+Пересылка, правка и удаление:
+
+- \`forwardMessage\`, \`copyMessage\` - переслать или скопировать текст/медиа.
+- \`editMessage\`, \`editMessageCaption\`, \`editMessageButtons\`, \`deleteMessage\`.
+
+Кнопки и клавиатуры:
+
+- \`answerCallbackQuery\`, \`setReplyKeyboard\`, \`removeReplyKeyboard\`.
+
+Чат, участники и модерация:
+
+- \`getChat\`, \`getChatMember\`, \`getChatAdministrators\`, \`getChatMemberCount\`.
+- \`banChatMember\`, \`unbanChatMember\`, \`restrictChatMember\`, \`promoteChatMember\`, \`demoteChatMember\`.
+- \`pinChatMessage\`, \`unpinChatMessage\`.
+
+Обновления:
+
+- \`getUpdates\`, \`setWebhook\`, \`deleteWebhook\`, \`getWebhookInfo\`.
+
+Профиль, команды и файлы:
+
+- \`getMe\` (и \`GET /bot/me\`), \`setWelcomeMessage\`, \`setAvatar\`, \`deleteAvatar\`.
+- \`setMyCommands\`, \`getMyCommands\`, \`deleteMyCommands\`.
+- \`getFile\` - метаданные объекта и пути скачивания.
+
+Расширения Kinto (не Telegram):
+
+- \`scenarios\` - CRUD сценариев автопостинга, команд, модерации и розыгрышей.
+- \`createInvoice\`, \`invoices\` - счета бота: создание, список, чтение, отмена.
+
+## Что умеют боты
+
+- Публиковать текст, медиа, альбомы и опросы в группы и каналы; в канал - только с правом \`publish\`.
+- Вести автопостинг: расписание, /команды, модерация и розыгрыши через сценарии.
+- Модерировать чат: банить, мьютить, менять роли, закреплять сообщения и удалять чужие при праве \`deleteMessages\`.
+- Читать карточку чата и участников, пересылать и копировать сообщения, получать файлы.
+- Работать как бот Mini App: тот же токен может быть секретом привязанного мини-приложения.
 
 ## Управление владельцем
 
@@ -113,6 +151,13 @@ export const BOT_KB: KbGroup[] = [
 - Глобально уникален среди пользователей и ботов.
 - Зарезервированные системные имена заняты; имя, освободившееся менее 12 месяцев назад, тоже зарезервировано.
 - После создания username не меняется (\`bot_username_immutable\`).
+
+## Кто и сколько ботов может создать
+
+- Создавать ботов может любой пользователь - через @kintobots_app или мини-приложение «Kinto Bots».
+- Отдельного лимита на число ботов нет: ограничение - уникальность username и здравый смысл.
+- Лимит 10 мини-приложений на пользователя (\`MAX_APPS_PER_USER\`) действует на \`/newapp\` и \`/newbotmini\`; \`/newbot\` его не проверяет.
+- Один бот привязывается к одному мини-приложению, одно приложение - к одному боту.
 
 ## Сценарий /newbotmini
 
@@ -368,7 +413,7 @@ curl https://hub.kintoapp.xyz/api/v1/bot/me -H "Authorization: Bearer kbt_..."
 
 - \`chatId\` или \`username\` - обязательно одно. \`username\` резолвит уже существующий direct-чат с ботом; если пользователь ещё не открыл чат, вернётся 400 \`bot_not_started\`. Бот не может начать чат первым.
 - \`text\` обязателен, непустой, до 4000 символов (\`text_too_long\`).
-- \`replyTo\` - id сообщения в этом же чате.
+- \`replyTo\` (алиас \`replyToMessageId\`) - id сообщения в этом же чате.
 - \`buttons\` - inline-кнопки (см. «Inline-кнопки и callback»).
 - \`replyKeyboard\` - отсутствует: не менять; \`null\`: снять; \`{ rows }\`: поставить после успешной отправки.
 - \`clientId\` до 128 символов; повтор с тем же clientId дедуплицируется.
@@ -420,6 +465,62 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/sendMessage -H "Authorization: 
 - Потолок загрузки - \`HUB_MAX_UPLOAD_MB\` (по умолчанию 25 МБ).
 - Ответ как у \`sendMessage\`, плюс \`fileId\`.
 
+## Алиасы медиа
+
+\`sendPhoto\`, \`sendVideo\`, \`sendAudio\`, \`sendVoice\`, \`sendVideoNote\`, \`sendSticker\`, \`sendAnimation\`, \`sendDocument\` - тот же контракт, что \`sendMedia\` (\`objectId\` + \`file.key\`), но с проверкой MIME:
+
+- \`sendPhoto\`, \`sendSticker\` - \`image/*\`;
+- \`sendVideo\`, \`sendVideoNote\` - \`video/*\`;
+- \`sendAudio\`, \`sendVoice\` - \`audio/*\`;
+- \`sendAnimation\` - \`image/*\` или \`video/*\`;
+- \`sendDocument\` - любой тип.
+
+MIME присылает сам бот, это дружелюбная проверка, а не защита. Несовпадение - 400 \`invalid_media_type\`. В ответе есть \`mediaType\`.
+
+## sendMediaGroup (альбом)
+
+\`POST /bot/sendMediaGroup\`
+
+\`\`\`json
+{
+  "chatId": "uuid",
+  "media": [
+    { "objectId": "uuid1", "file": { "key": "...", "name": "1.jpg", "mime": "image/jpeg" } },
+    { "objectId": "uuid2", "file": { "key": "...", "name": "2.jpg", "mime": "image/jpeg" } }
+  ],
+  "caption": "Альбом"
+}
+\`\`\`
+
+- 2-10 файлов, все объекты принадлежат боту и active.
+- Альбом хранится одним сообщением (\`files\` в payload): клиент показывает сетку файлов; подпись одна - \`caption\` или подпись первого элемента.
+- Ответ: \`{ ok, messageId, chatId, seq, fileIds, asChannel, deduped }\`.
+
+## sendPoll
+
+\`POST /bot/sendPoll\`
+
+\`\`\`json
+{
+  "chatId": "uuid",
+  "question": "Куда идём?",
+  "options": ["Парк", { "text": "Кино" }],
+  "isAnonymous": true,
+  "allowsMultipleAnswers": false
+}
+\`\`\`
+
+- Только группа или канал: в direct опросов нет (\`poll_direct_unsupported\`).
+- Вопрос до 500 символов, 2-10 вариантов до 200 каждый (\`invalid_poll_question\`, \`invalid_poll_options\`).
+- Опрос создаётся от имени бота; в канале - от имени канала (\`asChannel\`), голоса - обычные \`poll_votes\`.
+- Ответ: \`{ ok, messageId, poll, asChannel, deduped }\`.
+
+## sendChatAction
+
+\`POST /bot/sendChatAction\` - \`{ "chatId": "uuid", "action": "typing" }\`.
+
+Допустимы действия Telegram: \`typing\`, \`upload_photo\`, \`record_video\`, \`upload_video\`, \`record_voice\`, \`upload_voice\`, \`upload_document\`, \`find_location\`, \`record_video_note\`, \`upload_video_note\`. Клиент показывает событие как «печатает…». Неизвестное действие - 400 \`invalid_action\`.
+
 ## Каналы
 
 Если бот состоит в канале с правом публикации, сообщение уходит как пост канала (в обновлении \`asChannel: true\`). Без права - 403 \`no_publish_permission\`.
@@ -468,6 +569,19 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/sendMessage -H "Authorization: 
 - \`buttons\` обязателен; \`null\` снимает кнопки.
 - Ответ: \`{ ok: true, messageId, chatId, buttons }\`.
 
+## editMessageCaption
+
+\`POST /bot/editMessageCaption\`
+
+\`\`\`json
+{ "chatId": "uuid", "messageId": "uuid", "caption": "Новая подпись" }
+\`\`\`
+
+- Только своё медиа-сообщение (\`bot_edit_media_only\` для текстовых), окно 48 часов.
+- Меняет только подпись: файл, альбом и кнопки остаются. Пустая строка убирает подпись.
+- \`caption\` до 4000 символов; \`message_unreadable\` - payload не расшифровался.
+- Ответ: \`{ ok: true, messageId, chatId, seq, caption }\`.
+
 ## deleteMessage
 
 \`POST /bot/deleteMessage\`
@@ -476,7 +590,7 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/sendMessage -H "Authorization: 
 { "chatId": "uuid", "messageId": "uuid" }
 \`\`\`
 
-- Только своё сообщение.
+- Своё сообщение - всегда; чужое - только с правом \`deleteMessages\` (бот-модератор или администратор чата), иначе 403 \`not_your_message\`.
 - Удаляет для всех участников (как удаление scope=all у клиента).
 - Ответ: \`{ ok: true }\`.
 
@@ -484,7 +598,90 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/sendMessage -H "Authorization: 
 curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: Bearer kbt_..." -H "Content-Type: application/json" -d '{"chatId":"uuid","messageId":"uuid","text":"Новый текст"}'
 \`\`\`
 
-Основные ошибки: 403 \`not_your_message\`; 400 \`bot_edit_text_only\`, \`edit_window_expired\`, \`invalid_text\`, \`text_too_long\`, \`buttons_required\`, \`invalid_buttons\`; 404 \`message\`.`,
+Основные ошибки: 403 \`not_your_message\`; 400 \`bot_edit_text_only\`, \`bot_edit_media_only\`, \`edit_window_expired\`, \`invalid_text\`, \`text_too_long\`, \`buttons_required\`, \`invalid_buttons\`; 404 \`message\`; 409 \`message_unreadable\`.`,
+      },
+      {
+        id: 'bots-moderation',
+        title: 'Чат, участники и модерация',
+        tags: ['getchat', 'getchatmember', 'getchatadministrators', 'модерация', 'ban', 'mute', 'restrict', 'promote', 'pin', 'администратор'],
+        body: `# Чат, участники и модерация
+
+Бот действует в чате по своей роли (владелец, admin, moderator, member) и персональным переключателям участника: \`canPost\` → publish, \`canDelete\` → deleteMessages, \`canPin\` → pinMessages. Владелец или администратор чата меняет их в карточке участника.
+
+## Информация
+
+\`POST /bot/getChat\` - \`{ chatId }\` или \`{ username }\` (direct-чат).
+
+Ответ: \`{ ok, id, type, title, description, memberCount, pinnedMessageId, avatar, visibility, isPublic, encryption, myRole, myPermissions }\`.
+
+\`POST /bot/getChatMember\` - \`{ chatId, userId }\`.
+
+- \`status\`: \`creator\` | \`administrator\` | \`member\` | \`restricted\` | \`left\` | \`kicked\`.
+- \`role\`, \`permissions\`, \`untilDate\` (мьют или бан), \`joinedAt\`, \`user\`.
+- В канале чужого участника видно только администрации (\`not_admin\`); себя бот видит всегда.
+
+\`POST /bot/getChatAdministrators\` - владелец, администраторы и модераторы (\`{ administrators: [...] }\`). В канале - только администрации.
+
+\`POST /bot/getChatMemberCount\` - \`{ count }\` (в канале это подписчики).
+
+## Модерация
+
+Все действия пишутся в журнал \`chat_audit\` и рассылают realtime-события участникам.
+
+- \`banChatMember\` \`{ chatId, userId, reason?, untilDate? | durationHours? }\` - бан и удаление из чата. Право \`manageBans\`.
+- \`unbanChatMember\` \`{ chatId, userId }\` - снять бан.
+- \`restrictChatMember\` \`{ chatId, userId, minutes? | untilDate? | durationHours?, canSendMessages?, reason? }\` - мьют; \`canSendMessages: true\`, \`minutes: 0\` или \`unmute: true\` снимают.
+- \`promoteChatMember\` \`{ chatId, userId, role: "admin" | "moderator" }\` - повысить; \`demoteChatMember\` - вернуть в member. Право \`manageRoles\`; роль admin назначает только владелец.
+- \`pinChatMessage\` \`{ chatId, messageId }\` / \`unpinChatMessage\` \`{ chatId }\`. Право \`pinMessages\` (в direct не требуется).
+
+Нельзя банить или мьютить владельца чата и себя: \`cannot_ban_owner\`, \`cannot_mute_owner\`, \`cannot_ban_self\`, \`cannot_mute_self\`. В direct модерации нет: \`moderation_direct_unsupported\`.
+
+Основные ошибки: 403 \`no_permission\`, \`not_admin\`, \`insufficient_role\`, \`admin_role_requires_owner\`; 400 \`user_id_required\`, \`invalid_message\`, \`invalid_role\`, \`invalid_minutes\`, \`invalid_duration\`, \`invalid_until_date\`, \`mute_unsupported_chat\`; 404 \`user\`, \`member\`, \`message\`.`,
+      },
+      {
+        id: 'bots-forward',
+        title: 'Пересылка, копирование и файлы',
+        tags: ['forward', 'copy', 'forwardmessage', 'copymessage', 'getfile', 'файл', 'скачать'],
+        body: `# Пересылка, копирование и файлы
+
+## forwardMessage и copyMessage
+
+\`POST /bot/forwardMessage\` и \`POST /bot/copyMessage\`
+
+\`\`\`json
+{ "chatId": "uuid целевого чата", "fromChatId": "uuid чата-источника", "messageId": "uuid" }
+\`\`\`
+
+- Бот должен состоять в обоих чатах; в целевой канал - иметь право \`publish\`.
+- \`forwardMessage\` сохраняет шапку «переслано от» (\`header.forward\`): канал раскрывается названием, у группы - автор.
+- \`copyMessage\` отправляет то же содержимое заново без шапки.
+- Переносятся текст и медиа; опросы и системные сообщения - 400 \`forward_kind_unsupported\`.
+- У медиа-альбома получатели гарантированно получают доступ к первому файлу; для остальных файлов нужен grant или повторная отправка.
+- \`clientId\` дедуплицирует повтор, как у отправки.
+- Ответ: \`{ ok, messageId, chatId, seq, forwarded, asChannel, deduped }\`.
+
+## getFile
+
+\`POST /bot/getFile\` - \`{ fileId: "uuid объекта" }\` (алиас \`objectId\`).
+
+Бот видит свои объекты, объекты с явным grant и объекты из чатов, где он состоит.
+
+Ответ:
+
+\`\`\`json
+{
+  "ok": true,
+  "fileId": "uuid",
+  "fileUniqueId": "uuid",
+  "fileSize": 12345,
+  "sha256": "...",
+  "downloadPath": "/v1/objects/uuid",
+  "downloadUrl": "https://hub.example/v1/objects/uuid",
+  "proxyUrl": "https://hub.example/v1/objects/uuid/proxy"
+}
+\`\`\`
+
+Скачивание - \`GET /v1/objects/:id\` с тем же bot-токеном (\`Authorization: Bearer kbt_...\`); \`/proxy\` - резервный путь через Hub, когда узел недоступен. Нет доступа - 403 \`no_access\`, объекта нет - 404 \`object\`.`,
       },
       {
         id: 'bots-buttons',
@@ -874,6 +1071,7 @@ PUT /bot-subscriptions/:botId/plans
 - **Отправка** (\`sendMessage\`, \`sendMedia\`, \`setReplyKeyboard\`, \`removeReplyKeyboard\`): 120/мин на бота.
 - **Правка** (\`editMessage\`, \`editMessageButtons\`): 60/мин на бота.
 - **Нажатие inline-кнопки**: 30/мин на пользователя.
+- **Модерация и служебные вызовы** (\`banChatMember\`, \`restrictChatMember\`, \`promoteChatMember\`, \`pinChatMessage\` и т.п.): 60/мин на бота.
 - При превышении: HTTP 429 \`too_many_requests\`.
 
 Лимитер хранится в памяти каждого инстанса Hub, поэтому в кластере суммарный порог может быть выше указанного.
@@ -913,6 +1111,19 @@ PUT /bot-subscriptions/:botId/plans
 Файлы:
 
 - \`file_required\`, \`invalid_object\`, \`file_key_required\`, \`object\`, \`object_too_large\`.
+
+Чат, участники, модерация:
+
+- \`user_id_required\`, \`invalid_message\`, \`invalid_role\`, \`invalid_minutes\`, \`invalid_duration\`, \`invalid_until_date\`;
+- \`no_permission\`, \`not_admin\`, \`insufficient_role\`, \`admin_role_requires_owner\`;
+- \`cannot_ban_self\`, \`cannot_ban_owner\`, \`cannot_mute_self\`, \`cannot_mute_owner\`;
+- \`moderation_direct_unsupported\`, \`roles_direct_unsupported\`, \`administrators_direct_unsupported\`, \`mute_unsupported_chat\`.
+
+Пересылка, опросы, альбомы, файлы:
+
+- \`forward_kind_unsupported\`, \`forward_to_same_chat\`, \`message_unreadable\`, \`invalid_media_type\`, \`invalid_media_group\`;
+- \`poll_direct_unsupported\`, \`invalid_poll_question\`, \`invalid_poll_options\`, \`invalid_action\`;
+- \`no_access\`.
 
 Webhook, команды, клавиатура:
 

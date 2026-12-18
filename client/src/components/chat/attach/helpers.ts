@@ -5,21 +5,18 @@
 import { fromB64 } from '../../../crypto/core';
 import type { PickedFile } from '../../file';
 import { MAX_ATTACH_FILES } from './attachTypes';
+import { attachMimeGroup, normalizePickedMime, type AttachMimeGroup } from './mediaSupport';
 
-export type MimeGroup = 'image' | 'video' | 'audio' | 'document';
+export type MimeGroup = AttachMimeGroup;
 
 /** Группа файла по MIME: от неё зависят иконка, плитка и подпись. */
-export function mimeGroup(mime: string | undefined | null): MimeGroup {
-  const m = (mime ?? '').toLowerCase();
-  if (m.startsWith('image/')) return 'image';
-  if (m.startsWith('video/')) return 'video';
-  if (m.startsWith('audio/')) return 'audio';
-  return 'document';
+export function mimeGroup(mime: string | undefined | null, name?: string): MimeGroup {
+  return attachMimeGroup(mime, name);
 }
 
 /** Иконка Ionicons для группы файла (имя приводится к glyphMap на месте использования). */
-export function mimeIcon(mime: string | undefined | null): string {
-  switch (mimeGroup(mime)) {
+export function mimeIcon(mime: string | undefined | null, name?: string): string {
+  switch (mimeGroup(mime, name)) {
     case 'image':
       return 'image-outline';
     case 'video':
@@ -32,8 +29,8 @@ export function mimeIcon(mime: string | undefined | null): string {
 }
 
 /** Короткая подпись группы для строк списка. */
-export function mimeLabel(mime: string | undefined | null): string {
-  switch (mimeGroup(mime)) {
+export function mimeLabel(mime: string | undefined | null, name?: string): string {
+  switch (mimeGroup(mime, name)) {
     case 'image':
       return 'Изображение';
     case 'video':
@@ -78,7 +75,8 @@ export async function readWebInput(
   for (const f of list) {
     out.push({
       name: f.name || 'file',
-      mime: f.type || 'application/octet-stream',
+      // type у части форматов пустой/octet-stream: уточняем по расширению.
+      mime: normalizePickedMime(f.name, f.type),
       bytes: new Uint8Array(await f.arrayBuffer()),
     });
   }
@@ -104,7 +102,7 @@ export async function pickNativeDocuments(
     const b64 = await FS.readAsStringAsync(asset.uri, { encoding: FS.EncodingType.Base64 });
     out.push({
       name: asset.name,
-      mime: asset.mimeType ?? 'application/octet-stream',
+      mime: normalizePickedMime(asset.name, asset.mimeType),
       bytes: fromB64(b64),
     });
   }

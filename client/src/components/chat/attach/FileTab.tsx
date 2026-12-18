@@ -40,6 +40,8 @@ export function FileTab({
   const web = Platform.OS === 'web';
   const [busy, setBusy] = React.useState(false);
   const full = queueCount >= MAX_ATTACH_FILES;
+  // Вкладка «Файл» не сжимает вложение: фото/видео здесь - именно файл.
+  const addAsFiles = (files: PickedFile[]) => onAdd(files.map((f) => ({ ...f, asFile: true })));
 
   const pick = async () => {
     if (full) {
@@ -54,7 +56,7 @@ export function FileTab({
     setBusy(true);
     try {
       const files = await pickNativeDocuments(accept, Math.max(1, MAX_ATTACH_FILES - queueCount));
-      if (files.length) onAdd(files);
+      if (files.length) addAsFiles(files);
     } catch (e) {
       onError?.(e instanceof Error ? e.message : 'Не удалось открыть выбор файлов');
     } finally {
@@ -107,7 +109,7 @@ export function FileTab({
           accept={accept}
           multiple
           hidden
-          onChange={() => void readWebInput(inputRef.current).then((files) => files.length && onAdd(files))}
+          onChange={() => void readWebInput(inputRef.current).then((files) => files.length && addAsFiles(files))}
         />
       ) : null}
     </View>

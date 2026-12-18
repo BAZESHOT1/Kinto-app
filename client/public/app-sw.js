@@ -32,7 +32,9 @@
 /* v7: /admin (отдельный админ-SPA) исключён из перехвата: его HTML нельзя
  * канонизировать в кэш оболочки '/index.html', иначе офлайн/не-200 старт
  * отдаст админку вместо клиента (как было с father-app/wallet-app). */
-const CACHE_VERSION = 23;
+/* v8: /parser-app (mini app парсер-бота) исключён из перехвата по той же
+ * причине: его навигация не должна перезаписывать кэш оболочки клиента. */
+const CACHE_VERSION = 25;
 const CACHE_NAME = 'klinto-shell-v' + CACHE_VERSION;
 
 /** Минимальная оболочка для офлайн-старта (без API и пользовательских данных). */
@@ -189,6 +191,7 @@ self.addEventListener('fetch', (event) => {
   if (
     pathname === '/father-app' || pathname.startsWith('/father-app/') ||
     pathname === '/wallet-app' || pathname.startsWith('/wallet-app/') ||
+    pathname === '/parser-app' || pathname.startsWith('/parser-app/') ||
     // Админ-SPA: отдельный документ и свои хэшированные ассеты. Без байпаса
     // навигация /admin перезаписала бы кэш оболочки клиента.
     pathname === '/admin' || pathname.startsWith('/admin/') ||

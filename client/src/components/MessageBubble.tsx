@@ -111,18 +111,9 @@ function highlightChunk(text: string, query: string, accent: string, accentSoft:
 }
 
 /**
- * Открыт прямой чат с ботом: его ссылки ведём во встроенный браузер Kinto,
- * а не в системный. activeChat ставит экран чата (chat/[id].tsx), поэтому
- * в комментариях/ленте, где активен другой чат или ничего, поведение прежнее.
- */
-function botChatActive(): boolean {
-  const chat = useStore.getState().activeChat;
-  return Boolean(chat && chat.type === 'direct' && chat.members.some((m) => api.isBotFlag(m)));
-}
-
-/**
  * Обычный текст с кликабельными ссылками (общий linkify) и подсветкой поиска:
  * highlight остаётся на текстовых кусках, ссылка не разбивается.
+ * Любая ссылка в сообщении открывается во встроенном браузере Kinto.
  */
 function renderLinked(text: string, query: string, accent: string, accentSoft: string): React.ReactNode {
   const segments = linkify(text);
@@ -131,7 +122,7 @@ function renderLinked(text: string, query: string, accent: string, accentSoft: s
     seg.type === 'link' ? (
       <Text
         key={i}
-        onPress={() => openLinkSafely(seg.url, { inBrowser: botChatActive() })}
+        onPress={() => openLinkSafely(seg.url, { inBrowser: true })}
         accessibilityRole="link"
         accessibilityLabel={`Открыть ссылку ${seg.text}`}
         style={{ color: accent, textDecorationLine: 'underline' }}

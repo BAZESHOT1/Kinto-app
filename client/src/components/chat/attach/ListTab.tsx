@@ -38,7 +38,7 @@ export function ListTab({
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 4, gap: 6 }}>
       {queue.map((file, index) => {
-        const group = mimeGroup(file.mime);
+        const group = mimeGroup(file.mime, file.name);
         const color =
           group === 'image'
             ? theme.accent
@@ -56,14 +56,14 @@ export function ListTab({
             style={[styles.row, { backgroundColor: theme.surface, borderColor: theme.line }]}
           >
             <View style={[styles.iconWrap, { backgroundColor: `${color}22` }]}>
-              <Ionicons name={mimeIcon(file.mime) as keyof typeof Ionicons.glyphMap} size={19} color={color} />
+              <Ionicons name={mimeIcon(file.mime, file.name) as keyof typeof Ionicons.glyphMap} size={19} color={color} />
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={[styles.name, { color: theme.textPrimary }]} numberOfLines={1}>
                 {file.name}
               </Text>
               <Text style={[styles.meta, { color: theme.textSecondary }]} numberOfLines={1}>
-                {mimeLabel(file.mime)} · {formatFileSize(file.bytes.length) || file.mime}
+                {mimeLabel(file.mime, file.name)} · {formatFileSize(file.bytes.length) || file.mime}
               </Text>
             </View>
             <Pressable

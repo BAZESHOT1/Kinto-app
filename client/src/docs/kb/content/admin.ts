@@ -193,6 +193,51 @@ docker ps --format '{{.Names}} {{.Status}}'
 WebSocket \`/ws?token=<access>\` (см. \`admin-hub-auth-realtime\`).`,
       },
       {
+        id: 'admin-media-processing',
+        title: 'Обработка фото и видео (ffmpeg)',
+        tags: ['медиа', 'ffmpeg', 'heic', 'avif', 'webm', 'h264', 'миниатюра', 'объекты', 'сжатие'],
+        body: `## Где код
+
+- \`services/hub/src/mediaProcess.ts\` - форматы, лимиты, вызовы ffmpeg/ffprobe, матрица возможностей сборки.
+- \`services/hub/src/routes/objects.ts\` - маршруты \`POST /v1/objects/:id/process\` и \`GET /v1/media/capabilities\` (в блоке после \`commit\`).
+- Клиент: \`client/src/data/uploader.ts\` (сжатие фото, определение форматов), \`client/src/data/messaging.ts\` (вызов обработки и метаданные вложения), \`client/src/components/chat/attach/*\` (нормализация MIME и флаг «как файл»).
+
+## Как работает
+
+1. Клиент сжимает фото сам (2048 px, JPEG/WebP). Если формат не декодируется или это видео - после загрузки объекта вызывает \`POST /objects/:id/process\` с ключом файла в \`x-sg-file-key\`.
+2. Hub скачивает шифротекст с живой реплики, расшифровывает его в памяти, гоняет ffmpeg и шифрует результат тем же ключом.
+3. Новые объекты (сжатое медиа + миниатюра 320 px) раскладываются обычным путём: \`pickNodes\` → \`putFragment\` → \`fragments\`; место в квоте пересчитывается.
+4. Исходный объект удаляется с узлов и из БД, если на него нет ссылок (\`messages\`, \`scheduled_messages\`, стикеры, аватарки, фоны). Иначе он остаётся - защита от гонки «сообщение уже ушло со старым objectId».
+5. Ключ файла не сохраняется; на диск попадают только временные открытые байты в \`TMP_DIR\`, удаляются в \`finally\`.
+
+## Реальная поддержка форматов
+
+ffmpeg установлен в образе (\`Dockerfile\`: \`apk add --no-cache curl ffmpeg\`), но набор кодеков зависит от сборки Alpine. HEIC/HEIF - это контейнер ISOBMFF (\`mov\`) + HEVC-декодер; AVIF - тот же контейнер + AV1; WebM - \`matroska\` + VP9/Opus. Проверяйте на сервере:
+
+\`\`\`bash
+docker exec klinto-hub ffmpeg -version
+docker exec klinto-hub ffmpeg -decoders 2>/dev/null | grep -E 'hevc|av1|vp9|webp|tiff'
+docker exec klinto-hub ffmpeg -encoders 2>/dev/null | grep -E 'libx264|aac|libwebp'
+\`\`\`
+
+Или авторизованно: \`GET /api/v1/media/capabilities\` - тот же разбор, что видит код.
+
+На проверенной сборке (ffmpeg 8.0.1, Alpine) реально декодируются HEIC (настоящий .heic), AVIF, WebM/VP9, MOV/HEVC, TIFF, BMP и WebP; кодируются libx264, AAC и libwebp. Это проверено прогоном файлов через контейнер, а не только списком кодеков.
+
+## Лимиты и защита CPU
+
+- Вход до \`HUB_MAX_UPLOAD_MB\` (по умолчанию 25 МБ).
+- Видео: не длиннее 180 секунд, таймаут перекодирования 120 с; фото - 25 с, миниатюра - 20 с.
+- Не больше 2 параллельных ffmpeg-заданий на процесс Hub, остальные ждут.
+- 12 запросов обработки в минуту на пользователя.
+
+## Диагностика
+
+- Логи: \`media_processed\`, \`media_process_skipped\`, \`media_original_kept\`, \`media_thumb_store_failed\`, \`media_fragment_delete_failed\`.
+- Причина отказа приходит клиенту как \`reason\`: \`unsupported_format\`, \`video_too_long\`, \`ffmpeg_failed\`, \`ffmpeg_unavailable\`, \`already_optimal\`.
+- «Пустое» место на узлах после обработки: проверьте, что удаление фрагментов прошло (\`docker logs klinto-hub | grep media_\`).`,
+      },
+      {
         id: 'admin-hub-background',
         title: 'Фоновые задачи',
         tags: ['hub', 'monitor', 'replicator', 'push', 'drain', 'ota', 'singleton', 'advisory lock'],

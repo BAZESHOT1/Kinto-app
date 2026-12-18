@@ -13,6 +13,7 @@ import { Platform } from 'react-native';
 import type { Asset } from 'expo-media-library';
 import type { PickedFile } from '../../file';
 import { formatFileSize } from './helpers';
+import { IMAGE_EXT_MIME, VIDEO_EXT_MIME, normalizePickedMime } from './mediaSupport';
 
 /** Страница сетки: 60 плиток ≈ 1–2 экрана, дальше догружаем при прокрутке. */
 export const GALLERY_PAGE_SIZE = 60;
@@ -32,36 +33,12 @@ export const MAX_BATCH_BYTES = 250 * 1024 * 1024;
  */
 export const VIDEO_HINT_BYTES = 25 * 1024 * 1024;
 
-const IMAGE_MIME: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  gif: 'image/gif',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  bmp: 'image/bmp',
-  tif: 'image/tiff',
-  tiff: 'image/tiff',
-  dng: 'image/x-adobe-dng',
-};
-
-const VIDEO_MIME: Record<string, string> = {
-  mp4: 'video/mp4',
-  m4v: 'video/x-m4v',
-  mov: 'video/quicktime',
-  webm: 'video/webm',
-  '3gp': 'video/3gp',
-  mkv: 'video/x-matroska',
-  avi: 'video/x-msvideo',
-};
-
 /** MIME по расширению имени/URI; mediaType — запасной ориентир. */
 export function guessMime(name: string | undefined, mediaType: string | undefined): string {
   const ext = (name ?? '').split('?')[0]?.split('.').pop()?.toLowerCase() ?? '';
-  const image = IMAGE_MIME[ext];
+  const image = IMAGE_EXT_MIME[ext];
   if (image) return image;
-  const video = VIDEO_MIME[ext];
+  const video = VIDEO_EXT_MIME[ext];
   if (video) return video;
   return mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
 }
@@ -78,7 +55,7 @@ export function assetIsVideo(asset: {
 }): boolean {
   if (asset.type === 'video') return true;
   if ((asset.mimeType ?? '').toLowerCase().startsWith('video/')) return true;
-  return /\.(mp4|m4v|mov|webm|3gp|mkv|avi)$/i.test(asset.fileName ?? asset.uri);
+  return /\.(mp4|m4v|mov|webm|3gp|3g2|mkv|avi|mpg|mpeg|ts|flv|wmv)$/i.test(asset.fileName ?? asset.uri);
 }
 
 /** Размер файла по URI (file:// и, на Android, обычно content://). */
@@ -211,8 +188,8 @@ export async function assetToPickedFile(asset: Asset, budget = MAX_READ_BYTES): 
     );
   }
   const bytes = await readUriBytes(uri);
-  const mime = guessMime(asset.filename || uri, asset.mediaType);
   const video = asset.mediaType === 'video';
+  const mime = normalizePickedMime(asset.filename || uri, guessMime(asset.filename || uri, asset.mediaType), video ? 'video' : 'image');
   return {
     name: asset.filename || `media-${asset.id.slice(0, 8)}${video ? '.mp4' : '.jpg'}`,
     mime,
@@ -273,8 +250,8 @@ export async function pickFromSystemGallery(limit: number): Promise<PickedFile[]
       // На iOS мультивыбор всегда отдаёт mp4 (транскод выше), даже если исходник
       // был .MOV: нормализуем mime и имя, чтобы плеер не угадывал формат.
       const iosVideo = video && Platform.OS === 'ios';
-      const mime = iosVideo ? 'video/mp4' : guessMime(asset.fileName ?? asset.uri, video ? 'video' : 'image');
-      const rawName = asset.fileName ?? fallbackName(video, mime);
+      const rawName = asset.fileName ?? fallbackName(video, guessMime(asset.fileName ?? asset.uri, video ? 'video' : 'image'));
+      const mime = iosVideo ? 'video/mp4' : normalizePickedMime(rawName, guessMime(rawName, video ? 'video' : 'image'), video ? 'video' : 'image');
       const name = iosVideo ? rawName.replace(/\.[a-z0-9]+$/i, '.mp4') : rawName;
       out.push({
         name,
