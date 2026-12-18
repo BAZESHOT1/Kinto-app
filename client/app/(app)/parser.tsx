@@ -257,6 +257,9 @@ export default function ParserBotScreen() {
       <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
         @{cfg.data?.botUsername ?? 'kinto_parser_bot'} следит за Reddit и VK и публикует новые посты в ваш канал или группу. Основной интерфейс — мини-приложение «Kinto Parser» (кнопка у бота); этот экран остаётся deep link'ом. Добавьте бота в канал и выдайте право публикации.
       </Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+        Ключи источников (Reddit OAuth, VK-токен) задаются в мини-приложении «Kinto Parser» → «Ключи источников»: они хранятся зашифрованными на сервере парсера и не показываются после сохранения.
+      </Text>
 
       <KbButton title="Документация парсер-бота" section="parser-bot" />
 
@@ -309,7 +312,7 @@ export default function ParserBotScreen() {
       ) : null}
       {!list.isLoading && parsers.some((p) => p.sourceType === 'vk') && list.data && !list.data.vkConfigured ? (
         <Text style={{ color: theme.warning, fontSize: 12.5 }}>
-          VK-источники приостановлены: на сервере не задан VK_API_TOKEN.
+          VK-источники без общего токена: сохраните свой VK-токен в «Ключи источников» мини-приложения или задайте VK_API_TOKEN на сервере.
         </Text>
       ) : null}
 
@@ -350,7 +353,7 @@ export default function ParserBotScreen() {
                 : sourceKind(form.source) === 'vk'
                   ? list.data?.vkConfigured
                     ? 'VK: публичный API сообщества'
-                    : 'VK: нужен токен VK_API_TOKEN на сервере'
+                    : 'VK: сохраните свой токен в мини-приложении или задайте VK_API_TOKEN на сервере'
                   : 'Поддерживаются только Reddit и VK'}
             </Text>
           ) : null}

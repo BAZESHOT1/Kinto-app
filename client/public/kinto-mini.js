@@ -381,7 +381,16 @@
       subscribe: function (plan) { return call('parser.subscribe', { plan: String(plan || 'pro') }); },
       cancelSubscription: function () { return call('parser.cancelSubscription'); },
       resumeSubscription: function () { return call('parser.resumeSubscription'); },
-      retrySubscription: function () { return call('parser.retrySubscription'); }
+      retrySubscription: function () { return call('parser.retrySubscription'); },
+      // Личные ключи источников: секреты уходят в сервис и никогда не возвращаются.
+      credentialsStatus: function () { return call('parser.credentialsStatus'); },
+      setCredentials: function (reddit, vk) {
+        var p = {};
+        if (reddit) p.reddit = { clientId: String(reddit.clientId || ''), clientSecret: String(reddit.clientSecret || '') };
+        if (vk) p.vk = { apiToken: String(vk.apiToken || vk.token || '') };
+        return call('parser.setCredentials', p);
+      },
+      deleteCredentials: function (source) { return call('parser.deleteCredentials', { source: String(source || 'all') }); }
     },
     // Открыть чат в Kinto из мини-приложения (напр. чат сделки с продавцом).
     // Хост навигирует на /chat/<id> и прячет кадр (пул keep-alive не уничтожает):

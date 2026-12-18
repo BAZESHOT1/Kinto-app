@@ -1972,7 +1972,7 @@ Bridge слушает `127.0.0.1:8787` и даёт браузеру: списо�
 
 ## Архитектура
 
-- `services/parser-bot/server.mjs` — отдельный Node-сервис без npm-зависимостей (только built-ins): опрос Reddit/VK, дедупликация, клонирование медиа, публикация через Bot API Hub.
+- `services/parser-bot/server.mjs` — отдельный Node-сервис без npm-зависимостей (только built-ins): опрос Reddit/VK, дедупликация, клонирование медиа, публикация через Bot API Hub и шифрованное хранилище личных ключей источников.
 - `services/hub/src/routes/parserBot.ts` — API Hub для клиента (`/v1/parser-bot/*`, `/v1/bot-subscriptions/*`), сев @kinto_parser_bot, сев его mini app, подписки и переключатели прав ботов-участников.
 - `services/hub/parser-app/index.html` — single-file mini app «Kinto Parser» (раздаётся Hub'ом: `GET /parser-app/`, `registerParserAppStatic`).
 - `services/hub/src/routes/mini.ts` — bridge-методы `parser.*` (только для parser mini app, гейт `isParserMiniApp`).
@@ -1986,7 +1986,7 @@ Hub проксирует конфиги парсеров в сервис по `P
 
 - Владелец @kinto_parser_bot — пользователь **imbirok**: `ensureParserBot()` выполняет идемпотентный `UPDATE bots SET owner_id = <imbirok> WHERE bot_user_id = <бот> AND owner_id IS NULL`, поэтому рестарт не перезаписывает уже назначенного владельца. Доход от подписки идёт владельцу.
 - Mini app «Kinto Parser» сидируется в `ensureParserBot()` (зеркало father/wallet): `mini_apps.bot_id = @kinto_parser_bot`, `owner_id` = владелец бота, `status='approved'`, `scopes='{}'` (bridge гейтится по идентичности приложения), `secret_hash = bots.token_hash`, `bots.mini_app_id` синхронизируется.
-- Bridge-методы: `parser.config`, `parser.list`, `parser.channels`, `parser.create`, `parser.update`, `parser.delete`, `parser.check`, `parser.subscribe`, `parser.cancelSubscription`, `parser.resumeSubscription`, `parser.retrySubscription`. Они делегируют тем же функциям `parserBot.ts`, что и HTTP-роуты (проверка канала/лимита не дублируется).
+- Bridge-методы: `parser.config`, `parser.list`, `parser.channels`, `parser.create`, `parser.update`, `parser.delete`, `parser.check`, `parser.subscribe`, `parser.cancelSubscription`, `parser.resumeSubscription`, `parser.retrySubscription`, `parser.credentialsStatus`, `parser.setCredentials`, `parser.deleteCredentials`. Они делегируют тем же функциям `parserBot.ts`, что и HTTP-роуты (проверка канала/лимита не дублируется).
 
 ## Чат-движок
 
@@ -1995,21 +1995,33 @@ Hub проксирует конфиги парсеров в сервис по `P
 ## Env
 
 Hub: `PARSER_BOT_URL` (http://parser-bot:8090), `PARSER_BOT_INTERNAL_SECRET`, `PARSER_BOT_TOKEN`.
-Сервис: `PORT`, `DATA_DIR` (/data), `HUB_URL` (http://hub:8080), `PARSER_BOT_TOKEN` (тот же, что в Hub), `PARSER_BOT_INTERNAL_SECRET` (тот же), `VK_API_TOKEN` (без него VK-источники пропускаются), `VK_API_VERSION`, `REDDIT_USER_AGENT`, `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET` (опционально: OAuth Reddit вместо публичного JSON), `POLL_TICK_MS`, `MEDIA_MAX_MB` (лимит скачивания и картинок, и видео).
+Сервис: `PORT`, `DATA_DIR` (/data), `HUB_URL` (http://hub:8080), `PARSER_BOT_TOKEN` (тот же, что в Hub), `PARSER_BOT_INTERNAL_SECRET` (тот же), `PARSER_CREDENTIALS_KEY` (мастер-ключ AES-256-GCM для личных ключей источников: 32 байта hex/base64; без неё ключ выводится HKDF из внутреннего секрета), `VK_API_TOKEN` (общий серверный токен; без него работают только личные VK-токены), `VK_API_VERSION`, `REDDIT_USER_AGENT`, `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET` (опционально: общий OAuth Reddit), `POLL_TICK_MS`, `MEDIA_MAX_MB` (лимит скачивания и картинок, и видео).
 
 ## Reddit: цепочка фолбэков и видео
 
-- Reddit блокирует datacenter-IP: JSON `/r/<sub>/new.json` может вернуть 403/429. Если заданы `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, первым пробуется OAuth (`oauth.reddit.com`), затем `www.reddit.com` JSON → `old.reddit.com` JSON → `www` RSS `.rss` → `old` RSS. Ошибка содержит фактический статус (`reddit_403`, `reddit_429`, `reddit_unreachable`) и список попыток, а не абстрактный `reddit_forbidden`.
+- Reddit блокирует datacenter-IP: JSON `/r/<sub>/new.json` может вернуть 403/429. Первым пробуется OAuth: личная пара пользователя (`oauth.reddit.com`, кэш токена на пользователя до истечения), затем серверная `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, затем `www.reddit.com` JSON → `old.reddit.com` JSON → `www` RSS `.rss` → `old` RSS. Ошибка содержит фактический статус (`reddit_403`, `reddit_429`, `reddit_unreachable`) и список попыток, а без личных ключей — подсказку `reddit_oauth_required`, а не абстрактный `reddit_forbidden`.
 - RSS парсится регулярками (без зависимостей): id `t3_…`, title, content HTML → текст, картинка из `<img>`; видео в RSS нет.
-- Публичные redlib-зеркала намеренно не используются (доступность/легальность не гарантированы). Если IP заблокирован полностью: OAuth-пара `REDDIT_CLIENT_ID/SECRET` или другой egress-IP.
+- Публичные redlib-зеркала намеренно не используются (доступность/легальность не гарантированы). Если IP заблокирован полностью: личные OAuth-ключи пользователя, серверная OAuth-пара или другой egress-IP.
 - Видео: Reddit `media.reddit_video.fallback_url` (прямой mp4, у репостов — `crosspost_parent_list`), VK `video.files.mp4_*` при наличии. Скачивается с лимитом `MEDIA_MAX_MB`, шифруется и уходит в `sendMedia` как `video/*`. HLS (`hls_url`/m3u8) без ffmpeg в сервисе не скачивается: пост публикуется текстом со ссылкой, причина в журнале. Размер/тип проверяются по факту (content-length не доверяем).
-- Смоук без сети: `node services/parser-bot/test/smoke.mjs` (JSON-фикстура, RSS-фикстура, шаблон, разбор ссылок).
+- Смоук без сети: `node services/parser-bot/test/smoke.mjs` (JSON-фикстура, RSS-фикстура, шаблон, разбор ссылок, шифрование ключей источников).
 
 Токен @kinto_parser_bot задаётся `PARSER_BOT_TOKEN` при первом старте (Hub кладёт в bots только sha256). Смена токена = ротация в BotFather/кабинете и обновление env в обоих контейнерах.
 
 ## Хранилище
 
 Postgres не используется: каждый парсер лежит отдельным JSON-файлом `/data/parsers/<uuid>.json` (конфиг, состояние дедупликации seen[], последний пост, ошибки, журнал). Запись атомарная (tmp → rename), сервис однопроцессный. Volume `parser_data`; бэкап — копия каталога. Ограничения: кампания не рассчитана на несколько инстансов сервиса одновременно (каждый имел бы своё состояние и дублировал бы посты).
+
+## Ключи источников (credentials)
+
+Пользователь хранит свои Reddit OAuth и VK-токен в мини-приложении («Ключи источников»). Hub только проксирует запросы в сервис и **никогда не сохраняет секреты**: единственный держатель — parser-bot.
+
+- Файлы: `/data/credentials/<userId>.json` (каталог 0700, файл 0600, атомарная запись tmp → rename).
+- Формат: `{v:1, iv, tag, data}` (base64). `data` = AES-256-GCM(JSON `{reddit:{clientId,clientSecret,username?}, vk:{apiToken}, updatedAt}`). AAD = `parser-credentials:<userId>`: файл нельзя подменить чужим id.
+- Мастер-ключ: `PARSER_CREDENTIALS_KEY` (32 байта hex/base64). Без неё — HKDF-SHA256 от `PARSER_BOT_INTERNAL_SECRET` (salt `kinto-parser-credentials`, info `kinto-parser-credentials-v1`). Отдельный ключ предпочтительнее: ротация внутреннего секрета сделает сохранённые токены нечитаемыми.
+- API сервиса (`x-parser-secret` + `x-parser-user`): `PUT /internal/credentials` `{reddit?,vk?}` — живая проверка (Reddit OAuth + `/r/test/new`, VK `users.get`), сохраняет только при успехе с кодами `reddit_oauth_invalid`, `reddit_blocked`, `vk_token_invalid`; `GET /internal/credentials/status` — `set/valid?/checkedAt` и маски; `DELETE /internal/credentials?source=reddit|vk|all`. Лимит 5 операций в минуту.
+- Hub-прокси: HTTP `/v1/parser-bot/credentials` (GET/PUT/DELETE) и bridge `parser.credentialsStatus` / `parser.setCredentials` / `parser.deleteCredentials` (гейт `isParserMiniApp`).
+- Использование: Reddit-парсер пользователя сначала берёт его OAuth-токен (кэш на пользователя до истечения), затем серверную пару, затем публичную цепочку; VK — личный токен, иначе `VK_API_TOKEN`, иначе `vk_token_required`.
+- Ротация: сохранить новые ключи в UI (старые перезаписываются). Удаление: «Удалить» в UI или `DELETE /internal/credentials?source=…`. Смена мастер-ключа без перешифровки = потеря всех токенов (их можно ввести заново); бэкап `/data/credentials` без ключа бесполезен.
 
 ## Подписки и деньги
 
