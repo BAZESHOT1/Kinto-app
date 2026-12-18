@@ -152,16 +152,32 @@ function openExternal(url: string): void {
 }
 
 /**
- * Открыть ссылку: свои маршруты — внутри приложения, чужие — наружу.
+ * Открыть ссылку во встроенном браузере Kinto (/browser): тот же кадр WebView/iframe
+ * с кнопкой «Открыть в браузере», без согласия и моста MiniApp. Для ссылок из
+ * сообщений ботов, чтобы обычный url-переход не выбрасывал пользователя из Kinto.
+ */
+export function openInAppBrowser(rawUrl: string): void {
+  const url = normalizeLinkUrl(rawUrl);
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  router.push({ pathname: '/browser', params: { url } } as never);
+}
+
+/**
+ * Открыть ссылку: свои маршруты — внутри приложения, чужие — наружу (или во
+ * встроенный браузер Kinto при opts.inBrowser).
  * http:// (без SSL) сначала подтверждается: «Небезопасная ссылка».
  */
-export function openLinkSafely(rawUrl: string): void {
+export function openLinkSafely(rawUrl: string, opts?: { inBrowser?: boolean }): void {
   const url = normalizeLinkUrl(rawUrl);
   if (!url || !/^https?:\/\//i.test(url)) return;
   const open = () => {
     const route = inAppRouteFor(url);
     if (route) {
       router.push(route as never);
+      return;
+    }
+    if (opts?.inBrowser) {
+      openInAppBrowser(url);
       return;
     }
     openExternal(url);

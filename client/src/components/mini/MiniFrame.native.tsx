@@ -10,7 +10,10 @@
  * только главный кадр)/onRenderProcessGone/onContentProcessDidTerminate до первого
  * успешного init -> onLoadError; вызовы onCall ограничены таймаутом 15 секунд.
  * Обычный сайт без Kinto SDK (window.Kinto нет после загрузки) не считается ошибкой:
- * после двух зондов watchdog снимается, сплэш убирается, страница работает как сайт.
+ * после двух зондов (или по watchdog после onLoadEnd, если зонды не ответили) сплэш
+ * убирается, watchdog снимается, страница работает как сайт; поздний ready всё равно
+ * обрабатывается. Ошибкой остаются только настоящие сбои: onError/onHttpError(>=400,
+ * главный кадр)/onRenderProcessGone/onContentProcessDidTerminate/неудачный launch.
  * canGoBack отслеживается через onNavigationStateChange и отдаётся хосту через
  * controls.goBack()/onNavState — так Android hardware back сначала уходит в историю
  * приложения (см. MiniAppHost).
@@ -27,8 +30,9 @@
  *  - Внешние http(s)-ссылки: originWhitelist расширен до http(s)://* НАМЕРЕННО. Со старым
  *    whitelist=[origin*] библиотека сама открывала несовпавшие URL через Linking БЕЗ
  *    подтверждения и наш onShouldStartLoadWithRequest их не видел. Теперь каждая навигация
- *    доходит до нашего гейта: грузится только адрес приложения, чужой top-frame http(s)
- *    блокируется и уходит хосту на подтверждение «Открыть в браузере?» (onExternalLink).
+ *    доходит до нашего гейта: грузится адрес приложения и его сайта (origin + поддомены,
+ *    см. isSameSiteUrl), чужой top-frame http(s) блокируется и уходит хосту на
+ *    подтверждение «Открыть в браузере?» (onExternalLink).
  *  - onOpenWindow ставить НЕЛЬЗЯ (регрессия 1.32.12, ломала ВСЕ приложения на iOS):
  *    в apple/RNCWebViewImpl.m decidePolicyForNavigationAction при заданном onOpenWindow
  *    ОТМЕНЯЕТ каждую навигацию с targetFrame==nil — а это начальная загрузка source и
@@ -67,19 +71,48 @@ async function callWithTimeout(p: Promise<MiniRpcResult>): Promise<MiniRpcResult
   }
 }
 
+/** Origin без хвостового слэша: запись в БД могла хранить 'https://host/'. */
+function normalizedOrigin(origin: string): string {
+  try { return new URL(origin).origin; } catch { return origin.replace(/\/+$/, ''); }
+}
 /** Адрес принадлежит origin приложения (точный origin или origin + путь/запрос/фрагмент). */
 function isAppUrl(u: string, origin: string): boolean {
-  return u === origin || u.startsWith(`${origin}/`) || u.startsWith(`${origin}?`) || u.startsWith(`${origin}#`);
+  const base = normalizedOrigin(origin);
+  return u === base || u.startsWith(`${base}/`) || u.startsWith(`${base}?`) || u.startsWith(`${base}#`);
 }
 /** Внешняя веб-ссылка: только http/https (прочие схемы гейт блокирует молча). */
 function isExternalHttp(u: string): boolean {
   return u.startsWith('http://') || u.startsWith('https://');
 }
+/**
+ * Тот же сайт, что и у приложения: точный origin или его поддомен/родительский домен
+ * (www.google.com <-> google.com, accounts.google.com). Обычный сайт внутри мини
+ * обязан свободно ходить по своим страницам и поддоменам (редирект на www, вход,
+ * справка) без подтверждения «Открыть в браузере?» на каждый клик. Сравнение по
+ * суффиксу hostname, а не по eTLD+1: чужой сайт на соседнем поддомене (a.github.io
+ * vs b.github.io) не проходит, а публичные суффиксы без списка PSL не разбираем.
+ */
+function isSameSiteUrl(u: string, origin: string): boolean {
+  if (isAppUrl(u, origin)) return true;
+  let targetHost = '';
+  let originHost = '';
+  try {
+    targetHost = new URL(u).hostname.toLowerCase();
+    originHost = new URL(origin).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!targetHost || !originHost) return false;
+  const stripWww = (h: string) => h.replace(/^www\./, '');
+  const a = stripWww(targetHost);
+  const b = stripWww(originHost);
+  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+}
 
-export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload }: MiniFrameProps) {
+export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onReady, onPlainSite, onLoadError, onLoadProgress, onBackAttempt, onNavState, onUrlChange, controlsRef, onExternalLink, onFileDownload, browserMode = false }: MiniFrameProps) {
   const ref = React.useRef<WebView | null>(null);
-  const live = React.useRef({ onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload });
-  live.current = { onReady, onLoadError, onLoadProgress, onBackAttempt, onNavState, controlsRef, onExternalLink, onFileDownload };
+  const live = React.useRef({ onReady, onPlainSite, onLoadError, onLoadProgress, onBackAttempt, onNavState, onUrlChange, controlsRef, onExternalLink, onFileDownload });
+  live.current = { onReady, onPlainSite, onLoadError, onLoadProgress, onBackAttempt, onNavState, onUrlChange, controlsRef, onExternalLink, onFileDownload };
   // Один и тот же переход может прийти дублем (гейт + повторная навигация):
   // второй дубль в пределах секунды хосту не отправляем.
   const lastExternal = React.useRef<{ url: string; at: number }>({ url: '', at: 0 });
@@ -93,6 +126,9 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
   const failed = React.useRef(false);
   const readyOk = React.useRef(false);
   const canGoBack = React.useRef(false);
+  /** Текущий адрес главного кадра (onNavigationStateChange): в браузерном режиме по нему
+   *  отличаем настоящую ошибку страницы от ошибки подресурса/подкадра. */
+  const mainUrl = React.useRef('');
   const startedAt = React.useRef(Date.now());
   const lastProgress = React.useRef(0);
   /** 'ready' от страницы уже приходил (даже если init ещё в пути). */
@@ -142,7 +178,26 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     }, 2500);
   }, []);
 
+  /**
+   * Страница загрузилась, но Kinto SDK не ответил: обычный сайт. Kinto API
+   * необязателен, поэтому это НЕ ошибка: сплэш убирается, watchdog снимается,
+   * страница остаётся интерактивной. failed/readyOk не трогаем, слушатель
+   * сообщений жив: поздний ready всё равно получит init.
+   */
+  const declarePlain = React.useCallback(() => {
+    if (plainSite.current || readySeen.current || failed.current || readyOk.current) return;
+    plainSite.current = true;
+    clearProbe();
+    clearWatchdog();
+    live.current.onPlainSite?.();
+  }, [clearProbe, clearWatchdog]);
+
   const fail = React.useCallback((reason: string) => {
+    // onLoadEnd был, а SDK не ответил до watchdog: обычный сайт, не сбой.
+    if (reason === 'timeout' && loadEnded.current && !failed.current && !readyOk.current) {
+      declarePlain();
+      return;
+    }
     clearWatchdog();
     clearProbe();
     // После успешного init приложение считается загруженным: поздние
@@ -155,7 +210,7 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       console.warn(`[mini] ready timeout loaded=${loadEnded.current} progress=${lastProgress.current} readySeen=${readySeen.current}`);
     }
     live.current.onLoadError?.(reason);
-  }, [clearWatchdog, clearProbe]);
+  }, [clearWatchdog, clearProbe, declarePlain]);
 
   /**
    * Watchdog «ready»: при монтировании — стартовый grace (INITIAL_WATCHDOG_MS),
@@ -183,6 +238,7 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
     readySeen.current = false;
     loadEnded.current = false;
     canGoBack.current = false;
+    mainUrl.current = '';
     probeCount.current = 0;
     sdkMissing.current = 0;
     plainSite.current = false;
@@ -218,6 +274,8 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       return;
     }
     if (!d || d.kinto !== 1) return;
+    // Встроенный браузер не является MiniApp: моста нет, чужие ready/call игнорируются.
+    if (browserMode) return;
     // Защита от чужой страницы: сообщения принимаются, только пока WebView на адресе приложения.
     // Сравниваем origin как URL, а не префикс строки: 'https://hub.kintoapp.xyz.evil.tld'
     // тоже начинается с origin. Пустой url (Android getUrl() бывает null в ранних
@@ -245,12 +303,7 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       // снимаем watchdog и убираем сплэш, иначе честно загруженная страница
       // закрывалась бы ошибкой «не ответило вовремя» через 12–30с.
       sdkMissing.current += 1;
-      if (sdkMissing.current >= 2 && !readySeen.current && !failed.current) {
-        plainSite.current = true;
-        clearProbe();
-        clearWatchdog();
-        live.current.onReady?.();
-      }
+      if (sdkMissing.current >= 2) declarePlain();
     } else if (d.type === 'ready') {
       // Страница доказала, что жива: watchdog готовности больше не нужен.
       // Ожидание launch-тикета ограничено таймаутами api.req, а не 8с кадра.
@@ -287,11 +340,23 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       onMessage={onMessage}
       onNavigationStateChange={(s) => {
         canGoBack.current = s.canGoBack;
+        if (s.url) mainUrl.current = s.url;
         live.current.onNavState?.(s.canGoBack);
+        if (s.url) live.current.onUrlChange?.(s.url);
       }}
-      onLoadStart={() => { lastProgress.current = 0; }}
+      onLoadStart={(e) => {
+        lastProgress.current = 0;
+        // Адрес новой навигации: по нему onError/onHttpError отличают главный
+        // кадр от подресурса (в браузерном режиме origin произвольный).
+        if (e.nativeEvent.url) mainUrl.current = e.nativeEvent.url;
+      }}
       onLoadEnd={() => {
         loadEnded.current = true;
+        // Браузер: страница сразу обычный сайт — без probe и ожидания SDK.
+        if (browserMode) {
+          declarePlain();
+          return;
+        }
         armWatchdog();
         // Страница загрузилась — если ready потерялся, повторный Kinto.ready()
         // отправит его ещё раз (см. scheduleProbe).
@@ -311,8 +376,13 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       onError={(e) => {
         // Ошибка не главного документа (заблокированная внешняя навигация,
         // подресурс) приложение не закрывает: важен только адрес приложения.
+        // В браузерном режиме адрес любой, поэтому сверяем с текущим адресом
+        // главного кадра: сбой картинки/рекламы на чужом CDN не должен
+        // накрывать рабочую страницу ошибкой.
         const u = e.nativeEvent.url;
-        if (u && !isAppUrl(u, origin)) return;
+        if (browserMode) {
+          if (u && mainUrl.current && u !== mainUrl.current) return;
+        } else if (u && !isAppUrl(u, origin)) return;
         fail('load');
       }}
       // Рендерер убит системой (нехватка памяти): страница мертва, но без этого
@@ -327,11 +397,18 @@ export function MiniFrame({ url, origin, getInit, onCall, theme, onClose, onRead
       onHttpError={(e) => {
         const status = e.nativeEvent.statusCode;
         const u = e.nativeEvent.url;
-        if (u && !isAppUrl(u, origin)) return;
+        if (browserMode) {
+          if (u && mainUrl.current && u !== mainUrl.current) return;
+        } else if (u && !isAppUrl(u, origin)) return;
         if (status >= 400) fail(`http_${status}`);
       }}
       onShouldStartLoadWithRequest={(req) => {
-        if (req.url === 'about:blank' || isAppUrl(req.url, origin)) return true;
+        // Встроенный браузер: это обычный просмотр ссылок, любые http(s)
+        // навигации главного кадра разрешены (гейта «чужой домен» здесь нет).
+        if (browserMode) return req.url === 'about:blank' || isExternalHttp(req.url);
+        // Начальная загрузка и навигация внутри сайта (origin + его поддомены) проходят;
+        // гость из чужого домена спрашивается ниже.
+        if (req.url === 'about:blank' || isSameSiteUrl(req.url, origin)) return true;
         // Чужой http(s) от пользователя: не грузим, хост спросит «Открыть в браузере?».
         // Чужие подкадры (автонавигации) и не-http схемы блокируем молча.
         // isTopFrame на iOS библиотека считает как [URL isEqual mainDocumentURL]

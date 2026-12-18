@@ -96,6 +96,8 @@ const COLUMN_GAP = 12;
 /** Оценка высоты шапки до первого onLayout: список не прыгает при монтировании. */
 const HEADER_ESTIMATE = 106;
 const LIST_ESTIMATED_ROW = 280;
+/** Пост с медиа выше текстового: медиа ограничено по высоте, но добавляет блок. */
+const MEDIA_ESTIMATED_ROW = 400;
 
 const keyPost = (post: FeedPost) => post.id;
 
@@ -614,7 +616,14 @@ function FeedScreen() {
             // Раскладываем следующий пост в самую короткую колонку по оценке
             // высоты: при простом круге одна колонка уезжает по высоте далеко
             // вперёд из-за медиа-карточек, и низ страницы выглядит пустым.
+            // optimizeItemArrangement требует overrideItemLayout (FlashList
+            // бросает InvariantViolation и весь экран падал в error boundary):
+            // оценка высоты по типу поста, по одной колонке на элемент.
             optimizeItemArrangement
+            overrideItemLayout={(layout, post: FeedPost) => {
+              layout.span = 1;
+              layout.size = post.media ? MEDIA_ESTIMATED_ROW : LIST_ESTIMATED_ROW;
+            }}
             onEndReached={loadMore}
             onEndReachedThreshold={0.6}
             onRefresh={onRefresh}

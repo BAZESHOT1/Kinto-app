@@ -2,19 +2,22 @@
  * Обработка голоса микрофона для web и Windows (Electron).
  *
  * Режимы шумоподавления (см. noiseControl.ts):
+ *   «Нейросеть» — DeepFilterNet3 (нейросеть 48 кГц) в ветке обработки; пока модель грузится
+ *                  или недоступна, работает как «Шум» (RNNoise + гейт) без обрыва звонка;
  *   «Шум»   — агрессивно: RNNoise (WASM-ворклет) + остаточный гейт + срез гула и EQ/компрессия;
  *   «Голос»  — бережно: студийная цепочка (фильтр гула, присутствие, мягкая компрессия) без гейта;
  *   «Выкл»   — только усиление микрофона и мягкое насыщение;
  *   «Авто»   — режим выбирается по уровню фона (RMS с анализатора): тихо → «Голос», шумно → «Шум».
  *
  * Цепочка: источник → (сухая ветка | ветка обработки) → сумма → компенсация → усиление → насыщение → выход.
- * В ветке обработки: RNNoise (только «Шум») → ФВЧ → гейт → EQ → компрессор → лимитер.
+ * В ветке обработки: RNNoise или DeepFilterNet3 → ФВЧ → гейт → EQ → компрессор → лимитер.
  * Гейт управляется VAD с удержанием 250 мс, чтобы не срезать атаки слов; после RNNoise он мягкий
  * (добирает остатки), без RNNoise — жёсткий. Если WebAudio недоступен или инициализация упала —
  * звонок идёт без обработки.
  */
 import type { TrackProcessor, Track } from 'livekit-client';
 import { effectiveNoiseMode, getAudioPrefs, useAudioPrefs } from './audioPrefs';
+import { createNeuralDenoiseNode, useNeuralDenoise, type NeuralDenoiseHandle } from './neuralDenoise';
 import { createAmbientFloor, resolveNoiseMode, useNoiseControl, type ActiveNoiseMode } from './noiseControl';
 
 /** Как часто меряем фон/VAD. 50 мс хватает для удержания онсетов и почти не стоит CPU. */
@@ -49,17 +52,70 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
   let comp: DynamicsCompressorNode | null = null;
   let limiter: DynamicsCompressorNode | null = null;
   let hasRnnoise = false;
+  let rnnoise: AudioWorkletNode | null = null;
+  let neural: NeuralDenoiseHandle | null = null;
+  let neuralLoading = false;
+  let dfnReady = false;
+  let destroyed = false;
+  /** Поколение цепочки: асинхронная загрузка модели не должна применить узел к уже пересозданной цепочке. */
+  let generation = 0;
+  /** Какая ветка сейчас подключена к hp: переключаем только при реальной смене. */
+  let wetRoute: 'neural' | 'rnnoise' | 'direct' | null = null;
+
+  /** «Нейросеть» без готовой модели честно работает как «Шум» (RNNoise + гейт). */
+  const aggressiveMode = (mode: ActiveNoiseMode): boolean => mode === 'noise' || (mode === 'neural' && !dfnReady);
+
+  const routeWet = () => {
+    if (!preNr || !hp) return;
+    const want: 'neural' | 'rnnoise' | 'direct' = activeMode === 'neural' && dfnReady && neural ? 'neural' : rnnoise ? 'rnnoise' : 'direct';
+    if (want === wetRoute) return;
+    try { preNr.disconnect(); } catch { /* уже отключено */ }
+    try { rnnoise?.disconnect(); } catch { /* уже отключено */ }
+    try { neural?.node.disconnect(); } catch { /* уже отключено */ }
+    if (want === 'neural' && neural) preNr.connect(neural.node).connect(hp);
+    else if (want === 'rnnoise' && rnnoise) preNr.connect(rnnoise).connect(hp);
+    else preNr.connect(hp);
+    wetRoute = want;
+  };
+
+  /**
+   * Ленивая загрузка DeepFilterNet3. Модель (~22 МБ) качается один раз и кэшируется; до готовности
+   * и при ошибке звонок остаётся на RNNoise, а статус виден в листе «Звук звонка».
+   */
+  const ensureNeural = () => {
+    if (neural || neuralLoading || destroyed || !ctx) return;
+    neuralLoading = true;
+    const gen = generation;
+    void createNeuralDenoiseNode(ctx)
+      .then((handle) => {
+        neuralLoading = false;
+        if (!handle) return;
+        if (destroyed || gen !== generation) {
+          handle.dispose();
+          return;
+        }
+        neural = handle;
+        dfnReady = true;
+        if (activeMode === 'neural') applyMode(activeMode);
+      })
+      .catch((e) => {
+        neuralLoading = false;
+        dfnReady = false;
+        console.warn('[call] neural denoise unavailable', e instanceof Error ? e.message : String(e));
+      });
+  };
 
   const applyMode = (mode: ActiveNoiseMode) => {
     if (!dry || !wet || !preNr || !voiceIn || !hp || !boom || !presence || !air || !comp || !limiter || !gate) return;
-    const noise = mode === 'noise';
+    const noise = aggressiveMode(mode);
+    const neuralOn = mode === 'neural' && dfnReady;
     const voice = mode === 'voice';
     const prefs = getAudioPrefs();
     const studio = prefs.voiceChain;
     dry.gain.value = mode === 'off' ? 1 : 0;
     wet.gain.value = mode === 'off' ? 0 : 1;
-    // RNNoise стоит в этой же ветке последовательно (если загрузился); гейт добирает агрессивность без него.
-    preNr.gain.value = noise ? 1 : 0;
+    // RNNoise/DeepFilterNet3 стоит в этой же ветке последовательно; гейт добирает агрессивность без них.
+    preNr.gain.value = noise || neuralOn ? 1 : 0;
     voiceIn.gain.value = voice ? 1 : 0;
     hp.frequency.value = noise ? 110 : 90;
     boom.gain.value = noise ? -4 : studio ? -2.5 : 0;
@@ -68,14 +124,19 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
     comp.threshold.value = noise ? -30 : studio ? -26 : 0;
     comp.ratio.value = noise ? 4 : studio ? 3 : 1;
     limiter.threshold.value = noise ? -2 : -3;
+    // «Нейросеть» грузит модель в фоне; до готовности звук идёт через RNNoise-ветку.
+    if (mode === 'neural' && !dfnReady) ensureNeural();
     // Вне «Шума» гейт всегда открыт; в «Шуме» его ведёт VAD-таймер ниже.
     if (!noise) gate.gain.setTargetAtTime(1, ctx?.currentTime ?? 0, 0.02);
+    routeWet();
   };
 
   const processor = {
     name: 'kinto-voice',
     processedTrack: undefined as MediaStreamTrack | undefined,
     async init(opts: { track: MediaStreamTrack }) {
+      destroyed = false;
+      generation += 1;
       ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
       await ctx.resume().catch(() => undefined);
       const c = ctx;
@@ -115,7 +176,7 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
 
       // RNNoise (10 мс кадров при 48 кГц) грузится отдельным ворклетом из public. Нет его — агрессивный
       // режим держится на гейте. Пробуем два пути: абсолютный и относительный.
-      let rnnoise: AudioWorkletNode | null = null;
+      rnnoise = null;
       try {
         if (typeof AudioWorkletNode !== 'undefined' && c.audioWorklet) {
           let moduleLoaded = false;
@@ -139,10 +200,9 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       const sum = c.createGain();
       source.connect(dry).connect(sum);
       source.connect(preNr);
-      if (rnnoise) preNr.connect(rnnoise).connect(hp);
-      else preNr.connect(hp);
       source.connect(voiceIn).connect(hp);
-      // Гейт — сразу после RNNoise/ФВЧ, до EQ и компрессора: компрессор не поднимает остатки шума.
+      // Вход в ветку обработки подключает routeWet(): RNNoise, DeepFilterNet3 или напрямую.
+      // Гейт — сразу после шумодава/ФВЧ, до EQ и компрессора: компрессор не поднимает остатки шума.
       hp.connect(gate).connect(boom).connect(presence).connect(air).connect(comp).connect(limiter).connect(wet).connect(sum);
 
       // Компенсация после компрессии (+4 дБ) и ползунок громкости микрофона (0–200 %) в конце цепочки:
@@ -197,7 +257,7 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
         const speech = frameRms >= Math.max(80, vadFloor * 2);
         if (!speech) vadFloor = frameRms < vadFloor ? vadFloor * 0.8 + frameRms * 0.2 : Math.min(8000, vadFloor * 1.01);
         gateHang = speech ? GATE_HANG_MS : Math.max(0, gateHang - METER_MS);
-        if (activeMode === 'noise') {
+        if (aggressiveMode(activeMode)) {
           // С RNNoise гейт только добирает остатки (−6 дБ в паузах), без него — давит жёстко.
           const target = gateHang > 0 ? 1 : hasRnnoise ? 0.5 : 0.12;
           gate.gain.setTargetAtTime(target, ctx.currentTime, target > gate.gain.value ? 0.015 : 0.1);
@@ -216,6 +276,8 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       await processor.init(opts);
     },
     async destroy() {
+      destroyed = true;
+      generation += 1;
       if (meterTimer) clearInterval(meterTimer);
       meterTimer = null;
       try {
@@ -226,6 +288,15 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
         /* уже отключено */
       }
       try {
+        neural?.dispose();
+      } catch {
+        /* узел мог не создаться */
+      }
+      neural = null;
+      neuralLoading = false;
+      dfnReady = false;
+      wetRoute = null;
+      try {
         await ctx?.close();
       } catch {
         /* уже закрыт */
@@ -235,9 +306,11 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       source = null;
       dry = wet = preNr = voiceIn = gate = null;
       hp = boom = presence = air = comp = limiter = null;
+      rnnoise = null;
       hasRnnoise = false;
       processor.processedTrack = undefined;
       useNoiseControl.getState().reset();
+      useNeuralDenoise.getState().reset();
     },
   };
   return processor as unknown as TrackProcessor<Track.Kind.Audio>;

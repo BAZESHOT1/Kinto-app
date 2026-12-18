@@ -295,10 +295,8 @@ function miniRouteParams(e: MiniAppDesc): { id: string; name?: string; iconUrl?:
 /** Человеческий текст ошибки кадра по технической причине из MiniFrame. */
 function frameErrorText(reason: string | null): string {
   if (!reason) return 'Не удалось загрузить приложение';
-  if (reason === 'no_sdk') {
-    return Platform.OS === 'web'
-      ? 'Сайт не подключился к Kinto. Если это обычный сайт без поддержки мини-приложений, откройте его в новой вкладке.'
-      : 'Страница загрузилась, но не подключилась к Kinto. Если это обычный сайт без kinto-mini.js, это ожидаемо — приложение всё равно открыто.';
+  if (reason === 'blocked') {
+    return 'Сайт не разрешает открывать себя внутри другого приложения, поэтому Kinto не может показать его в окне. Откройте его в новой вкладке браузера — там он работает как обычно.';
   }
   if (reason === 'timeout') return 'Приложение не ответило вовремя. Проверьте соединение и попробуйте снова.';
   if (reason === 'load') return 'Нет соединения с приложением. Проверьте интернет и повторите.';
@@ -445,6 +443,7 @@ function MiniSlot({ active, children }: { active: boolean; children: React.React
 function dockAllowed(pathname: string): boolean {
   if (!pathname) return false;
   if (pathname.startsWith('/mini-app')) return false;
+  if (pathname.startsWith('/browser')) return false;
   if (pathname.startsWith('/chat/')) return false;
   if (pathname.startsWith('/compose')) return false;
   if (pathname.startsWith('/call')) return false;
@@ -748,6 +747,10 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
   });
   const [failed, setFailed] = React.useState<null | 'launch' | 'frame'>(null);
   const [ready, setReady] = React.useState(false);
+  /** Кадр загрузился без Kinto SDK: обычный сайт, показываем его как есть. */
+  const [plainSite, setPlainSite] = React.useState(false);
+  /** Подсказка «доступы не действуют» скрыта пользователем (только на текущий показ). */
+  const [plainHintDismissed, setPlainHintDismissed] = React.useState(false);
   const [appName, setAppName] = React.useState(() => {
     if (desc.offline) {
       const c = getMiniLaunchCacheEntry(desc.id);
@@ -940,6 +943,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setProgress(0);
     setFailed(null);
     setReady(false);
+    setPlainSite(false);
+    setPlainHintDismissed(false);
     setMountKey((k) => k + 1);
   }, []);
 
@@ -1059,6 +1064,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         readyRef.current = false;
         setFailed(null);
         setReady(false);
+        setPlainSite(false);
+        setPlainHintDismissed(false);
         setInfo({ url: l.url, origin: l.origin });
         if (startParamChanged && infoRef.current && mountedRef.current) setMountKey((k) => k + 1);
       } catch (e) {
@@ -1397,7 +1404,22 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setProgress(100);
     setReady(true);
     setFailed(null);
+    // SDK ответил (в т.ч. поздно после обычного сайта): кадр снова полноценный mini.
+    setPlainSite(false);
+    setPlainHintDismissed(false);
   }, []);
+
+  /**
+   * Kinto SDK не появился: страница загрузилась как обычный сайт. Сплэш убираем тем же
+   * путём, что и для ready, но помечаем кадр обычным (chrome «открыть в новой вкладке»,
+   * подсказка о неиспользуемых доступах). Если SDK загрузится позже и пришлёт ready,
+   * onFrameReady вернёт обычный режим, а мост уже готов принять init.
+   */
+  const onFramePlain = React.useCallback(() => {
+    onFrameReady();
+    if (!mountedRef.current) return;
+    setPlainSite(true);
+  }, [onFrameReady]);
 
   /**
    * Ошибка кадра. Временные (обрыв соединения, таймаут, 5xx, неудачный выпуск тикета)
@@ -1427,6 +1449,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         setRetrying(false);
         setFailed(null);
         setReady(false);
+        setPlainSite(false);
+        setPlainHintDismissed(false);
         setProgress(0);
         setMountKey((k) => k + 1);
       }, 1500);
@@ -1476,6 +1500,8 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
     setRetrying(false);
     setFrameError(null);
     setProgress(0);
+    setPlainSite(false);
+    setPlainHintDismissed(false);
     // Офлайн-запись: убрать её из пула и вернуться на онлайн-путь (consent -> launch по её переактивации).
     if (offlineRef.current) {
       reactivateOnlineMiniApp(id);
@@ -1507,6 +1533,10 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
 
   const displayName = appName || desc.name || 'Мини-приложение';
   const iconApp = { name: displayName, iconUrl: desc.iconUrl };
+  /** Домен для дружелюбного экрана запрета встраивания (X-Frame-Options/CSP). */
+  const siteHost = React.useMemo(() => {
+    try { return new URL(info?.url ?? '').hostname; } catch { return ''; }
+  }, [info?.url]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -1537,6 +1567,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             theme={theme.dark ? 'dark' : 'light'}
             onClose={close}
             onReady={onFrameReady}
+            onPlainSite={onFramePlain}
             onLoadError={onFrameError}
             onLoadProgress={onLoadProgress}
             onBackAttempt={onBackAttempt}
@@ -1551,6 +1582,9 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
             <AppIcon app={iconApp} size={64} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{displayName}</Text>
+            {failed === 'frame' && frameError === 'blocked' && siteHost ? (
+              <Text style={{ color: theme.textPrimary, fontSize: 14, fontWeight: '600', textAlign: 'center' }}>{siteHost}</Text>
+            ) : null}
             <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>
               {failed === 'launch'
                 ? (desc.offline ? 'Не удалось загрузить приложение офлайн' : 'Не удалось запустить приложение. Проверьте соединение и повторите.')
@@ -1601,6 +1635,29 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           зоны без двойного смещения. Круглое стекло 46×46 (touch-target ≥44), 60%
           прозрачности в покое, при нажатии — полная. Рендерятся только у активного
           кадра: скрытые в пуле не тратят слоты размытия. */}
+      {/* Обычный сайт с заявленными в магазине доступами: SDK не подключился, поэтому
+          доступы не действуют. Маленькая закрываемая подсказка снизу, НЕ блокирует
+          страницу (тап по самой плашке скрывает её; остальная область прозрачна). */}
+      {plainSite && !failed && !plainHintDismissed && state.current.declared.length > 0 ? (
+        <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: (shell.insets.bottom || 0) + 14, alignItems: 'center', zIndex: 4 }}>
+          <Pressable
+            onPress={() => setPlainHintDismissed(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Скрыть подсказку"
+            style={({ pressed }) => ({
+              maxWidth: 440, marginHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 8,
+              paddingVertical: 8, paddingHorizontal: 12, borderRadius: 16, opacity: pressed ? 0.75 : 0.95,
+              backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line,
+            })}
+          >
+            <Ionicons name="information-circle-outline" size={16} color={theme.textSecondary} />
+            <Text style={{ flexShrink: 1, color: theme.textSecondary, fontSize: 12 }}>
+              Сайт не использует Kinto API: доступы приложения здесь не действуют
+            </Text>
+            <Ionicons name="close" size={14} color={theme.textDisabled} />
+          </Pressable>
+        </View>
+      ) : null}
       {active ? (
         <View
           pointerEvents="box-none"
@@ -1609,6 +1666,11 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
             flexDirection: 'row', gap: 8, zIndex: 5,
           }}
         >
+          {/* Веб: обычный сайт без моста можно вынести в настоящую вкладку (и это единственный
+              выход, если сайт запретил встраивание, но браузер всё же прислал onLoad). */}
+          {Platform.OS === 'web' && plainSite && info ? (
+            <ChromeButton icon="open-outline" label="Открыть в новой вкладке" onPress={openInNewTab} />
+          ) : null}
           <ChromeButton icon="chevron-down" label="Свернуть" onPress={minimize} />
           <ChromeButton icon="close" label="Закрыть" onPress={close} />
         </View>

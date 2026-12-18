@@ -231,6 +231,8 @@ const AppStack = React.memo(function AppStack() {
         <Stack.Screen name="settings" options={tabOptions} />
         {/* Кадр рисует MiniAppHost поверх стека: анимация перехода не нужна и только дёргала бы фон. */}
         <Stack.Screen name="mini-app" options={miniAppOptions} />
+        {/* Встроенный браузер обычных ссылок (боты и т.п.): обычный push, chrome рисует сам экран. */}
+        <Stack.Screen name="browser" />
         <Stack.Screen name="chat/[id]/call" options={callOptions} />
         {/* Создание чата: нижний лист со свайпом вниз, как системная модалка iOS. */}
         <Stack.Screen name="compose" options={composeOptions} />

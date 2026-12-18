@@ -3,7 +3,7 @@ import { BUBBLE_PAD_H, BUBBLE_RADIUS, BUBBLE_RADIUS_JOINED, bubblePalette } from
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill } from './chat/KmeshSendState';
 import React from 'react';
-import { ActivityIndicator, Alert, Animated, Image as RNImage, Linking, Platform, Pressable, Text, View, StyleSheet, type TextStyle } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Image as RNImage, Platform, Pressable, Text, View, StyleSheet, type TextStyle } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -111,6 +111,16 @@ function highlightChunk(text: string, query: string, accent: string, accentSoft:
 }
 
 /**
+ * Открыт прямой чат с ботом: его ссылки ведём во встроенный браузер Kinto,
+ * а не в системный. activeChat ставит экран чата (chat/[id].tsx), поэтому
+ * в комментариях/ленте, где активен другой чат или ничего, поведение прежнее.
+ */
+function botChatActive(): boolean {
+  const chat = useStore.getState().activeChat;
+  return Boolean(chat && chat.type === 'direct' && chat.members.some((m) => api.isBotFlag(m)));
+}
+
+/**
  * Обычный текст с кликабельными ссылками (общий linkify) и подсветкой поиска:
  * highlight остаётся на текстовых кусках, ссылка не разбивается.
  */
@@ -121,7 +131,7 @@ function renderLinked(text: string, query: string, accent: string, accentSoft: s
     seg.type === 'link' ? (
       <Text
         key={i}
-        onPress={() => openLinkSafely(seg.url)}
+        onPress={() => openLinkSafely(seg.url, { inBrowser: botChatActive() })}
         accessibilityRole="link"
         accessibilityLabel={`Открыть ссылку ${seg.text}`}
         style={{ color: accent, textDecorationLine: 'underline' }}
@@ -444,8 +454,10 @@ function InlineButtons({ rows, chatId, messageId }: { rows: InlineButton[][]; ch
 
   const press = async (btn: InlineButton, row: number, col: number) => {
     if (busyKey) return;
+    // Обычный url-переход из кнопки бота ведём во встроенный браузер Kinto,
+    // как Telegram: сайт открывается в окне с кнопкой «Открыть в браузере».
     if (btn.url) {
-      void Linking.openURL(btn.url).catch(() => pushToast({ kind: 'error', message: 'Не удалось открыть ссылку' }));
+      openLinkSafely(btn.url, { inBrowser: true });
       return;
     }
     const webApp = btn.webApp;
@@ -453,6 +465,11 @@ function InlineButtons({ rows, chatId, messageId }: { rows: InlineButton[][]; ch
     if (webApp && appId) {
       const startParam = webApp.startParam ?? webApp.start_param;
       router.push({ pathname: '/mini-app', params: { id: appId, ...(startParam ? { startParam } : {}) } } as never);
+      return;
+    }
+    // web_app без appId, но с обычным URL: это просто ссылка, открытая как web app.
+    if (webApp?.url) {
+      openLinkSafely(webApp.url, { inBrowser: true });
       return;
     }
     if (!chatId) {

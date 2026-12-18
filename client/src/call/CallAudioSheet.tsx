@@ -7,7 +7,18 @@ import { Modal, Platform, Pressable, ScrollView, Switch, Text, View } from 'reac
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme/useTheme';
 import { useAudioPrefs } from './audioPrefs';
+import { NEURAL_MODE_AVAILABLE, NEURAL_MODE_HINT, neuralStatusText, useNeuralDenoise } from './neuralDenoise';
+import type { NoiseMode } from './noiseControl';
 import { VolumeSlider } from './ParticipantSheet';
+
+/** Режимы шумоподавления: «Нейросеть» доступна не на каждой платформе (см. neuralDenoise.*). */
+const NOISE_MODES: Array<{ id: NoiseMode; label: string }> = [
+  { id: 'auto', label: 'Авто' },
+  { id: 'noise', label: 'Шум' },
+  { id: 'voice', label: 'Голос' },
+  { id: 'neural', label: 'Нейросеть' },
+  { id: 'off', label: 'Выкл' },
+];
 
 function Row({ icon, title, hint, value, onChange }: { icon: keyof typeof Ionicons.glyphMap; title: string; hint: string; value: boolean; onChange: (v: boolean) => void }) {
   const theme = useTheme();
@@ -48,6 +59,7 @@ function useMicDevices() {
 export function CallAudioSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   const theme = useTheme();
   const prefs = useAudioPrefs();
+  const neural = useNeuralDenoise();
   const { devices, supported } = useMicDevices();
   const web = Platform.OS === 'web';
   const gainHint = web
@@ -104,6 +116,44 @@ export function CallAudioSheet({ visible, onClose }: { visible: boolean; onClose
 
             <View>
               <Row icon="sparkles-outline" title="Шумоподавление" hint="Убирает фоновый шум" value={prefs.noiseSuppression} onChange={(v) => prefs.set({ noiseSuppression: v })} />
+              <View style={{ marginTop: 2, marginBottom: 8 }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '700', marginBottom: 8 }}>Режим шумоподавления</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  {NOISE_MODES.map((m) => {
+                    const selected = prefs.noiseMode === m.id;
+                    const disabled = m.id === 'neural' && !NEURAL_MODE_AVAILABLE;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        onPress={() => {
+                          if (!disabled) prefs.set({ noiseMode: m.id });
+                        }}
+                        disabled={disabled}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected, disabled }}
+                        style={{
+                          paddingHorizontal: 13,
+                          paddingVertical: 8,
+                          borderRadius: 13,
+                          borderWidth: 1,
+                          borderColor: selected ? theme.accent : theme.line,
+                          backgroundColor: selected ? theme.accentSoft : 'transparent',
+                          opacity: disabled && !selected ? 0.45 : 1,
+                        }}
+                      >
+                        <Text style={{ color: selected ? theme.accent : theme.textPrimary, fontWeight: '700', fontSize: 13 }}>{m.label}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                {prefs.noiseMode === 'neural' ? (
+                  <Text style={{ color: neural.status === 'error' ? theme.warning : theme.textSecondary, fontSize: 11.5, marginTop: 6, lineHeight: 16 }}>
+                    {NEURAL_MODE_AVAILABLE ? neuralStatusText(neural.status, neural.detail, neural.loadMs) : NEURAL_MODE_HINT}
+                  </Text>
+                ) : (
+                  <Text style={{ color: theme.textSecondary, fontSize: 11.5, marginTop: 6 }}>«Авто» переключается между «Шумом» и «Голосом» по уровню фона.</Text>
+                )}
+              </View>
               <Row icon="ear-outline" title="Эхоподавление" hint="Убирает эхо динамика в микрофоне" value={prefs.echoCancellation} onChange={(v) => prefs.set({ echoCancellation: v })} />
               <Row icon="trending-up-outline" title="Автоусиление (AGC)" hint="Выравнивает громкость; голос может звучать «плоско»" value={prefs.autoGainControl} onChange={(v) => prefs.set({ autoGainControl: v })} />
               {web ? (

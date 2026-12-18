@@ -149,15 +149,21 @@ export async function joinCallRoom(opts: JoinOptions): Promise<CallRoomHandle> {
   // web/Windows: браузерный APM + voiceIsolation (Chromium; Safari/Firefox неизвестное ограничение игнорируют).
   // iOS/Android: Android отдаёт NS/AEC/AGC в WebRTC APM, iOS создаёт аудиотрек без ограничений,
   // но AVAudioSession mode=voiceChat включает системную обработку голоса.
-  const micConstraints = (p: typeof prefs) => ({
-    echoCancellation: p.echoCancellation,
-    noiseSuppression: effectiveNoiseSuppression(p),
-    autoGainControl: callFlag('agc1') || effectiveAgc(p, Platform.OS !== 'web'),
-    // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows:
-    // на телефонах WebRTC их не знает. ideal, а не exact: иначе моно-микрофон или 44.1 кГц дают OverconstrainedError.
-    ...(Platform.OS === 'web' ? { voiceIsolation: effectiveNoiseSuppression(p), channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 } } : null),
-    ...(p.micDeviceId ? { deviceId: p.micDeviceId } : null),
-  });
+  const micConstraints = (p: typeof prefs) => {
+    // «Нейросеть» на web: DeepFilterNet3 в обработчике микрофона заменяет встроенный шумодав браузера,
+    // иначе шум давится дважды и голос становится глуше. На телефонах нейромодели нет - APM остаётся.
+    const neuralWeb = Platform.OS === 'web' && p.noiseSuppression && p.noiseMode === 'neural';
+    const browserNs = effectiveNoiseSuppression(p) && !neuralWeb;
+    return {
+      echoCancellation: p.echoCancellation,
+      noiseSuppression: browserNs,
+      autoGainControl: callFlag('agc1') || effectiveAgc(p, Platform.OS !== 'web'),
+      // Расширенные ограничения (voiceIsolation, sampleRate, channelCount) — только web/Windows:
+      // на телефонах WebRTC их не знает. ideal, а не exact: иначе моно-микрофон или 44.1 кГц дают OverconstrainedError.
+      ...(Platform.OS === 'web' ? { voiceIsolation: browserNs, channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 } } : null),
+      ...(p.micDeviceId ? { deviceId: p.micDeviceId } : null),
+    };
+  };
   if (callFlag('lkdebug')) {
     try {
       const lk = require('livekit-client') as typeof import('livekit-client');

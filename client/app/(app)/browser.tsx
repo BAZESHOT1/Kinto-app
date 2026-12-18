@@ -1,0 +1,210 @@
+/**
+ * Встроенный браузер Kinto: обычная ссылка (url-кнопка бота, ссылка в тексте
+ * сообщения бота и т.п.) открывается внутри приложения, как в Telegram, а не
+ * выкидывает пользователя в системный браузер.
+ *
+ * Это НЕ мини-приложение: согласие, Hub-запуск и мост Kinto сюда не входят.
+ * Кадр тот же (WebView/iframe) с режимом browserMode: страница считается
+ * обычным сайтом сразу после загрузки, на нативе разрешена свободная
+ * http(s)-навигация. Сверху панель: назад по истории кадра, домен и адрес,
+ * «Открыть в браузере» и закрыть. Аппаратный «назад» идёт по истории WebView,
+ * а если её нет — закрывает окно.
+ *
+ * Веб: некоторые сайты (google.com и т.п.) запрещают встраивание
+ * (X-Frame-Options/CSP frame-ancestors). Если браузер не прислал onLoad,
+ * показываем дружелюбный экран «Открыть в новой вкладке» вместо ошибки;
+ * кнопка «Открыть в браузере» в панели доступна всегда.
+ */
+import React from 'react';
+import { ActivityIndicator, BackHandler, Linking, Platform, Pressable, Text, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
+import { MiniFrame, type MiniFrameControls, type MiniInit, type MiniRpcResult } from '../../src/components/mini/MiniFrame';
+import { useShellMetrics } from '../../src/components/AppShell';
+import { useTheme } from '../../src/theme/useTheme';
+
+/** Безопасный http(s)-адрес из параметра маршрута; '' для мусора и опасных схем. */
+function safeUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.href;
+  } catch {
+    return '';
+  }
+}
+
+/** Человеческий текст сбоя кадра в браузерном режиме (без страшных подробностей). */
+function errorText(reason: string | null): string {
+  if (!reason) return 'Не удалось открыть сайт.';
+  if (reason === 'blocked') return 'Сайт не разрешает открывать себя внутри другого приложения. Откройте его в браузере.';
+  if (reason === 'timeout') return 'Сайт не ответил вовремя. Проверьте соединение.';
+  if (reason === 'load') return 'Нет соединения с сайтом.';
+  if (reason === 'render_gone') return 'Не хватило памяти, чтобы показать сайт.';
+  if (reason.startsWith('http_')) return `Сайт ответил ошибкой ${reason.slice(5)}.`;
+  return 'Не удалось открыть сайт.';
+}
+
+/** init-заглушка: мост в браузерном режиме не инжектится, но тип кадра требует. */
+const NO_INIT: MiniInit = { ticket: null, declared: [], granted: [], denied: [] };
+
+export default function BrowserScreen() {
+  const params = useLocalSearchParams<{ url?: string }>();
+  const theme = useTheme();
+  const shell = useShellMetrics();
+  const url = safeUrl(String(params.url ?? ''));
+  const origin = React.useMemo(() => {
+    try { return new URL(url).origin; } catch { return ''; }
+  }, [url]);
+  // Native обновляет адрес по истории WebView; web историю чужого iframe не видит
+  // и остаётся на исходной ссылке.
+  const [currentUrl, setCurrentUrl] = React.useState(url);
+  React.useEffect(() => setCurrentUrl(url), [url]);
+  const host = React.useMemo(() => {
+    try { return new URL(currentUrl).host; } catch { return ''; }
+  }, [currentUrl]);
+  const controls = React.useRef<MiniFrameControls | null>(null);
+  const [mountKey, setMountKey] = React.useState(0);
+  const [ready, setReady] = React.useState(false);
+  const [failed, setFailed] = React.useState<string | null>(null);
+
+  const close = React.useCallback(() => {
+    if (router.canGoBack()) router.back();
+    else router.replace('/chats' as never);
+  }, []);
+
+  const openExternal = React.useCallback(() => {
+    if (!currentUrl) return;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.open(currentUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    void Linking.openURL(currentUrl).catch(() => undefined);
+  }, [currentUrl]);
+
+  const goBack = React.useCallback(() => {
+    // Native: история WebView (existing canGoBack control). Web историю iframe
+    // хосту не видно — кнопка ведёт себя как закрытие встроенного браузера.
+    if (Platform.OS !== 'web' && controls.current?.goBack()) return;
+    close();
+  }, [close]);
+
+  // Аппаратный «назад»: сначала история WebView, потом закрытие окна браузера.
+  React.useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (controls.current?.goBack()) return true;
+      close();
+      return true;
+    });
+    return () => sub.remove();
+  }, [close]);
+
+  const getInit = React.useCallback(async (): Promise<MiniInit> => NO_INIT, []);
+  const onCall = React.useCallback(async (): Promise<MiniRpcResult> => ({ ok: false, error: 'unknown_method' }), []);
+  const onLoaded = React.useCallback(() => {
+    setReady(true);
+    setFailed(null);
+  }, []);
+  const onError = React.useCallback((reason: string) => {
+    setReady(false);
+    setFailed(reason);
+  }, []);
+  const retry = React.useCallback(() => {
+    setReady(false);
+    setFailed(null);
+    setMountKey((k) => k + 1);
+  }, []);
+
+  const toolbar = (
+    <View
+      style={{
+        flexDirection: 'row', alignItems: 'center', gap: 6,
+        paddingHorizontal: 10, paddingVertical: 6,
+        borderBottomWidth: 1, borderBottomColor: theme.line,
+        backgroundColor: theme.surface,
+      }}
+    >
+      <Pressable onPress={goBack} accessibilityRole="button" accessibilityLabel="Назад" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}>
+        <Ionicons name="arrow-back" size={20} color={theme.textPrimary} />
+      </Pressable>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: theme.textPrimary, fontSize: 13, fontWeight: '700' }}>{host || 'Сайт'}</Text>
+        {currentUrl ? <Text numberOfLines={1} style={{ color: theme.textSecondary, fontSize: 10 }}>{currentUrl}</Text> : null}
+      </View>
+      <Pressable onPress={openExternal} disabled={!currentUrl} accessibilityRole="button" accessibilityLabel="Открыть в браузере" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: !currentUrl ? 0.3 : pressed ? 0.6 : 1 })}>
+        <Ionicons name="open-outline" size={20} color={theme.textPrimary} />
+      </Pressable>
+      <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}>
+        <Ionicons name="close" size={22} color={theme.textPrimary} />
+      </Pressable>
+    </View>
+  );
+
+  if (!url) {
+    return (
+      <View style={{ flex: 1, backgroundColor: theme.background }}>
+        {toolbar}
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 }}>
+          <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
+          <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>Некорректная ссылка</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>
+            Открыть можно только обычный http(s)-адрес.
+          </Text>
+          <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center' })}>
+            <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Закрыть</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.background }}>
+      {toolbar}
+      <View style={{ flex: 1, paddingBottom: shell.insets.bottom || 0 }}>
+        <MiniFrame
+          key={mountKey}
+          url={url}
+          origin={origin}
+          getInit={getInit}
+          onCall={onCall}
+          theme={theme.dark ? 'dark' : 'light'}
+          onClose={close}
+          onReady={onLoaded}
+          onPlainSite={onLoaded}
+          onLoadError={onError}
+          onUrlChange={setCurrentUrl}
+          controlsRef={controls}
+          browserMode
+        />
+        {failed ? (
+          <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }}>
+            <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
+            <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{host || 'Сайт'}</Text>
+            <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center', maxWidth: 340 }}>{errorText(failed)}</Text>
+            <Pressable onPress={openExternal} accessibilityRole="button" accessibilityLabel="Открыть в браузере" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
+              <Ionicons name="open-outline" size={17} color={theme.onAccent} />
+              <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Открыть в браузере</Text>
+            </Pressable>
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+              <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" style={({ pressed }) => ({ height: 44, paddingHorizontal: 20, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' })}>
+                <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Закрыть</Text>
+              </Pressable>
+              <Pressable onPress={retry} accessibilityRole="button" accessibilityLabel="Повторить загрузку" style={({ pressed }) => ({ height: 44, paddingHorizontal: 22, borderRadius: 22, backgroundColor: pressed ? theme.surfacePressed : theme.accent, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 })}>
+                <Ionicons name="refresh" size={17} color={theme.onAccent} />
+                <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Повторить</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : !ready ? (
+          <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }} pointerEvents="none">
+            <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
+            <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{host || 'Сайт'}</Text>
+            <ActivityIndicator color={theme.accent} />
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+}

@@ -1,6 +1,7 @@
 /**
- * Шумоподавление звонка: режимы «Шум» (агрессивно), «Голос» (бережно), «Выкл» и «Авто»,
- * который выбирает между ними по уровню фонового шума (RMS кадров микрофона).
+ * Шумоподавление звонка: режимы «Шум» (агрессивно), «Голос» (бережно), «Нейросеть»
+ * (DeepFilterNet3 на web, см. neuralDenoise.*), «Выкл» и «Авто», который выбирает между
+ * «Шумом» и «Голосом» по уровню фонового шума (RMS кадров микрофона).
  *
  * Здесь только чистые функции и общий индикатор:
  *  - web-цепочка WebAudio (noiseSuppression.web.ts) берёт режимы, фон и управляет гейтом;
@@ -11,7 +12,7 @@
  */
 import { create } from 'zustand';
 
-export type NoiseMode = 'auto' | 'noise' | 'voice' | 'off';
+export type NoiseMode = 'auto' | 'noise' | 'voice' | 'neural' | 'off';
 export type ActiveNoiseMode = Exclude<NoiseMode, 'auto'>;
 
 /** Фон тише этого RMS (16-битная шкала) — тихая комната: голос не давим зря. */
@@ -29,12 +30,13 @@ export function rms16(pcm: ArrayLike<number>): number {
 
 /**
  * Режим для «Авто»: шумный фон → «Шум», тихий → «Голос». Между порогами остаётся
- * предыдущий выбор, иначе режим дёргался бы на каждом кадре.
+ * предыдущий выбор, иначе режим дёргался бы на каждом кадре. «Нейросеть» авто не
+ * выбирает: это явный выбор пользователя (тяжёлая модель, не всегда доступна).
  */
 export function pickNoiseMode(ambientRms: number, prev: ActiveNoiseMode = 'noise'): ActiveNoiseMode {
   if (ambientRms >= NOISY_AMBIENT_RMS) return 'noise';
   if (ambientRms <= QUIET_AMBIENT_RMS) return 'voice';
-  return prev;
+  return prev === 'neural' ? 'noise' : prev;
 }
 
 export function resolveNoiseMode(requested: NoiseMode, ambientRms: number, prev: ActiveNoiseMode = 'noise'): ActiveNoiseMode {
@@ -299,10 +301,12 @@ export function createSpectralSuppressor(): SpectralSuppressor {
 }
 
 /**
- * Шумовой гейт для PCM 16 кГц: срез гула ниже ~120 Гц, адаптивный фон, а в режиме «Шум» —
- * спектральный шумодав (см. createSpectralSuppressor). Не нейросеть, но честно убирает фон
- * между словами и стационарный шум там, где нет встроенного WebRTC-шумодава (kMesh-путь).
- * «Голос» пропускает звук почти как есть (только срез низа), «Выкл» ничего не делает.
+ * Шумовой гейт для PCM 16 кГц: срез гула ниже ~120 Гц, адаптивный фон, а в режимах «Шум»
+ * и «Нейросеть» — спектральный шумодав (см. createSpectralSuppressor). Не нейросеть, но
+ * честно убирает фон между словами и стационарный шум там, где нет встроенного
+ * WebRTC-шумодава (kMesh-путь). «Нейросеть» на kMesh означает лучший доступный шумодав:
+ * DeepFilterNet здесь не запустить, поэтому работает спектральный. «Голос» пропускает звук
+ * почти как есть (только срез низа), «Выкл» ничего не делает.
  */
 export function createNoiseGate(getMode: () => NoiseMode, sampleRate = 16000) {
   const floor = createAmbientFloor();

@@ -32,7 +32,7 @@
 /* v7: /admin (отдельный админ-SPA) исключён из перехвата: его HTML нельзя
  * канонизировать в кэш оболочки '/index.html', иначе офлайн/не-200 старт
  * отдаст админку вместо клиента (как было с father-app/wallet-app). */
-const CACHE_VERSION = 22;
+const CACHE_VERSION = 23;
 const CACHE_NAME = 'klinto-shell-v' + CACHE_VERSION;
 
 /** Минимальная оболочка для офлайн-старта (без API и пользовательских данных). */

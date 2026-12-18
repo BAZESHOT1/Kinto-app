@@ -9,7 +9,7 @@ import type { NoiseMode } from './noiseControl';
 import { noiseSuppressionOn } from './noiseControl';
 
 export type AudioPrefs = {
-  /** Режим шумоподавления: «Авто» (по уровню фона), «Шум», «Голос», «Выкл». */
+  /** Режим шумоподавления: «Авто» (по уровню фона), «Шум», «Голос», «Нейросеть», «Выкл». */
   noiseMode: NoiseMode;
   noiseSuppression: boolean;
   echoCancellation: boolean;
@@ -79,7 +79,7 @@ void Promise.resolve(kv.get(KEY))
     try {
       const parsed = JSON.parse(raw) as Partial<AudioPrefs>;
       const patch: Partial<AudioPrefs> = {};
-      if (parsed.noiseMode === 'auto' || parsed.noiseMode === 'noise' || parsed.noiseMode === 'voice' || parsed.noiseMode === 'off') patch.noiseMode = parsed.noiseMode;
+      if (parsed.noiseMode === 'auto' || parsed.noiseMode === 'noise' || parsed.noiseMode === 'voice' || parsed.noiseMode === 'neural' || parsed.noiseMode === 'off') patch.noiseMode = parsed.noiseMode;
       if (typeof parsed.noiseSuppression === 'boolean') patch.noiseSuppression = parsed.noiseSuppression;
       if (typeof parsed.echoCancellation === 'boolean') patch.echoCancellation = parsed.echoCancellation;
       if (typeof parsed.autoGainControl === 'boolean') patch.autoGainControl = parsed.autoGainControl;
