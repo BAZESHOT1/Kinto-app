@@ -22,8 +22,19 @@ interface FeedSnapshot {
   posts?: unknown[];
 }
 
-/** Первая страница из syncKv; null — снимка нет или он пуст/битый. */
-export function getCachedFeedPage(): FeedPage | null {
+/** Снимок первой страницы и время, когда он был сохранён. */
+export interface CachedFeedSnapshot {
+  page: FeedPage;
+  /**
+   * Мс эпохи сохранения (0 у старых/битых снимков). Идёт в
+   * initialDataUpdatedAt: свежий снимок react-query не считает протухшим,
+   * поэтому открытие «Ленты» не запускает сеть на первом кадре.
+   */
+  at: number;
+}
+
+/** Первая страница из syncKv вместе со временем снимка; null — нет или битый. */
+export function getCachedFeedSnapshot(): CachedFeedSnapshot | null {
   try {
     const raw = syncKv.getJSON<FeedSnapshot>(FEED_CACHE_KEY);
     if (!raw || !Array.isArray(raw.posts)) return null;
@@ -34,10 +45,19 @@ export function getCachedFeedPage(): FeedPage | null {
     }
     if (!posts.length) return null;
     const nextCursor = typeof raw.nextCursor === 'string' && raw.nextCursor ? raw.nextCursor : undefined;
-    return { posts, ...(nextCursor ? { nextCursor } : {}) };
+    // Снимок «из будущего» (сбитые часы) не должен считаться свежим вечно.
+    const at = typeof raw.at === 'number' && Number.isFinite(raw.at) && raw.at > 0
+      ? Math.min(raw.at, Date.now())
+      : 0;
+    return { page: { posts, ...(nextCursor ? { nextCursor } : {}) }, at };
   } catch {
     return null;
   }
+}
+
+/** Первая страница из syncKv; null — снимка нет или он пуст/битый. */
+export function getCachedFeedPage(): FeedPage | null {
+  return getCachedFeedSnapshot()?.page ?? null;
 }
 
 /** Сохранить первую страницу ленты (вызывает экран после успешного ответа). */

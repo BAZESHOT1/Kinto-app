@@ -30,6 +30,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Gesture, GestureDetector, type GestureType } from 'react-native-gesture-handler';
 import { router } from 'expo-router';
 import { useLayoutInsets } from '../../src/theme/useLayoutInsets';
+import { useShellMetrics } from '../../src/components/AppShell';
 import { CONTENT_BOTTOM_PAD, listBottomReserve } from '../../src/theme/layout';
 import { useQueryClient } from '@tanstack/react-query';
 import { MotiView } from 'moti';
@@ -101,7 +102,7 @@ import { prefetchTopChats } from '../../src/storage/messages';
 import { motion } from '../../src/theme/motion';
 import { useHaptics } from '../../src/components/useHaptics';
 import { useStore } from '../../src/state/useStore';
-import { invalidateMeshCache } from '../../src/modules/meshHttp';
+import { invalidateMeshCache, meshHttpAvailable } from '../../src/modules/meshHttp';
 import { onKmeshFeed, onKmeshHistory } from '../../src/kmesh/v1/events';
 import { requestKmeshFeed, requestKmeshHistory } from '../../src/kmesh/v1/runtime';
 import { crc16 } from '../../src/kmesh/v1/protocol';
@@ -661,8 +662,8 @@ function SwipeChatRow(props: {
   muted: boolean;
   /** Строка блока закреплённых: подложка блока в ChatRow. */
   pinnedBlock?: boolean;
-  /** Открепить чат (кнопка в строке; сам колбэк даёт тактильный отклик). */
-  onUnpin?: () => void;
+  /** Строка блока закреплённых: справа статичный маркер булавки (не кнопка). */
+  pinnedMarker?: boolean;
   open: boolean;
   onOpenChange: (id: string | null) => void;
   onTogglePin: () => void;
@@ -679,7 +680,7 @@ function SwipeChatRow(props: {
   /** Свайп завершён (release/terminate). */
   onSwipeEnd?: () => void;
 }) {
-  const { chat, title, myUsername, unread, pinned, muted, pinnedBlock, onUnpin, open, onOpenChange, onTogglePin, onToggleMute, onMarkRead, onArchive, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
+  const { chat, title, myUsername, unread, pinned, muted, pinnedBlock, pinnedMarker, open, onOpenChange, onTogglePin, onToggleMute, onMarkRead, onArchive, onDelete, onOpen, onMenu, onSwipeStart, onSwipeEnd } = props;
   const theme = useTheme();
   const haptics = useHaptics();
   const reduced = useEffectiveReduceMotion();
@@ -1129,7 +1130,7 @@ function SwipeChatRow(props: {
                       style={[pinGlowStyle, styles.swipePinGlow, { backgroundColor: theme.accent }]}
                     />
                     <Reanimated.View style={pinIconStyle}>
-                      <Ionicons name={pinned ? 'pin-outline' : 'pin'} size={18} color={theme.accent} />
+                      <Ionicons name="pin" size={18} color={theme.accent} style={styles.pinTilt} />
                     </Reanimated.View>
                     <Text
                       numberOfLines={1}
@@ -1242,7 +1243,7 @@ function SwipeChatRow(props: {
             pinned={pinned}
             muted={muted}
             pinnedBlock={pinnedBlock}
-            onUnpin={onUnpin}
+            pinnedMarker={pinnedMarker}
             onOpen={handleRowPress}
             onMenu={onMenu}
             swipeGesture={panGesture}
@@ -1257,13 +1258,21 @@ function SwipeChatRow(props: {
 
 /**
  * Заголовок блока закреплённых: маленькая uppercase-подпись вторичным цветом.
- * Блок - не карточка: полупрозрачная полоса (pinnedSurface) и мягкий разделитель
- * в подвале; строки внутри - обычный ChatRow с подложкой и кнопкой открепления.
+ * Блок - не карточка: полупрозрачная полоса (pinnedSurface), продолженная вверх
+ * под шапку; строки внутри - обычный ChatRow с подложкой и статичным маркером
+ * закрепления. Разделителя с обычным списком нет - только полоса и радиусы.
  */
 function PinnedSectionHeader({ theme, count }: { theme: ReturnType<typeof useTheme>; count: number }) {
+  const surface = pinnedSurface(theme.dark);
   return (
-    <View style={[styles.pinnedHeader, { backgroundColor: pinnedSurface(theme.dark) }]}>
-      <Ionicons name="pin" size={11} color={theme.textSecondary} />
+    <View style={[styles.pinnedHeader, { backgroundColor: surface }]}>
+      {/* Продолжение полосы вверх под прозрачную шапку: без него между шапкой
+          и блоком оставались полосы фона. Абсолютное и высокое с запасом:
+          лишнее уходит за верх экрана, а полоса доходит до y=0 при любой
+          высоте шапки (в т.ч. когда она автоскрыта) и в широкой раскладке.
+          Высота строки не меняется. */}
+      <View pointerEvents="none" style={[styles.pinnedHeaderTop, { backgroundColor: surface }]} />
+      <Ionicons name="pin" size={11} color={theme.textSecondary} style={styles.pinTilt} />
       <Text style={[styles.pinnedHeaderLabel, { color: theme.textSecondary }]}>Закреплённые</Text>
       <View style={[styles.pinnedHeaderCount, { backgroundColor: theme.surfacePressed }]}>
         <Text style={{ color: theme.textSecondary, fontSize: 10, fontWeight: '800' }}>{count}</Text>
@@ -1272,13 +1281,10 @@ function PinnedSectionHeader({ theme, count }: { theme: ReturnType<typeof useThe
   );
 }
 
-/** Подвал блока: закрывает подложку нижними радиусами и отделяет её от списка. */
+/** Подвал блока: закрывает подложку нижними радиусами. Без линии-разделителя:
+ *  граница с обычным списком читается только по полосе и радиусам. */
 function PinnedSectionFooter({ theme }: { theme: ReturnType<typeof useTheme> }) {
-  return (
-    <View style={[styles.pinnedFooter, { backgroundColor: pinnedSurface(theme.dark) }]}>
-      <View style={[styles.pinnedFooterLine, { backgroundColor: theme.line }]} />
-    </View>
-  );
+  return <View style={[styles.pinnedFooter, { backgroundColor: pinnedSurface(theme.dark) }]} />;
 }
 
 /** «Ещё N» / «Свернуть»: разворачивает блок, когда закреплённых больше лимита. */
@@ -1331,6 +1337,9 @@ export function ChatsList() {
   const haptics = useHaptics();
   const reduced = useEffectiveReduceMotion();
   const insets = useLayoutInsets();
+  // Верхний отступ оболочки: список тянется до края экрана, а первый ряд
+  // остаётся на месте за счёт paddingTop контента (см. listPane ниже).
+  const shell = useShellMetrics();
   // Нужен и прогреву ключей выше, и черновикам/поиску ниже — держим подписку
   // в одном месте в начале экрана.
   const transportOnline = useStore((s) => s.transportOnline);
@@ -2967,14 +2976,20 @@ export function ChatsList() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      // Без интернета обновляем через kMesh: шлюз кластера отдаёт свежие сообщения (лента),
-      // HTTP-запросы не делаем — они только ждут таймаут и показывают ошибку.
-      if (!useStore.getState().transportOnline) {
+      // Подпись «через kMesh» — только когда mesh-путь реально есть: нет
+      // интернет-транспорта, подключён модуль (то же условие, что у req) и
+      // доступен туннель. Подключённый модуль сам по себе не повод говорить,
+      // что обновление идёт по радио.
+      const transport = useStore.getState();
+      if (!transport.transportOnline && transport.transportModule && meshHttpAvailable()) {
         setMeshRefreshing(true);
-        // Обновление по просьбе пользователя: по радио идут пять последних чатов, прочие остаются сохранёнными.
-        invalidateMeshCache();
-        await chats.refetch().catch(() => undefined);
-        setMeshRefreshing(false);
+        try {
+          // Обновление по просьбе пользователя: по радио идут пять последних чатов, прочие остаются сохранёнными.
+          invalidateMeshCache();
+          await chats.refetch().catch(() => undefined);
+        } finally {
+          setMeshRefreshing(false);
+        }
         return;
       }
       await Promise.allSettled([
@@ -3037,9 +3052,10 @@ export function ChatsList() {
                 return <PinnedSectionFooter theme={theme} />;
               }
               const chat = item.chat;
-              // Кнопка открепления - только у строк блока закреплённых и только
-              // вне мультивыбора (там тап по строке отмечает чат).
-              const onUnpin = item.pinnedBlock && !selecting ? () => togglePin(chat.id) : undefined;
+              // Справа у строк блока закреплённых - статичный маркер булавки:
+              // он больше не открепляет чат по тапу (открепление - свайп/меню).
+              // В мультивыборе маркера нет: место занимает чекбокс.
+              const pinnedMarker = Boolean(item.pinnedBlock) && !selecting;
               const content = wide || selecting ? (
                 <View style={styles.staticRow}>
                   <ChatRow
@@ -3052,7 +3068,7 @@ export function ChatsList() {
                     selecting={selecting}
                     selected={selected.has(chat.id)}
                     pinnedBlock={item.pinnedBlock}
-                    onUnpin={onUnpin}
+                    pinnedMarker={pinnedMarker}
                     onToggleSelect={() => toggleSelect(chat.id)}
                     onMenu={(frame) => openChatMenu(chat, frame)}
                     onOpen={() => {
@@ -3071,7 +3087,7 @@ export function ChatsList() {
                   muted={mutedSet.has(chat.id)}
                   open={openRowId === chat.id}
                   pinnedBlock={item.pinnedBlock}
-                  onUnpin={onUnpin}
+                  pinnedMarker={pinnedMarker}
                   onOpenChange={setOpenRowId}
                   onTogglePin={() => togglePin(chat.id)}
                   onToggleMute={() => toggleMuted(chat.id)}
@@ -3314,7 +3330,7 @@ export function ChatsList() {
           </Pressable>
         </View>
       ) : null}
-      {meshRefreshing && !search.trim() ? (
+      {meshRefreshing && !transportOnline && !search.trim() ? (
         <MotiView
           from={{ opacity: 0, translateY: -6 }}
           animate={{ opacity: 1, translateY: 0 }}
@@ -3351,7 +3367,11 @@ export function ChatsList() {
         // Список поднимается под прозрачную шапку: отрицательный marginTop
         // компенсирует её высоту, а paddingTop контента возвращает первый ряд
         // на прежнее место (при скролле строки видны под шапкой).
-        <View style={[styles.listPane, topChromeH > 0 ? { marginTop: -topChromeH } : null]}>
+        // Второй marginTop — отступ оболочки: viewport списка доходит до края
+        // экрана (строки уходят под статус-бар, а не обрываются на рамке
+        // контентной колонки). Первый ряд при этом не двигается: тот же отступ
+        // возвращается в paddingTop контента ниже.
+        <View style={[styles.listPane, { marginTop: -(topChromeH + shell.paddingTop) }]}>
           <FlashList
             ref={chatsListRef}
             data={chatRows}
@@ -3363,7 +3383,7 @@ export function ChatsList() {
             onRefresh={() => void refreshAll()}
             refreshing={refreshing}
             // Спиннер pull-to-refresh — ниже прозрачной шапки, а не под ней.
-            progressViewOffset={topChromeH}
+            progressViewOffset={topChromeH + shell.paddingTop}
             onScrollBeginDrag={() => {
               if (!swipingRef.current) setOpenRowId(null);
             }}
@@ -3380,7 +3400,7 @@ export function ChatsList() {
             // пересобрать всё поддерево вместо смены пропсов.
             getItemType={(r) => r.kind}
             contentContainerStyle={{
-              paddingTop: topChromeH,
+              paddingTop: topChromeH + shell.paddingTop,
               // Док плавающий. ПК — прежний резерв из layout-токенов (inset+108).
               // Телефон: док закрывает inset+76 (64 высота + 12 зазор), поэтому
               // только здесь inset+92 — запас 16px; общий listBottomReserve не трогаем.
@@ -4406,7 +4426,7 @@ export function ChatRow({
   onToggleSelect,
   onMenu,
   onOpen,
-  onUnpin,
+  pinnedMarker,
   swipeGesture,
 }: {
   chat: Chat;
@@ -4426,11 +4446,11 @@ export function ChatRow({
   onMenu?: (frame?: OverlayFrame) => void;
   onOpen: () => void;
   /**
-   * Открепить чат: рисует кнопку-булавку с перечёркиванием справа. Колбэк сам
-   * даёт тактильный отклик (togglePin в ChatsList). Кнопка живёт ВНЕ
-   * GestureDetector строки, поэтому её тап не открывает чат.
+   * Строка блока закреплённых: рисует справа статичный маркер закрепления
+   * (перечёркнутая булавка). Это индикатор, а не кнопка: он не принимает тапы,
+   * скрыт от скринридеров, а открепление живёт в свайпе и меню чата.
    */
-  onUnpin?: () => void;
+  pinnedMarker?: boolean;
   /**
    * Пан-жест свайпа родителя (SwipeChatRow): тап/лонгпресс строки объявляются
    * simultaneous с ним, иначе внутренний распознаватель блокировал бы начало
@@ -4686,8 +4706,8 @@ export function ChatRow({
                 // Компактно только на мобильном: 54px аватар + 2×7 padding = 68px строка
                 // (было 74px при minHeight 74 и paddingVertical 10 из styles.row).
                 ...(mobileCompact ? { paddingVertical: 7, minHeight: 68 } : null),
-                // Место под кнопку открепления (30px + отступы) в блоке закреплённых.
-                ...(onUnpin ? { paddingRight: 46 } : null),
+                // Место под статичный маркер закрепления (30px + отступы) в блоке закреплённых.
+                ...(pinnedMarker ? { paddingRight: 46 } : null),
                 ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : null),
               },
             ]}
@@ -4856,46 +4876,46 @@ export function ChatRow({
                 </Text>
               </View>
             ) : null}
-            {/* В блоке закреплённых булавку заменяет кнопка открепления справа. */}
-            {pinned && !onUnpin ? <Ionicons name="pin" size={15} color={theme.textSecondary} /> : null}
+            {/* В блоке закреплённых булавку заменяет статичный маркер справа. */}
+            {pinned && !pinnedMarker ? (
+              <Ionicons name="pin" size={15} color={theme.textSecondary} style={styles.pinTilt} />
+            ) : null}
           </View>
         </View>
       </View>
       {/* Волосяная линия между строками: на мобильном — отступ от левого края аватарки
           (padding 12 + аватарка 54 + gap 12 = 78; в мультивыборе аватарку сдвигает
-          чекбокс 22 + gap 12 → 112). На ПК left остаётся базовым (78) из rowDivider. */}
-      <View
-        pointerEvents="none"
-        style={[
-          styles.rowDivider,
-          { backgroundColor: theme.line },
-          ...(mobileCompact ? [{ left: selecting ? 112 : 78 }] : []),
-        ]}
-      />
+          чекбокс 22 + gap 12 → 112). На ПК left остаётся базовым (78) из rowDivider.
+          В блоке закреплённых линий нет: блок отделён только полосой и радиусами. */}
+      {pinnedBlock ? null : (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.rowDivider,
+            { backgroundColor: theme.line },
+            ...(mobileCompact ? [{ left: selecting ? 112 : 78 }] : []),
+          ]}
+        />
+      )}
           </View>
         </GestureDetector>
       )}
     </Pressable>
-    {/* Кнопка открепления - сосед доступного Pressable строки и GestureDetector:
-        её тап не попадает в тап-жест строки и не открывает чат. Абсолютная
-        позиция справа по центру; место под неё зарезервировано paddingRight
-        строки (onUnpin выше). */}
-    {onUnpin ? (
-      <View pointerEvents="box-none" style={styles.unpinHost}>
-        <Pressable
-          onPress={onUnpin}
-          accessibilityRole="button"
-          accessibilityLabel={`Открепить чат ${title}`}
-          accessibilityHint="Убирает чат из блока закреплённых"
-          hitSlop={8}
-          style={({ pressed }) => [
-            styles.unpinButton,
-            { backgroundColor: pressed ? theme.surfacePressed : 'transparent' },
-          ]}
-        >
-          <Ionicons name="pin-outline" size={15} color={theme.textSecondary} />
-          <View pointerEvents="none" style={[styles.unpinSlash, { backgroundColor: theme.textSecondary }]} />
-        </Pressable>
+    {/* Статичный маркер закрепления - сосед доступного Pressable строки.
+        Это индикатор, а не действие: тапы не принимает (pointerEvents none),
+        скрыт от скринридеров; место под него зарезервировано paddingRight
+        строки (pinnedMarker выше). Открепление - свайп или меню чата. */}
+    {pinnedMarker ? (
+      <View
+        pointerEvents="none"
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        style={styles.pinMarkerHost}
+      >
+        <View style={styles.pinMarker}>
+          <Ionicons name="pin" size={15} color={theme.textSecondary} style={styles.pinTilt} />
+          <View style={[styles.pinMarkerSlash, { backgroundColor: theme.textSecondary }]} />
+        </View>
       </View>
     ) : null}
     </View>
@@ -5435,10 +5455,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 10,
     paddingBottom: 4,
-    marginTop: 4,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    // Якорь для продолжения полосы вверх (pinnedHeaderTop).
+    position: 'relative',
   },
+  // Продолжение полосы блока вверх под шапку: выше любой шапки, лишнее
+  // обрезается краем экрана. Полоса доходит до y=0 без разрывов.
+  pinnedHeaderTop: { position: 'absolute', left: 0, right: 0, bottom: '100%', height: 900 },
   pinnedHeaderLabel: {
     fontSize: 11,
     fontWeight: '800',
@@ -5466,12 +5488,12 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     borderBottomLeftRadius: 14,
     borderBottomRightRadius: 14,
-    justifyContent: 'center',
   },
-  pinnedFooterLine: { height: StyleSheet.hairlineWidth, marginHorizontal: 12 },
-  // Кнопка открепления: не перехватывает тапы вне своего сквиркла (box-none
-  // на хосте), тач-цель 30 + hitSlop 8 ≈ 46.
-  unpinHost: {
+  // Единый наклон булавки Telegram: залитый pin под 45°.
+  pinTilt: { transform: [{ rotate: '45deg' }] },
+  // Статичный маркер закрепления: не перехватывает тапы (pointerEvents none на
+  // хосте), тач-цель больше не нужна, ширина сохранена под paddingRight строки.
+  pinMarkerHost: {
     position: 'absolute',
     right: 0,
     top: 0,
@@ -5480,9 +5502,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  unpinButton: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
-  // Перечёркнутая булавка: диагональная черта поверх pin-outline.
-  unpinSlash: { position: 'absolute', width: 17, height: 1.5, borderRadius: 1, transform: [{ rotate: '-45deg' }] },
+  pinMarker: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  // Перечёркнутая булавка: диагональная черта поверх наклонённого pin.
+  pinMarkerSlash: { position: 'absolute', width: 17, height: 1.5, borderRadius: 1, transform: [{ rotate: '-45deg' }] },
 });
 
 /** Маршрут /chats: на телефоне — список, на ПК список уже в левой панели, справа заглушка. */

@@ -49,7 +49,11 @@
  * спросит заново, как и любой первый запуск на устройстве.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, Animated, BackHandler, Keyboard, Linking, Modal, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, Keyboard, Linking, Modal, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
+// Reanimated (не RN Animated): пружины сворачивания/разворачивания кадра и дока
+// считаются на UI-потоке, а сам кадр WebView/iframe остаётся смонтированным -
+// анимируется только обёртка, поэтому keep-alive не теряется.
+import Animated, { Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import { router, usePathname } from 'expo-router';
 import * as api from '../../data/api';
@@ -66,10 +70,11 @@ import { getMiniLaunchCacheEntry, recordMiniLaunchCache } from '../../state/mini
 import { getMiniConsentRecord, miniConsentGateSatisfied, recordMiniConsentAllow } from '../../state/miniConsentGate';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { useIsWide } from '../../theme/useIsWide';
-import { useReducedMotion } from '../useReducedMotion';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../Glass';
 import { MOBILE_CAPSULE_HEIGHT } from '../AppNavbar';
 import { useChatSearchActive } from '../../state/chatSearchState';
+import { setBrowserPill, useBrowserPill } from './browserPill';
 
 export interface MiniAppDesc {
   id: string;
@@ -99,6 +104,14 @@ function poolKeyOf(e: MiniAppDesc): string {
 const MAX_POOLED = 3;
 /** Сколько свёрнутых приложений показывает док. */
 const MAX_DOCKED = 3;
+
+/**
+ * Пружины сворачивания/разворачивания: слегка недодемпфированные (ζ≈0.78–0.80) —
+ * движение «инертное», с одним мягким доводом и без раскачки. Тот же диапазон
+ * (damping 20–24, stiffness 180–220, mass 0.9–1) у браузера и звонка.
+ */
+const FRAME_SPRING = { damping: 22, stiffness: 200, mass: 0.95 };
+const DOCK_SPRING = { damping: 20, stiffness: 220, mass: 0.9 };
 
 interface PoolState {
   entries: MiniAppDesc[];
@@ -382,7 +395,9 @@ export function clearMiniPool() {
  */
 export function MiniAppHost() {
   const s = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  React.useEffect(() => () => clearMiniPool(), []);
+  // Размонтирование хоста (logout) уносит и пул, и пилюлю свёрнутого браузера:
+  // после смены аккаунта чужой адрес не должен висеть в доке.
+  React.useEffect(() => () => { clearMiniPool(); setBrowserPill(null); }, []);
   return (
     <View
       pointerEvents="box-none"
@@ -393,7 +408,7 @@ export function MiniAppHost() {
       {s.entries.map((e) => {
         const key = poolKeyOf(e);
         return (
-          <MiniSlot key={key} active={s.activeId === key}>
+          <MiniSlot key={key} active={s.activeId === key} minimized={s.minimized.includes(key)}>
             <ErrorBoundary zone="mini" compact>
               <MiniEntry desc={e} active={s.activeId === key} />
             </ErrorBoundary>
@@ -411,9 +426,57 @@ export function MiniAppHost() {
  * порядке табуляции и в дереве доступности, а его фокус удерживается в контейнере,
  * который React Navigation помечает aria-hidden (Chrome: «Blocked aria-hidden on
  * an element because its descendant retained focus»). Перед скрытием снимаем фокус.
+ *
+ * Сворачивание/разворачивание анимирует только обёртку (Reanimated-пружина):
+ * кадр при этом не перемонтируется. В док кадр «улетает» уменьшением и сдвигом
+ * к нижней пилюле, из дока — вырастает обратно; скрытие системным «назад»
+ * (keep-alive без строки в доке) остаётся простым затуханием.
  */
-function MiniSlot({ active, children }: { active: boolean; children: React.ReactNode }) {
+function MiniSlot({ active, minimized, children }: { active: boolean; minimized: boolean; children: React.ReactNode }) {
   const ref = React.useRef<View | null>(null);
+  const reduced = useEffectiveReduceMotion();
+  const { width, height } = useWindowDimensions();
+  const shell = useShellMetrics();
+  // Куда летит кадр: центр нижней полосы дока. Точная высота дока зависит от навбара
+  // и числа строк, но кадр гаснет к ~70% пружины, поэтому промах кромки не виден.
+  const anchorX = width / 2;
+  const anchorY = height - (shell.insets.bottom || 0) - 64;
+  const progress = useSharedValue(active ? 0 : 1);
+  const fly = useSharedValue(active ? 0 : minimized ? 1 : 0);
+  const wasMinimized = React.useRef(minimized);
+
+  React.useEffect(() => {
+    if (active) {
+      // Возврат из дока: кадр вырастает из пилюли, а не просто проявляется.
+      if (wasMinimized.current) fly.value = 1;
+      if (reduced) {
+        progress.value = 0;
+        fly.value = 0;
+      } else {
+        progress.value = withSpring(0, FRAME_SPRING, (finished) => {
+          if (finished) fly.value = 0;
+        });
+      }
+    } else {
+      fly.value = minimized ? 1 : 0;
+      progress.value = reduced ? 1 : withSpring(1, FRAME_SPRING);
+    }
+    wasMinimized.current = minimized;
+  }, [active, minimized, reduced, progress, fly]);
+
+  const animStyle = useAnimatedStyle(() => {
+    const p = progress.value;
+    const k = p * fly.value;
+    return {
+      opacity: interpolate(p, [0, 1], [1, 0], Extrapolation.CLAMP),
+      transform: [
+        { translateX: (anchorX - width / 2) * k },
+        { translateY: (anchorY - height / 2) * k },
+        { scale: interpolate(k, [0, 1], [1, 0.14], Extrapolation.CLAMP) },
+      ],
+    };
+  });
+
   React.useEffect(() => {
     if (Platform.OS !== 'web') return undefined;
     const node = ref.current as unknown as HTMLElement | null;
@@ -428,14 +491,13 @@ function MiniSlot({ active, children }: { active: boolean; children: React.React
     return () => node.removeAttribute('inert');
   }, [active]);
   return (
-    <View
+    <Animated.View
       ref={ref}
-      style={active
-        ? { flex: 1 }
-        : { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0, pointerEvents: 'none' }}
+      pointerEvents={active ? 'auto' : 'none'}
+      style={[{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }, animStyle]}
     >
       {children}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -456,17 +518,24 @@ function dockAllowed(pathname: string): boolean {
  * Каждая строка — иконка, имя, кнопка × (полная выгрузка). Тап по строке возвращает
  * тот же смонтированный кадр (без перезагрузки). Максимум MAX_DOCKED строк;
  * четвёртое приложение вытесняет самое старое с тостом (см. activateMiniApp).
+ *
+ * Первой строкой сюда же попадает свёрнутый встроенный браузер (browserPill):
+ * его кадр живёт в маршруте /browser и при сворачивании размонтируется, поэтому
+ * пилюля хранит адрес и разворот открывает браузер заново (см. browserPill.ts).
+ * Появление/исчезновение строки даёт капсуле лёгкий пружинный толчок, а весь док
+ * въезжает и выезжает пружиной вместо прежнего 180-мс тайминга.
  */
 function MiniDock({ state }: { state: PoolState }) {
   const theme = useTheme();
   const shell = useShellMetrics();
   const pathname = usePathname() ?? '';
   const wide = useIsWide();
-  const reduced = useReducedMotion();
+  const reduced = useEffectiveReduceMotion();
   const { width: windowWidth } = useWindowDimensions();
   const insets = shell.insets;
   const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
   const searchActive = useChatSearchActive();
+  const browserPill = useBrowserPill();
   const [keyboardOpen, setKeyboardOpen] = React.useState(false);
 
   React.useEffect(() => {
@@ -489,22 +558,46 @@ function MiniDock({ state }: { state: PoolState }) {
       seenIds.add(e.id);
       return true;
     });
-  const visible = items.length > 0 && state.activeId === null && dockAllowed(pathname) && !keyboardOpen && !searchActive;
+  const count = items.length + (browserPill ? 1 : 0);
+  // В диалоге док Mini скрыт композером, но пилюля браузера нужна сразу после
+  // сворачивания ссылки из чата: показываем её одну над полем ввода.
+  const inChat = pathname.startsWith('/chat/');
+  const browserOnlyInChat = inChat && Boolean(browserPill) && items.length === 0 && state.activeId === null;
+  const visible = count > 0 && state.activeId === null && (dockAllowed(pathname) || browserOnlyInChat) && !keyboardOpen && !searchActive;
 
-  const anim = React.useRef(new Animated.Value(0)).current;
+  const anim = useSharedValue(0);
+  const bounce = useSharedValue(1);
   const [mounted, setMounted] = React.useState(false);
   React.useEffect(() => {
     if (visible) setMounted(true);
-    const animation = Animated.timing(anim, {
-      toValue: visible ? 1 : 0,
-      duration: reduced ? 0 : 180,
-      useNativeDriver: Platform.OS !== 'web',
+    if (reduced) {
+      anim.value = visible ? 1 : 0;
+      if (!visible) setMounted(false);
+      return;
+    }
+    anim.value = withSpring(visible ? 1 : 0, DOCK_SPRING, (finished) => {
+      if (finished && !visible) runOnJS(setMounted)(false);
     });
-    animation.start(({ finished }) => {
-      if (finished && !visible) setMounted(false);
-    });
-    return () => animation.stop();
   }, [visible, reduced, anim]);
+
+  // Добавили/убрали строку (мини свернулось, браузер свёрнут/развёрнут/закрыт):
+  // капсула коротко сжимается и пружиной возвращается — «слегка пружинный» отклик.
+  const prevCount = React.useRef(count);
+  React.useEffect(() => {
+    if (prevCount.current === count) return;
+    prevCount.current = count;
+    if (reduced) return;
+    bounce.value = 0.94;
+    bounce.value = withSpring(1, DOCK_SPRING);
+  }, [count, reduced, bounce]);
+
+  const dockStyle = useAnimatedStyle(() => ({
+    opacity: anim.value,
+    transform: [
+      { translateY: interpolate(anim.value, [0, 1], [14, 0], Extrapolation.CLAMP) },
+      { scale: bounce.value },
+    ],
+  }));
 
   if (!mounted) return null;
 
@@ -525,8 +618,10 @@ function MiniDock({ state }: { state: PoolState }) {
   const bottom = wide
     ? (insets.bottom || 0) + 20
     : (insets.bottom || 0) + (navbarVisible ? 6 + MOBILE_CAPSULE_HEIGHT + 8 : 16);
+  // Над композером диалога: поле ввода ~73px + зазор. Клавиатура открыта → док скрыт.
+  const composerLift = browserOnlyInChat ? 66 : 0;
+  const dockBottom = bottom + composerLift;
   const dockWidth = Math.max(160, Math.min(320, windowWidth - 32 - (insets.left || 0) - (insets.right || 0)));
-  const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [14, 0] });
 
   const open = (key: string) => {
     const entry = state.entries.find((e) => poolKeyOf(e) === key);
@@ -542,13 +637,22 @@ function MiniDock({ state }: { state: PoolState }) {
     router.push({ pathname: '/mini-app', params: miniRouteParams(entry) } as never);
   };
 
+  /** Развернуть браузер: тот же адрес, но новая страница (кадр маршрута не сохранялся). */
+  const openBrowser = () => {
+    if (!browserPill) return;
+    const target = browserPill.url;
+    setBrowserPill(null);
+    // restore=1: экран браузера проигрывает пружину разворота из пилюли.
+    router.push({ pathname: '/browser', params: { url: target, restore: '1' } } as never);
+  };
+
   return (
     <Animated.View
       pointerEvents={visible ? 'box-none' : 'none'}
-      style={{
-        position: 'absolute', left: 0, right: 0, bottom, alignItems: 'center', zIndex: 40,
-        opacity: anim, transform: [{ translateY }],
-      }}
+      style={[
+        { position: 'absolute', left: 0, right: 0, bottom: dockBottom, alignItems: 'center', zIndex: 40 },
+        dockStyle,
+      ]}
     >
       <Glass
         radius={20}
@@ -557,6 +661,39 @@ function MiniDock({ state }: { state: PoolState }) {
         borderColor={theme.line}
         style={{ width: dockWidth, padding: 6, gap: 2 }}
       >
+        {browserPill ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Pressable
+              onPress={openBrowser}
+              accessibilityRole="button"
+              accessibilityLabel={`Развернуть браузер: ${browserPill.host || 'сайт'}`}
+              style={({ pressed }) => ({
+                flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0,
+                paddingLeft: 6, paddingVertical: 5, borderRadius: 14,
+                backgroundColor: pressed ? theme.surfacePressed : 'transparent',
+              })}
+            >
+              <View style={{ width: 30, height: 30, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.surfacePressed }}>
+                <Ionicons name="globe-outline" size={18} color={theme.textPrimary} />
+              </View>
+              <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: theme.textPrimary, fontSize: 13, fontWeight: '600' }}>
+                {browserPill.host || 'Сайт'}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setBrowserPill(null)}
+              accessibilityRole="button"
+              accessibilityLabel="Закрыть браузер"
+              hitSlop={6}
+              style={({ pressed }) => ({
+                width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center',
+                backgroundColor: pressed ? theme.surfacePressed : 'transparent',
+              })}
+            >
+              <Ionicons name="close" size={18} color={theme.textSecondary} />
+            </Pressable>
+          </View>
+        ) : null}
         {items.map((entry) => {
           const key = poolKeyOf(entry);
           const name = entry.name || 'Мини-приложение';

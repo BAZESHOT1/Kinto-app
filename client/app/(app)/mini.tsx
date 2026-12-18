@@ -22,6 +22,7 @@ import * as api from '../../src/data/api';
 import { MINI_CATEGORY_LIST, type MiniApp } from '../../src/data/api';
 import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
+import { useShellMetrics } from '../../src/components/AppShell';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
 import { useAutoHideHeader } from '../../src/components/useAutoHideHeader';
@@ -61,6 +62,9 @@ type StoreSection = { title: string; subtitle?: string; apps: MiniApp[] };
 function MiniScreen() {
   const theme = useTheme();
   const wide = useIsWide();
+  // Отступ оболочки: скролл доходит до края экрана, контент остаётся под
+  // прозрачной шапкой за счёт paddingTop (см. contentContainerStyle ниже).
+  const shell = useShellMetrics();
   const { width: windowWidth } = useWindowDimensions();
   // Внутренняя боковая панель нужна только когда после глобального сайдбара
   // остаётся место: на 900–1179 контент уже узкий, категории остаются чипсами.
@@ -337,12 +341,13 @@ function MiniScreen() {
         </View>
       </Animated.View>
       <ScrollView
-        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: headerH + 16 }}
+        style={{ marginTop: -shell.paddingTop }}
+        contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD, paddingTop: headerH + 16 + shell.paddingTop }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
         scrollEventThrottle={32}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} progressViewOffset={headerH} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} progressViewOffset={headerH + shell.paddingTop} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
       >
         <View style={{ width: '100%', maxWidth: wide ? 1180 : undefined, alignSelf: 'center', gap: 16 }}>
 

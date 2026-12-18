@@ -60,7 +60,7 @@ import { takeHandoffSession } from '../src/utils/secureContext';
 import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartup';
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
-import { LaunchSplash, SPLASH_EXIT_MS } from '../src/components/splash/LaunchSplash';
+import { LaunchSplash, SPLASH_EXIT_MS, SPLASH_MIN_VISIBLE_MS } from '../src/components/splash/LaunchSplash';
 
 /**
  * Звонковый UI грузится лениво: CallHost тянет LiveKit, CallStage, групповую
@@ -1351,8 +1351,16 @@ export default function RootLayout() {
   const startupReady = (ready && themeReady) || startupTimedOut;
   // Экран запуска живёт до конца своей анимации выхода: гейт отпускает его
   // (visible=false), а размонтирует только колбэк onExited (или failsafe).
-  const splashExiting = startupReady && mounted;
+  // Минимальная длительность: быстрый старт не должен «мигать» заставкой;
+  // таймер ограничен теми же 4 с failsafe и ничего сверх него не ждёт.
+  const [splashMinElapsed, setSplashMinElapsed] = React.useState(false);
+  const splashExiting = startupReady && mounted && splashMinElapsed;
   const [splashDone, setSplashDone] = React.useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSplashMinElapsed(true), SPLASH_MIN_VISIBLE_MS);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Навигационная тема прозрачна: ЕДИНСТВЕННЫЙ фон приложения — корневой
   // View ниже (плоский theme.background) + NeonBackground поверх него, первый

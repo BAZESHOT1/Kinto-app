@@ -6,9 +6,11 @@
  * намеренно спокойнее общих motion-токенов (банковское приложение, а не чат):
  * никаких резких отскоков, только мягкие пружины и короткие фейды.
  *
- * Все потребители обязаны уважать reduced-motion и режим качества «Скорость»
- * через useEffectiveReduceMotion()/useMotionScale(): при reduced анимации
- * становятся мгновенными, а не просто быстрее.
+ * Правило (react-native-design): движение (сдвиг/масштаб/высота) — пружиной,
+ * прозрачность и прогресс — таймингом. Все значения крутятся в Reanimated на
+ * UI-потоке; потребители обязаны уважать reduced-motion и режим качества
+ * «Скорость» через useEffectiveReduceMotion()/useMotionScale(): при reduced
+ * анимации становятся мгновенными, а не просто быстрее.
  */
 import { motion, springConfig, type SpringConfig } from '../../theme/motion';
 import { useEffectiveReduceMotion } from '../../theme/perf';
@@ -23,17 +25,17 @@ export const authSprings: {
   press: SpringConfig;
 } = {
   /** Въезд стеклянной карточки: мягко, почти без отскока. */
-  card: { damping: 26, stiffness: 200, mass: 1 },
+  card: { damping: 24, stiffness: 220, mass: 0.9 },
   /** Логотип: чуть живее, с лёгким перелётом. */
-  logo: { damping: 15, stiffness: 180, mass: 0.9 },
+  logo: { damping: 15, stiffness: 170, mass: 0.9 },
   /** Поля и мелкие элементы: быстрый отклик без раскачки. */
-  field: { damping: 24, stiffness: 280, mass: 0.8 },
+  field: { damping: 26, stiffness: 300, mass: 0.8 },
   /** Морф высоты/шагов и индикаторов: критическое демпфирование. */
-  step: { damping: 30, stiffness: 300, mass: 0.9 },
+  step: { damping: 30, stiffness: 320, mass: 0.9 },
   /** Глазок пароля: короткий упругий переворот. */
-  eye: { damping: 20, stiffness: 320, mass: 0.7 },
+  eye: { damping: 20, stiffness: 340, mass: 0.7 },
   /** Нажатие основной кнопки. */
-  press: { damping: motion.pressSpring.damping, stiffness: motion.pressSpring.stiffness, mass: motion.pressSpring.mass ?? 1 },
+  press: { damping: 20, stiffness: 420, mass: 0.6 },
 };
 
 export const authMotion = {
@@ -51,6 +53,8 @@ export const authMotion = {
   shakeMs: 42,
   /** Вход карточки после логотипа. */
   cardDelayMs: 70,
+  /** Вход бренда до карточки. */
+  brandMs: 320,
 } as const;
 
 /** Хук-удобрение: пружины + флаг reduced-motion одним объектом. */

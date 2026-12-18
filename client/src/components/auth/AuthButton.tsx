@@ -132,19 +132,17 @@ export function AuthButton({
           {(variant === 'primary' || variant === 'danger') && !success ? (
             <LinearGradient
               pointerEvents="none"
-              colors={['rgba(255,255,255,0.22)', 'rgba(255,255,255,0)']}
+              colors={['rgba(255,255,255,0.2)', 'rgba(255,255,255,0)']}
               start={{ x: 0.5, y: 0 }}
               end={{ x: 0.5, y: 1 }}
-              style={[StyleSheet.absoluteFill, { borderRadius: 16 }]}
+              style={[StyleSheet.absoluteFill, { borderRadius: 14 }]}
             />
           ) : null}
 
           <View style={styles.content}>
             <Reanimated.View style={[styles.row, labelStyle]}>
               {icon ? <Ionicons name={icon} size={18} color={fg} /> : null}
-              <Text style={{ color: fg, fontWeight: '800', fontSize: 15.5, letterSpacing: 0.2 }}>
-                {title}
-              </Text>
+              <Text style={[styles.label, { color: fg }]}>{title}</Text>
             </Reanimated.View>
 
             <Reanimated.View pointerEvents="none" style={[styles.overlay, spinnerStyle]}>
@@ -164,12 +162,13 @@ export function AuthButton({
 const styles = StyleSheet.create({
   btn: {
     minHeight: 52,
-    borderRadius: 16,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
   },
   content: { alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  label: { fontWeight: '700', fontSize: 15, letterSpacing: 0.2 },
   overlay: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
 });

@@ -50,16 +50,35 @@ export interface InlineTextSegment {
 export type InlineSegment = InlineStickerSegment | InlineTextSegment;
 
 /**
+ * UUID стикера → 32 hex-цифры без дефисов. Принимает id в любом обычном виде:
+ * с дефисами или без, в фигурных скобках (как из некоторых API), в верхнем
+ * регистре. null — если это не UUID-подобный id.
+ */
+function stickerIdHex(id: string): string | null {
+  const hex = String(id ?? '').trim().replace(/[{}-]/g, '').toLowerCase();
+  return hex.length === ID_HEX_LEN && /^[0-9a-f]+$/.test(hex) ? hex : null;
+}
+
+/**
  * Токен для вставки в текст. UUID стикера кодируется 32 hex-цифрами;
  * если id не UUID-подобный (не 32 hex после снятия дефисов) — возвращаем
  * просто эмодзи: лучше потерять картинку, чем показать мусор.
+ *
+ * Формат стикера (webp/Lottie/dotLottie) в токен НЕ пишется: токен несёт только
+ * id, а рендерер по нему получает StickerInfo и сам решает, картинка это или
+ * анимация. Поэтому Lottie-стикеры вставляются тем же путём, что и webp.
  */
 export function makeInlineStickerToken(s: Pick<StickerInfo, 'id' | 'emoji'>): string {
-  const hex = s.id.replace(/-/g, '').toLowerCase();
-  if (hex.length !== ID_HEX_LEN || !/^[0-9a-f]+$/.test(hex)) return s.emoji;
+  const hex = stickerIdHex(s.id);
+  if (!hex) return s.emoji;
   let encoded = '';
   for (const ch of hex) encoded += String.fromCharCode(VS_BASE + Number.parseInt(ch, 16));
   return `${INLINE_STICKER_MARK}${encoded}${INLINE_STICKER_MARK}${s.emoji}${INLINE_STICKER_MARK}`;
+}
+
+/** Есть ли в тексте хотя бы один распознаваемый инлайн-стикер. */
+export function hasInlineStickers(text: string | undefined | null): boolean {
+  return parseInlineStickers(text).some((seg) => seg.type === 'sticker');
 }
 
 /** hex-цифры → UUID с дефисами (формат id стикеров Hub). */

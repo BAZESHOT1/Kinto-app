@@ -8,7 +8,11 @@
  */
 import { playCallConnect, playCallLeave, playMic, startLoop, stopLoop } from './callSounds';
 import React from 'react';
-import { BackHandler, PermissionsAndroid, Platform, StyleSheet, View } from 'react-native';
+import { BackHandler, PermissionsAndroid, Platform, StyleSheet } from 'react-native';
+// Пружинный переход «полноэкранная сцена ↔ зелёная полоса» на UI-потоке.
+// Сцена и полоса живут в одном дереве (CallHost), поэтому маршрут не нужен.
+import Animated, { Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
+import { useEffectiveReduceMotion } from '../theme/perf';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useTheme';
 import { api, type AvatarInfo, type ChatMember } from '../data/api';
@@ -74,6 +78,92 @@ async function pickReachableServer(): Promise<string | undefined> {
 }
 
 const fmt = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+
+/**
+ * Пружина перехода «сцена ↔ полоса»: слегка недодемпфирована (ζ≈0.83) — инертное
+ * движение с одним мягким доводом, без раскачки. Диапазон тот же, что у дока Mini
+ * и встроенного браузера (damping 20–24, stiffness 180–220, mass 0.9–1).
+ */
+const CALL_SPRING = { damping: 23, stiffness: 190, mass: 1 };
+
+/**
+ * Пружинный переход между полноэкранной сценой звонка и зелёной полосой.
+ * Сцена и полоса живут в одном дереве (CallHost), поэтому маршрут не нужен:
+ * при сворачивании сцена уезжает вверх и гаснет, полоса пружиной выезжает
+ * из-под статус-бара; при разворачивании — наоборот. Тяжёлая CallStage
+ * размонтируется только после конца пружины (или сразу при reduced motion),
+ * а состояние звонка живёт в CallHost и переход не замечает.
+ */
+function CallMorph({ minimized, pill, children }: {
+  minimized: boolean;
+  pill: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const reduced = useEffectiveReduceMotion();
+  const progress = useSharedValue(minimized ? 1 : 0);
+  const [showStage, setShowStage] = React.useState(!minimized);
+  const [showPill, setShowPill] = React.useState(minimized);
+  const last = React.useRef(minimized);
+
+  React.useEffect(() => {
+    if (last.current === minimized) return;
+    last.current = minimized;
+    if (reduced) {
+      progress.value = minimized ? 1 : 0;
+      setShowStage(!minimized);
+      setShowPill(minimized);
+      return;
+    }
+    if (minimized) {
+      setShowPill(true);
+      progress.value = withSpring(1, CALL_SPRING, (finished) => {
+        if (finished) runOnJS(setShowStage)(false);
+      });
+    } else {
+      setShowStage(true);
+      progress.value = withSpring(0, CALL_SPRING, (finished) => {
+        if (finished) runOnJS(setShowPill)(false);
+      });
+    }
+  }, [minimized, reduced, progress]);
+
+  const stageStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(progress.value, [0, 0.35, 0.8], [1, 0.5, 0], Extrapolation.CLAMP),
+    transform: [
+      { translateY: interpolate(progress.value, [0, 1], [0, -26], Extrapolation.CLAMP) },
+      { scale: interpolate(progress.value, [0, 1], [1, 0.92], Extrapolation.CLAMP) },
+    ],
+  }));
+  const pillStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(progress.value, [0, 0.4, 1], [0, 0, 1], Extrapolation.CLAMP),
+    transform: [
+      { translateY: interpolate(progress.value, [0, 1], [-14, 0], Extrapolation.CLAMP) },
+      { scaleX: interpolate(progress.value, [0, 1], [0.96, 1], Extrapolation.CLAMP) },
+      { scaleY: interpolate(progress.value, [0, 1], [0.7, 1], Extrapolation.CLAMP) },
+    ],
+  }));
+
+  return (
+    <>
+      {showPill ? (
+        <Animated.View
+          pointerEvents={minimized ? 'box-none' : 'none'}
+          style={[StyleSheet.absoluteFill, { zIndex: 9999, elevation: 9999 }, pillStyle]}
+        >
+          {pill}
+        </Animated.View>
+      ) : null}
+      {showStage ? (
+        <Animated.View
+          pointerEvents={minimized ? 'none' : 'auto'}
+          style={[StyleSheet.absoluteFill, { zIndex: 9990, elevation: 9990 }, stageStyle]}
+        >
+          {children}
+        </Animated.View>
+      ) : null}
+    </>
+  );
+}
 
 /**
  * Android 14+ требует foreground service типа mediaProjection до захвата экрана:
@@ -852,51 +942,52 @@ function ActiveCall({ session }: { session: CallSession }) {
 
   return (
     <>
-      {minimized ? (
-        <CallPill
-          theme={theme}
-          top={insets.top}
-          label={barLabel}
-          seconds={seconds}
-          connected={phase === 'connected'}
-          muted={muted}
-          participants={participants.length}
-          onExpand={() => useCallStore.getState().setMinimized(false)}
-          onToggleMute={() => void toggleMute()}
-          onEnd={() => void leave(true)}
-        />
-      ) : (
-        <View style={[StyleSheet.absoluteFill, { zIndex: 9990, elevation: 9990 }]}>
-          <CallStage
+      <CallMorph
+        minimized={minimized}
+        pill={
+          <CallPill
             theme={theme}
-            insets={insets}
-            title={title}
-            avatar={chatAvatar}
-            avatars={memberAvatars}
-            status={status}
-            participants={participants}
-            muted={muted}
-            speaker={speaker}
-            supportsSpeaker={supportsSpeakerToggle}
-            supportsRoute={supportsAudioRouteSwitch}
-            isDirect={isDirect}
+            top={insets.top}
+            label={barLabel}
+            seconds={seconds}
             connected={phase === 'connected'}
-            screenShare={screenShare}
-            camera={cameraState}
-            linkNote={linkNote}
-            onMinimize={() => useCallStore.getState().setMinimized(true)}
-            onOpenAudio={() => setAudioOpen(true)}
+            muted={muted}
+            participants={participants.length}
+            onExpand={() => useCallStore.getState().setMinimized(false)}
             onToggleMute={() => void toggleMute()}
-            onToggleSpeaker={() => void toggleSpeaker()}
-            onOpenRoute={() => void openRoute()}
             onEnd={() => void leave(true)}
-            onSelectParticipant={setSelectedId}
-            onToggleScreenShare={() => void toggleScreenShare()}
-            onToggleCamera={toggleCamera}
-            onSwitchCamera={switchCamera}
           />
-        </View>
-      )}
+        }
+      >
+        <CallStage
+          theme={theme}
+          insets={insets}
+          title={title}
+          avatar={chatAvatar}
+          avatars={memberAvatars}
+          status={status}
+          participants={participants}
+          muted={muted}
+          speaker={speaker}
+          supportsSpeaker={supportsSpeakerToggle}
+          supportsRoute={supportsAudioRouteSwitch}
+          isDirect={isDirect}
+          connected={phase === 'connected'}
+          screenShare={screenShare}
+          camera={cameraState}
+          linkNote={linkNote}
+          onMinimize={() => useCallStore.getState().setMinimized(true)}
+          onOpenAudio={() => setAudioOpen(true)}
+          onToggleMute={() => void toggleMute()}
+          onToggleSpeaker={() => void toggleSpeaker()}
+          onOpenRoute={() => void openRoute()}
+          onEnd={() => void leave(true)}
+          onSelectParticipant={setSelectedId}
+          onToggleScreenShare={() => void toggleScreenShare()}
+          onToggleCamera={toggleCamera}
+          onSwitchCamera={switchCamera}
+        />
+      </CallMorph>
       <CallAudioSheet visible={audioOpen} onClose={() => setAudioOpen(false)} />
       <AudioRouteSheet
         visible={routeOpen}

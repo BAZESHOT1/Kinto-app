@@ -8,7 +8,8 @@
  *  - бесконечная прокрутка FlashList: onEndReached с щедрым запасом, спиннер
  *    в футере, финальная надпись «все посты просмотрены» без кнопки «ещё»;
  *  - при открытии приложения/возврате из фона первая страница «Подборки»
- *    перезапрашивается: старый список виден, пока не придёт свежий;
+ *    обновляется в фоне один раз (дебаунс по окну свежести): старый список
+ *    виден всё время, пока не придёт свежий, без полноэкранного лоадера;
  *  - локальный кэш просмотренного (feedSeen.ts): уже виденные в прошлых
  *    сессиях посты не показываются повторно, но остаются в кэше страниц;
  *  - pull-to-refresh и кнопка обновления в шапке;
@@ -25,7 +26,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Animated,
   AppState,
   Modal,
@@ -40,7 +40,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useIsFocused } from '@react-navigation/native';
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FlashList, MasonryFlashList, type MasonryListRenderItemInfo, type ViewToken } from '@shopify/flash-list';
 import * as api from '../../src/data/api';
 import { getCachedMe } from '../../src/data/cache';
@@ -48,6 +48,7 @@ import { humanError } from '../../src/data/queries';
 import { getMeshLinkState } from '../../src/call/meshLinkState';
 import { useTheme } from '../../src/theme/useTheme';
 import { useIsWide } from '../../src/theme/useIsWide';
+import { useShellMetrics } from '../../src/components/AppShell';
 import { CONTENT_BOTTOM_PAD } from '../../src/theme/layout';
 import { EmptyState } from '../../src/components/EmptyState';
 import { TabSlide } from '../../src/components/transitions/TabSlide';
@@ -58,11 +59,14 @@ import { FeedRail } from '../../src/components/feed/FeedRail';
 import { FeedSearchResults } from '../../src/components/feed/FeedSearchResults';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { FeedEndState } from '../../src/components/feed/FeedEndState';
-import { getCachedFeedPage, saveFeedPage } from '../../src/components/feed/feedCache';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
+import { getCachedFeedSnapshot, saveFeedPage } from '../../src/components/feed/feedCache';
 import { flushFeedSeen, getFeedSeenSnapshot, markFeedPostSeen } from '../../src/components/feed/feedSeen';
 import { useRecentSearches } from '../../src/components/feed/feedRecentSearches';
 import {
   FEED_QUERY_KEY,
+  FEED_STALE_MS,
+  feedRefreshDue,
   optimisticToggleReaction,
   patchFeedChannel,
   patchFeedReactions,
@@ -151,6 +155,9 @@ function meshPathUsesLora(): boolean {
 function FeedScreen() {
   const theme = useTheme();
   const wide = useIsWide();
+  // Отступ оболочки: список тянется до края экрана, первый пост остаётся на
+  // месте за счёт paddingTop контента (listContentStyle ниже).
+  const shell = useShellMetrics();
   // Фокус вкладки: первое открытие за сессию принудительно обновляет подборку.
   const focused = useIsFocused();
   const qc = useQueryClient();
@@ -213,9 +220,10 @@ function FeedScreen() {
   // верх списка — показать. Пока идёт поиск, шапка закреплена (поле ввода в ней).
   const autoHideHeader = useAutoHideHeader({ headerHeight, enabled: !searchActive && !searchFocused });
 
-  // Снимок первой страницы читается один раз на монтирование: синхронно из
-  // syncKv (web — Map поверх localStorage, native — MMKV), без ожидания сети.
-  const cached = React.useMemo(() => getCachedFeedPage(), []);
+  // Снимок первой страницы вместе со временем сохранения читается один раз на
+  // монтирование: синхронно из syncKv (web — Map поверх localStorage, native —
+  // MMKV), без ожидания сети.
+  const cached = React.useMemo(() => getCachedFeedSnapshot(), []);
 
   const feed = useInfiniteQuery({
     queryKey: FEED_QUERY_KEY,
@@ -227,9 +235,19 @@ function FeedScreen() {
       const next = last.nextCursor;
       return next && next !== lastPageParam ? next : undefined;
     },
-    initialData: cached ? { pages: [cached], pageParams: [''] } : undefined,
-    initialDataUpdatedAt: 0,
-    staleTime: 30_000,
+    // Снимок первой страницы стартует запрос уже с данными: первый кадр рисует
+    // посты сразу, без скелетона и без ожидания сети.
+    initialData: cached ? { pages: [cached.page], pageParams: [''] } : undefined,
+    initialDataUpdatedAt: cached?.at ?? 0,
+    // Смена ключа (будущие параметры выборки) не должна гасить показанный список.
+    placeholderData: keepPreviousData,
+    // Окно свежести: в нём открытие «Ленты» не дёргает сеть повторно. Фоновое
+    // обновление при открытии живёт в refreshFirstPage и дебаунсится тем же окном.
+    staleTime: FEED_STALE_MS,
+    // При наличии снимка полный refetch бесконечного запроса при монтировании не
+    // нужен: он тянет ВСЕ загруженные страницы подряд, а свежесть первой страницы
+    // даёт refreshFirstPage (один запрос, в фоне, поверх показанных постов).
+    refetchOnMount: !cached,
   });
 
   // Все страницы одним списком без дублей (одна и та же публикация может
@@ -288,13 +306,15 @@ function FeedScreen() {
       .map((entry) => entry.post);
   }, [posts]);
 
-  // Офлайн-снимок: только первая страница, и только после реального ответа
-  // сети (initialDataUpdatedAt 0 отличим по dataUpdatedAt > 0).
+  // Офлайн-снимок: только первая страница и только данные, обновлённые после
+  // монтирования. Снимок из syncKv не пересохраняется сам собой (иначе его
+  // время «освежалось» бы на каждом открытии), а ответы сети и фоновое
+  // обновление первой страницы (setQueryData) обновляют его.
   React.useEffect(() => {
     const first = feed.data?.pages[0];
-    if (!first || feed.dataUpdatedAt <= 0) return;
+    if (!first || !feed.isFetchedAfterMount) return;
     saveFeedPage(first);
-  }, [feed.data, feed.dataUpdatedAt]);
+  }, [feed.data, feed.isFetchedAfterMount]);
 
   // Стабильные колбэки для memo-строк и FlashList: всегда зовут свежую версию
   // запроса через ref, но сами не меняются между рендерами.
@@ -375,8 +395,12 @@ function FeedScreen() {
    */
   const refreshFirstPage = React.useCallback(async () => {
     if (firstPageRefreshRef.current) return firstPageRefreshRef.current;
-    // Уже идёт fetch (например, автоматический при монтировании): он и принесёт свежее.
-    if (feedRef.current.isFetching) return;
+    // Один запрос за раз и не чаще окна свежести: живое состояние запроса, а не
+    // снимок из рендера (fetch мог стартовать в этом же кадре до нашего эффекта),
+    // плюс дебаунс от последнего успешного обновления данных. Иначе открытие
+    // вкладки делало бы второй запрос поверх автоматического и дёргало сервер
+    // на каждый быстрый возврат «назад → в ленту».
+    if (!feedRefreshDue(qc)) return;
     const run = (async () => {
       setOpenRefreshing(true);
       try {
@@ -654,7 +678,7 @@ function FeedScreen() {
   // друг другу переиспользовать ячейки.
   const getItemType = React.useCallback((post: FeedPost) => (post.media ? 'media' : 'text'), []);
 
-  /** Идёт добор следующей страницы: спиннер честнее «пусто» и «всё просмотрено». */
+  /** Идёт добор следующей страницы: анимация загрузки честнее «пусто» и «всё просмотрено». */
   const waitingForMore =
     feed.isFetchingNextPage ||
     (feed.hasNextPage && (!posts.length || (seenFilterOn && !seenFilterMuted && !unseenPosts.length)));
@@ -678,10 +702,15 @@ function FeedScreen() {
         </View>
       );
     }
-    if (waitingForMore) {
+    // Анимация подбора показывается только когда постов нет вовсе: при
+    // кэшированных постах список никогда не подменяется полноэкранным лоадером
+    // (фильтр просмотренного мог убрать все видимые, но добор идёт в фоне).
+    if (!posts.length && waitingForMore) {
+      // Фирменная Lottie-анимация вместо спиннера: подпись остаётся мелкой
+      // строкой под ней, чтобы состояние было понятно и без анимации.
       return (
         <View style={styles.emptyLoader}>
-          <ActivityIndicator size="small" color={theme.accent} />
+          <LottieLoader size={84} play={focused} />
           <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Подбираем посты…</Text>
         </View>
       );
@@ -722,18 +751,19 @@ function FeedScreen() {
     visiblePosts.length,
     posts.length,
     loraPath,
-    theme.accent,
+    theme.textSecondary,
+    focused,
   ]);
 
   // Кнопки «Показать ещё» нет: следующая страница приходит сама по onEndReached
   // (щедрый порог), футер показывает только загрузку или финал.
-  const footer = feed.isFetchingNextPage ? (
-    <View style={styles.footerSpinner}>
-      <ActivityIndicator size="small" color={theme.accent} />
-      <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загрузка…</Text>
+  //
+  // Высота футера постоянна, пока есть следующая страница: анимация появляется
+  // внутри уже занятого места, и низ списка не прыгает в момент старта добора.
+  const footer = feed.hasNextPage || feed.isFetchingNextPage ? (
+    <View style={styles.footerLoader}>
+      {feed.isFetchingNextPage ? <LottieLoader size={44} play={focused} /> : null}
     </View>
-  ) : feed.hasNextPage ? (
-    <View style={{ height: 8 }} />
   ) : (
     <FeedEndState compact />
   );
@@ -741,10 +771,15 @@ function FeedScreen() {
   /** Общие отступы списка: контент стартует под шапкой, viewport — на весь экран. */
   const listContentStyle = {
     paddingBottom: CONTENT_BOTTOM_PAD,
-    paddingTop: headerHeight + 2,
+    // shell.paddingTop: viewport списка поднят до края экрана (marginTop ниже),
+    // поэтому первый пост должен начинаться там же, где и раньше, — под шапкой.
+    paddingTop: headerHeight + 2 + shell.paddingTop,
     // ПК: воздух по краям панели (на телефоне отступы даёт AppShell).
     paddingHorizontal: wide ? 16 : 0,
   };
+  // Viewport списка на весь экран по вертикали: строки уходят под статус-бар
+  // и прозрачную шапку, а не обрываются на верхней рамке контентной колонки.
+  const listBleedStyle = { marginTop: -shell.paddingTop };
 
   // Баннеры живут в списке (ListHeaderComponent), а не над ним: так список
   // занимает всю высоту и уезжает под прозрачную шапку вместе с ними.
@@ -846,6 +881,7 @@ function FeedScreen() {
           // дыр под короткими постами, а ширина панели распределялась целиком.
           <MasonryFlashList
             key={`feed-masonry-${columns}`}
+            style={listBleedStyle}
             data={visiblePosts}
             renderItem={renderMasonryPost}
             numColumns={columns}
@@ -872,7 +908,7 @@ function FeedScreen() {
             onViewableItemsChanged={onViewableItemsChanged}
             onRefresh={onRefresh}
             refreshing={refreshing}
-            progressViewOffset={headerHeight}
+            progressViewOffset={headerHeight + shell.paddingTop}
             ListHeaderComponent={listBanners}
             ListEmptyComponent={empty}
             ListFooterComponent={visiblePosts.length ? footer : null}
@@ -883,6 +919,7 @@ function FeedScreen() {
         ) : (
           <FlashList
             key="feed-list"
+            style={listBleedStyle}
             data={visiblePosts}
             renderItem={renderPost}
             keyExtractor={keyPost}
@@ -898,7 +935,7 @@ function FeedScreen() {
             onRefresh={onRefresh}
             refreshing={refreshing}
             // Спиннер pull-to-refresh не прячется за прозрачной шапкой.
-            progressViewOffset={headerHeight}
+            progressViewOffset={headerHeight + shell.paddingTop}
             ListHeaderComponent={listBanners}
             ListEmptyComponent={empty}
             ListFooterComponent={visiblePosts.length ? footer : null}
@@ -1089,14 +1126,14 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     marginBottom: 10,
   },
-  footerSpinner: {
-    paddingVertical: 18,
-    flexDirection: 'row',
+  // Постоянная высота футера, пока есть следующая страница: при старте добора
+  // Lottie появляется внутри уже занятого места, посты внизу не прыгают.
+  footerLoader: {
+    height: 64,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
   },
-  // Пустое состояние на время добора: спиннер по центру той же высоты, что
+  // Пустое состояние на время добора: анимация по центру той же высоты, что
   // и обычная заглушка, чтобы список не прыгал между состояниями.
   emptyLoader: {
     minHeight: 320,

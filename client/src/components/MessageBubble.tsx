@@ -3,7 +3,7 @@ import { BUBBLE_PAD_H, BUBBLE_RADIUS, BUBBLE_RADIUS_JOINED, bubblePalette } from
 import { useStore } from '../state/useStore';
 import { KmeshCaption, KmeshFill } from './chat/KmeshSendState';
 import React from 'react';
-import { ActivityIndicator, Alert, Animated, Image as RNImage, Platform, Pressable, Text, View, StyleSheet, type TextStyle } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Image as RNImage, Platform, Pressable, ScrollView, Text, View, StyleSheet, type TextStyle } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -14,12 +14,11 @@ import { useEffectiveReduceMotion } from '../theme/perf';
 import { PressableScale } from './chat/PressableScale';
 import { motion } from '../theme/motion';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import Reanimated, {
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
-  withRepeat,
   withSequence,
   withSpring,
   withTiming,
@@ -31,6 +30,7 @@ import { PollMessage } from './chat/PollMessage';
 import { HeartBurst } from './chat/HeartBurst';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
+import { SendLoading } from './lottie/SendLoading';
 import { ReactionRow } from './chat/ReactionRow';
 import { useMessageVisible } from '../state/visibleMessages';
 import { openPreview } from '../state/previewBus';
@@ -45,6 +45,7 @@ import {
   MAX_TRANSLATE_CHARS,
   classifyTranslateError,
   getCachedTranslation,
+  shouldOfferTranslation,
   translateMessage,
   useTranslationPrefs,
 } from '../data/translation';
@@ -145,6 +146,52 @@ function renderLinked(text: string, query: string, accent: string, accentSoft: s
 /** Кэши инлайн-стикеров: info и data-URI переживают рециклинг пузырей и не качаются повторно. */
 const inlineStickerInfos = new Map<string, StickerInfo>();
 const inlineStickerUris = new Map<string, string>();
+/** Поколение кэша, к которому относятся записи: invalidateStickerInfo (блокировка/разблокировка) их сбрасывает. */
+let inlineStickerEpoch = -1;
+
+function inlineStickerCache(epoch: number): { infos: Map<string, StickerInfo>; uris: Map<string, string> } {
+  if (inlineStickerEpoch !== epoch) {
+    inlineStickerEpoch = epoch;
+    inlineStickerInfos.clear();
+    inlineStickerUris.clear();
+  }
+  return { infos: inlineStickerInfos, uris: inlineStickerUris };
+}
+
+/**
+ * Стикер уже лежит в кэше React Query (панель стикеров, набор, поиск):
+ * вставленному в текст стикеру не нужен лишний сетевой запрос, а значит и
+ * эмодзи-заглушка на время этого запроса. Обходим только кэши стикеров,
+ * с ограничением глубины.
+ */
+function findCachedSticker(data: unknown, id: string, depth = 0): StickerInfo | null {
+  if (!data || depth > 4) return null;
+  if (Array.isArray(data)) {
+    for (const value of data) {
+      const hit = findCachedSticker(value, id, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof data !== 'object') return null;
+  const obj = data as Record<string, unknown>;
+  if (obj.id === id && typeof obj.format === 'string' && typeof obj.objectId === 'string') {
+    return obj as unknown as StickerInfo;
+  }
+  for (const value of Object.values(obj)) {
+    const hit = findCachedSticker(value, id, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function cachedStickerInfo(qc: QueryClient, id: string): StickerInfo | null {
+  for (const query of qc.getQueryCache().findAll({ queryKey: ['stickers'] })) {
+    const hit = findCachedSticker(query.state.data, id);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 /**
  * Данные инлайн-стикера: info (нужен Lottie) и data-URI (только webp).
@@ -153,14 +200,17 @@ const inlineStickerUris = new Map<string, string>();
  */
 function useInlineSticker(id: string): { info: StickerInfo | null; uri: string | null } {
   const epoch = useStickerEpoch();
+  const qc = useQueryClient();
+  const { infos, uris } = inlineStickerCache(epoch);
   const [state, setState] = React.useState<{ id: string; info: StickerInfo | null; uri: string | null }>(() => ({
     id,
-    info: inlineStickerInfos.get(id) ?? null,
-    uri: inlineStickerUris.get(id) ?? null,
+    info: infos.get(id) ?? null,
+    uri: uris.get(id) ?? null,
   }));
   React.useEffect(() => {
-    const cachedInfo = inlineStickerInfos.get(id) ?? null;
-    const cachedUri = inlineStickerUris.get(id) ?? null;
+    const cachedInfo = infos.get(id) ?? cachedStickerInfo(qc, id);
+    const cachedUri = uris.get(id) ?? null;
+    if (cachedInfo) infos.set(id, cachedInfo);
     setState((prev) =>
       prev.id === id && prev.info === cachedInfo && prev.uri === cachedUri
         ? prev
@@ -172,11 +222,11 @@ function useInlineSticker(id: string): { info: StickerInfo | null; uri: string |
     void (async () => {
       try {
         const info = cachedInfo ?? (await loadStickerInfo(id));
-        inlineStickerInfos.set(id, info);
+        infos.set(id, info);
         if (alive) setState((prev) => (prev.id === id ? { ...prev, info } : prev));
-        if (info.format === 'webp' && !info.blocked && !inlineStickerUris.has(id)) {
+        if (info.format === 'webp' && !info.blocked && !uris.has(id)) {
           const uri = await loadStickerDataUri(info);
-          inlineStickerUris.set(id, uri);
+          uris.set(id, uri);
           if (alive) setState((prev) => (prev.id === id ? { ...prev, uri } : prev));
         }
       } catch {
@@ -186,10 +236,10 @@ function useInlineSticker(id: string): { info: StickerInfo | null; uri: string |
     return () => {
       alive = false;
     };
-  }, [id, epoch]);
+  }, [id, epoch, qc, infos, uris]);
   return state.id === id
     ? { info: state.info, uri: state.uri }
-    : { info: inlineStickerInfos.get(id) ?? null, uri: inlineStickerUris.get(id) ?? null };
+    : { info: infos.get(id) ?? null, uri: uris.get(id) ?? null };
 }
 
 /** Размер инлайн-стикера = 1.3em от кегля текста сообщения (15.5 → 20). */
@@ -201,9 +251,10 @@ const INLINE_STICKER_SIZE = 20;
  * вью 1.3em — родитель раскладывает текст и стикеры во flex-wrap-строку.
  * Пока грузится или не показывается — эмодзи-ассоциация.
  */
-function InlineStickerToken({ id, emoji }: { id: string; emoji: string }) {
+function InlineStickerToken({ id, emoji, size = INLINE_STICKER_SIZE }: { id: string; emoji: string; size?: number }) {
   const { info, uri } = useInlineSticker(id);
-  const size = INLINE_STICKER_SIZE;
+  // Любой не-webp стикер (Lottie/dotLottie) — живая анимация тем же StickerView,
+  // что и большой стикер в пузыре: autoPlay/loop включаются пропом animate.
   if (info && !info.blocked && info.format !== 'webp') {
     return (
       <View style={{ width: size, height: size }}>
@@ -235,6 +286,52 @@ function InlineStickerToken({ id, emoji }: { id: string; emoji: string }) {
         accessibilityLabel={`Стикер ${emoji}`}
       />
     </Text>
+  );
+}
+
+/**
+ * Живая строка-превью над полем ввода: тот же рендерер, что и в пузыре
+ * (InlineStickerToken), но одной строкой с горизонтальной прокруткой.
+ * TextInput не умеет рисовать анимацию внутри текста, поэтому анимированный
+ * мини-стикер «при вводе» показывается здесь. Без токенов не рендерится.
+ */
+export function InlineStickerPreview({ text, maxWidth }: { text: string; maxWidth?: number }) {
+  const theme = useTheme();
+  const scroller = React.useRef<ScrollView | null>(null);
+  const segments = React.useMemo(() => parseInlineStickers(text), [text]);
+  if (!segments.some((seg) => seg.type === 'sticker')) return null;
+  // Ключ стикера не зависит от позиции в строке: набор текста перед ним
+  // не перемонтирует Lottie-плеер (иначе анимация начиналась бы заново).
+  let stickerIndex = 0;
+  const parts = segments.map((seg, i) =>
+    seg.type === 'sticker' ? (
+      <InlineStickerToken key={`s:${seg.id}:${stickerIndex++}`} id={seg.id} emoji={seg.emoji} />
+    ) : (
+      <Text key={`t:${i}`} numberOfLines={1} style={[styles.inlinePreviewText, { color: theme.textSecondary }]}>
+        {seg.value.replace(/\s+/g, ' ')}
+      </Text>
+    ),
+  );
+  return (
+    <View
+      style={[
+        styles.inlinePreview,
+        { borderColor: theme.line, backgroundColor: theme.surface },
+        maxWidth ? { maxWidth } : null,
+      ]}
+    >
+      <ScrollView
+        ref={scroller}
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        keyboardShouldPersistTaps="always"
+        // Свежая вставка всегда в конце: держим хвост строки в поле зрения.
+        onContentSizeChange={() => scroller.current?.scrollToEnd({ animated: true })}
+        contentContainerStyle={styles.inlinePreviewContent}
+      >
+        {parts}
+      </ScrollView>
+    </View>
   );
 }
 
@@ -821,9 +918,9 @@ function sendIconKind(status: SendStatusView): SendIconKind {
 /**
  * Слот статуса отправки ФИКСИРОВАННОГО размера: иконки сменяют друг друга
  * пружиной (морф без скачка ширины строки меты), а не просто переключаются.
- * Пока идёт передача — стрелки мягко «дышат» (индетерминированный прогресс,
- * когда сегментного прогресса нет). Ошибка красная; если есть onRetry,
- * слот становится кнопкой повтора.
+ * Пока идёт передача — мини-Lottie с вращающейся дугой (индетерминированный
+ * прогресс, когда сегментного прогресса нет). Ошибка красная; если есть
+ * onRetry, слот становится кнопкой повтора.
  */
 function SendStatusIcon({
   status,
@@ -848,7 +945,6 @@ function SendStatusIcon({
   const [leaving, setLeaving] = React.useState<SendIconKind | null>(null);
   const enter = useSharedValue(1);
   const leave = useSharedValue(0);
-  const pulse = useSharedValue(0);
 
   React.useEffect(() => {
     if (kind === shown) return undefined;
@@ -867,17 +963,6 @@ function SendStatusIcon({
     return () => clearTimeout(timer);
   }, [kind, shown, reduced, enter, leave]);
 
-  React.useEffect(() => {
-    if (reduced || kind !== 'upload') {
-      pulse.value = withTiming(0, { duration: 120 });
-      return undefined;
-    }
-    pulse.value = withRepeat(withTiming(1, { duration: 720 }), -1, true);
-    return () => {
-      pulse.value = withTiming(0, { duration: 120 });
-    };
-  }, [kind, reduced, pulse]);
-
   const enterStyle = useAnimatedStyle(() => ({
     opacity: enter.value,
     transform: [{ translateY: (1 - enter.value) * 5 }, { scale: 0.7 + enter.value * 0.3 }],
@@ -886,10 +971,17 @@ function SendStatusIcon({
     opacity: Math.max(0, 1 - leave.value),
     transform: [{ translateY: -4 * leave.value }, { scale: 1 - leave.value * 0.25 }],
   }));
-  const pulseStyle = useAnimatedStyle(() => ({ opacity: 0.62 + pulse.value * 0.38 }));
-
   const tint = (k: SendIconKind): string =>
     k === 'error' ? theme.danger : k === 'check-done' ? readColor : color;
+
+  // Этап передачи рисует мини-Lottie (та же площадь слота), остальные этапы -
+  // прежние статичные иконки. Уходящая иконка всегда статична: она гаснет.
+  const renderIcon = (k: SendIconKind, animated: boolean) =>
+    k === 'upload' ? (
+      <SendLoading size={size} color={tint(k)} accent={theme.accent} play={animated} />
+    ) : (
+      <Ionicons name={SEND_ICON_NAME[k]} size={size} color={tint(k)} />
+    );
 
   const content = (
     <>
@@ -898,13 +990,11 @@ function SendStatusIcon({
           pointerEvents="none"
           style={[StyleSheet.absoluteFill, styles.statusIconCenter, leaveStyle]}
         >
-          <Ionicons name={SEND_ICON_NAME[leaving]} size={size} color={tint(leaving)} />
+          {renderIcon(leaving, false)}
         </Reanimated.View>
       ) : null}
-      <Reanimated.View style={kind === 'upload' ? pulseStyle : undefined}>
-        <Reanimated.View style={enterStyle}>
-          <Ionicons name={SEND_ICON_NAME[shown]} size={size} color={tint(shown)} />
-        </Reanimated.View>
+      <Reanimated.View style={enterStyle}>
+        {renderIcon(shown, kind === 'upload')}
       </Reanimated.View>
     </>
   );
@@ -1708,6 +1798,11 @@ function initialTranslateState(id: string, text: string, target: string): Transl
  * (useMessageVisible), с задержкой 600 мс и из кэша «id + язык» - прокрутка
  * истории не устраивает лавину запросов. Оригинал не скрывается никогда.
  *
+ * Кнопка «Перевести» показывается, только если язык сообщения отличается от
+ * целевого языка приложения (shouldOfferTranslation): неопределённый язык
+ * (цифры, эмодзи, короткий текст) кнопку не прячет. Уже полученный перевод
+ * остаётся на экране независимо от этой проверки.
+ *
  * В секретных (E2E) чатах блок не показывается: перевод требует отправить
  * открытый текст на Hub, что противоречит обещанию E2E.
  */
@@ -1727,6 +1822,9 @@ function TranslateBlock({
   const visible = useMessageVisible(messageId);
   const prefs = useTranslationPrefs();
   const tooLong = text.length > MAX_TRANSLATE_CHARS;
+  // Язык сообщения против языка приложения (целевого языка перевода): кнопку
+  // «Перевести» прячем только при уверенном совпадении. null - не прячем.
+  const languageDiffers = React.useMemo(() => shouldOfferTranslation(text, prefs.target), [text, prefs.target]);
   const [state, setState] = React.useState<TranslateState>(() => initialTranslateState(messageId, text, prefs.target));
   // Номер запроса: ответ старого сообщения/языка не должен перебить новый.
   const seq = React.useRef(0);
@@ -1789,7 +1887,9 @@ function TranslateBlock({
   }
 
   // В авторежиме кнопку не мигаем: перевод запустится сам через полсекунды.
-  const showIdle = current.status === 'idle' && !(prefs.auto && !mine && visible);
+  // Язык сообщения совпал с языком приложения - переводить нечего, кнопки нет
+  // (уже показанный перевод выше остаётся).
+  const showIdle = current.status === 'idle' && languageDiffers && !(prefs.auto && !mine && visible);
 
   return (
     <View style={styles.translateWrap}>
@@ -1910,6 +2010,10 @@ const styles = StyleSheet.create({
   // Поток текста с Lottie-стикерами: Text-юниты по словам переносятся как слова.
   inlineFlow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
   inlineFlowUnit: { flexShrink: 1 },
+  // Живая строка-превью над композером (только токены инлайн-стикеров).
+  inlinePreview: { marginBottom: 6, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden', alignSelf: 'center', width: '100%' },
+  inlinePreviewContent: { alignItems: 'center', paddingHorizontal: 10, paddingVertical: 4, minHeight: 28, gap: 1 },
+  inlinePreviewText: { fontSize: 13, lineHeight: 18 },
   forwardRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, paddingHorizontal: 1 },
   forwardText: { fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
   quote: {

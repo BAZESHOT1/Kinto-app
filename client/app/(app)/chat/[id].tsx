@@ -68,6 +68,7 @@ import { bytesToDataUri, isGifFile } from '../../../src/components/chat/MediaMes
 import { useIsWide } from '../../../src/theme/useIsWide';
 import {
   MessageBubble,
+  InlineStickerPreview,
   SystemMessage,
   BUBBLE_MEDIA_PAD_V,
   BUBBLE_PAD_TOP_FIRST,
@@ -6282,11 +6283,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             loading={mention.suggest.loading}
             onPick={mention.suggest.pick}
             onActiveIndexChange={mention.suggest.setActiveIndex}
+            onPressStart={mention.suggest.keepOpen}
           />
         ) : null}
         {isBotDirect && botMenuButton && openBotMenuButton ? (
           <MiniAppButton button={botMenuButton} onPress={openBotMenuButton} />
         ) : null}
+        {/* Живая строка-превью: TextInput не рисует анимацию внутри текста,
+            поэтому вставленные мини-стикеры играют здесь, над полем ввода.
+            Без токенов компонент не рендерится вовсе. */}
+        <InlineStickerPreview text={text} maxWidth={contentWidth.chat} />
         <View
           style={[
             styles.composer,

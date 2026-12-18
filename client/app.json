@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.63",
+    "version": "1.32.64",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "automatic",
@@ -23,13 +23,12 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#0A0E14",
-          "image": "./assets/splash-icon.png",
-          "imageWidth": 160,
+          "backgroundColor": "#FAF8F5",
+          "image": "./assets/splash-transparent.png",
           "resizeMode": "contain",
           "dark": {
-            "backgroundColor": "#0A0E14",
-            "image": "./assets/splash-icon.png"
+            "backgroundColor": "#000000",
+            "image": "./assets/splash-transparent.png"
           }
         }
       ],

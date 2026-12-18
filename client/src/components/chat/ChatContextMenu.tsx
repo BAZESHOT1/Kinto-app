@@ -18,6 +18,8 @@ interface MenuAction {
   onPress: () => void;
   destructive?: boolean;
   accent?: boolean;
+  /** Наклон иконки в градусах (булавка Telegram — 45°). */
+  rotate?: number;
 }
 
 export function ChatContextMenu({
@@ -64,7 +66,8 @@ export function ChatContextMenu({
     {
       key: 'pin',
       label: archived ? 'Закрепить' : pinned ? 'Открепить' : 'Закрепить',
-      icon: pinned ? 'pin-outline' : 'pin',
+      icon: 'pin',
+      rotate: 45,
       onPress: onTogglePin,
     },
     {
@@ -170,7 +173,12 @@ export function ChatContextMenu({
                     },
                   ]}
                 >
-                  <Ionicons name={action.icon} size={19} color={color} />
+                  <Ionicons
+                    name={action.icon}
+                    size={19}
+                    color={color}
+                    style={action.rotate ? { transform: [{ rotate: `${action.rotate}deg` }] } : undefined}
+                  />
                   <Text style={{ color, fontSize: 14.5, fontWeight: action.destructive ? '700' : '600', flex: 1 }}>
                     {action.label}
                   </Text>

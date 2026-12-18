@@ -12,6 +12,27 @@ import type { FeedChannel, FeedPage, FeedReaction } from './feedTypes';
 
 export const FEED_QUERY_KEY = ['feed'] as const;
 
+/**
+ * Окно свежести ленты. Одно значение на два места:
+ *  - staleTime запроса: в этом окне react-query не ходит в сеть при монтировании;
+ *  - дебаунс принудительного обновления при открытии: «открыл → вышел → снова
+ *    открыл» не должно каждый раз стоить секунду сетевого запроса.
+ * Политика «свежая подборка при открытии» сохраняется: по истечении окна
+ * первая страница обновляется в фоне, поверх уже показанных постов.
+ */
+export const FEED_STALE_MS = 60_000;
+
+/**
+ * Пора ли обновлять первую страницу: ни один fetch не в полёте (иначе он и
+ * принесёт свежее) и данные старше окна свежести. Живое состояние запроса, а
+ * не снимок из рендера: fetch мог стартовать в этом же кадре до нашего эффекта.
+ */
+export function feedRefreshDue(qc: QueryClient, now = Date.now()): boolean {
+  const state = qc.getQueryState(FEED_QUERY_KEY);
+  if (state?.fetchStatus === 'fetching') return false;
+  return now - (state?.dataUpdatedAt ?? 0) >= FEED_STALE_MS;
+}
+
 type FeedPages = InfiniteData<FeedPage, string>;
 
 function mapPages(old: FeedPages | undefined, fn: (post: FeedPage['posts'][number]) => FeedPage['posts'][number]): FeedPages | undefined {

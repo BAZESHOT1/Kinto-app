@@ -140,7 +140,7 @@ export function MessageActionSheet({
   // Закрепление доступно при праве pinMessages (в личном чате право есть у всех).
   const pinnableBase = Boolean(message?.id) && message?.kind !== 'system' && !failed && !message?.pending && canPin;
 
-  type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string };
+  type Item = { key: string; icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; danger?: boolean; accent?: boolean; disabled?: boolean; hint?: string; /** Наклон иконки в градусах (булавка Telegram — 45°). */ rotate?: number };
   const items: Item[] = [];
   if (canRetry) items.push({ key: 'retry', icon: 'refresh-circle-outline', label: 'Повторить отправку', onPress: onRetry!, accent: true });
   if (onView) items.push({ key: 'view', icon: 'eye-outline', label: 'Посмотреть', onPress: onView });
@@ -150,7 +150,7 @@ export function MessageActionSheet({
   if (canCopy) items.push({ key: 'copy', icon: 'copy-outline', label: 'Скопировать', onPress: onCopy });
   if (canEdit) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit });
   else if (editExpired) items.push({ key: 'edit', icon: 'create-outline', label: 'Изменить', onPress: onEdit, disabled: true, hint: 'Редактирование доступно 48 часов с момента отправки' });
-  if (pinnableBase) items.push({ key: 'pin', icon: pinned ? 'pin-outline' : 'pin', label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
+  if (pinnableBase) items.push({ key: 'pin', icon: 'pin', rotate: 45, label: pinned ? 'Открепить' : 'Закрепить', onPress: onPin });
   const pendingLike = Boolean(message?.pending || failed);
   if (deleteStage) {
     // Подменю «Удалить»: у меня / у всех.
@@ -251,7 +251,12 @@ export function MessageActionSheet({
             accessibilityState={{ disabled: Boolean(it.disabled) }}
             style={({ pressed }) => [styles.row, { backgroundColor: pressed && !it.disabled ? (theme.dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)') : 'transparent', opacity: it.disabled ? 0.45 : 1 }]}
           >
-            <Ionicons name={it.icon} size={24} color={it.danger ? '#FF5A4F' : it.accent ? theme.accent : text} />
+            <Ionicons
+              name={it.icon}
+              size={24}
+              color={it.danger ? '#FF5A4F' : it.accent ? theme.accent : text}
+              style={it.rotate ? { transform: [{ rotate: `${it.rotate}deg` }] } : undefined}
+            />
             <View style={{ flex: 1 }}>
               <Text style={{ color: it.danger ? '#FF5A4F' : it.accent ? theme.accent : text, fontSize: 17 }}>{it.label}</Text>
               {it.hint ? <Text style={{ color: sub, fontSize: 11.5, marginTop: 1 }}>{it.hint}</Text> : null}

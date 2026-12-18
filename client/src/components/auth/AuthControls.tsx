@@ -109,7 +109,7 @@ export function AuthLink({
       ]}
     >
       {icon ? <Ionicons name={icon} size={14} color={color} /> : null}
-      <Text style={{ color, fontSize: 13.5, fontWeight: '600' }}>{text}</Text>
+      <Text style={[styles.linkText, { color }]}>{text}</Text>
     </Pressable>
   );
 }
@@ -182,7 +182,8 @@ export function AuthSegmented<T extends string>({
               style={{
                 color: active ? theme.textPrimary : theme.textSecondary,
                 fontSize: 13,
-                fontWeight: '700',
+                fontWeight: active ? '700' : '600',
+                letterSpacing: 0.1,
               }}
             >
               {option.label}
@@ -206,7 +207,7 @@ function StepDot({ state }: { state: 'done' | 'active' | 'todo' }) {
     p.value = reduced ? (active ? 1 : 0) : withSpring(active ? 1 : 0, authSpring(authMotion.springs.step));
   }, [active, p, reduced]);
 
-  const width = useAnimatedStyle(() => ({ width: 8 + 18 * p.value }));
+  const width = useAnimatedStyle(() => ({ width: 8 + 16 * p.value }));
 
   return (
     <Reanimated.View
@@ -292,30 +293,23 @@ export function AuthCheckbox({
       style={[styles.checkboxRow, style]}
     >
       <View
-        style={{
-          width: 22,
-          height: 22,
-          borderRadius: 7,
-          borderWidth: 1.5,
-          borderColor: checked ? theme.accent : theme.dark ? theme.line : 'rgba(16,24,40,0.18)',
-          alignItems: 'center',
-          justifyContent: 'center',
-          marginTop: 1,
-        }}
+        style={[
+          styles.checkboxBox,
+          {
+            borderColor: checked ? theme.accent : theme.dark ? theme.line : 'rgba(16,24,40,0.18)',
+            backgroundColor: theme.dark ? 'rgba(255,255,255,0.02)' : 'rgba(16,24,40,0.015)',
+          },
+        ]}
       >
         <Reanimated.View
-          style={[
-            StyleSheet.absoluteFill,
-            { backgroundColor: theme.accent, borderRadius: 5.5 },
-            fill,
-          ]}
+          style={[StyleSheet.absoluteFill, styles.checkboxFill, { backgroundColor: theme.accent }, fill]}
         />
         <Reanimated.View style={check}>
-          <Ionicons name="checkmark" size={15} color={theme.onAccent} />
+          <Ionicons name="checkmark" size={14} color={theme.onAccent} />
         </Reanimated.View>
       </View>
       {typeof label === 'string' ? (
-        <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 18, flex: 1 }}>{label}</Text>
+        <Text style={[styles.checkboxLabel, { color: theme.textSecondary }]}>{label}</Text>
       ) : (
         <View style={{ flex: 1 }}>{label}</View>
       )}
@@ -386,37 +380,53 @@ export function AuthNote({
       <View accessible={false} importantForAccessibility="no">
         <Ionicons name={palette.icon} size={16} color={palette.fg} />
       </View>
-      <Text style={{ color: palette.fg, fontSize: 12.5, lineHeight: 18, flex: 1 }}>{message}</Text>
+      <Text style={[styles.noteText, { color: palette.fg }]}>{message}</Text>
     </Reanimated.View>
   );
 }
 
 const styles = StyleSheet.create({
   link: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  segmented: { flexDirection: 'row', borderRadius: 14, padding: 3 },
-  segmentPill: { position: 'absolute', top: 3, bottom: 3, left: 3, borderRadius: 11 },
-  segmentItem: { flex: 1, alignItems: 'center', paddingVertical: 9 },
+  linkText: { fontSize: 13.5, fontWeight: '600' },
+  segmented: { flexDirection: 'row', borderRadius: 13, padding: 3, minHeight: 44 },
+  segmentPill: { position: 'absolute', top: 3, bottom: 3, left: 3, borderRadius: 10 },
+  segmentItem: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 38 },
   dots: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 10 },
   dot: { height: 8, borderRadius: 999, overflow: 'hidden' },
   checkboxRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 9 },
+  checkboxBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  checkboxFill: { borderRadius: 4.5 },
+  checkboxLabel: { fontSize: 12.5, lineHeight: 18, flex: 1 },
   note: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 8,
     paddingVertical: 10,
-    paddingHorizontal: 11,
+    paddingHorizontal: 12,
     borderRadius: 12,
     borderLeftWidth: 3,
     marginTop: 10,
   },
+  noteText: { fontSize: 12.5, lineHeight: 18, flex: 1 },
 });
 
-/** Общие текстовые стили auth-форм (заголовки/подзаголовки/описания шагов). */
+/**
+ * Общие текстовые стили auth-форм: одна шкала на все экраны.
+ * title — единственный heading, subtitle тише на два шага, step — описание шага.
+ */
 export const authText = StyleSheet.create({
-  title: { fontSize: 22, fontWeight: '800', letterSpacing: 0.1 },
-  subtitle: { fontSize: 12.5, lineHeight: 18, marginTop: 4 },
-  step: { fontSize: 13, lineHeight: 19 },
-  tiny: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.4 },
+  title: { fontSize: 23, lineHeight: 29, fontWeight: '800', letterSpacing: -0.3 },
+  subtitle: { fontSize: 13, lineHeight: 19, marginTop: 5 },
+  step: { fontSize: 13.5, lineHeight: 20 },
+  tiny: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.5 },
 });
 
 export type AuthTextStyle = TextStyle;

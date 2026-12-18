@@ -226,7 +226,7 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
     transform: [{ translateY: 3 * (1 - float.value) }],
   }));
   const haloStyle = useAnimatedStyle(() => ({
-    opacity: Math.max(focusP.value, errorP.value) * (error ? 0.22 : 0.3),
+    opacity: Math.max(focusP.value, errorP.value) * (error ? 0.2 : 0.28),
     borderColor: interpolateColor(errorP.value, [0, 1], [theme.accent, theme.danger]),
   }));
   const borderStyle = useAnimatedStyle(() => ({
@@ -259,7 +259,7 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
   const showCaps = secure && caps && focused;
   // В светлой теме theme.line почти растворяется на белой карточке — полю нужна
   // чуть более заметная кромка.
-  const baseBorder = theme.dark ? theme.line : 'rgba(16,24,40,0.14)';
+  const baseBorder = theme.dark ? theme.line : 'rgba(16,24,40,0.12)';
 
   return (
     <View style={containerStyle}>
@@ -270,24 +270,18 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
             pointerEvents="none"
             style={[
               StyleSheet.absoluteFill,
+              styles.surface,
               {
-                borderRadius: 16,
                 backgroundColor: theme.dark ? 'rgba(255,255,255,0.045)' : 'rgba(16,24,40,0.025)',
               },
             ]}
           />
           {/* Базовая кромка. */}
-          <View pointerEvents="none" style={[styles.border, { borderColor: baseBorder, borderRadius: 16 }]} />
+          <View pointerEvents="none" style={[styles.border, { borderColor: baseBorder }]} />
           {/* Активная/ошибочная кромка. */}
-          <Reanimated.View
-            pointerEvents="none"
-            style={[styles.border, { borderRadius: 16 }, borderStyle]}
-          />
+          <Reanimated.View pointerEvents="none" style={[styles.border, borderStyle]} />
           {/* Усиленная кромка фокуса/ошибки (внутри поля — не обрезается контейнером шага). */}
-          <Reanimated.View
-            pointerEvents="none"
-            style={[styles.halo, { borderRadius: 16 }, haloStyle]}
-          />
+          <Reanimated.View pointerEvents="none" style={[styles.halo, haloStyle]} />
 
           {icon ? (
             <View pointerEvents="none" accessible={false} importantForAccessibility="no" style={styles.leading}>
@@ -300,7 +294,7 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
             pointerEvents="none"
             style={[styles.bigLabel, { left: icon ? 46 : 15, right: hasAccessory ? 48 : 15 }, labelStyle]}
           >
-            <Text numberOfLines={1} style={{ color: theme.textDisabled, fontSize: 15.5 }}>
+            <Text numberOfLines={1} style={[styles.bigLabelText, { color: theme.textDisabled }]}>
               {label}
             </Text>
           </Reanimated.View>
@@ -310,12 +304,10 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
           >
             <Text
               numberOfLines={1}
-              style={{
-                color: error ? theme.danger : focused ? theme.accent : theme.textSecondary,
-                fontSize: 10.5,
-                fontWeight: '700',
-                letterSpacing: 0.4,
-              }}
+              style={[
+                styles.smallLabelText,
+                { color: error ? theme.danger : focused ? theme.accent : theme.textSecondary },
+              ]}
             >
               {label}
             </Text>
@@ -409,26 +401,31 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
 });
 
 const styles = StyleSheet.create({
-  fieldWrap: { height: 58, justifyContent: 'center', overflow: 'visible' },
+  fieldWrap: { height: 56, justifyContent: 'center', overflow: 'visible' },
+  surface: { borderRadius: 14 },
   border: {
     ...StyleSheet.absoluteFillObject,
+    borderRadius: 14,
     borderWidth: 1.5,
   },
   halo: {
     ...StyleSheet.absoluteFillObject,
+    borderRadius: 14,
     borderWidth: 2,
   },
   leading: { position: 'absolute', left: 14, top: 0, bottom: 0, justifyContent: 'center' },
-  bigLabel: { position: 'absolute', top: 20, right: 15 },
-  smallLabel: { position: 'absolute', top: 8, right: 15 },
+  bigLabel: { position: 'absolute', top: 18, right: 15 },
+  bigLabelText: { fontSize: 15.5 },
+  smallLabel: { position: 'absolute', top: 7, right: 15 },
+  smallLabelText: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.4 },
   input: {
-    height: 58,
-    paddingTop: 20,
-    paddingBottom: 6,
-    fontSize: 16,
+    height: 56,
+    paddingTop: 19,
+    paddingBottom: 5,
+    fontSize: 15.5,
   },
-  trailing: { position: 'absolute', right: 6, top: 0, bottom: 0, justifyContent: 'center' },
-  eye: { position: 'absolute', right: 6, top: 0, bottom: 0, width: 42, alignItems: 'center', justifyContent: 'center' },
+  trailing: { position: 'absolute', right: 4, top: 0, bottom: 0, justifyContent: 'center' },
+  eye: { position: 'absolute', right: 4, top: 0, bottom: 0, width: 44, alignItems: 'center', justifyContent: 'center' },
   eyeIcon: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
   noteRow: {
     flexDirection: 'row',

@@ -24,7 +24,8 @@ import { useLayoutInsets } from '../theme/useLayoutInsets';
 import { useMotionScale } from '../theme/perf';
 import { spacing } from '../theme/layout';
 import { Glass, GLASS_FILL_DOCK, LIQUID_TINT_DARK, LIQUID_TINT_LIGHT } from './Glass';
-import { LiquidGlassDock, useNativeGlassDock } from './liquidGlass';
+import { LiquidGlassDock, useLiquidGlass, useNativeGlassDock } from './liquidGlass';
+import { decode as decodeBlurhash } from 'blurhash';
 import { useChatSearchActive } from '../state/chatSearchState';
 import { PCMenuDropdown } from './PCMenuDropdown';
 import { PressableScale } from './chat/PressableScale';
@@ -149,7 +150,14 @@ export function AppNavbar() {
 
   if (!wide) {
     /* ------- смартфоны: плавающая стеклянная капсула снизу ------- */
-    return <MobileDock unread={unread} reduced={reduced} haptics={haptics} />;
+    return (
+      <MobileDock
+        unread={unread}
+        reduced={reduced}
+        haptics={haptics}
+        chats={Array.isArray(chatsQuery.data) ? chatsQuery.data : []}
+      />
+    );
   }
 
   /* --------------------------- ПК: сайдбар как в макете --------------------------- */
@@ -269,6 +277,284 @@ export function AppNavbar() {
   );
 }
 
+/* --------------------------------------------- адаптивный контраст дока -- */
+
+type Rgb = [number, number, number];
+
+/** Строка списка чатов, нужная оценке яркости: заголовок и blurhash аватарки. */
+interface DockChatSample {
+  title: string;
+  avatar?: { blur?: string } | null;
+}
+
+/** CSS-цвет (#rgb/#rrggbb/rgb()/rgba()) → компоненты; null для остального. */
+function parseColor(input: string | null | undefined): { rgb: Rgb; alpha: number } | null {
+  if (!input) return null;
+  const value = input.trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
+  if (hex) {
+    const raw = hex[1];
+    const full = raw.length === 3 ? raw.split('').map((c) => c + c).join('') : raw;
+    const n = parseInt(full, 16);
+    return { rgb: [(n >> 16) & 255, (n >> 8) & 255, n & 255], alpha: 1 };
+  }
+  const m = /^rgba?\(([^)]+)\)$/i.exec(value);
+  if (!m) return null;
+  const parts = m[1].split(',').map((p) => Number(p.trim()));
+  if (parts.length < 3 || parts.slice(0, 3).some((p) => !Number.isFinite(p))) return null;
+  return {
+    rgb: [parts[0], parts[1], parts[2]],
+    alpha: parts.length > 3 && Number.isFinite(parts[3]) ? Math.max(0, Math.min(1, parts[3])) : 1,
+  };
+}
+
+function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
+  const k = Math.max(0, Math.min(1, t));
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+}
+
+/** Относительная яркость WCAG 0..1: sRGB → линейный свет. */
+function relativeLuminance(rgb: Rgb): number {
+  const [r, g, b] = rgb.map((v) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Те же градиентные пары и hash по имени, что в Avatar.pairOf: навбар не
+ * грузит аватарки, но хочет тот же доминирующий цвет строки списка.
+ */
+const DOCK_AVATAR_PAIRS: [string, string][] = [
+  ['#F5A623', '#E8620C'],
+  ['#2ED47A', '#0E9C60'],
+  ['#4D7CFE', '#2B4EDB'],
+  ['#B95CF4', '#7B2EDB'],
+  ['#F2555A', '#C01F2C'],
+  ['#23C4C4', '#0E8C8C'],
+  ['#F973B1', '#D63189'],
+];
+
+function dockAvatarColor(name: string): Rgb {
+  const initial = (name.trim()[0] ?? '?').toUpperCase();
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) & 0x7fffffff;
+  const pair = DOCK_AVATAR_PAIRS[(initial.charCodeAt(0) + hash) % DOCK_AVATAR_PAIRS.length] ?? DOCK_AVATAR_PAIRS[0];
+  const c1 = parseColor(pair[0])?.rgb ?? [245, 166, 35];
+  const c2 = parseColor(pair[1])?.rgb ?? [232, 98, 12];
+  return mixRgb(c1, c2, 0.5);
+}
+
+const dockBlurCache = new Map<string, Rgb>();
+/** Средний цвет blurhash-наброска аватарки: 4×4 достаточно для оценки яркости. */
+function dockBlurColor(blur: string): Rgb | null {
+  const hit = dockBlurCache.get(blur);
+  if (hit) return hit;
+  try {
+    const pixels = decodeBlurhash(blur, 4, 4);
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    const count = pixels.length / 4;
+    for (let i = 0; i < pixels.length; i += 4) {
+      r += pixels[i];
+      g += pixels[i + 1];
+      b += pixels[i + 2];
+    }
+    const rgb: Rgb = [r / count, g / count, b / count];
+    if (dockBlurCache.size > 200) dockBlurCache.clear();
+    dockBlurCache.set(blur, rgb);
+    return rgb;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Оценка яркости полосы под доком по данным, доступным навбару.
+ *
+ * Пиксели содержимого на native снять нечем: react-native-view-shot в
+ * клиенте не установлен, expo-gl даёт пиксели только собственного
+ * GL-контекста, а не готового экрана. Поэтому считаем по слоям, которые
+ * знаем:
+ *  - фон экрана (тема);
+ *  - на «Чатах» — ожидаемый вклад аватарок строк списка: blurhash, если
+ *    Hub его прислал, иначе тот же градиент по имени, что рисует Avatar;
+ *  - заливка стекла дока (жидкая почти прозрачна, классическая в светлой
+ *    теме почти белая).
+ * Точный срез строк под доком навбару недоступен (offset списка живёт внутри
+ * экрана чатов), поэтому аватарки берутся из первых 12 строк: это оценка
+ * среднего по списку, а не притязание на попиксельную правду. На web рядом
+ * работает настоящий замер DOM, и его результат важнее оценки.
+ */
+function estimateDockLuminance(opts: {
+  background: string;
+  dark: boolean;
+  liquid: boolean;
+  chatsRoute: boolean;
+  chats: DockChatSample[];
+}): number {
+  const base = parseColor(opts.background)?.rgb ?? (opts.dark ? [0, 0, 0] : [250, 248, 245]);
+  let content = base;
+  if (opts.chatsRoute && opts.chats.length) {
+    const sample = opts.chats.slice(0, 12);
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    for (const chat of sample) {
+      const c = (chat.avatar?.blur ? dockBlurColor(chat.avatar.blur) : null) ?? dockAvatarColor(chat.title ?? '');
+      r += c[0];
+      g += c[1];
+      b += c[2];
+    }
+    const avg: Rgb = [r / sample.length, g / sample.length, b / sample.length];
+    // Док высотой 64 накрывает ~одну строку списка: аватар 48px в строке
+    // шириной ~390 и высотой ~76 занимает около 9% площади, плюс текст и бейджи.
+    content = mixRgb(content, avg, 0.1);
+  }
+  // Заливка стекла поверх размытия: жидкий вариант — 1% белого, классический
+  // в тёмной теме — 6%, в светлой Glass поднимает заливку GLASS_FILL_DOCK до 72%.
+  const glassWhite = opts.liquid ? 0.01 : opts.dark ? 0.06 : 0.72;
+  return relativeLuminance(mixRgb(content, [255, 255, 255], glassWhite));
+}
+
+/** Средний цвет картинки в точке (x,y): реальные пиксели, если canvas не «испорчен». */
+function sampleImagePixels(
+  img: HTMLImageElement,
+  x: number,
+  y: number,
+  ctx: CanvasRenderingContext2D | null,
+): Rgb | null {
+  if (!ctx || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  const rect = img.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const relX = Math.max(0, Math.min(1, (x - rect.left) / rect.width));
+  const relY = Math.max(0, Math.min(1, (y - rect.top) / rect.height));
+  // Небольшое окно вокруг точки, а не вся картинка: у большого фото важна
+  // именно полоса под доком, а не средний цвет постера.
+  const sw = Math.max(4, Math.min(img.naturalWidth, Math.round(img.naturalWidth * 0.12)));
+  const sh = Math.max(4, Math.min(img.naturalHeight, Math.round(img.naturalHeight * 0.12)));
+  const sx = Math.max(0, Math.min(img.naturalWidth - sw, Math.round(relX * img.naturalWidth - sw / 2)));
+  const sy = Math.max(0, Math.min(img.naturalHeight - sh, Math.round(relY * img.naturalHeight - sh / 2)));
+  try {
+    ctx.clearRect(0, 0, 4, 4);
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, 4, 4);
+    const data = ctx.getImageData(0, 0, 4, 4).data;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let n = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 16) continue;
+      r += data[i];
+      g += data[i + 1];
+      b += data[i + 2];
+      n += 1;
+    }
+    return n ? [r / n, g / n, b / n] : null;
+  } catch {
+    // Кросс-доменное фото «пачкает» canvas: честно отказываемся, остаётся оценка.
+    return null;
+  }
+}
+
+/** Цвет под точкой: пиксели картинки или первый заметно окрашенный фон предка. */
+function colorUnderPoint(
+  start: Element,
+  x: number,
+  y: number,
+  ctx: CanvasRenderingContext2D | null,
+): Rgb | null {
+  let node: Element | null = start;
+  for (let depth = 0; node && depth < 8; depth += 1) {
+    if (node instanceof HTMLImageElement) {
+      const sampled = sampleImagePixels(node, x, y, ctx);
+      if (sampled) return sampled;
+    }
+    const bg = parseColor(window.getComputedStyle(node).backgroundColor);
+    if (bg && bg.alpha > 0.05) return bg.rgb;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+/**
+ * Настоящая яркость полосы под доком на web (0..1). DOM доступен без новых
+ * зависимостей: elementsFromPoint + computed style, пиксели <img> читаются
+ * через canvas (data/blob-URI его не «пачкают»). На native возвращает null.
+ *
+ * Стоимость: 15 точек на замер, и не чаще дебаунса скролла 180 мс / 2 с.
+ * Замеряется только пока док на экране; в фоновой вкладке пропускается.
+ */
+function useWebDockLuminance(
+  hostRef: React.RefObject<View>,
+  enabled: boolean,
+  routeKey: string,
+): number | null {
+  const [luminance, setLuminance] = React.useState<number | null>(null);
+  React.useEffect(() => {
+    if (Platform.OS !== 'web' || !enabled || typeof document === 'undefined') {
+      setLuminance(null);
+      return undefined;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const canvas = document.createElement('canvas');
+    canvas.width = 4;
+    canvas.height = 4;
+    const ctx = canvas.getContext('2d');
+    const sample = () => {
+      if (cancelled || document.hidden) return;
+      const host = hostRef.current as unknown as HTMLElement | null;
+      if (!host) return;
+      const rect = host.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 20) return;
+      let sum = 0;
+      let count = 0;
+      const cols = 5;
+      const rows = 3;
+      for (let ix = 0; ix < cols; ix += 1) {
+        for (let iy = 0; iy < rows; iy += 1) {
+          const x = rect.left + 10 + ((rect.width - 20) * (ix + 0.5)) / cols;
+          const y = rect.top + 6 + ((rect.height - 12) * (iy + 0.5)) / rows;
+          // Стекло и вкладки дока лежат поверх: их пропускаем и смотрим, что под ними.
+          const under = document.elementsFromPoint(x, y).find((el) => !host.contains(el));
+          if (!under) continue;
+          const rgb = colorUnderPoint(under, x, y, ctx);
+          if (!rgb) continue;
+          sum += relativeLuminance(rgb);
+          count += 1;
+        }
+      }
+      if (count) setLuminance(sum / count);
+    };
+    const schedule = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        sample();
+      }, 180);
+    };
+    document.addEventListener('scroll', schedule, true);
+    window.addEventListener('resize', schedule);
+    const interval = setInterval(schedule, 2000);
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      clearInterval(interval);
+      document.removeEventListener('scroll', schedule, true);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [enabled, hostRef, routeKey]);
+  return luminance;
+}
+
+/** Порог с гистерезисом: не мигать между тёмной и светлой краской на границе. */
+const INK_SWITCH_TO_DARK = 0.22;
+const INK_SWITCH_TO_LIGHT = 0.14;
+
 /**
  * Мобильная нижняя навигация: парящая стеклянная капсула во всю ширину
  * (поля 16px, низ = safe-area + 6px). Рендерится только при !wide.
@@ -279,10 +565,13 @@ function MobileDock({
   unread,
   reduced,
   haptics,
+  chats,
 }: {
   unread: number;
   reduced: boolean;
   haptics: ReturnType<typeof useHaptics>;
+  /** Строки списка чатов для оценки яркости под доком (только доминирующие цвета). */
+  chats: DockChatSample[];
 }) {
   const theme = useTheme();
   const pathname = usePathname();
@@ -294,6 +583,9 @@ function MobileDock({
   const nativeDock = useNativeGlassDock();
   const myUsername = useStore((s) => s.me?.username ?? s.session?.username ?? '');
   const animReduced = reduced || motionScale === 0;
+  const liquid = useLiquidGlass();
+  /** DOM-узел дока на web: по нему вырезается полоса содержимого под капсулой. */
+  const dockHostRef = React.useRef<View>(null);
 
   const [capsuleWidth, setCapsuleWidth] = React.useState(0);
   const [chatsMenuOpen, setChatsMenuOpen] = React.useState(false);
@@ -351,6 +643,47 @@ function MobileDock({
       hideSub.remove();
     };
   }, []);
+
+  /*
+   * Контраст дока: на web яркость полосы под капсулой замеряется по DOM,
+   * на native оценивается по данным (см. estimateDockLuminance). Краска
+   * переключается с гистерезисом и плавно перетекает кроссфейдом двух слоёв
+   * (opacity на нативном драйвере), поэтому белая/тёмная иконка не мигает.
+   */
+  const webLuminance = useWebDockLuminance(dockHostRef, !hidden, pathname);
+  const estimatedLuminance = React.useMemo(
+    () =>
+      estimateDockLuminance({
+        background: theme.background,
+        dark: theme.dark,
+        liquid,
+        chatsRoute: pathname.startsWith('/chats') || pathname.startsWith('/chat/'),
+        chats,
+      }),
+    [theme.background, theme.dark, liquid, pathname, chats],
+  );
+  const backdropLuminance = webLuminance ?? estimatedLuminance;
+  const [lightInk, setLightInk] = React.useState<boolean>(theme.dark);
+  React.useEffect(() => {
+    setLightInk((prev) => (prev ? backdropLuminance < INK_SWITCH_TO_DARK : backdropLuminance <= INK_SWITCH_TO_LIGHT));
+  }, [backdropLuminance]);
+  const ink = React.useRef(new Animated.Value(theme.dark ? 1 : 0)).current;
+  React.useEffect(() => {
+    Animated.timing(ink, {
+      toValue: lightInk ? 1 : 0,
+      duration: animReduced ? 0 : 260,
+      useNativeDriver: true,
+    }).start();
+  }, [ink, lightInk, animReduced]);
+  /** 1 — светлая краска (на тёмном фоне), 0 — тёмная (на светлом). */
+  const darkInkOpacity = ink.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
+  const inkPalette = (light: boolean) => ({
+    strong: light ? '#FFFFFF' : '#101828',
+    muted: light ? 'rgba(255,255,255,0.70)' : 'rgba(16,24,40,0.62)',
+    // Мягкий ореол противоположного тона: страховка там, где оценка яркости
+    // не видит фото под доком (native).
+    shadow: light ? 'rgba(0,0,0,0.50)' : 'rgba(255,255,255,0.60)',
+  });
 
   const tiles = [
     { id: 'mini', label: 'Mini', icon: 'grid-outline' as const, href: '/mini' },
@@ -623,7 +956,18 @@ function MobileDock({
     const active = tile.id === activeId;
     // Во время драга подсвечивается вкладка под пальцем, а не текущая.
     const highlighted = dragIndex === null ? active : index === dragIndex;
-    const color = highlighted ? theme.accent : theme.textSecondary;
+    // Два слоя одной вкладки: тёмная краска для светлой полосы и светлая для
+    // тёмной. Кроссфейд opacity (нативный драйвер) переключает их плавно;
+    // акцент остаётся в капле-индикаторе, а не в тексте.
+    const lightPalette = inkPalette(true);
+    const darkPalette = inkPalette(false);
+    const lightColor = highlighted ? lightPalette.strong : lightPalette.muted;
+    const darkColor = highlighted ? darkPalette.strong : darkPalette.muted;
+    const labelStyle = {
+      fontSize: 11,
+      fontWeight: highlighted ? ('700' as const) : ('500' as const),
+      maxWidth: '100%' as const,
+    };
     return (
       <PressableScale
         key={tile.id}
@@ -656,22 +1000,50 @@ function MobileDock({
       >
         <View style={styles.mobileTileInner}>
           <View>
-            <Ionicons name={tile.icon} size={22} color={color} />
+            <View style={styles.mobileIconStack}>
+              <Animated.View style={{ opacity: darkInkOpacity }}>
+                <Ionicons
+                  name={tile.icon}
+                  size={22}
+                  color={darkColor}
+                  style={{ textShadowColor: darkPalette.shadow, textShadowRadius: 3 }}
+                />
+              </Animated.View>
+              <Animated.View pointerEvents="none" style={[styles.mobileIconOverlay, { opacity: ink }]}>
+                <Ionicons
+                  name={tile.icon}
+                  size={22}
+                  color={lightColor}
+                  style={{ textShadowColor: lightPalette.shadow, textShadowRadius: 3 }}
+                />
+              </Animated.View>
+            </View>
             {tile.badge ? (
               <View style={styles.mobileBadge}>
                 <Text style={styles.mobileBadgeText}>{tile.badge > 99 ? '99+' : tile.badge}</Text>
               </View>
             ) : null}
           </View>
-          <Text
-            numberOfLines={1}
-            adjustsFontSizeToFit
-            minimumFontScale={0.8}
-            maxFontSizeMultiplier={1.3}
-            style={{ color, fontSize: 11, fontWeight: highlighted ? '700' : '500', maxWidth: '100%' }}
-          >
-            {tile.label}
-          </Text>
+          <View style={styles.mobileLabelStack}>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              maxFontSizeMultiplier={1.3}
+              style={[labelStyle, { color: darkColor, textShadowColor: darkPalette.shadow, textShadowRadius: 3 }]}
+            >
+              {tile.label}
+            </Text>
+            <Animated.Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              maxFontSizeMultiplier={1.3}
+              style={[styles.mobileLabelOverlay, labelStyle, { color: lightColor, opacity: ink, textShadowColor: lightPalette.shadow, textShadowRadius: 3 }]}
+            >
+              {tile.label}
+            </Animated.Text>
+          </View>
         </View>
       </PressableScale>
     );
@@ -679,6 +1051,7 @@ function MobileDock({
 
   return (
     <Animated.View
+      ref={dockHostRef}
       pointerEvents={hidden ? 'none' : 'box-none'}
       style={[
         styles.mobileHost,
@@ -823,6 +1196,11 @@ const styles = StyleSheet.create({
     zIndex: 1,
   },
   mobileTileInner: { alignItems: 'center', gap: 2 },
+  // Два слоя краски (тёмная/светлая) лежат друг на друге и переключаются opacity.
+  mobileIconStack: { alignItems: 'center', justifyContent: 'center' },
+  mobileIconOverlay: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
+  mobileLabelStack: { alignItems: 'center', maxWidth: '100%' },
+  mobileLabelOverlay: { position: 'absolute', left: 0, right: 0, top: 0, textAlign: 'center' },
   mobileBadge: {
     position: 'absolute',
     right: -8,

@@ -13,7 +13,7 @@
  *  - haptic-отклики: фокус полей, смена шага/вкладки, успех, ошибка, нажатие.
  */
 import React from 'react';
-import { Pressable, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useTheme } from '../../theme/useTheme';
@@ -172,53 +172,52 @@ function passwordScore(value: string): number {
   return Math.min(4, score);
 }
 
-/** Компактный переключатель языка в шапке карточки. */
-function LocalePill({ lang, onPick }: { lang: Lang; onPick: (lang: Lang) => void }) {
+/**
+ * Компактный переключатель языка в шапке карточки.
+ * memo: печать в полях не должна перерисовывать пилюлю (пропсы стабильны).
+ */
+const LocalePill = React.memo(function LocalePill({
+  lang,
+  onPick,
+}: {
+  lang: Lang;
+  onPick: (lang: Lang) => void;
+}) {
   const theme = useTheme();
   const haptics = useHaptics();
   return (
-    <View
-      style={{
-        flexDirection: 'row',
-        gap: 2,
-        backgroundColor: theme.surfacePressed,
-        borderRadius: 999,
-        padding: 3,
-      }}
-      accessibilityRole="tablist"
-    >
-      {(['ru', 'en'] as const).map((value) => (
-        <Pressable
-          key={value}
-          onPress={() => {
-            haptics.tap();
-            onPick(value);
-          }}
-          accessibilityRole="tab"
-          accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
-          accessibilityState={{ selected: lang === value }}
-          hitSlop={10}
-          style={{
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 999,
-            backgroundColor: lang === value ? theme.accentSoft : 'transparent',
-          }}
-        >
-          <Text
-            style={{
-              color: lang === value ? theme.accent : theme.textSecondary,
-              fontSize: 10.5,
-              fontWeight: '800',
+    <View style={[styles.localePill, { backgroundColor: theme.surfacePressed }]} accessibilityRole="tablist">
+      {(['ru', 'en'] as const).map((value) => {
+        const active = lang === value;
+        return (
+          <Pressable
+            key={value}
+            onPress={() => {
+              haptics.tap();
+              onPick(value);
             }}
+            accessibilityRole="tab"
+            accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
+            accessibilityState={{ selected: active }}
+            hitSlop={10}
+            style={[styles.localeItem, active && { backgroundColor: theme.accentSoft }]}
           >
-            {value.toUpperCase()}
-          </Text>
-        </Pressable>
-      ))}
+            <Text
+              style={{
+                color: active ? theme.accent : theme.textSecondary,
+                fontSize: 10.5,
+                fontWeight: '800',
+                letterSpacing: 0.3,
+              }}
+            >
+              {value.toUpperCase()}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
-}
+});
 
 export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
   const theme = useTheme();
@@ -487,29 +486,22 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
   /* ---------------------------------------------------------------- ui ---- */
 
   return (
-    <AuthScreen maxWidth={470}>
+    <AuthScreen maxWidth={440}>
       {/* Шапка карточки */}
-      <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 12 }}>
-        <View style={{ flex: 1 }}>
+      <View style={styles.header}>
+        <View style={styles.headerText}>
           {resetOpen ? (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <View style={styles.resetHead}>
               <Pressable
                 onPress={resetBack}
                 accessibilityRole="button"
                 accessibilityLabel={t.back}
                 hitSlop={8}
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: 12,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor: theme.surfacePressed,
-                }}
+                style={[styles.backBtn, { backgroundColor: theme.surfacePressed }]}
               >
                 <Ionicons name="chevron-back" size={19} color={theme.textPrimary} />
               </Pressable>
-              <View style={{ flex: 1 }}>
+              <View style={styles.headerText}>
                 <Text accessibilityRole="header" style={[authText.title, { color: theme.textPrimary }]}>
                   {t.resetTitle}
                 </Text>
@@ -534,7 +526,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
 
       {/* Точки прогресса восстановления / переключатель входа и регистрации */}
       {resetOpen ? (
-        <View style={{ alignItems: 'center', marginTop: 16, marginBottom: 6 }}>
+        <View style={styles.dotsWrap}>
           <AuthStepDots
             count={3}
             active={resetStep - 1}
@@ -544,7 +536,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
           />
         </View>
       ) : (
-        <View style={{ marginTop: 16 }}>
+        <View style={styles.switchWrap}>
           <AuthSegmented
             options={[
               { value: 'login', label: t.login },
@@ -560,7 +552,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
         </View>
       )}
 
-      <View style={{ height: 14 }} />
+      <View style={styles.stepGap} />
 
       <AuthStepContainer stepKey={stepKey}>
         {resetOpen ? (
@@ -956,3 +948,21 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
     </AuthScreen>
   );
 }
+
+const styles = StyleSheet.create({
+  localePill: { flexDirection: 'row', gap: 2, borderRadius: 999, padding: 3 },
+  localeItem: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999 },
+  header: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+  headerText: { flex: 1 },
+  resetHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  backBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dotsWrap: { alignItems: 'center', marginTop: 16, marginBottom: 6 },
+  switchWrap: { marginTop: 18 },
+  stepGap: { height: 16 },
+});

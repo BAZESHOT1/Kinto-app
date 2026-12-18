@@ -22,14 +22,28 @@
  *    приложения» с той же кнопкой: сырую error-страницу браузера она объясняет,
  *    но не заменяет (доступа к чужому кадру у хоста нет).
  * Кнопка «Открыть в браузере» в панели доступна всегда.
+ *
+ * Свернуть: шеврон вниз в панели уменьшает кадр пружиной к нижней пилюле дока
+ * (browserPill) и закрывает маршрут. Маршрут размонтируется, поэтому разворот
+ * открывает последний адрес заново с пружиной из пилюли (restore=1), а не
+ * восстанавливает живую страницу.
  */
 import React from 'react';
-import { ActivityIndicator, BackHandler, Linking, Platform, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, BackHandler, Linking, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import Animated, { cancelAnimation, Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
 import { MiniFrame, type MiniFrameControls, type MiniInit, type MiniRpcResult } from '../../src/components/mini/MiniFrame';
 import { useShellMetrics } from '../../src/components/AppShell';
 import { useTheme } from '../../src/theme/useTheme';
+import { useEffectiveReduceMotion } from '../../src/theme/perf';
+import { setBrowserPill } from '../../src/components/mini/browserPill';
+
+/**
+ * Пружина сворачивания/разворачивания браузера: слегка недодемпфирована (ζ≈0.79),
+ * как у дока Mini и звонка, — инертное движение с одним мягким доводом.
+ */
+const BROWSER_SPRING = { damping: 22, stiffness: 200, mass: 0.95 };
 
 /**
  * Достроить схему, если её нет: бот или текст может отдать «kintoapp.xyz/path»,
@@ -119,9 +133,14 @@ function errorText(reason: string | null): string {
 const NO_INIT: MiniInit = { ticket: null, declared: [], granted: [], denied: [] };
 
 export default function BrowserScreen() {
-  const params = useLocalSearchParams<{ url?: string }>();
+  const params = useLocalSearchParams<{ url?: string; restore?: string }>();
   const theme = useTheme();
   const shell = useShellMetrics();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const reduced = useEffectiveReduceMotion();
+  // restore=1: экран открыт из пилюли свёрнутого браузера — кадр влетает снизу из
+  // точки дока и раскрывается пружиной; обычный запуск по ссылке ничего не играет.
+  const restore = params.restore === '1';
   const url = safeUrl(String(params.url ?? ''));
   // Ссылка на наш веб-клиент: кадр не нужен, переходим на экран приложения (см. inAppWebRoute).
   const internalRoute = React.useMemo(() => inAppWebRoute(url), [url]);
@@ -181,6 +200,66 @@ export default function BrowserScreen() {
     close();
   }, [close]);
 
+  // Сворачивание в пилюлю: кадр уменьшается и улетает к нижней полосе дока, затем
+  // маршрут закрывается (router.back). WebView/iframe размонтируется вместе с
+  // маршрутом — это не переживает ни один браузерный движок без пула кадров, поэтому
+  // пилюля хранит адрес, и разворот открывает страницу заново (browserPill.ts).
+  const collapse = useSharedValue(restore ? 1 : 0);
+  React.useEffect(() => {
+    if (!restore) return;
+    collapse.value = reduced ? 0 : withSpring(0, BROWSER_SPRING);
+  }, [restore, reduced, collapse]);
+
+  // Точка входа/выхода пружины: центр нижней полосы дока (та же, что у дока Mini).
+  const anchorX = windowWidth / 2;
+  const anchorY = windowHeight - (shell.insets.bottom || 0) - 64;
+  const frameStyle = useAnimatedStyle(() => {
+    const p = collapse.value;
+    return {
+      opacity: interpolate(p, [0, 0.85, 1], [1, 0.35, 0.05], Extrapolation.CLAMP),
+      transform: [
+        { translateX: (anchorX - windowWidth / 2) * p },
+        { translateY: (anchorY - windowHeight / 2) * p },
+        { scale: interpolate(p, [0, 1], [1, 0.1], Extrapolation.CLAMP) },
+      ],
+    };
+  });
+
+  // Экран мог закрыться, пока пружина летит: поздний callback не должен закрыть
+  // уже следующий экран или воскресить пилюлю после ручного «назад».
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => () => {
+    aliveRef.current = false;
+    cancelAnimation(collapse);
+  }, [collapse]);
+
+  const finishMinimize = React.useCallback(() => {
+    if (!aliveRef.current) return;
+    const target = currentUrl || url;
+    let targetHost = host;
+    if (!targetHost) {
+      try { targetHost = new URL(target).host; } catch { targetHost = ''; }
+    }
+    setBrowserPill({ url: target, host: targetHost });
+    close();
+  }, [currentUrl, url, host, close]);
+
+  const minimize = React.useCallback(() => {
+    if (reduced) {
+      finishMinimize();
+      return;
+    }
+    collapse.value = withSpring(1, BROWSER_SPRING, (finished) => {
+      if (finished) runOnJS(finishMinimize)();
+    });
+  }, [reduced, collapse, finishMinimize]);
+
+  // Свежий браузер без restore: старая пилюля относится к другой странице и больше
+  // не нужна (в доке одновременно живёт не больше одного браузера).
+  React.useEffect(() => {
+    if (!restore) setBrowserPill(null);
+  }, [restore]);
+
   // Аппаратный «назад»: сначала история WebView, потом закрытие окна браузера.
   React.useEffect(() => {
     if (Platform.OS === 'web') return undefined;
@@ -227,6 +306,9 @@ export default function BrowserScreen() {
       <Pressable onPress={openExternal} disabled={!currentUrl} accessibilityRole="button" accessibilityLabel="Открыть в браузере" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: !currentUrl ? 0.3 : pressed ? 0.6 : 1 })}>
         <Ionicons name="open-outline" size={20} color={theme.textPrimary} />
       </Pressable>
+      <Pressable onPress={minimize} accessibilityRole="button" accessibilityLabel="Свернуть браузер" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}>
+        <Ionicons name="chevron-down" size={22} color={theme.textPrimary} />
+      </Pressable>
       <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="Закрыть" hitSlop={6} style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}>
         <Ionicons name="close" size={22} color={theme.textPrimary} />
       </Pressable>
@@ -265,6 +347,9 @@ export default function BrowserScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.background }}>
+      {/* Пружина сворачивания/разворота анимирует только обёртку: сам MiniFrame
+          (WebView/iframe) не перемонтируется, пока маршрут жив. */}
+      <Animated.View style={[{ flex: 1 }, frameStyle]}>
       {toolbar}
       <View style={{ flex: 1, paddingBottom: shell.insets.bottom || 0 }}>
         <MiniFrame
@@ -327,6 +412,7 @@ export default function BrowserScreen() {
           </View>
         ) : null}
       </View>
+      </Animated.View>
     </View>
   );
 }

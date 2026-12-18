@@ -1,13 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
+import Reanimated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import { verifyEmail, logout } from '../../src/data/auth';
 import * as apiMod from '../../src/data/api';
 import { getSession, type User } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
 import { useTheme } from '../../src/theme/useTheme';
+import { useEffectiveReduceMotion } from '../../src/theme/perf';
 import { useStore } from '../../src/state/useStore';
 import { useHaptics } from '../../src/components/useHaptics';
 import {
@@ -17,7 +26,49 @@ import {
   AuthNote,
   AuthReveal,
   AuthScreen,
+  authText,
 } from '../../src/components/auth';
+
+/** Иконка письма с медленным «дышащим» кольцом (декор, из дерева доступности убран). */
+function MailBadge() {
+  const theme = useTheme();
+  const reduced = useEffectiveReduceMotion();
+  const pulse = useSharedValue(0);
+
+  React.useEffect(() => {
+    if (reduced) {
+      pulse.value = 0;
+      return undefined;
+    }
+    pulse.value = withRepeat(
+      withTiming(1, { duration: 2400, easing: Easing.inOut(Easing.quad) }),
+      -1,
+      true,
+    );
+    return () => cancelAnimation(pulse);
+  }, [pulse, reduced]);
+
+  const ring = useAnimatedStyle(() => ({
+    opacity: 0.32 * (1 - pulse.value),
+    transform: [{ scale: 1 + 0.28 * pulse.value }],
+  }));
+
+  return (
+    <View
+      accessible={false}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={styles.badge}
+    >
+      <Reanimated.View
+        style={[styles.badgeRing, { backgroundColor: theme.accentSoft }, ring]}
+      />
+      <View style={[styles.badgePlate, { backgroundColor: theme.accentSoft }]}>
+        <Ionicons name="mail-unread-outline" size={28} color={theme.accent} />
+      </View>
+    </View>
+  );
+}
 
 export default function VerifyScreen() {
   const theme = useTheme();
@@ -124,51 +175,27 @@ export default function VerifyScreen() {
   };
 
   return (
-    <AuthScreen maxWidth={430}>
-      <View style={{ alignItems: 'center' }}>
-        <View
-          accessible={false}
-          importantForAccessibility="no"
-          style={{
-            width: 56,
-            height: 56,
-            borderRadius: 18,
-            backgroundColor: theme.accentSoft,
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: 12,
-          }}
-        >
-          <Ionicons name="mail-unread-outline" size={26} color={theme.accent} />
-        </View>
-        <Text
-          accessibilityRole="header"
-          style={{ color: theme.textPrimary, fontWeight: '800', fontSize: 21, textAlign: 'center' }}
-        >
-          Подтверждение почты
-        </Text>
-        <Text
-          style={{
-            color: theme.textSecondary,
-            fontSize: 13,
-            marginTop: 6,
-            marginBottom: 18,
-            textAlign: 'center',
-            lineHeight: 19,
-          }}
-        >
-          {email ? (
-            <>
-              Код отправлен на{' '}
-              <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>{email}</Text>
-            </>
-          ) : (
-            'Введите код из письма.'
-          )}
-        </Text>
-      </View>
-
+    <AuthScreen maxWidth={420}>
       <AuthReveal index={0}>
+        <View style={styles.hero}>
+          <MailBadge />
+          <Text accessibilityRole="header" style={[authText.title, styles.heroTitle, { color: theme.textPrimary }]}>
+            Подтверждение почты
+          </Text>
+          <Text style={[authText.subtitle, styles.heroSubtitle, { color: theme.textSecondary }]}>
+            {email ? (
+              <>
+                Код отправлен на{' '}
+                <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>{email}</Text>
+              </>
+            ) : (
+              'Введите код из письма.'
+            )}
+          </Text>
+        </View>
+      </AuthReveal>
+
+      <AuthReveal index={1}>
         <AuthCodeField
           label="Код из письма"
           value={code}
@@ -183,7 +210,7 @@ export default function VerifyScreen() {
 
       {error ? <AuthNote tone="error" message={error} /> : null}
 
-      <AuthReveal index={1}>
+      <AuthReveal index={2}>
         <AuthButton
           title="Подтвердить"
           loading={busy}
@@ -194,18 +221,36 @@ export default function VerifyScreen() {
         />
       </AuthReveal>
 
-      <View style={{ alignItems: 'center', gap: 12, marginTop: 18 }}>
-        <AuthLink
-          text={canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft}\u00A0с`}
-          onPress={resend}
-          disabled={!canResend}
-          muted={!canResend}
-          accessibilityLabel={
-            canResend ? 'Отправить код заново' : `Повторная отправка доступна через ${resendLeft} секунд`
-          }
-        />
-        <AuthLink text="Выйти из аккаунта" onPress={signOut} muted />
-      </View>
+      <AuthReveal index={3}>
+        <View style={styles.links}>
+          <AuthLink
+            text={canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft}\u00A0с`}
+            onPress={resend}
+            disabled={!canResend}
+            muted={!canResend}
+            accessibilityLabel={
+              canResend ? 'Отправить код заново' : `Повторная отправка доступна через ${resendLeft} секунд`
+            }
+          />
+          <AuthLink text="Выйти из аккаунта" onPress={signOut} muted />
+        </View>
+      </AuthReveal>
     </AuthScreen>
   );
 }
+
+const styles = StyleSheet.create({
+  hero: { alignItems: 'center' },
+  badge: { width: 56, height: 56, marginBottom: 14, alignItems: 'center', justifyContent: 'center' },
+  badgeRing: { position: 'absolute', width: 56, height: 56, borderRadius: 18 },
+  badgePlate: {
+    width: 56,
+    height: 56,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroTitle: { textAlign: 'center' },
+  heroSubtitle: { textAlign: 'center', marginBottom: 18, paddingHorizontal: 6 },
+  links: { alignItems: 'center', gap: 12, marginTop: 18 },
+});

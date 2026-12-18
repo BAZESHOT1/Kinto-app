@@ -33,6 +33,12 @@ const MENTION_MEMBER_LIMIT = 24;
 const MENTION_TOTAL_LIMIT = 40;
 /** Сколько совпавших участников считается «достаточно», чтобы не искать глобально. */
 const MENTION_LOCAL_ENOUGH = 5;
+/**
+ * Задержка скрытия панели после blur поля ввода. На вебе mousedown по строке
+ * подсказки уводит фокус из TextInput раньше, чем успевает клик: за это время
+ * нажатие внутри панели отменяет скрытие (keepOpen), а выбор закрывает её сам.
+ */
+const MENTION_BLUR_HIDE_MS = 180;
 
 export interface MentionCandidate {
   /** Уникальный ключ строки: member/user + id. */
@@ -102,6 +108,8 @@ export interface MentionSuggestState {
   loading: boolean;
   setActiveIndex: (index: number) => void;
   pick: (candidate?: MentionCandidate) => void;
+  /** Нажатие началось внутри панели: отменяет отложенное скрытие по blur. */
+  keepOpen: () => void;
 }
 
 export interface MentionController {
@@ -140,13 +148,36 @@ export function useMentionSuggest({
   const [focused, setFocused] = React.useState(false);
   const [dismissed, setDismissed] = React.useState(false);
   const [activeIndex, setActiveIndex] = React.useState(0);
-  const [forcedSelection, setForcedSelection] = React.useState<Selection | null>(null);
+  const [forcedSelection, setForcedSelectionState] = React.useState<Selection | null>(null);
+  /**
+   * Последний известный @token. Ref, а не state: на вебе клик по строке может
+   * прийти уже после blur, когда вычисленный в этом рендере token стал null,
+   * а вставить упоминание всё равно нужно.
+   */
+  const tokenRef = React.useRef<MentionToken | null>(null);
+  /** Каретка, которой мы управляем после вставки: источник истины для пропа selection. */
+  const forcedSelectionRef = React.useRef<Selection | null>(null);
+  /** Таймер отложенного скрытия панели по blur (см. MENTION_BLUR_HIDE_MS). */
+  const blurHideTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const setForcedSelection = React.useCallback((next: Selection | null) => {
+    forcedSelectionRef.current = next;
+    setForcedSelectionState(next);
+  }, []);
+
+  const cancelBlurHide = React.useCallback(() => {
+    if (blurHideTimer.current) {
+      clearTimeout(blurHideTimer.current);
+      blurHideTimer.current = null;
+    }
+  }, []);
 
   // Токен живёт только пока поле в фокусе и подсказка не закрыта Escape.
   const token = React.useMemo(
     () => (enabled && focused && !dismissed ? findMentionToken(text, caret ?? text.length) : null),
     [enabled, focused, dismissed, text, caret],
   );
+  tokenRef.current = token;
 
   // Участники текущего чата: фильтр по префиксу после @, регистр не важен.
   const memberMatches = React.useMemo(() => {
@@ -227,7 +258,7 @@ export function useMentionSuggest({
     if (!forcedSelection) return undefined;
     const timer = setTimeout(() => setForcedSelection(null), 80);
     return () => clearTimeout(timer);
-  }, [forcedSelection]);
+  }, [forcedSelection, setForcedSelection]);
 
   const onChangeText = React.useCallback(
     (next: string) => {
@@ -237,35 +268,60 @@ export function useMentionSuggest({
     [setText],
   );
 
-  const onSelectionChange = React.useCallback((event: SelectionChangeEvent) => {
-    const selection = event.nativeEvent.selection;
-    setCaret((prev) => (prev === selection.end ? prev : selection.end));
-    // Каретка уже вставлена на место — отпускаем управление selection сразу,
-    // не дожидаясь таймера (пока пользователь не начал печатать).
-    setForcedSelection((prev) =>
-      prev && prev.start === selection.start && prev.end === selection.end ? null : prev,
-    );
-  }, []);
+  const onSelectionChange = React.useCallback(
+    (event: SelectionChangeEvent) => {
+      const selection = event.nativeEvent.selection;
+      // После вставки кареткой управляем мы: событие с устаревшей позицией
+      // (приходит до применения пропа selection) не должно ни сдвинуть каретку,
+      // ни переоткрыть панель на куске только что вставленного username.
+      const forced = forcedSelectionRef.current;
+      if (forced) {
+        if (selection.start !== forced.start || selection.end !== forced.end) return;
+        // Каретка уже на месте — отпускаем управление selection сразу,
+        // не дожидаясь таймера (пока пользователь не начал печатать).
+        setForcedSelection(null);
+      }
+      setCaret((prev) => (prev === selection.end ? prev : selection.end));
+    },
+    [setForcedSelection],
+  );
 
-  const onFocus = React.useCallback(() => setFocused(true), []);
+  const onFocus = React.useCallback(() => {
+    cancelBlurHide();
+    setFocused(true);
+  }, [cancelBlurHide]);
+
   const onBlur = React.useCallback(() => {
-    setFocused(false);
-    setForcedSelection(null);
-  }, []);
+    // Не скрываем мгновенно: на вебе mousedown по подсказке уводит фокус из
+    // TextInput до клика, и панель успела бы размонтироваться под курсором.
+    cancelBlurHide();
+    blurHideTimer.current = setTimeout(() => {
+      blurHideTimer.current = null;
+      setFocused(false);
+      setForcedSelection(null);
+    }, MENTION_BLUR_HIDE_MS);
+  }, [cancelBlurHide, setForcedSelection]);
+
+  // Хук размонтировали с висящим таймером — чистим, чтобы не трогать state после unmount.
+  React.useEffect(() => () => cancelBlurHide(), [cancelBlurHide]);
 
   const pick = React.useCallback(
     (candidate?: MentionCandidate) => {
       const chosen = candidate ?? candidates[activeIndex];
-      if (!chosen || !token) return;
-      const next = insertMention(text, token, chosen.username);
+      // Токен из ref, а не из рендера: на вебе клик приходит после blur.
+      const current = tokenRef.current;
+      if (!chosen || !current) return;
+      cancelBlurHide();
+      const next = insertMention(text, current, chosen.username);
       setText(next.text);
       setCaret(next.caret);
       setForcedSelection({ start: next.caret, end: next.caret });
-      // Панель закрывается сразу: в новом тексте после @username стоит пробел.
+      // Панель закрывается сразу и до следующего ввода: в новом тексте после
+      // @username стоит пробел, поэтому token больше не находится.
       setDismissed(true);
       inputRef?.current?.focus();
     },
-    [activeIndex, candidates, inputRef, setText, text, token],
+    [activeIndex, cancelBlurHide, candidates, inputRef, setForcedSelection, setText, text],
   );
 
   const handleKeyPress = React.useCallback(
@@ -322,6 +378,7 @@ export function useMentionSuggest({
       loading: searchPending || globalSearch.isFetching,
       setActiveIndex,
       pick,
+      keepOpen: cancelBlurHide,
     },
   };
 }
@@ -337,12 +394,18 @@ export function MentionSuggest({
   loading = false,
   onPick,
   onActiveIndexChange,
+  onPressStart,
 }: {
   candidates: MentionCandidate[];
   activeIndex: number;
   loading?: boolean;
   onPick: (candidate: MentionCandidate) => void;
   onActiveIndexChange?: (index: number) => void;
+  /**
+   * Нажатие началось на строке. Нужен, чтобы отменить отложенное скрытие
+   * панели по blur поля ввода (веб: mousedown уводит фокус раньше клика).
+   */
+  onPressStart?: () => void;
 }) {
   const theme = useTheme();
   const rows = Math.max(1, Math.min(candidates.length, 5));
@@ -379,7 +442,18 @@ export function MentionSuggest({
           return (
             <Pressable
               onPress={() => onPick(item)}
-              onPressIn={() => onActiveIndexChange?.(index)}
+              onPressIn={(event) => {
+                // Веб/мышь: гасим mousedown по строке, иначе TextInput теряет
+                // фокус до клика и панель размонтируется под курсором. Тач не
+                // трогаем: preventDefault на touchstart сломал бы прокрутку
+                // списка. На нативе preventDefault нет — optional chaining.
+                const type = (event as { nativeEvent?: { type?: string } }).nativeEvent?.type;
+                if (type === 'mousedown') {
+                  (event as { preventDefault?: () => void }).preventDefault?.();
+                }
+                onPressStart?.();
+                onActiveIndexChange?.(index);
+              }}
               accessibilityRole="button"
               accessibilityLabel={`Упомянуть @${item.username}${item.displayName ? `, ${item.displayName}` : ''}${item.isBot ? ', бот' : ''}`}
               style={({ pressed }) => [

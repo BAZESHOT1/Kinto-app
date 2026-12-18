@@ -10,11 +10,10 @@ import { bubblePalette } from './bubbleTokens';
  * «отправитель · иконка вложения · сниппет», тап ведёт к сообщению и
  * подсвечивает его, крестик открепляет (только при наличии права).
  *
- * Иконка: контурная канцелярская кнопка `pin-outline`, повёрнутая на 45°.
- * Это осознанно другой знак, чем залитый `pin` в меню действий и в карточке
- * закрепа в информации о чате: контур читается легче в тонкой строке, а
- * наклон повторяет пушпин Telegram. Поворот только у иконки, строка остаётся
- * ровной.
+ * Иконка: залитая канцелярская кнопка `pin`, повёрнутая на 45° (пушпин
+ * Telegram). Единый знак во всём приложении: плашка закреплённого сообщения,
+ * блок закреплённых чатов, меню действий и контекстное меню чата. Поворот
+ * только у иконки, строка остаётся ровной.
  *
  * Данные: Hub хранит одно закреплённое сообщение на чат, поэтому count/index
  * сегодня всегда 1. Пропсы count/index/onPrev/onNext уже поддерживают стек,
@@ -120,7 +119,7 @@ export function PinnedBanner({
           { backgroundColor: pressed ? palette.pressed : 'transparent' },
         ]}
       >
-        <Ionicons name="pin-outline" size={15} color={theme.accent} style={styles.pinIcon} />
+        <Ionicons name="pin" size={15} color={theme.accent} style={styles.pinIcon} />
         <View style={styles.line}>
           {username ? (
             <Text style={[styles.sender, { color: theme.accent }]} numberOfLines={1}>
