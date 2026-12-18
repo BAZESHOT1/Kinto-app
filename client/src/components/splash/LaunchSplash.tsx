@@ -1,11 +1,12 @@
 /**
- * Экран запуска Kinto: оранжевая «диафрагма», знак, словесный знак и круговое
- * раскрытие приложения.
+ * Экран запуска Kinto: оранжевая «диафрагма», знак, словесный знак, фирменная
+ * Lottie-загрузка и круговое раскрытие приложения.
  *
  * Сценарий (навык react-native-design: движение — пружиной, прогресс/прозрачность
  * — таймингом; всё на UI-потоке Reanimated, без новых зависимостей):
  *  1. фон темы (чёрный/белый) плавно заполняется акцентным кругом;
- *  2. по центру пружиной появляется знак, под ним проявляется «KINTO»;
+ *  2. по центру пружиной появляется знак с мягким гало-кольцом, под ним
+ *     проявляется «KINTO» и фирменная Lottie-анимация загрузки;
  *  3. выход: контент гаснет, круг сжимается к центру пружиной и открывает уже
  *     смонтированное приложение под оверлеем (тот же трюк работает на web и
  *     native: масштаб огромного круга с borderRadius = половина стороны,
@@ -23,34 +24,35 @@ import { LinearGradient } from 'expo-linear-gradient';
 import Reanimated, {
   Easing,
   cancelAnimation,
-  interpolate,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withDelay,
-  withRepeat,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import { useTheme } from '../../theme/useTheme';
 import { useEffectiveReduceMotion } from '../../theme/perf';
 import { tint } from '../auth/AuthBackground';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 /** Сколько живёт анимация выхода (круг + запас на пружину). */
-export const SPLASH_EXIT_MS = 760;
+export const SPLASH_EXIT_MS = 700;
 /** Минимальная длительность экрана запуска: даже мгновенная готовность не мигает. */
-export const SPLASH_MIN_VISIBLE_MS = 800;
+export const SPLASH_MIN_VISIBLE_MS = 1000;
 
-/* Таймлайн входа: к минимальным 800 мс композиция уже собрана. */
-const FILL_MS = 700;
-const LOGO_DELAY_MS = 300;
-const WORD_DELAY_MS = 420;
-const WORD_MS = 340;
+/* Таймлайн входа: к минимальной секунде композиция уже собрана. */
+const FILL_MS = 680;
+const LOGO_DELAY_MS = 220;
+const WORD_DELAY_MS = 380;
+const WORD_MS = 320;
+const LOTTIE_DELAY_MS = 500;
+const LOTTIE_MS = 260;
 /* Таймлайн выхода. */
-const CONTENT_OUT_MS = 140;
-const DISC_DELAY_MS = 110;
-const EXIT_SPRING = { damping: 22, stiffness: 120, mass: 0.95 };
-const LOGO_SPRING = { damping: 14, stiffness: 170, mass: 0.9 };
+const CONTENT_OUT_MS = 130;
+const DISC_DELAY_MS = 80;
+const EXIT_SPRING = { damping: 26, stiffness: 170, mass: 0.9 };
+const LOGO_SPRING = { damping: 15, stiffness: 160, mass: 0.9 };
 
 // Логотип — статичный ассет: один require на модуль, без пересоздания источника.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -70,32 +72,24 @@ function shade(color: string, factor: number): string {
   return `#${[0, 2, 4].map((offset) => channel(offset).toString(16).padStart(2, '0')).join('')}`;
 }
 
-/** Ненавязчивый индикатор долгого старта: появляется только после 600 мс. */
-function LoadingHint({ detailed, color, track }: { detailed: boolean; color: string; track: string }) {
+/**
+ * Подпись долгого старта: появляется только если сессия грузится больше
+ * секунды с запасом (detailed приходит на 600 мс, ещё 600 мс задержки).
+ * Сама анимация загрузки уже играет выше, поэтому здесь только текст.
+ */
+function LoadingHint({ detailed, color }: { detailed: boolean; color: string }) {
   const reduced = useEffectiveReduceMotion();
   const p = useSharedValue(reduced ? 1 : 0);
-  const shimmer = useSharedValue(0);
 
   React.useEffect(() => {
     if (!detailed) return undefined;
-    // Небольшая задержка: на быстром старте подсказка не успевает мигнуть.
     p.value = reduced
       ? 1
-      : withDelay(260, withTiming(1, { duration: 260, easing: Easing.out(Easing.quad) }));
-    if (reduced) return undefined;
-    shimmer.value = withRepeat(
-      withTiming(1, { duration: 1300, easing: Easing.inOut(Easing.quad) }),
-      -1,
-      false,
-    );
-    return () => cancelAnimation(shimmer);
-  }, [detailed, p, reduced, shimmer]);
+      : withDelay(600, withTiming(1, { duration: 260, easing: Easing.out(Easing.quad) }));
+    return undefined;
+  }, [detailed, p, reduced]);
 
   const wrapStyle = useAnimatedStyle(() => ({ opacity: p.value }));
-  const shineStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(shimmer.value, [0, 0.2, 0.8, 1], [0, 0.9, 0.9, 0]),
-    transform: [{ translateX: interpolate(shimmer.value, [0, 1], [-70, 190]) }],
-  }));
 
   if (!detailed) return null;
   return (
@@ -104,9 +98,6 @@ function LoadingHint({ detailed, color, track }: { detailed: boolean; color: str
       accessible={false}
       importantForAccessibility="no-hide-descendants"
     >
-      <View style={[styles.hintTrack, { backgroundColor: track }]}>
-        <Reanimated.View style={[styles.hintShine, { backgroundColor: color }, shineStyle]} />
-      </View>
       <Text style={[styles.hintText, { color }]}>Загружаем данные…</Text>
     </Reanimated.View>
   );
@@ -117,7 +108,7 @@ export function LaunchSplash({
   visible = true,
   onExited,
 }: {
-  /** Долгое ожидание сессии: под словесным знаком появляется индикатор. */
+  /** Долгое ожидание сессии: под анимацией появляется подпись. */
   detailed?: boolean;
   /** false — запускаем анимацию выхода и зовём onExited после неё. */
   visible?: boolean;
@@ -134,6 +125,7 @@ export function LaunchSplash({
   const backdrop = useSharedValue(reduced ? 0 : 1);
   const logo = useSharedValue(reduced ? 1 : 0);
   const word = useSharedValue(reduced ? 1 : 0);
+  const lottie = useSharedValue(reduced ? 1 : 0);
   const contentOut = useSharedValue(0);
   const exit = useSharedValue(0);
   const fade = useSharedValue(0);
@@ -148,23 +140,28 @@ export function LaunchSplash({
     onExitedRef.current?.();
   }, []);
 
-  // Вход: заполнение фоном, знак пружиной, словесный знак фейдом.
+  // Вход: заполнение фоном, знак пружиной, словесный знак и Lottie фейдом.
   React.useEffect(() => {
     if (reduced) {
       fill.value = 1;
       backdrop.value = 0;
       logo.value = 1;
       word.value = 1;
+      lottie.value = 1;
       return;
     }
-    fill.value = withTiming(1, { duration: FILL_MS, easing: Easing.bezier(0.22, 1, 0.36, 1) });
+    fill.value = withTiming(1, { duration: FILL_MS, easing: Easing.bezier(0.33, 0, 0.15, 1) });
     backdrop.value = withTiming(0, { duration: FILL_MS, easing: Easing.out(Easing.quad) });
     logo.value = withDelay(LOGO_DELAY_MS, withSpring(1, LOGO_SPRING));
     word.value = withDelay(
       WORD_DELAY_MS,
       withTiming(1, { duration: WORD_MS, easing: Easing.out(Easing.cubic) }),
     );
-  }, [backdrop, fill, logo, reduced, word]);
+    lottie.value = withDelay(
+      LOTTIE_DELAY_MS,
+      withTiming(1, { duration: LOTTIE_MS, easing: Easing.out(Easing.quad) }),
+    );
+  }, [backdrop, fill, lottie, logo, reduced, word]);
 
   // Выход: контент гаснет, круг сжимается; onExited — после пружины.
   React.useEffect(() => {
@@ -191,11 +188,12 @@ export function LaunchSplash({
       cancelAnimation(backdrop);
       cancelAnimation(logo);
       cancelAnimation(word);
+      cancelAnimation(lottie);
       cancelAnimation(contentOut);
       cancelAnimation(exit);
       cancelAnimation(fade);
     },
-    [backdrop, contentOut, exit, fade, fill, logo, word],
+    [backdrop, contentOut, exit, fade, fill, lottie, logo, word],
   );
 
   const rootStyle = useAnimatedStyle(() => ({ opacity: 1 - fade.value }));
@@ -203,6 +201,10 @@ export function LaunchSplash({
   const discStyle = useAnimatedStyle(() => ({
     // clamp: пружина с лёгким перелётом не уводит масштаб в минус.
     transform: [{ scale: Math.max(0, fill.value * (1 - exit.value)) }],
+  }));
+  const haloStyle = useAnimatedStyle(() => ({
+    opacity: logo.value * (1 - contentOut.value) * 0.9,
+    transform: [{ scale: 0.72 + 0.28 * logo.value }],
   }));
   const logoStyle = useAnimatedStyle(() => ({
     opacity: logo.value * (1 - contentOut.value),
@@ -214,6 +216,10 @@ export function LaunchSplash({
   const wordStyle = useAnimatedStyle(() => ({
     opacity: word.value * (1 - contentOut.value),
     transform: [{ translateY: (1 - word.value) * 6 }],
+  }));
+  const lottieStyle = useAnimatedStyle(() => ({
+    opacity: lottie.value * (1 - contentOut.value),
+    transform: [{ translateY: (1 - lottie.value) * 4 }],
   }));
 
   return (
@@ -276,39 +282,58 @@ export function LaunchSplash({
         </Reanimated.View>
       )}
 
-      {/* Знак и словесный знак поверх круга. */}
+      {/* Знак, словесный знак и Lottie поверх круга. */}
       <View pointerEvents="none" style={styles.content}>
-        <Reanimated.View
-          style={[
-            styles.logoPlate,
-            {
-              backgroundColor: theme.dark ? 'rgba(255,255,255,0.94)' : '#FFFFFF',
-              ...Platform.select({
-                ios: {
-                  shadowColor: '#000',
-                  shadowOpacity: 0.22,
-                  shadowRadius: 18,
-                  shadowOffset: { width: 0, height: 8 },
-                },
-                android: { elevation: 8 },
-                default: {},
-              }),
-            },
-            logoStyle,
-          ]}
-        >
-          <Image source={LOGO} resizeMode="contain" style={styles.logoImage} />
-        </Reanimated.View>
+        <View style={styles.logoWrap}>
+          {/* Мягкое гало-кольцо: глубина без размытия и лишних слоёв. */}
+          <Reanimated.View
+            style={[
+              styles.halo,
+              { borderColor: tint(theme.onAccent, 0.34), backgroundColor: tint(theme.onAccent, 0.08) },
+              haloStyle,
+            ]}
+          />
+          <Reanimated.View
+            style={[
+              styles.logoPlate,
+              {
+                backgroundColor: theme.dark ? 'rgba(255,255,255,0.94)' : '#FFFFFF',
+                borderColor: tint(theme.onAccent, 0.28),
+                ...Platform.select({
+                  ios: {
+                    shadowColor: '#000',
+                    shadowOpacity: 0.22,
+                    shadowRadius: 18,
+                    shadowOffset: { width: 0, height: 8 },
+                  },
+                  android: { elevation: 8 },
+                  default: {},
+                }),
+              },
+              logoStyle,
+            ]}
+          >
+            <Image source={LOGO} resizeMode="contain" style={styles.logoImage} />
+          </Reanimated.View>
+        </View>
 
         <Reanimated.View style={wordStyle}>
           <Text style={[styles.wordmark, { color: theme.onAccent }]}>KINTO</Text>
         </Reanimated.View>
 
-        <LoadingHint
-          detailed={detailed}
-          color={tint(theme.onAccent, 0.72)}
-          track={tint(theme.onAccent, 0.18)}
-        />
+        {/* Та же анимация, что в ленте и на страницах: на сплэше - цвета
+            onAccent, чтобы точки читались на оранжевом круге. */}
+        <Reanimated.View style={[styles.lottieWrap, lottieStyle]}>
+          <LottieLoader
+            size={64}
+            play={visible}
+            color={theme.onAccent}
+            mutedColor={tint(theme.onAccent, 0.38)}
+            accessibilityLabel="Kinto загружается"
+          />
+        </Reanimated.View>
+
+        <LoadingHint detailed={detailed} color={tint(theme.onAccent, 0.72)} />
       </View>
     </Reanimated.View>
   );
@@ -323,10 +348,22 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 24,
   },
+  logoWrap: { alignItems: 'center', justifyContent: 'center' },
+  halo: {
+    position: 'absolute',
+    width: 132,
+    height: 132,
+    borderRadius: 66,
+    borderWidth: 1,
+    // Центрируем относительно плашки 84×84 (halo больше неё на 48).
+    left: -24,
+    top: -24,
+  },
   logoPlate: {
     width: 84,
     height: 84,
     borderRadius: 26,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -339,8 +376,7 @@ const styles = StyleSheet.create({
     // Компенсация трекинга после последней буквы: текст остаётся оптически по центру.
     paddingLeft: 7,
   },
-  hintWrap: { alignItems: 'center', marginTop: 28, gap: 10 },
-  hintTrack: { width: 128, height: 2, borderRadius: 999, overflow: 'hidden' },
-  hintShine: { position: 'absolute', top: 0, bottom: 0, width: 64, borderRadius: 999 },
+  lottieWrap: { marginTop: 14 },
+  hintWrap: { alignItems: 'center', marginTop: 10 },
   hintText: { fontSize: 11.5, fontWeight: '600', letterSpacing: 0.2 },
 });

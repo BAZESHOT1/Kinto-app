@@ -703,8 +703,8 @@ const LIST_INVERTED = Platform.OS !== 'web';
  */
 const OPEN_BOTTOM_GAP = 12;
 
-/** Максимальная высота многострочного ввода. */
-const INPUT_MAX = 120;
+/** Доля высоты экрана: многострочный ввод растёт не больше чем до половины. */
+const INPUT_MAX_RATIO = 0.5;
 /** Одна строка: такая же высота, как у кнопок по краям поля ввода. */
 const INPUT_MIN = 52;
 /**
@@ -1089,7 +1089,24 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /** Оверлей приватности секретного чата. */
   /** Клавиатура открыта (источник — KC useKeyboardHandler ниже): композер не должен добивать safe-area снизу. */
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  /** Высота клавиатуры: от неё зависит предел роста поля ввода. */
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const keyboardOpenRef = useRef(false);
+  /** Уже закоммиченная высота клавиатуры (см. syncKeyboard). */
+  const keyboardHeightRef = useRef(0);
+  /**
+   * Предел высоты поля ввода: половина экрана, а с открытой клавиатурой —
+   * половина оставшейся видимой области, чтобы ввод не закрыл диалог целиком.
+   */
+  const composerMaxHeight = Math.max(
+    INPUT_MIN,
+    Math.round((windowH - (keyboardOpen ? keyboardHeight : 0)) * INPUT_MAX_RATIO),
+  );
+  // Клавиатура открылась/повернулся экран: уже набранный текст ужимается до
+  // нового предела, лишнее уходит во внутренний скролл поля (не прыгаем вверх).
+  useEffect(() => {
+    setInputHeight((h) => Math.min(h, composerMaxHeight));
+  }, [composerMaxHeight]);
 
   /* ---------------- оптимистичные сообщения и пагинация истории ---------------- */
   const [optimistic, setOptimistic] = useState<Record<string, ViewMessage>>({});
@@ -1885,29 +1902,45 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // а JS-состояние трогаем только через runOnJS. Обычная функция здесь приходит
   // на UI-рантайм host-объектом и падает «Object is not a function» при первом
   // же событии клавиатуры (краш 1.32.21, класс perf.ts useFrameCallback).
-  function syncKeyboardOpen(open: boolean) {
-    if (keyboardOpenRef.current === open) return;
-    keyboardOpenRef.current = open;
-    setKeyboardOpen(open);
-    if (open) setPanelOpen(false);
+  function syncKeyboard(open: boolean, height: number, commit: boolean) {
+    if (keyboardOpenRef.current !== open) {
+      keyboardOpenRef.current = open;
+      setKeyboardOpen(open);
+      if (open) setPanelOpen(false);
+    }
+    if (!open) {
+      if (keyboardHeightRef.current !== 0) {
+        keyboardHeightRef.current = 0;
+        setKeyboardHeight(0);
+      }
+      return;
+    }
+    // Во время анимации KC шлёт десятки событий. Предел высоты поля ввода
+    // меняют только старт (iOS отдаёт финальную высоту сразу) и конец:
+    // промежуточные кадры не перерисовывают весь экран чата.
+    if (!commit) return;
+    const h = Math.round(height);
+    if (Math.abs(keyboardHeightRef.current - h) < 8) return;
+    keyboardHeightRef.current = h;
+    setKeyboardHeight(h);
   }
   useKeyboardHandler(
     {
       onStart: (e) => {
         "worklet";
-        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+        runOnJS(syncKeyboard)(e.height > 0 || e.progress > 0, e.height, true);
       },
       onMove: (e) => {
         "worklet";
-        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+        runOnJS(syncKeyboard)(e.height > 0 || e.progress > 0, e.height, false);
       },
       onInteractive: (e) => {
         "worklet";
-        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+        runOnJS(syncKeyboard)(e.height > 0 || e.progress > 0, e.height, false);
       },
       onEnd: (e) => {
         "worklet";
-        runOnJS(syncKeyboardOpen)(e.height > 0 || e.progress > 0);
+        runOnJS(syncKeyboard)(e.height > 0 || e.progress > 0, e.height, true);
         // Прокрутки по клавиатуре нет: KAV уже поднял композер, позицию ленты
         // держит неизменный inverted-offset. Автоскролл — только по append'у хвоста.
       },
@@ -6378,7 +6411,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             onContentSizeChange={(e) => {
               const h = e.nativeEvent.contentSize.height;
               // на web contentSize уже включает padding — не добавляем лишние 20px
-              setInputHeight(Math.min(INPUT_MAX, Math.max(INPUT_MIN, Platform.OS === 'web' ? h : h + 28)));
+              setInputHeight(
+                Math.min(composerMaxHeight, Math.max(INPUT_MIN, Platform.OS === 'web' ? h : h + 28)),
+              );
             }}
             onKeyPress={(e) => {
               // Стрелки/Enter/Escape при открытой подсказке упоминаний забирает она.
@@ -6401,6 +6436,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 borderWidth: 0,
                 maxWidth: contentWidth.chat,
                 height: inputHeight,
+                maxHeight: composerMaxHeight,
                 paddingRight: wide ? 18 : 48,
               },
             ]}

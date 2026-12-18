@@ -276,12 +276,26 @@ function FeedScreen() {
   const [seenFilterMuted, setSeenFilterMuted] = React.useState(false);
   const seenAutoLoadsRef = React.useRef(0);
 
+  /**
+   * Режим повтора: новых постов нет - показываем уже просмотренные.
+   * Латч на сессию: когда придут новые, список не подменится целиком, а новые
+   * встанут в начало очереди поверх уже показанных.
+   */
+  const seenReplayRef = React.useRef(false);
+
   const unseenPosts = React.useMemo(() => {
     if (!seenFilterOn || seenFilterMuted) return posts;
     const baseline = seenBaselineRef.current;
     if (!baseline || !baseline.size) return posts;
-    return posts.filter((post) => !baseline.has(post.id));
-  }, [posts, seenFilterOn, seenFilterMuted]);
+    if (seenReplayRef.current) return posts;
+    const fresh = posts.filter((post) => !baseline.has(post.id));
+    if (fresh.length) return fresh;
+    // Всё загруженное уже просмотрено и листать больше некуда: вместо тупика
+    // «вы всё просмотрели» повторяем просмотренные. Новые посты, когда придут,
+    // добавятся в очередь сверху (режим повтора уже включён).
+    if (posts.length && !feed.hasNextPage && !feed.isFetchingNextPage) seenReplayRef.current = true;
+    return seenReplayRef.current ? posts : fresh;
+  }, [posts, seenFilterOn, seenFilterMuted, feed.hasNextPage, feed.isFetchingNextPage]);
 
   // Фильтр «меньше такого/скрыть канал» применяется только к показу: страницы
   // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
@@ -702,10 +716,10 @@ function FeedScreen() {
         </View>
       );
     }
-    // Анимация подбора показывается только когда постов нет вовсе: при
+    // Анимация подбора показывается только когда показывать нечего: при
     // кэшированных постах список никогда не подменяется полноэкранным лоадером
     // (фильтр просмотренного мог убрать все видимые, но добор идёт в фоне).
-    if (!posts.length && waitingForMore) {
+    if (!unseenPosts.length && waitingForMore) {
       // Фирменная Lottie-анимация вместо спиннера: подпись остаётся мелкой
       // строкой под ней, чтобы состояние было понятно и без анимации.
       return (
@@ -728,15 +742,6 @@ function FeedScreen() {
         </View>
       );
     }
-    // Список был, но всё уже просмотрено в прошлых сессиях: честный финал
-    // вместо пустого экрана.
-    if (posts.length && !unseenPosts.length) {
-      return (
-        <View style={{ minHeight: 320 }}>
-          <FeedEndState />
-        </View>
-      );
-    }
     return (
       <View style={{ minHeight: 320 }}>
         <EmptyState title="В ленте пока пусто" subtitle="Посты каналов появятся здесь" icon="newspaper-outline" />
@@ -749,7 +754,6 @@ function FeedScreen() {
     onRefresh,
     unseenPosts.length,
     visiblePosts.length,
-    posts.length,
     loraPath,
     theme.textSecondary,
     focused,
