@@ -723,7 +723,28 @@ const METHODS = new Set([
   'wallet.invoices', 'wallet.payInvoice', 'wallet.cancelInvoice', 'wallet.subscriptions',
   'wallet.plans', 'wallet.subscribe', 'wallet.cancelSubscription', 'wallet.resumeSubscription',
   'wallet.topupRequests', 'wallet.requestTopup',
+  // Kinto Parser (parser mini-app): диспетчер Hub поддерживает parser.*, хост обязан
+  // пропустить их в miniCall, иначе старт приложения получает unknown_method.
+  'parser.config', 'parser.list', 'parser.channels', 'parser.create', 'parser.update',
+  'parser.delete', 'parser.check', 'parser.subscribe', 'parser.cancelSubscription',
+  'parser.resumeSubscription', 'parser.retrySubscription', 'parser.credentialsStatus',
+  'parser.setCredentials', 'parser.deleteCredentials',
 ]);
+
+/**
+ * Методы моста, которым Hub требует право (scope). Достаточно любого права из списка
+ * (messages.history принимает messages.read или messages.send). Если право заявлено,
+ * но не выдано, хост сам показывает окно согласия; если не заявлено — честный отказ.
+ */
+const METHOD_SCOPES: Record<string, string[]> = {
+  'modules.list': ['kmesh.modules'],
+  'messages.send': ['messages.read'],
+  'messages.history': ['messages.read', 'messages.send'],
+  'storage.get': ['storage'],
+  'storage.set': ['storage'],
+  'storage.delete': ['storage'],
+  'storage.keys': ['storage'],
+};
 
 /**
  * Одно приложение в пуле. Жизнь: создаётся при первой активации, остаётся смонтированным
@@ -1364,6 +1385,39 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         return { ok: true, data: { declared: state.current.declared, granted: state.current.granted, denied: state.current.denied } };
       }
       if (!METHODS.has(method)) return { ok: false, error: 'unknown_method' };
+      // Метод требует право, которого ещё нет: если приложение его заявило, показываем
+      // окно согласия (та же очередь и сохранение, что у permissions.request) и после
+      // разрешения продолжаем вызов; если не заявило — честный permission_denied.
+      const neededScopes = METHOD_SCOPES[method];
+      if (neededScopes && !neededScopes.some((s) => state.current.granted.includes(s))) {
+        const declared = neededScopes.filter((s) => state.current.declared.includes(s));
+        if (!declared.length) {
+          toastRpcError('permission_denied', neededScopes[0]);
+          return { ok: false, error: 'permission_denied', scope: neededScopes[0] };
+        }
+        let allowed = false;
+        await enqueueConsent(async () => {
+          const st = state.current;
+          if (neededScopes.some((s) => st.granted.includes(s))) { allowed = true; return; }
+          // Пользователь уже отказал: автоматически не переспрашиваем, повторный
+          // запрос возможен только явным Kinto.permissions.request.
+          if (neededScopes.every((s) => st.denied.includes(s))) return;
+          const missing = neededScopes.filter((s) => st.declared.includes(s) && !st.granted.includes(s) && !st.denied.includes(s));
+          if (!missing.length) return;
+          // Скрытое приложение из пула: окно показать некому.
+          if (!activeRef.current) return;
+          // Дебаунс только для идентичных одновременных запросов (как у permissions.request).
+          const sig = missing.join(',');
+          if (lastAsk.current.sig === sig && Date.now() - lastAsk.current.at < 3000) return;
+          lastAsk.current = { sig, at: Date.now() };
+          const r = await askNow({ appName: st.name, origin: st.origin, scopes: missing, isUpdate: true });
+          if (!r) return;
+          const saved = await api.api.miniConsentSave(id, r.allow, r.deny);
+          state.current = { ...state.current, granted: saved.granted, denied: saved.denied };
+          allowed = neededScopes.some((s) => saved.granted.includes(s));
+        });
+        if (!allowed) return { ok: false, error: 'permission_denied', scope: neededScopes[0] };
+      }
       // Деньги по kMesh не двигаем (как нативный кошелёк, сервер тоже режет туннель):
       // туннель не заменяет интернет-канал по доверию и не защищает от повтора. Чтение разрешено.
       if (MONEY_METHODS.has(method)) {

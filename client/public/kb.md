@@ -652,13 +652,16 @@ kMesh - это радиосеть небольших устройств-моду
 
 ## Звук звонка
 
-В звонке → «Звук звонка» собраны все настройки звука:
+В звонке → «Звук звонка» собраны все настройки звука. Сверху честная строка «Что применяется сейчас»: какая цепочка реально обрабатывает ваш микрофон на этом устройстве и на этом пути звонка (интернет/LiveKit или kMesh/PCM).
 
+- «Прослушать себя»: на web/ПК - живой монитор, вы слышите свой голос после той же обработки, что и собеседники, с задержкой ~120 мс и индикатором уровня; на телефоне живого монитора нет (микрофон и динамик заводятся), поэтому приложение записывает 3 секунды, прогоняет их через цепочку kMesh и проигрывает результат. Тест идёт не дольше 15 секунд, сам останавливается и никогда не передаётся собеседникам. Используйте наушники, иначе будет обратная связь;
 - шумоподавление в режимах «Шум» (агрессивно), «Голос» (бережно), «Нейросеть» и «Выкл»; «Авто» выбирает между «Шумом» и «Голосом» по уровню фонового шума. На web/ПК и в PCM-пути kMesh голос проходит единую цепочку: срез гула (ФВЧ 90 Гц и нотчи 50/60 Гц с авто-детектом сетевой наводки) → ИИ-шумодав → гейт по VAD → компрессор → де-эссер → лимитер → AGC. Универсальный открытый ИИ-метод - RNNoise (BSD): на web/ПК он работает в AudioWorklet; в «Нейросети» на web/ПК его заменяет DeepFilterNet3 - открытая полноспектральная нейросеть 48 кГц, которая скачивается один раз (~22 МБ), кэшируется браузером и считает звук только на устройстве (пока модель грузится или если загрузка не удалась, звонок продолжается на RNNoise). На телефонах RNNoise в Hermes не запустить, поэтому там системный шумодав WebRTC APM (режим voiceChat), а в звонках по kMesh - винеровский статистический шумодав приложения перед кодеком (это не нейросеть, но он честно убирает фон и адаптирует профиль шума). Это не Krisp: Krisp - закрытая модель; здесь открытые модели (DeepFilterNet3, RNNoise) на устройстве, без отправки звука куда-либо;
-- автокомпрессия включена по умолчанию: компрессор −18 дБ 3:1 (атака 5 мс, восстановление 120 мс) выравнивает громкость и не даёт крику перегрузить канал, де-эссер защищает высокие частоты (4–8 кГц), лимитер держит потолок −1 dBFS, а AGC мягко подтягивает тихую речь только во время разговора; отключается переключателем «Автокомпрессия»;
-- эхоподавление и автоусиление (AGC) - отдельными переключателями;
-- громкость микрофона 0–200 %, обработка голоса и выбор микрофона (web/ПК);
-- вывод звука переключается прямо в звонке: динамик, разговорный динамик, Bluetooth или гарнитура - если система разрешает выбор.
+- автокомпрессия включена по умолчанию: компрессор −18 дБ 3:1 (атака 5 мс, восстановление 120 мс) выравнивает громкость и не даёт крику перегрузить канал, де-эссер защищает высокие частоты (4–8 кГц), лимитер держит потолок −1 dBFS, а AGC мягко подтягивает тихую речь только во время разговора; отключается переключателем «Автокомпрессия». В интернет-звонке на телефоне её нет: там работает системный APM, и переключатель честно помечен;
+- эхоподавление и автоусиление (AGC) - отдельными переключателями; в kMesh-звонке переключатель AGC управляет AGC приложения (эхоподавление WebRTC там не применяется, поэтому помечено);
+- громкость микрофона 0–200 %, обработка голоса и выбор микрофона - на web/ПК в интернет-звонке (в kMesh-звонке уровень и микрофон ведёт система);
+- вывод звука переключается прямо в звонке и в этом листе: динамик, разговорный динамик, Bluetooth или гарнитура - если система разрешает выбор.
+
+На телефоне в интернет-звонке шумодав, эхоподавление и AGC системные (WebRTC APM), поэтому режимы «Авто/Шум/Голос/Нейросеть» и автокомпрессия там помечены как доступные на веб/ПК и в kMesh-звонках.
 
 ## Качество связи
 
@@ -677,6 +680,8 @@ kMesh - это радиосеть небольших устройств-моду
 - **iOS** - пока недоступна: Apple разрешает запись экрана только через ReplayKit broadcast-расширение, которого нет в сборке. Приложение честно пишет причину, а не делает вид, что показывает экран.
 
 Смотреть чужую демонстрацию можно на всех платформах: в групповом звонке появляется область демонстрации, в личном она заменяет видео или аватарку.
+
+Область демонстрации разворачивается на весь экран кнопкой со стрелками - и в групповом, и в личном звонке, для своего и чужого экрана. В полноэкранном просмотре интерфейс звонка скрыт, кнопки управления гаснут через 3 секунды и возвращаются тапом по экрану. Выход - кнопкой «свернуть», клавишей Esc на web или кнопкой «Назад» на Android. Ориентация не навязывается: видео вписывается в текущую, а сам видеотрек не прерывается при переключении вида.
 
 ## Свёрнутый звонок и история
 
@@ -1557,6 +1562,7 @@ Mini - каталог мини-приложений внутри Kinto. Прил
 - Если приложение позже просит новые права, окно появится снова и только для них.
 - Своё решение можно изменить в любой момент в настройках прав (в разделе Mini).
 - Если вы отказали, приложение может работать без этого права или предложить включить его позже - тогда Kinto снова спросит вас.
+- Когда приложение вызывает метод, которому нужно право, а вы ещё не дали его (но приложение его заявило), Kinto сам показывает окно запроса этого права и продолжает вызов после «Продолжить». Если приложение право не заявляло, вызов отклоняется с `permission_denied`.
 
 ### Камера и геопозиция
 
@@ -1751,6 +1757,7 @@ Kinto.permissions.request(scopes) -> Promise<{ declared, granted, denied }>
 ```
 
 - `request` показывает окно Kinto только для прав, которые приложение объявило, но пользователь ещё не разрешил; уже разрешённые и не заявленные игнорируются.
+- Если метод (`storage.*`, `modules.list`, `messages.*`) вызван без нужного права, хост сам показывает то же окно для недостающего заявленного права и после разрешения продолжает вызов. Отказ или незаявленное право - `permission_denied` с `scope`; повторно спросить можно явным `request`.
 - Запросы выполняются по очереди. Окно для **одного и того же набора недостающих прав** показывается не чаще раза в 3 секунды; запросы с другим набором не блокируются.
 - Если приложение скрыто (пользователь ушёл с экрана), окно не показывается, а метод возвращает текущее состояние грантов.
 - После ответа пользователя гранты сохраняются на Hub, и метод возвращает актуальные списки.
@@ -2232,7 +2239,8 @@ API-ключ и бот к этим эндпоинтам не допускают�
 Пересылка, правка и удаление:
 
 - `forwardMessage`, `copyMessage` - переслать или скопировать текст/медиа.
-- `editMessage`, `editMessageCaption`, `editMessageButtons`, `deleteMessage`.
+- `forwardMessages`, `copyMessages` - то же пачкой до 50 сообщений.
+- `editMessage`, `editMessageCaption`, `editMessageButtons`, `deleteMessage`, `deleteMessages` (пачка до 100).
 
 Кнопки и клавиатуры:
 
@@ -2242,16 +2250,19 @@ API-ключ и бот к этим эндпоинтам не допускают�
 
 - `getChat`, `getChatMember`, `getChatAdministrators`, `getChatMemberCount`.
 - `banChatMember`, `unbanChatMember`, `restrictChatMember`, `promoteChatMember`, `demoteChatMember`.
-- `pinChatMessage`, `unpinChatMessage`.
+- `pinChatMessage`, `unpinChatMessage`, `unpinAllChatMessages`.
+- `setChatTitle`, `setChatDescription`, `leaveChat`.
+- `getChatHistory` - последние сообщения чата (новые первыми).
 
 Обновления:
 
-- `getUpdates`, `setWebhook`, `deleteWebhook`, `getWebhookInfo`.
+- `getUpdates` (GET или POST, long polling с `timeout`), `setWebhook`, `deleteWebhook`, `getWebhookInfo`.
 
 Профиль, команды и файлы:
 
 - `getMe` (и `GET /bot/me`), `setWelcomeMessage`, `setAvatar`, `deleteAvatar`.
 - `setMyCommands`, `getMyCommands`, `deleteMyCommands`.
+- `setChatMenuButton`, `getChatMenuButton` - меню-кнопка мини-приложения.
 - `getFile` - метаданные объекта и пути скачивания.
 
 Расширения Kinto (не Telegram):
@@ -2458,11 +2469,12 @@ curl https://hub.kintoapp.xyz/api/v1/bot/me -H "Authorization: Bearer kbt_..."
 
 ## getUpdates (long polling)
 
-`GET /bot/getUpdates?offset=0&limit=100&timeout=25`
+`GET /bot/getUpdates?offset=0&limit=100&timeout=25` или `POST /bot/getUpdates` с теми же полями в JSON-теле (как в Telegram).
 
 - `offset` - 0 или больше. Всё с `update_id < offset` считается подтверждённым (offset-as-ack).
 - `limit` - 1..100, по умолчанию 100.
 - `timeout` - 0..25 секунд (по умолчанию 0). Если новых обновлений нет, сервер ждёт до timeout, проверяя очередь примерно раз в 400 мс.
+- `allowed_updates` (или `allowedUpdates`) - массив типов или строка через запятую: отфильтровать ответ на этот запрос (`invalid_allowed_updates` для неизвестного типа).
 - Ответ: `{ updates: [...], nextOffset: number }`.
 
 ```json
@@ -2779,6 +2791,18 @@ MIME присылает сам бот, это дружелюбная прове�
 - Удаляет для всех участников (как удаление scope=all у клиента).
 - Ответ: `{ ok: true }`.
 
+## deleteMessages
+
+`POST /bot/deleteMessages`
+
+```json
+{ "chatId": "uuid", "messageIds": ["uuid", "uuid"] }
+```
+
+- Пачка до 100 сообщений одного чата (`messageId` как одиночный алиас).
+- Все id проверяются до удаления: одна ошибка прав или отсутствия роняет всю пачку (`invalid_message_ids`, `not_your_message`, `message`).
+- Ответ: `{ ok: true, chatId, deleted: ["uuid", ...] }`.
+
 ```bash
 curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: Bearer kbt_..." -H "Content-Type: application/json" -d '{"chatId":"uuid","messageId":"uuid","text":"Новый текст"}'
 ```
@@ -2817,11 +2841,14 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: 
 - `unbanChatMember` `{ chatId, userId }` - снять бан.
 - `restrictChatMember` `{ chatId, userId, minutes? | untilDate? | durationHours?, canSendMessages?, reason? }` - мьют; `canSendMessages: true`, `minutes: 0` или `unmute: true` снимают.
 - `promoteChatMember` `{ chatId, userId, role: "admin" | "moderator" }` - повысить; `demoteChatMember` - вернуть в member. Право `manageRoles`; роль admin назначает только владелец.
-- `pinChatMessage` `{ chatId, messageId }` / `unpinChatMessage` `{ chatId }`. Право `pinMessages` (в direct не требуется).
+- `pinChatMessage` `{ chatId, messageId }` / `unpinChatMessage` `{ chatId }` / `unpinAllChatMessages` `{ chatId }`. Право `pinMessages` (в direct не требуется).
+- `setChatTitle` `{ chatId, title }` (≤64) и `setChatDescription` `{ chatId, description }` (≤500, пусто очищает) - группы и каналы, право `manageInfo` или владелец.
+- `leaveChat` `{ chatId }` - выйти из группы/канала (в группе остаётся системное `member_left`); личные чаты покинуть нельзя: `leave_chat_unsupported`.
+- `getChatHistory` `{ chatId, limit? (1..100, по умолчанию 50), beforeSeq? }` - история новыми первыми с расшифрованным Hub-ом текстом. В группе без `canReadAllMessages` бот видит только свои сообщения; в direct и канале - все. Ответ: `{ ok, chatId, messages: [{ id, seq, kind, createdAt, sender, text, caption, file, replyToId, unreadable }], nextBeforeSeq }`.
 
 Нельзя банить или мьютить владельца чата и себя: `cannot_ban_owner`, `cannot_mute_owner`, `cannot_ban_self`, `cannot_mute_self`. В direct модерации нет: `moderation_direct_unsupported`.
 
-Основные ошибки: 403 `no_permission`, `not_admin`, `insufficient_role`, `admin_role_requires_owner`; 400 `user_id_required`, `invalid_message`, `invalid_role`, `invalid_minutes`, `invalid_duration`, `invalid_until_date`, `mute_unsupported_chat`; 404 `user`, `member`, `message`.
+Основные ошибки: 403 `no_permission`, `not_admin`, `insufficient_role`, `admin_role_requires_owner`; 400 `user_id_required`, `invalid_message`, `invalid_role`, `invalid_minutes`, `invalid_duration`, `invalid_until_date`, `mute_unsupported_chat`, `chat_info_unsupported`, `leave_chat_unsupported`, `invalid_before_seq`; 404 `user`, `member`, `message`.
 
 <a id="bots-forward"></a>
 
@@ -2844,6 +2871,22 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: 
 - У медиа-альбома получатели гарантированно получают доступ к первому файлу; для остальных файлов нужен grant или повторная отправка.
 - `clientId` дедуплицирует повтор, как у отправки.
 - Ответ: `{ ok, messageId, chatId, seq, forwarded, asChannel, deduped }`.
+
+## Пачки: forwardMessages и copyMessages
+
+`POST /bot/forwardMessages` и `POST /bot/copyMessages`
+
+```json
+{ "chatId": "uuid", "fromChatId": "uuid", "messageIds": ["uuid", "uuid"] }
+```
+
+- До 50 id за запрос (`invalid_message_ids`); источник и получатель резолвятся один раз.
+- Каждое сообщение отправляется отдельно: плохие id попадают в `failed: [{ messageId, error }]`, остальные доходят.
+- Ответ: `{ ok, chatId, forwarded, asChannel, messages: [{ messageId, chatId, seq, createdAt }], failed }`.
+
+## getChatHistory
+
+`POST /bot/getChatHistory` - `{ chatId, limit?, beforeSeq? }`: последние сообщения новыми первыми, текст расшифрован Hub-ом. В группе без `canReadAllMessages` бот видит только свои сообщения; в direct и канале - все. Отдельный раздел - в «Чат, участники и модерация».
 
 ## getFile
 
@@ -3077,6 +3120,28 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 
 `webApp` в inline-кнопке открывает привязанное мини-приложение прямо из чата. Без привязки кнопка отклоняется: `webapp_bot_not_linked`.
 
+## Меню-кнопка мини-приложения
+
+Настраиваемая пилюля над полем ввода в прямом чате с ботом (как menu button в Telegram). Хранится на боте (`bots.menu_button`, миграция 125), действует во всех его прямых чатах.
+
+`POST /bot/setChatMenuButton`
+
+```json
+{ "text": "Открыть игру", "color": "accent", "webAppUrl": "https://example.com/app" }
+```
+
+- `text` - до 32 символов (пусто - дефолт «Открыть приложение»);
+- `color` - пресет `accent` | `success` | `danger` | `warning` | `neutral` или hex `#RGB`/`#RRGGBB` (нормализуется в верхний `#RRGGBB`);
+- `webAppUrl` - https-ссылка (можно `null`/«none», чтобы снять); кнопке нужно привязанное мини-приложение **или** этот URL, иначе `menu_button_requires_web_app`;
+- альтернативная форма - `{ "menuButton": { ... } }`; `menuButton: null` или `{ "none": true }` снимает кнопку;
+- это set-семантика: не переданное поле сбрасывается. Лимит 30 изменений в минуту.
+
+`POST /bot/getChatMenuButton` (или GET) → `{ ok, menuButton, effectiveMenuButton, miniAppId }`: `menuButton` - сохранённый конфиг или null, `effectiveMenuButton` - то, что видит пользователь (с дефолтами).
+
+Владелец может сделать то же через `PATCH /bots/:botId` с `{ "menuButton": { "text": "...", "color": "..." } }` (частичное обновление, `null` снимает).
+
+Ошибки: `invalid_menu_button`, `invalid_menu_button_text`, `menu_button_text_too_long`, `invalid_menu_button_color`, `invalid_menu_button_url`, `menu_button_requires_web_app`.
+
 ## «Оботенные» мини-приложения
 
 У мини-приложения может появиться бот: его секрет `mps_...` совпадает с токеном бота, поэтому один секрет работает и в Mini API, и в Bot API. `/newbotmini` создаёт такую пару сразу: `kbt_`-токен = секрет mini app.
@@ -3090,7 +3155,7 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 Экран «Разработчикам» → «Боты»:
 
 - кнопка «Создать бота» открывает чат @kintobots_app;
-- карточки ботов позволяют менять описание, приветствие, webhook, `canReadAllMessages`, команды, аватар, закреплённое мини-приложение и выпускать новый токен;
+- карточки ботов позволяют менять описание, приветствие, webhook, `canReadAllMessages`, команды, аватар, закреплённое мини-приложение, меню-кнопку (текст + цвет-пресет/hex) и выпускать новый токен;
 - кнопка «Документация Bots API» открывает этот раздел базы знаний.
 
 <a id="bots-owner"></a>
@@ -3105,7 +3170,7 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 
 `GET /bots/my` → `{ bots: [...] }`.
 
-Поля карточки: `id`/`botId`/`userId`, `username`, `displayName`, `description`, `welcomeText`, `avatar` {objectId, key, mime} или null, `canReadAllMessages`, `webhookUrl`, `miniAppId`, `pinnedMiniAppId`, `miniApp` {id, name} или null, `status`, `suspended`, `createdAt`.
+Поля карточки: `id`/`botId`/`userId`, `username`, `displayName`, `description`, `welcomeText`, `avatar` {objectId, key, mime} или null, `canReadAllMessages`, `webhookUrl`, `miniAppId`, `pinnedMiniAppId`, `miniApp` {id, name} или null, `menuButton` {text, color, webAppUrl} или null, `status`, `suspended`, `createdAt`.
 
 ## Ротация токена
 
@@ -3123,7 +3188,8 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 - `webhookSecret` до 256 или `null`;
 - `canReadAllMessages` - boolean;
 - `allowedUpdates` - массив типов обновлений или `null`;
-- `commands` - до 100 команд.
+- `commands` - до 100 команд;
+- `menuButton` - `{ text?, color?, webAppUrl? }` (частично; `null` снимает) - меню-кнопка мини-приложения, см. «Боты и мини-приложения».
 
 Ответ: карточка бота (как `/bot/me`).
 

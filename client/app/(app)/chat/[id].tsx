@@ -101,6 +101,8 @@ import { motion } from '../../../src/theme/motion';
 import { useReducedMotion } from '../../../src/components/useReducedMotion';
 import { ChatHeader, type ChatChannel } from '../../../src/components/chat/ChatHeader';
 import { BotCommandsSuggester, type BotCommandGroup } from '../../../src/components/chat/BotCommandsSuggester';
+import { MiniAppButton } from '../../../src/components/chat/MiniAppButton';
+import { openLinkSafely } from '../../../src/utils/linkify';
 import { MentionSuggest, useMentionSuggest } from '../../../src/components/chat/MentionSuggest';
 import { clearPendingBotStart, getPendingBotStart, setPendingBotStart, type PendingBotStart } from '../../../src/data/botStart';
 import { ChatMenu } from '../../../src/components/chat/ChatMenu';
@@ -2051,11 +2053,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   const isBotDirect = Boolean(directBotPeer);
   const directBotUserId = directBotPeer?.userId ?? null;
   const botMiniAppId = directBotPeer ? (api.botMiniAppIdOf(directBotPeer) ?? api.botMiniAppIdOf(chat)) : null;
+  /** Настраиваемая меню-кнопка бота (mig 125): текст/цвет из chatInfo, дефолты уже применены Hub-ом. */
+  const botMenuButton = directBotPeer ? (api.botMenuButtonOf(chat) ?? api.botMenuButtonOf(directBotPeer)) : null;
   /** Единый запуск мини-приложения бота: композер прямого чата (основная точка)
    * и шапка не-прямых чатов зовут одну функцию — путь не раздваивается. */
   const openBotMiniApp = botMiniAppId
     ? () => router.push({ pathname: '/mini-app', params: { id: botMiniAppId } } as never)
     : undefined;
+  /** Меню-кнопка: webAppUrl открывается как ссылка, иначе привязанное мини-приложение. */
+  const openBotMenuButton = botMenuButton?.webAppUrl
+    ? () => openLinkSafely(botMenuButton.webAppUrl as string, { inBrowser: true })
+    : openBotMiniApp;
 
   const botCommandGroupsQuery = useQuery({
     queryKey: ['bot-commands', chatId, botMembers.map((m) => m.userId).join(',')],
@@ -6276,6 +6284,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             onActiveIndexChange={mention.suggest.setActiveIndex}
           />
         ) : null}
+        {isBotDirect && botMenuButton && openBotMenuButton ? (
+          <MiniAppButton button={botMenuButton} onPress={openBotMenuButton} />
+        ) : null}
         <View
           style={[
             styles.composer,
@@ -6320,7 +6331,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             <Pressable
               onPress={openBotMiniApp}
               accessibilityRole="button"
-              accessibilityLabel="Открыть мини-приложение"
+              accessibilityLabel={botMenuButton?.text ?? 'Открыть мини-приложение'}
               hitSlop={6}
               style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
             >

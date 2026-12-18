@@ -30,7 +30,13 @@ const GATE_HANG_MS = 250;
 /** Пути ворклета: сначала корень сайта (Expo public), затем относительный (подпапка хостинга). */
 const WORKLET_PATHS = ['/rnnoise-worklet.js', 'rnnoise-worklet.js'];
 
-export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null {
+/**
+ * `monitor: true` — тестовый монитор из листа «Звук звонка»: та же цепочка, но он
+ * не публикует фон/режим в общий индикатор, не грузит второй экземпляр DeepFilterNet3
+ * (в «Нейросети» звучит RNNoise) и не сбрасывает состояние звонка при остановке.
+ */
+export function createNoiseProcessor(options: { monitor?: boolean } = {}): TrackProcessor<Track.Kind.Audio> | null {
+  const monitor = options.monitor === true;
   if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return null;
   let ctx: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
@@ -76,7 +82,7 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
 
   const routeWet = () => {
     if (!preNr || !gate) return;
-    const want: 'neural' | 'rnnoise' | 'direct' = activeMode === 'neural' && dfnReady && neural ? 'neural' : aggressiveMode(activeMode) && rnnoise ? 'rnnoise' : 'direct';
+    const want: 'neural' | 'rnnoise' | 'direct' = activeMode === 'neural' && dfnReady && neural && !monitor ? 'neural' : aggressiveMode(activeMode) && rnnoise ? 'rnnoise' : 'direct';
     if (want === wetRoute) return;
     try { preNr.disconnect(); } catch { /* уже отключено */ }
     try { rnnoise?.disconnect(); } catch { /* уже отключено */ }
@@ -141,7 +147,8 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
     limiter.attack.value = 0.001;
     limiter.release.value = 0.08;
     // «Нейросеть» грузит модель в фоне; до готовности звук идёт через RNNoise-ветку.
-    if (mode === 'neural' && !dfnReady) ensureNeural();
+    // В тестовом мониторе второй экземпляр модели не грузим.
+    if (mode === 'neural' && !dfnReady && !monitor) ensureNeural();
     // Вне «Шума» гейт всегда открыт; в «Шуме» его ведёт VAD-таймер ниже.
     if (!noise || voice) gate.gain.setTargetAtTime(1, ctx.currentTime, 0.02);
     routeWet();
@@ -364,7 +371,8 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
         }
 
         const now = Date.now();
-        if (now - publishAt >= 1000) {
+        // Тестовый монитор не подменяет индикатор фона/режима активного звонка.
+        if (!monitor && now - publishAt >= 1000) {
           publishAt = now;
           useNoiseControl.getState().setAmbient(Math.round(floor), activeMode, 'web');
         }
@@ -413,8 +421,11 @@ export function createNoiseProcessor(): TrackProcessor<Track.Kind.Audio> | null 
       rnnoise = null;
       hasRnnoise = false;
       processor.processedTrack = undefined;
-      useNoiseControl.getState().reset();
-      useNeuralDenoise.getState().reset();
+      // Тестовый монитор не трогает состояние звонка: его индикатор и статус нейромодели остаются.
+      if (!monitor) {
+        useNoiseControl.getState().reset();
+        useNeuralDenoise.getState().reset();
+      }
     },
   };
   return processor as unknown as TrackProcessor<Track.Kind.Audio>;

@@ -63,9 +63,14 @@ export function onAudioPrefsChanged(fn: () => void): () => void {
   return () => listeners.delete(fn);
 }
 
+/**
+ * Текущие настройки для цепочек обработки. `noiseMode` отдаётся фактический:
+ * если общий выключатель «Шумоподавление» снят, это `off` — так kMesh-цепочка
+ * (meshVoice → createVoiceChain) уважает выключатель, а не только выбор режима.
+ */
 export function getAudioPrefs(): AudioPrefs {
   const { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, autoCompression, captions } = useAudioPrefs.getState();
-  return { noiseMode, noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, autoCompression, captions };
+  return { noiseMode: noiseSuppression ? noiseMode : 'off', noiseSuppression, echoCancellation, autoGainControl, micGain, micDeviceId, voiceChain, autoCompression, captions };
 }
 
 /** Шумоподавление WebRTC: старое булево и новый режим должны оба разрешать его. */
@@ -104,4 +109,39 @@ void Promise.resolve(kv.get(KEY))
 /** Автоусиление с учётом ползунка: на телефонах «усиление» микрофона = системное AGC (ручного усиления в WebRTC нет). */
 export function effectiveAgc(prefs: AudioPrefs, native: boolean): boolean {
   return prefs.autoGainControl || (native && prefs.micGain > 1.25);
+}
+
+/**
+ * Честная сводка фактической обработки микрофона для листа «Звук звонка»:
+ * что реально применяется сейчас на этой платформе и в этом пути звонка
+ * (интернет/LiveKit или kMesh/PCM). Порядок совпадает с noiseSuppression.web.ts
+ * и createVoiceChain в noiseControl.ts.
+ */
+export function describeAudioChain(prefs: AudioPrefs, platform: 'web' | 'native', path: 'internet' | 'mesh'): string {
+  const active = prefs.noiseSuppression && prefs.noiseMode !== 'off';
+  if (path === 'mesh') {
+    if (!active) return 'Без обработки: голос уходит как есть';
+    const parts = ['ФВЧ 90 Гц', 'нотч гула'];
+    parts.push(prefs.noiseMode === 'voice' ? 'бережный режим' : prefs.noiseMode === 'neural' ? 'спектральный шумодав (макс.)' : 'спектральный шумодав');
+    if (prefs.noiseMode !== 'voice') parts.push('VAD-гейт');
+    if (prefs.autoCompression) parts.push('компрессор', 'де-эссер', 'лимитер');
+    parts.push(prefs.autoGainControl ? 'AGC приложения выкл.' : 'AGC приложения');
+    return parts.join(' → ');
+  }
+  if (platform === 'web') {
+    if (!active) return 'Без обработки: только усиление микрофона';
+    const parts = ['ФВЧ 90 Гц', 'нотч гула'];
+    parts.push(prefs.noiseMode === 'neural' ? 'DeepFilterNet3 (до загрузки RNNoise)' : prefs.noiseMode === 'voice' ? 'без шумодава' : 'RNNoise');
+    if (prefs.noiseMode !== 'voice') parts.push('VAD-гейт');
+    if (prefs.autoCompression) parts.push('компрессор', 'де-эссер', 'лимитер');
+    if (prefs.autoGainControl) parts.push('AGC браузера');
+    else if (prefs.autoCompression) parts.push('AGC приложения');
+    if (prefs.voiceChain) parts.push('обработка голоса');
+    return parts.join(' → ');
+  }
+  if (!active) return 'Системная обработка WebRTC выключена';
+  const parts = ['WebRTC APM', 'системный шумодав'];
+  if (prefs.echoCancellation) parts.push('эхоподавление');
+  if (effectiveAgc(prefs, true)) parts.push('AGC');
+  return parts.join(' → ');
 }

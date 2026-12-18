@@ -1608,6 +1608,8 @@ export interface Chat {
   miniAppId?: string | null;
   mini_app_id?: string | null;
   botMiniAppId?: string | null;
+  /** Меню-кнопка мини-приложения бота (chatInfo.botMenuButton; mig 125) или null. */
+  botMenuButton?: BotMenuButton | null;
   /** Приветствие бота для незапущенного прямого чата (chatInfo.botWelcomeText); ''/нет — карточки нет. */
   botWelcomeText?: string;
   pendingRequests?: number;
@@ -2083,6 +2085,16 @@ export interface BotCommand {
   description?: string;
 }
 
+/** Цвета меню-кнопки бота (имена раскрываются в палитру темы; можно и #RRGGBB). */
+export const BOT_MENU_BUTTON_COLOR_PRESETS = ['accent', 'success', 'danger', 'warning', 'neutral'] as const;
+
+/** Действующая меню-кнопка мини-приложения в прямом чате с ботом (Hub: menuButton/botMenuButton). */
+export interface BotMenuButton {
+  text: string;
+  color: string;
+  webAppUrl?: string | null;
+}
+
 export interface BotInfo {
   id: string;
   userId?: string;
@@ -2100,6 +2112,8 @@ export interface BotInfo {
   miniAppId?: string | null;
   /** Закреплённое мини-приложение бота (тот же id, что miniAppId). */
   pinnedMiniAppId?: string | null;
+  /** Меню-кнопка мини-приложения (текст/цвет/URL) или null. */
+  menuButton?: BotMenuButton | null;
   miniAppName?: string;
   commands?: BotCommand[];
   status?: string;
@@ -2300,6 +2314,23 @@ export function botMiniAppIdOf(x: unknown): string | null {
 }
 
 /**
+ * Меню-кнопка мини-приложения из payload любого вида (chatInfo.botMenuButton,
+ * BotInfo.menuButton, snake_case). Отсутствие/мусор → null; текст и цвет
+ * получают серверные дефолты, если пришли пустыми.
+ */
+export function botMenuButtonOf(x: unknown): BotMenuButton | null {
+  if (!x || typeof x !== 'object') return null;
+  const r = x as Record<string, unknown>;
+  const raw = r.botMenuButton ?? r.bot_menu_button ?? r.menuButton ?? r.menu_button ?? r.effectiveMenuButton ?? r.effective_menu_button;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const b = raw as Record<string, unknown>;
+  const text = typeof b.text === 'string' && b.text.trim() ? b.text.trim().slice(0, 32) : 'Открыть приложение';
+  const color = typeof b.color === 'string' && b.color.trim() ? b.color.trim() : 'accent';
+  const url = b.webAppUrl ?? b.web_app_url;
+  return { text, color, webAppUrl: typeof url === 'string' && url ? url : null };
+}
+
+/**
  * Нормализация replyKeyboard из chatInfo (Hub-контракт может ещё не приземлиться —
  * отсутствие поля/null/мусор дают null, экран просто не рендерит клавиатуру).
  * Строки принимаем строками или объектами {text}; пустые выкидываем, потолки щедрые.
@@ -2378,6 +2409,7 @@ export function normalizeBotInfo(raw: unknown): BotInfo | null {
     canReadAll: r.canReadAllMessages === true || r.canReadAll === true || r.can_read_all === true,
     miniAppId: botMiniAppIdOf(r),
     pinnedMiniAppId: botMiniAppIdOf(r),
+    menuButton: botMenuButtonOf(r),
     miniAppName: typeof miniApp?.name === 'string' ? miniApp.name : (r.miniAppName as string | undefined),
     commands: Array.isArray(r.commands) ? normalizeBotCommands(r.commands) : undefined,
     status: r.status as string | undefined,
@@ -3514,6 +3546,8 @@ export const api = {
       commands?: BotCommand[];
       description?: string;
       welcomeText?: string | null;
+      /** Меню-кнопка мини-приложения: {text, color} или null (снять). */
+      menuButton?: { text?: string | null; color?: string | null; webAppUrl?: string | null } | null;
     },
   ) =>
     req<unknown>(`/v1/bots/${encodeURIComponent(id)}`, {

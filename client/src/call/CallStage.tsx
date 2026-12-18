@@ -8,7 +8,7 @@
  * в CallHost/room.ts.
  */
 import React from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { BackHandler, Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { EdgeInsets } from 'react-native-safe-area-context';
 import type { AvatarInfo } from '../data/api';
@@ -114,6 +114,80 @@ export function CallStage({
   const [pipLarge, setPipLarge] = React.useState(false);
   const pipW = pipLarge ? 168 : 104;
   const pipH = pipLarge ? 224 : 140;
+  // Полноэкранный просмотр демонстрации экрана: работает и для своего, и для чужого трека,
+  // в личном и групповом звонке. Сам видеотрек живёт в комнате, поэтому переключение вида
+  // его не останавливает.
+  const [screenFull, setScreenFull] = React.useState(false);
+  const [screenChrome, setScreenChrome] = React.useState(true);
+  const screenChromeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenActive = screenShare.active;
+  React.useEffect(() => {
+    if (!screenActive) setScreenFull(false);
+  }, [screenActive]);
+  React.useEffect(() => {
+    if (screenChromeTimer.current) clearTimeout(screenChromeTimer.current);
+    screenChromeTimer.current = null;
+    if (!screenFull) {
+      setScreenChrome(true);
+      return undefined;
+    }
+    const arm = () => {
+      if (screenChromeTimer.current) clearTimeout(screenChromeTimer.current);
+      screenChromeTimer.current = setTimeout(() => setScreenChrome(false), 3000);
+    };
+    arm();
+    // Esc на web, «Назад» на Android: выходим из полноэкранного просмотра, а не из звонка.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setScreenFull(false);
+    };
+    if (Platform.OS === 'web' && typeof document !== 'undefined') document.addEventListener('keydown', onKey);
+    let back: { remove: () => void } | null = null;
+    if (Platform.OS !== 'web') {
+      try {
+        back = BackHandler.addEventListener('hardwareBackPress', () => {
+          setScreenFull(false);
+          return true;
+        });
+      } catch {
+        back = null;
+      }
+    }
+    return () => {
+      if (screenChromeTimer.current) clearTimeout(screenChromeTimer.current);
+      screenChromeTimer.current = null;
+      if (Platform.OS === 'web' && typeof document !== 'undefined') document.removeEventListener('keydown', onKey);
+      back?.remove();
+    };
+  }, [screenFull]);
+  const revealScreenChrome = () => {
+    setScreenChrome((v) => !v);
+    if (screenChromeTimer.current) clearTimeout(screenChromeTimer.current);
+    screenChromeTimer.current = setTimeout(() => setScreenChrome(false), 3000);
+  };
+  /** Кнопка «развернуть/свернуть» поверх области демонстрации. */
+  const screenFullButton = (
+    <Pressable
+      onPress={() => setScreenFull((v) => !v)}
+      hitSlop={8}
+      accessibilityRole="button"
+      accessibilityLabel={screenFull ? 'Свернуть демонстрацию' : 'Развернуть демонстрацию на весь экран'}
+      style={{
+        position: 'absolute',
+        right: 8,
+        bottom: 8,
+        width: 34,
+        height: 34,
+        borderRadius: 17,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: 'rgba(0,0,0,0.55)',
+        borderWidth: 1,
+        borderColor: 'rgba(255,255,255,0.25)',
+      }}
+    >
+      <Ionicons name={screenFull ? 'contract-outline' : 'expand-outline'} size={18} color="#FFFFFF" />
+    </Pressable>
+  );
   const caption = linkNote
     ? linkNote
     : screenShare.active
@@ -152,14 +226,17 @@ export function CallStage({
                     backgroundColor: '#07070C',
                   }}
                 >
-                  {screenShare.viewer ?? (
-                    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                      <Ionicons name="desktop-outline" size={30} color="rgba(255,255,255,0.55)" />
-                      <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11.5 }}>
-                        {screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Область демонстрации'}
-                      </Text>
-                    </View>
-                  )}
+                  {screenFull
+                    ? null
+                    : screenShare.viewer ?? (
+                        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                          <Ionicons name="desktop-outline" size={30} color="rgba(255,255,255,0.55)" />
+                          <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11.5 }}>
+                            {screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Область демонстрации'}
+                          </Text>
+                        </View>
+                      )}
+                  {screenFullButton}
                 </View>
               ) : (
                 // Видео собеседника занимает сцену вместо аватарки; поверх — своё превью.
@@ -369,12 +446,15 @@ export function CallStage({
                     overflow: 'hidden',
                   }}
                 >
-                  {screenShare.viewer ?? (
-                    <View style={{ alignItems: 'center', gap: 6 }}>
-                      <Ionicons name="desktop-outline" size={30} color="rgba(255,255,255,0.55)" />
-                      <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11.5 }}>Область демонстрации</Text>
-                    </View>
-                  )}
+                  {screenFull
+                    ? null
+                    : screenShare.viewer ?? (
+                        <View style={{ alignItems: 'center', gap: 6 }}>
+                          <Ionicons name="desktop-outline" size={30} color="rgba(255,255,255,0.55)" />
+                          <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11.5 }}>Область демонстрации</Text>
+                        </View>
+                      )}
+                  {screenFullButton}
                 </View>
               </View>
             ) : screenShare.reason ? (
@@ -419,6 +499,41 @@ export function CallStage({
           </>
         )}
       </View>
+
+      {/* Полноэкранный просмотр демонстрации: поверх всей сцены, хром звонка скрыт.
+          Кнопки гаснут через 3 секунды, тап по экрану возвращает их; Esc/«Назад» выходит. */}
+      {screenFull && screenActive ? (
+        <View style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 20, elevation: 20, backgroundColor: '#000000' }}>
+          <Pressable onPress={revealScreenChrome} accessibilityRole="button" accessibilityLabel="Показать или скрыть управление" style={{ flex: 1 }}>
+            {screenShare.viewer ?? (
+              <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                <Ionicons name="desktop-outline" size={40} color="rgba(255,255,255,0.55)" />
+                <Text style={{ color: 'rgba(255,255,255,0.65)', fontSize: 13 }}>Область демонстрации</Text>
+              </View>
+            )}
+          </Pressable>
+          {screenChrome ? (
+            <>
+              <View style={{ position: 'absolute', top: insets.top + 8, left: 12, right: 12, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <CallRoundButton icon="contract-outline" label="Свернуть демонстрацию" onPress={() => setScreenFull(false)} theme={theme} size={42} />
+                <View style={{ flex: 1, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: 'rgba(10,10,16,0.62)' }}>
+                  <Text numberOfLines={1} style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>
+                    {screenShare.viewerName ? `${screenShare.viewerName} показывает экран` : 'Вы показываете экран'}
+                  </Text>
+                  <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 11 }}>Тап по экрану скрывает кнопки · Esc/«Назад» выходит</Text>
+                </View>
+              </View>
+              <View style={{ position: 'absolute', bottom: insets.bottom + 14, left: 0, right: 0, flexDirection: 'row', justifyContent: 'center', gap: 26 }}>
+                <CallRoundButton icon={muted ? 'mic-off' : 'mic'} label={muted ? 'Включить микрофон' : 'Выключить микрофон'} onPress={onToggleMute} theme={theme} active={muted} />
+                {screenShare.viewerName ? null : (
+                  <CallRoundButton icon="stop-circle" label="Остановить демонстрацию" onPress={onToggleScreenShare} theme={theme} />
+                )}
+                <CallRoundButton icon="call" iconRotate={135} label="Завершить звонок" onPress={onEnd} theme={theme} danger />
+              </View>
+            </>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }

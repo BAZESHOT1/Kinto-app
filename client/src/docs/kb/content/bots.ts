@@ -47,7 +47,8 @@ export const BOT_KB: KbGroup[] = [
 Пересылка, правка и удаление:
 
 - \`forwardMessage\`, \`copyMessage\` - переслать или скопировать текст/медиа.
-- \`editMessage\`, \`editMessageCaption\`, \`editMessageButtons\`, \`deleteMessage\`.
+- \`forwardMessages\`, \`copyMessages\` - то же пачкой до 50 сообщений.
+- \`editMessage\`, \`editMessageCaption\`, \`editMessageButtons\`, \`deleteMessage\`, \`deleteMessages\` (пачка до 100).
 
 Кнопки и клавиатуры:
 
@@ -57,16 +58,19 @@ export const BOT_KB: KbGroup[] = [
 
 - \`getChat\`, \`getChatMember\`, \`getChatAdministrators\`, \`getChatMemberCount\`.
 - \`banChatMember\`, \`unbanChatMember\`, \`restrictChatMember\`, \`promoteChatMember\`, \`demoteChatMember\`.
-- \`pinChatMessage\`, \`unpinChatMessage\`.
+- \`pinChatMessage\`, \`unpinChatMessage\`, \`unpinAllChatMessages\`.
+- \`setChatTitle\`, \`setChatDescription\`, \`leaveChat\`.
+- \`getChatHistory\` - последние сообщения чата (новые первыми).
 
 Обновления:
 
-- \`getUpdates\`, \`setWebhook\`, \`deleteWebhook\`, \`getWebhookInfo\`.
+- \`getUpdates\` (GET или POST, long polling с \`timeout\`), \`setWebhook\`, \`deleteWebhook\`, \`getWebhookInfo\`.
 
 Профиль, команды и файлы:
 
 - \`getMe\` (и \`GET /bot/me\`), \`setWelcomeMessage\`, \`setAvatar\`, \`deleteAvatar\`.
 - \`setMyCommands\`, \`getMyCommands\`, \`deleteMyCommands\`.
+- \`setChatMenuButton\`, \`getChatMenuButton\` - меню-кнопка мини-приложения.
 - \`getFile\` - метаданные объекта и пути скачивания.
 
 Расширения Kinto (не Telegram):
@@ -273,11 +277,12 @@ curl https://hub.kintoapp.xyz/api/v1/bot/me -H "Authorization: Bearer kbt_..."
 
 ## getUpdates (long polling)
 
-\`GET /bot/getUpdates?offset=0&limit=100&timeout=25\`
+\`GET /bot/getUpdates?offset=0&limit=100&timeout=25\` или \`POST /bot/getUpdates\` с теми же полями в JSON-теле (как в Telegram).
 
 - \`offset\` - 0 или больше. Всё с \`update_id < offset\` считается подтверждённым (offset-as-ack).
 - \`limit\` - 1..100, по умолчанию 100.
 - \`timeout\` - 0..25 секунд (по умолчанию 0). Если новых обновлений нет, сервер ждёт до timeout, проверяя очередь примерно раз в 400 мс.
+- \`allowed_updates\` (или \`allowedUpdates\`) - массив типов или строка через запятую: отфильтровать ответ на этот запрос (\`invalid_allowed_updates\` для неизвестного типа).
 - Ответ: \`{ updates: [...], nextOffset: number }\`.
 
 \`\`\`json
@@ -537,7 +542,7 @@ MIME присылает сам бот, это дружелюбная прове�
       {
         id: 'bots-edit',
         title: 'Редактирование и удаление',
-        tags: ['edit', 'editmessage', 'editmessagebuttons', 'deletemessage', '48 часов', 'удаление'],
+        tags: ['edit', 'editmessage', 'editmessagebuttons', 'deletemessage', 'deletemessages', '48 часов', 'удаление'],
         body: `# Редактирование и удаление
 
 ## editMessage
@@ -594,6 +599,18 @@ MIME присылает сам бот, это дружелюбная прове�
 - Удаляет для всех участников (как удаление scope=all у клиента).
 - Ответ: \`{ ok: true }\`.
 
+## deleteMessages
+
+\`POST /bot/deleteMessages\`
+
+\`\`\`json
+{ "chatId": "uuid", "messageIds": ["uuid", "uuid"] }
+\`\`\`
+
+- Пачка до 100 сообщений одного чата (\`messageId\` как одиночный алиас).
+- Все id проверяются до удаления: одна ошибка прав или отсутствия роняет всю пачку (\`invalid_message_ids\`, \`not_your_message\`, \`message\`).
+- Ответ: \`{ ok: true, chatId, deleted: ["uuid", ...] }\`.
+
 \`\`\`bash
 curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: Bearer kbt_..." -H "Content-Type: application/json" -d '{"chatId":"uuid","messageId":"uuid","text":"Новый текст"}'
 \`\`\`
@@ -632,11 +649,14 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: 
 - \`unbanChatMember\` \`{ chatId, userId }\` - снять бан.
 - \`restrictChatMember\` \`{ chatId, userId, minutes? | untilDate? | durationHours?, canSendMessages?, reason? }\` - мьют; \`canSendMessages: true\`, \`minutes: 0\` или \`unmute: true\` снимают.
 - \`promoteChatMember\` \`{ chatId, userId, role: "admin" | "moderator" }\` - повысить; \`demoteChatMember\` - вернуть в member. Право \`manageRoles\`; роль admin назначает только владелец.
-- \`pinChatMessage\` \`{ chatId, messageId }\` / \`unpinChatMessage\` \`{ chatId }\`. Право \`pinMessages\` (в direct не требуется).
+- \`pinChatMessage\` \`{ chatId, messageId }\` / \`unpinChatMessage\` \`{ chatId }\` / \`unpinAllChatMessages\` \`{ chatId }\`. Право \`pinMessages\` (в direct не требуется).
+- \`setChatTitle\` \`{ chatId, title }\` (≤64) и \`setChatDescription\` \`{ chatId, description }\` (≤500, пусто очищает) - группы и каналы, право \`manageInfo\` или владелец.
+- \`leaveChat\` \`{ chatId }\` - выйти из группы/канала (в группе остаётся системное \`member_left\`); личные чаты покинуть нельзя: \`leave_chat_unsupported\`.
+- \`getChatHistory\` \`{ chatId, limit? (1..100, по умолчанию 50), beforeSeq? }\` - история новыми первыми с расшифрованным Hub-ом текстом. В группе без \`canReadAllMessages\` бот видит только свои сообщения; в direct и канале - все. Ответ: \`{ ok, chatId, messages: [{ id, seq, kind, createdAt, sender, text, caption, file, replyToId, unreadable }], nextBeforeSeq }\`.
 
 Нельзя банить или мьютить владельца чата и себя: \`cannot_ban_owner\`, \`cannot_mute_owner\`, \`cannot_ban_self\`, \`cannot_mute_self\`. В direct модерации нет: \`moderation_direct_unsupported\`.
 
-Основные ошибки: 403 \`no_permission\`, \`not_admin\`, \`insufficient_role\`, \`admin_role_requires_owner\`; 400 \`user_id_required\`, \`invalid_message\`, \`invalid_role\`, \`invalid_minutes\`, \`invalid_duration\`, \`invalid_until_date\`, \`mute_unsupported_chat\`; 404 \`user\`, \`member\`, \`message\`.`,
+Основные ошибки: 403 \`no_permission\`, \`not_admin\`, \`insufficient_role\`, \`admin_role_requires_owner\`; 400 \`user_id_required\`, \`invalid_message\`, \`invalid_role\`, \`invalid_minutes\`, \`invalid_duration\`, \`invalid_until_date\`, \`mute_unsupported_chat\`, \`chat_info_unsupported\`, \`leave_chat_unsupported\`, \`invalid_before_seq\`; 404 \`user\`, \`member\`, \`message\`.`,
       },
       {
         id: 'bots-forward',
@@ -659,6 +679,22 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/editMessage -H "Authorization: 
 - У медиа-альбома получатели гарантированно получают доступ к первому файлу; для остальных файлов нужен grant или повторная отправка.
 - \`clientId\` дедуплицирует повтор, как у отправки.
 - Ответ: \`{ ok, messageId, chatId, seq, forwarded, asChannel, deduped }\`.
+
+## Пачки: forwardMessages и copyMessages
+
+\`POST /bot/forwardMessages\` и \`POST /bot/copyMessages\`
+
+\`\`\`json
+{ "chatId": "uuid", "fromChatId": "uuid", "messageIds": ["uuid", "uuid"] }
+\`\`\`
+
+- До 50 id за запрос (\`invalid_message_ids\`); источник и получатель резолвятся один раз.
+- Каждое сообщение отправляется отдельно: плохие id попадают в \`failed: [{ messageId, error }]\`, остальные доходят.
+- Ответ: \`{ ok, chatId, forwarded, asChannel, messages: [{ messageId, chatId, seq, createdAt }], failed }\`.
+
+## getChatHistory
+
+\`POST /bot/getChatHistory\` - \`{ chatId, limit?, beforeSeq? }\`: последние сообщения новыми первыми, текст расшифрован Hub-ом. В группе без \`canReadAllMessages\` бот видит только свои сообщения; в direct и канале - все. Отдельный раздел - в «Чат, участники и модерация».
 
 ## getFile
 
@@ -892,6 +928,28 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 
 \`webApp\` в inline-кнопке открывает привязанное мини-приложение прямо из чата. Без привязки кнопка отклоняется: \`webapp_bot_not_linked\`.
 
+## Меню-кнопка мини-приложения
+
+Настраиваемая пилюля над полем ввода в прямом чате с ботом (как menu button в Telegram). Хранится на боте (\`bots.menu_button\`, миграция 125), действует во всех его прямых чатах.
+
+\`POST /bot/setChatMenuButton\`
+
+\`\`\`json
+{ "text": "Открыть игру", "color": "accent", "webAppUrl": "https://example.com/app" }
+\`\`\`
+
+- \`text\` - до 32 символов (пусто - дефолт «Открыть приложение»);
+- \`color\` - пресет \`accent\` | \`success\` | \`danger\` | \`warning\` | \`neutral\` или hex \`#RGB\`/\`#RRGGBB\` (нормализуется в верхний \`#RRGGBB\`);
+- \`webAppUrl\` - https-ссылка (можно \`null\`/«none», чтобы снять); кнопке нужно привязанное мини-приложение **или** этот URL, иначе \`menu_button_requires_web_app\`;
+- альтернативная форма - \`{ "menuButton": { ... } }\`; \`menuButton: null\` или \`{ "none": true }\` снимает кнопку;
+- это set-семантика: не переданное поле сбрасывается. Лимит 30 изменений в минуту.
+
+\`POST /bot/getChatMenuButton\` (или GET) → \`{ ok, menuButton, effectiveMenuButton, miniAppId }\`: \`menuButton\` - сохранённый конфиг или null, \`effectiveMenuButton\` - то, что видит пользователь (с дефолтами).
+
+Владелец может сделать то же через \`PATCH /bots/:botId\` с \`{ "menuButton": { "text": "...", "color": "..." } }\` (частичное обновление, \`null\` снимает).
+
+Ошибки: \`invalid_menu_button\`, \`invalid_menu_button_text\`, \`menu_button_text_too_long\`, \`invalid_menu_button_color\`, \`invalid_menu_button_url\`, \`menu_button_requires_web_app\`.
+
 ## «Оботенные» мини-приложения
 
 У мини-приложения может появиться бот: его секрет \`mps_...\` совпадает с токеном бота, поэтому один секрет работает и в Mini API, и в Bot API. \`/newbotmini\` создаёт такую пару сразу: \`kbt_\`-токен = секрет mini app.
@@ -905,7 +963,7 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 Экран «Разработчикам» → «Боты»:
 
 - кнопка «Создать бота» открывает чат @kintobots_app;
-- карточки ботов позволяют менять описание, приветствие, webhook, \`canReadAllMessages\`, команды, аватар, закреплённое мини-приложение и выпускать новый токен;
+- карточки ботов позволяют менять описание, приветствие, webhook, \`canReadAllMessages\`, команды, аватар, закреплённое мини-приложение, меню-кнопку (текст + цвет-пресет/hex) и выпускать новый токен;
 - кнопка «Документация Bots API» открывает этот раздел базы знаний.`,
       },
       {
@@ -920,7 +978,7 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 
 \`GET /bots/my\` → \`{ bots: [...] }\`.
 
-Поля карточки: \`id\`/\`botId\`/\`userId\`, \`username\`, \`displayName\`, \`description\`, \`welcomeText\`, \`avatar\` {objectId, key, mime} или null, \`canReadAllMessages\`, \`webhookUrl\`, \`miniAppId\`, \`pinnedMiniAppId\`, \`miniApp\` {id, name} или null, \`status\`, \`suspended\`, \`createdAt\`.
+Поля карточки: \`id\`/\`botId\`/\`userId\`, \`username\`, \`displayName\`, \`description\`, \`welcomeText\`, \`avatar\` {objectId, key, mime} или null, \`canReadAllMessages\`, \`webhookUrl\`, \`miniAppId\`, \`pinnedMiniAppId\`, \`miniApp\` {id, name} или null, \`menuButton\` {text, color, webAppUrl} или null, \`status\`, \`suspended\`, \`createdAt\`.
 
 ## Ротация токена
 
@@ -938,7 +996,8 @@ curl -X POST https://hub.kintoapp.xyz/api/v1/bot/answerCallbackQuery -H "Authori
 - \`webhookSecret\` до 256 или \`null\`;
 - \`canReadAllMessages\` - boolean;
 - \`allowedUpdates\` - массив типов обновлений или \`null\`;
-- \`commands\` - до 100 команд.
+- \`commands\` - до 100 команд;
+- \`menuButton\` - \`{ text?, color?, webAppUrl? }\` (частично; \`null\` снимает) - меню-кнопка мини-приложения, см. «Боты и мини-приложения».
 
 Ответ: карточка бота (как \`/bot/me\`).
 

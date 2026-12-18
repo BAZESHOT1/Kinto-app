@@ -14,6 +14,7 @@ import { useTheme } from '../../src/theme/useTheme';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { AppIcon } from '../../src/components/mini/AppIcon';
 import { KbButton } from '../../src/components/kb/KbButton';
+import { MiniAppButton, resolveMenuButtonColors } from '../../src/components/chat/MiniAppButton';
 
 const STATUS: Record<string, string> = { pending: 'На проверке', approved: 'Опубликовано', rejected: 'Отклонено', suspended: 'Приостановлено' };
 
@@ -370,6 +371,10 @@ function BotCard({
   const [webhookUrl, setWebhookUrl] = React.useState(bot.webhookUrl ?? '');
   const [webhookSecret, setWebhookSecret] = React.useState(bot.webhookSecret ?? '');
   const [commands, setCommands] = React.useState<BotCommand[]>(bot.commands ?? []);
+  // Меню-кнопка мини-приложения (mig 125): текст ≤32 и цвет-пресет/hex.
+  const [menuText, setMenuText] = React.useState(bot.menuButton?.text ?? '');
+  const [menuColor, setMenuColor] = React.useState(bot.menuButton?.color ?? 'accent');
+  const [menuHex, setMenuHex] = React.useState(/^#/.test(bot.menuButton?.color ?? '') ? bot.menuButton!.color : '');
   const [newCmd, setNewCmd] = React.useState('');
   const [newCmdDesc, setNewCmdDesc] = React.useState('');
   const [busy, setBusy] = React.useState(false);
@@ -636,6 +641,74 @@ function BotCard({
             </Pressable>
           );
         })}
+      </View>
+
+      <Text style={{ color: theme.textPrimary, fontWeight: '700', marginTop: 4 }}>Меню-кнопка мини-приложения</Text>
+      <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+        Пилюля над полем ввода в прямом чате с ботом (как menu button в Telegram). Нужно привязанное мини-приложение. Текст до 32 символов, цвет - пресет или #RRGGBB. Пустой текст - «Открыть приложение».
+      </Text>
+      {!bot.miniAppId ? (
+        <Text style={{ color: theme.warning, fontSize: 12 }}>Сначала привяжите мини-приложение выше.</Text>
+      ) : null}
+      <TextInput
+        value={menuText}
+        onChangeText={setMenuText}
+        placeholder="Открыть приложение"
+        placeholderTextColor={theme.textSecondary}
+        maxLength={32}
+        style={input}
+      />
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        {api.BOT_MENU_BUTTON_COLOR_PRESETS.map((c) => {
+          const on = menuColor === c;
+          const colors = resolveMenuButtonColors(c, theme);
+          return (
+            <Pressable
+              key={c}
+              onPress={() => {
+                setMenuColor(c);
+                setMenuHex('');
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: on }}
+              style={{ paddingHorizontal: 12, height: 32, borderRadius: 16, justifyContent: 'center', backgroundColor: colors.background, borderWidth: 2, borderColor: on ? theme.textPrimary : 'transparent' }}
+            >
+              <Text style={{ color: colors.text, fontWeight: '700', fontSize: 12 }}>{c}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <TextInput
+        value={menuHex}
+        onChangeText={(v) => {
+          setMenuHex(v);
+          if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(v.trim())) setMenuColor(v.trim());
+        }}
+        placeholder="Свой цвет: #RRGGBB"
+        placeholderTextColor={theme.textSecondary}
+        autoCapitalize="characters"
+        autoCorrect={false}
+        maxLength={7}
+        style={input}
+      />
+      <MiniAppButton button={{ text: menuText.trim() || 'Открыть приложение', color: menuColor }} onPress={() => {}} style={{ paddingHorizontal: 0, paddingBottom: 0 }} />
+      <View style={{ flexDirection: 'row', gap: 10 }}>
+        <Pressable
+          onPress={() => void patch({ menuButton: { text: menuText.trim() || null, color: menuColor } }, 'Меню-кнопка сохранена')}
+          disabled={busy || !bot.miniAppId}
+          accessibilityRole="button"
+          style={{ flex: 1, height: 42, borderRadius: 12, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', opacity: busy || !bot.miniAppId ? 0.6 : 1 }}
+        >
+          <Text style={{ color: theme.onAccent, fontWeight: '800' }}>Сохранить кнопку</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => void patch({ menuButton: null }, 'Меню-кнопка сброшена')}
+          disabled={busy}
+          accessibilityRole="button"
+          style={{ height: 42, paddingHorizontal: 16, borderRadius: 12, backgroundColor: theme.background, borderWidth: 1, borderColor: theme.line, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Сбросить</Text>
+        </Pressable>
       </View>
 
       <ScenariosEditor bot={bot} chats={chats} />
