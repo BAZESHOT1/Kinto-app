@@ -93,7 +93,11 @@ function FieldNote({
   }));
   return (
     <Reanimated.View style={[styles.noteRow, style]}>
-      {icon ? <Ionicons name={icon} size={12} color={color} /> : null}
+      {icon ? (
+        <View accessible={false} importantForAccessibility="no">
+          <Ionicons name={icon} size={12} color={color} />
+        </View>
+      ) : null}
       <Text style={[styles.noteText, { color }]}>{text}</Text>
     </Reanimated.View>
   );
@@ -393,7 +397,7 @@ export const AuthField = React.forwardRef<TextInput, AuthFieldProps>(function Au
       ) : hint ? (
         <View style={styles.noteRow}>
           {success ? (
-            <Reanimated.View style={successStyle}>
+            <Reanimated.View style={successStyle} accessible={false} importantForAccessibility="no">
               <Ionicons name="checkmark-circle" size={12} color={theme.success} />
             </Reanimated.View>
           ) : null}

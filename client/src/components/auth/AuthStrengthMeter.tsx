@@ -43,8 +43,8 @@ export function AuthStrengthMeter({ score, label }: { score: number; label?: str
     <View
       accessible
       accessibilityRole="progressbar"
-      accessibilityLabel={label}
-      accessibilityValue={{ min: 0, max: 4, now: clamped }}
+      accessibilityLabel={label ?? 'Надёжность пароля'}
+      accessibilityValue={{ min: 0, max: 4, now: clamped, text: label }}
       style={styles.wrap}
     >
       <View style={styles.row}>

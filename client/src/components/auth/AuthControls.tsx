@@ -97,7 +97,8 @@ export function AuthLink({
         onPress();
       }}
       disabled={disabled}
-      hitSlop={8}
+      // Текст ссылки 13.5px: расширяем зону касания до ~44px без сдвига макета.
+      hitSlop={12}
       accessibilityRole="link"
       accessibilityLabel={accessibilityLabel ?? text}
       accessibilityState={{ disabled }}
@@ -150,6 +151,7 @@ export function AuthSegmented<T extends string>({
   return (
     <View
       onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+      accessibilityRole="tablist"
       style={[styles.segmented, { backgroundColor: theme.surfacePressed }]}
     >
       <Reanimated.View
@@ -286,7 +288,7 @@ export function AuthCheckbox({
       accessibilityRole="checkbox"
       accessibilityLabel={accessibilityLabel ?? (typeof label === 'string' ? label : undefined)}
       accessibilityState={{ checked }}
-      hitSlop={6}
+      hitSlop={10}
       style={[styles.checkboxRow, style]}
     >
       <View
@@ -371,7 +373,7 @@ export function AuthNote({
 
   return (
     <Reanimated.View
-      accessibilityLiveRegion="polite"
+      accessibilityLiveRegion={tone === 'error' ? 'assertive' : 'polite'}
       accessibilityRole={tone === 'error' ? 'alert' : 'text'}
       style={[
         styles.note,
@@ -380,7 +382,10 @@ export function AuthNote({
         style,
       ]}
     >
-      <Ionicons name={palette.icon} size={16} color={palette.fg} />
+      {/* Иконка дублирует тон сообщения для зрения: из дерева доступности убираем. */}
+      <View accessible={false} importantForAccessibility="no">
+        <Ionicons name={palette.icon} size={16} color={palette.fg} />
+      </View>
       <Text style={{ color: palette.fg, fontSize: 12.5, lineHeight: 18, flex: 1 }}>{message}</Text>
     </Reanimated.View>
   );

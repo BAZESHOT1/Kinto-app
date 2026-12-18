@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useQueryClient } from '@tanstack/react-query';
 import { verifyEmail, logout } from '../../src/data/auth';
 import * as apiMod from '../../src/data/api';
-import { getSession } from '../../src/data/api';
+import { getSession, type User } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
 import { useTheme } from '../../src/theme/useTheme';
 import { useStore } from '../../src/state/useStore';
@@ -21,6 +22,8 @@ import {
 export default function VerifyScreen() {
   const theme = useTheme();
   const haptics = useHaptics();
+  const router = useRouter();
+  const qc = useQueryClient();
   const params = useLocalSearchParams<{ email?: string }>();
   const meEmail = useStore((s) => s.me?.email);
   const pendingEmail = useStore((s) => s.pendingVerifyEmail);
@@ -60,16 +63,38 @@ export default function VerifyScreen() {
       // После регистрации сессия уже есть в api, но не в store — иначе
       // (app)-layout сразу уводит обратно на логин.
       const session = getSession();
-      useStore.getState().setPendingVerifyEmail(null);
-      if (session) useStore.getState().setSession(session);
-      // Оптимистично снимаем флаг: гард не должен держать на этом экране,
-      // даже если /me не ответит сразу.
-      const current = useStore.getState().me;
-      if (current) useStore.getState().setMe({ ...current, emailVerified: true });
-      const fresh = await apiMod.api.me().catch(() => null);
-      if (fresh) useStore.getState().setMe(fresh);
-      useStore.getState().pushToast({ kind: 'success', message: 'Email подтверждён' });
-      // Навигацию на /chats выполнит RootLayout после обновления me/сессии.
+      const store = useStore.getState();
+      store.setPendingVerifyEmail(null);
+      if (session) store.setSession(session);
+      // Оптимистично снимаем флаг сразу в трёх местах: store, кэш react-query
+      // и постоянный кэш /me. (app)-группа стартует с дисковым кэшем, который
+      // мог помнить emailVerified:false, и гард разворачивал обратно на /verify.
+      const current = store.me;
+      const optimistic: User | null = current ? { ...current, emailVerified: true } : null;
+      if (optimistic) store.setMe(optimistic);
+      store.markEmailVerified();
+      // Без await: не уступаем цикл гарду RootLayout между обновлением и переходом
+      // (иначе оба сделали бы replace на /chats). Ответ отменённого запроса не
+      // применится: fetchQuery в RootLayout ловит отмену, а свежий /me ниже
+      // не откатывает только что подтверждённый флаг.
+      void qc.cancelQueries({ queryKey: ['me'] });
+      qc.setQueryData<User | undefined>(['me'], (prev) =>
+        prev ? { ...prev, emailVerified: true } : optimistic ?? undefined,
+      );
+      store.pushToast({ kind: 'success', message: 'Email подтверждён' });
+      // Явный переход, не полагаемся на гард RootLayout: тот мог не сработать,
+      // если me в сторе был null, а сессия ещё не восстановлена.
+      router.replace('/chats' as never);
+      // Фоновое уточнение: свежий true заменяет профиль полностью, а false не
+      // откатывает только что принятый сервером код (реплика могла отстать).
+      void apiMod.api
+        .me()
+        .then((fresh) => {
+          const merged: User = fresh.emailVerified ? fresh : { ...fresh, emailVerified: true };
+          useStore.getState().setMe(merged);
+          qc.setQueryData<User>(['me'], merged);
+        })
+        .catch(() => undefined);
     } catch (e) {
       setError(humanError(e));
       haptics.error();
@@ -102,6 +127,8 @@ export default function VerifyScreen() {
     <AuthScreen maxWidth={430}>
       <View style={{ alignItems: 'center' }}>
         <View
+          accessible={false}
+          importantForAccessibility="no"
           style={{
             width: 56,
             height: 56,
@@ -169,7 +196,7 @@ export default function VerifyScreen() {
 
       <View style={{ alignItems: 'center', gap: 12, marginTop: 18 }}>
         <AuthLink
-          text={canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft} с`}
+          text={canResend ? 'Отправить код заново' : `Повторная отправка через ${resendLeft}\u00A0с`}
           onPress={resend}
           disabled={!canResend}
           muted={!canResend}

@@ -79,9 +79,11 @@ export function AuthLogo({ size = 64 }: { size?: number }) {
         },
       ]}
     >
-      {/* Дышащее свечение под знаком. */}
+      {/* Дышащее свечение под знаком: декор, из дерева доступности убираем. */}
       <Reanimated.View
         pointerEvents="none"
+        accessible={false}
+        importantForAccessibility="no"
         style={[
           StyleSheet.absoluteFill,
           glowStyle,
@@ -121,6 +123,7 @@ export function AuthLogo({ size = 64 }: { size?: number }) {
         <Image
           source={LOGO}
           resizeMode="contain"
+          accessibilityRole="image"
           accessibilityLabel="Kinto"
           style={{ width: size * 0.6, height: size * 0.6, borderRadius: size * 0.18 }}
         />

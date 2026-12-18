@@ -1,7 +1,7 @@
 /**
  * AuthScreen — иммерсивная оболочка всех экранов входа/регистрации/восстановления.
  *
- * Слои: живой фон (AuthBackground) → безопасные отступы и клавиатура →
+ * Слои: спокойный фон темы (AuthBackground) → безопасные отступы и клавиатура →
  * центрированная стеклянная карточка с пружинным входом. Логотип и бренд
  * входят раньше карточки, поля внутри карточки собираются stagger'ом
  * (AuthReveal). Всё уважает reduced-motion и режим «Скорость».
@@ -118,8 +118,8 @@ export function AuthScreen({
             {brand ? (
               <Reanimated.View style={[styles.brand, brandAnim]}>
                 <AuthLogo size={compact ? 60 : 70} />
+                {/* Бренд, не заголовок: единственный heading экрана — заголовок карточки. */}
                 <Text
-                  accessibilityRole="header"
                   style={{
                     color: theme.textPrimary,
                     fontSize: compact ? 24 : 27,
@@ -161,6 +161,7 @@ export function AuthScreen({
                 textAlign: 'center',
                 marginTop: footer ? 10 : 18,
                 letterSpacing: 0.3,
+                fontVariant: ['tabular-nums'],
               }}
             >
               {APP_VERSION_LABEL}

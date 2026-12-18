@@ -1,5 +1,5 @@
 /**
- * Экран запуска Kinto: фирменный знак, живая аврора и неопределённый прогресс.
+ * Экран запуска Kinto: фирменный знак, спокойный градиент и неопределённый прогресс.
  *
  * Зачем отдельный компонент: стартовый оверлей жил прямо в app/_layout.tsx и
  * повторял логотип тремя разными способами (центр / скелетон списка чатов).
@@ -9,7 +9,7 @@
  *
  * Анимации:
  *  - знак: AuthLogo (spring + вращающийся блик + дыхание свечения);
- *  - фон: AuthBackground (дрейфующие градиентные вуали на UI-потоке);
+ *  - фон: AuthBackground (статичный градиент темы + тонкий луч на UI-потоке);
  *  - подпись: fade + подъём 8→0 после появления знака;
  *  - прогресс: неопределённый shimmer-блик по тонкой полосе;
  *  - выход: fade + scale 1→1.035 за 280 мс, после чего оверлей размонтируется.
@@ -144,7 +144,7 @@ export function LaunchSplash({
           <View style={styles.progressWrap}>
             <ProgressTrack theme={theme} shimmerStyle={shimmerStyle} />
           </View>
-          <Text style={[styles.hint, { color: theme.textDisabled }]}>Проверяем сессию…</Text>
+          <Text style={[styles.hint, { color: theme.textSecondary }]}>Проверяем сессию…</Text>
         </View>
       )}
     </Reanimated.View>
@@ -163,6 +163,9 @@ function ProgressTrack({
       style={[styles.track, { backgroundColor: theme.line }]}
       accessibilityRole="progressbar"
       accessibilityLabel="Загрузка"
+      // Неопределённый прогресс: значение неизвестно, но состояние озвучиваем.
+      accessibilityValue={{ text: 'Загрузка' }}
+      accessibilityState={{ busy: true }}
     >
       <Reanimated.View style={[styles.shimmer, shimmerStyle]}>
         <LinearGradient
@@ -182,7 +185,7 @@ const styles = StyleSheet.create({
   logoWrap: { marginBottom: 18 },
   wordmark: { alignItems: 'center', gap: 4 },
   title: { fontSize: 26, fontWeight: '800', letterSpacing: 1.1 },
-  version: { fontSize: 12.5, fontWeight: '600', letterSpacing: 0.2 },
+  version: { fontSize: 12.5, fontWeight: '600', letterSpacing: 0.2, fontVariant: ['tabular-nums'] },
   progressWrap: { marginTop: 26 },
   track: { width: 148, height: 2.5, borderRadius: 999, overflow: 'hidden' },
   shimmer: { position: 'absolute', top: 0, bottom: 0, width: 72 },

@@ -51,8 +51,6 @@ export const authMotion = {
   shakeMs: 42,
   /** Вход карточки после логотипа. */
   cardDelayMs: 70,
-  /** Aurora: длительности дрейфа слоёв. */
-  aurora: { slow: 13000, medium: 10500, fast: 8500 },
 } as const;
 
 /** Хук-удобрение: пружины + флаг reduced-motion одним объектом. */

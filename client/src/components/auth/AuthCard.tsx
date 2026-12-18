@@ -4,7 +4,7 @@
  *
  * Логика не менялась: те же вызовы data/auth и data/api, те же переходы по
  * сессии/verify-email. Переработана только презентация:
- *  - иммерсивная оболочка с аврора-фоном и стеклянной карточкой;
+ *  - иммерсивная оболочка со спокойным градиентом темы и стеклянной карточкой;
  *  - вход/регистрация переключаются пружинным сегментом, контент перетекает;
  *  - восстановление пароля стало трёхшаговым (email → код → новый пароль)
  *    с точками прогресса; API-вызовы прежние (resetRequest/resetConfirm);
@@ -197,7 +197,7 @@ function LocalePill({ lang, onPick }: { lang: Lang; onPick: (lang: Lang) => void
           accessibilityRole="tab"
           accessibilityLabel={value === 'ru' ? 'Русский' : 'English'}
           accessibilityState={{ selected: lang === value }}
-          hitSlop={5}
+          hitSlop={10}
           style={{
             paddingHorizontal: 8,
             paddingVertical: 4,
@@ -580,6 +580,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
                   icon="mail-outline"
                   autoCapitalize="none"
                   autoCorrect={false}
+                  spellCheck={false}
                   autoComplete="email"
                   textContentType="emailAddress"
                   keyboardType="email-address"
@@ -722,6 +723,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
                 icon="at-outline"
                 autoCapitalize="none"
                 autoCorrect={false}
+                spellCheck={false}
                 autoComplete="username"
                 textContentType="username"
                 inputMode="email"
@@ -814,6 +816,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
                 icon="mail-outline"
                 autoCapitalize="none"
                 autoCorrect={false}
+                spellCheck={false}
                 autoComplete="email"
                 textContentType="emailAddress"
                 keyboardType="email-address"
@@ -837,6 +840,7 @@ export function AuthCard({ initialMode = 'login' }: { initialMode?: Mode }) {
                 icon="person-outline"
                 autoCapitalize="none"
                 autoCorrect={false}
+                spellCheck={false}
                 autoComplete="username-new"
                 textContentType="username"
                 returnKeyType="next"

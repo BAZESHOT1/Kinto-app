@@ -99,12 +99,24 @@ export default function AppLayout() {
   const session = useStore((s) => s.session);
   const me = useStore((s) => s.me);
   const ready = useStore((s) => s.ready);
+  const emailVerifiedAt = useStore((s) => s.emailVerifiedAt);
   const wide = useIsWide();
   // Профиль грузится здесь, а не только на экране чатов: от него зависят список чатов и пункт «Дашборд».
   const meQuery = useMe(Boolean(session));
+  // Живой /me — источник истины; значение из store остаётся placeholder'ом,
+  // пока запрос в пути. Дисковый кэш (initialData useMe) мог помнить
+  // emailVerified:false уже после подтверждения почты.
+  const emailVerified = me?.emailVerified === true ? true : meQuery.data?.emailVerified ?? me?.emailVerified;
+  // Окно после подтверждения кода: /me мог ответить старой репликой.
+  const justVerified = emailVerifiedAt != null && Date.now() - emailVerifiedAt < 60_000;
   useEffect(() => {
-    if (meQuery.data) useStore.getState().setMe(meQuery.data);
-  }, [meQuery.data]);
+    const data = meQuery.data;
+    if (!data) return;
+    // Не затираем только что подтверждённую почту устаревшим кэшем/ответом:
+    // окно короткое, дальше живой /me снова источник истины.
+    if (data.emailVerified === false && justVerified) return;
+    useStore.getState().setMe(data);
+  }, [justVerified, meQuery.data]);
 
   useEffect(() => {
     if (!ready || !pathname) return;
@@ -123,8 +135,11 @@ export default function AppLayout() {
 
   // Почта не подтверждена: в приложение не пускаем даже по прямой ссылке.
   // Корневой layout делает тот же редирект, здесь страховка для (app)-группы.
+  // Решение принимаем по живому /me (store — только placeholder): пока запрос
+  // в пути, не разворачиваем — кэш мог быть старее подтверждения.
   useEffect(() => {
-    if (!ready || !session || me?.emailVerified !== false) return undefined;
+    if (!ready || !session || emailVerified !== false) return undefined;
+    if (meQuery.isFetching || justVerified) return undefined;
     const timer = setTimeout(() => {
       try {
         router.replace(`/verify${me?.email ? `?email=${encodeURIComponent(me.email)}` : ''}` as never);
@@ -133,7 +148,7 @@ export default function AppLayout() {
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [ready, session, me?.emailVerified, me?.email, router]);
+  }, [ready, session, emailVerified, me?.email, router, meQuery.isFetching, justVerified]);
 
   // Панель списка на ПК мемоизируем: (app)-layout перерисовывается на каждый
   // переход, а ChatsList огромен и сам подписан на свои запросы/сторы — он
@@ -155,7 +170,7 @@ export default function AppLayout() {
     return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;
   }
 
-  if (me?.emailVerified === false) {
+  if (emailVerified === false) {
     // Редирект на /verify запускает эффект выше; стек не рисуем, чтобы
     // не мелькали чаты под экраном подтверждения.
     return <View style={{ ...StyleSheet.absoluteFillObject, backgroundColor: theme.background }} />;

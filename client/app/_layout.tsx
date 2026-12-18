@@ -1335,6 +1335,7 @@ export default function RootLayout() {
   const params = useLocalSearchParams<{ next?: string }>();
   const sessionState = useStore((s) => s.session);
   const me = useStore((s) => s.me);
+  const emailVerifiedAt = useStore((s) => s.emailVerifiedAt);
   const lastNavRef = React.useRef<{ to: string; at: number }>({ to: '', at: 0 });
   useBodyBackground();
   const [ready, setReady] = React.useState(false);
@@ -1692,6 +1693,45 @@ export default function RootLayout() {
     };
   }, []);
 
+  // Живой /me на экране подтверждения. В (auth)-группе (app)-layout не
+  // смонтирован, поэтому useMe там профиль не обновляет, а store мог держать
+  // давний emailVerified:false (почту подтвердили в письме с другого
+  // устройства). Перечитываем при входе на /verify и при возврате в фокус;
+  // гард ниже пересчитается по обновлённому me и уведёт в чаты.
+  const verifyCheckId = React.useRef(0);
+  useEffect(() => {
+    if (!ready || !sessionState) return undefined;
+    if (pathname.split('/').filter(Boolean).pop() !== 'verify') return undefined;
+    let disposed = false;
+    const check = () => {
+      const id = ++verifyCheckId.current;
+      void queryClient
+        .fetchQuery({ queryKey: ['me'], queryFn: () => api.api.me(), staleTime: 0 })
+        .then((fresh) => {
+          if (disposed || id !== verifyCheckId.current) return;
+          const current = useStore.getState().me;
+          // Не откатываем только что принятый код: /me мог ответить старой репликой.
+          if (!fresh.emailVerified && current?.emailVerified === true) return;
+          useStore.getState().setMe(fresh);
+          if (fresh.emailVerified) useStore.getState().setPendingVerifyEmail(null);
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') check();
+    });
+    // Web: возврат фокуса в окно без смены visibility (переключились с письма).
+    const onFocus = () => check();
+    const hasWindow = Platform.OS === 'web' && typeof window !== 'undefined';
+    if (hasWindow) window.addEventListener('focus', onFocus);
+    return () => {
+      disposed = true;
+      sub.remove();
+      if (hasWindow) window.removeEventListener('focus', onFocus);
+    };
+  }, [pathname, ready, sessionState]);
+
   useEffect(() => {
     if (!ready) return;
     const inAuth = segments.length === 0 || segments[0] === 'auth' || segments[0] === '(auth)';
@@ -1722,11 +1762,14 @@ export default function RootLayout() {
     // держим пользователя на экране ввода кода, пока emailVerified !== true.
     // me может быть null (сеть ещё не ответила) — тогда запуск не блокируем:
     // /me догрузится, стор обновится и гард пересчитается.
-    const unverified = hasSession && me?.emailVerified === false;
+    // justVerified: код только что принят сервером; не разворачиваем обратно на
+    // /verify, пока /me не подтвердит флаг (реплика могла ещё не обновиться).
+    const justVerified = emailVerifiedAt != null && Date.now() - emailVerifiedAt < 60_000;
+    const unverified = hasSession && me?.emailVerified === false && !justVerified;
     const onVerify = segments[segments.length - 1] === 'verify';
     const verifyEmail = String(me?.email ?? useStore.getState().pendingVerifyEmail ?? '');
     // После регистрации остаёмся на экране ввода кода из письма, пока почта не подтверждена.
-    const verifying = Boolean(useStore.getState().pendingVerifyEmail) || unverified;
+    const verifying = !justVerified && (Boolean(useStore.getState().pendingVerifyEmail) || unverified);
     if (hasSession && verifying && !isPublicDocs) {
       if (!onVerify) go(`/verify${verifyEmail ? `?email=${encodeURIComponent(verifyEmail)}` : ''}`);
     } else if (!hasSession && onVerify) {
@@ -1735,9 +1778,9 @@ export default function RootLayout() {
     } else if (hasSession && inAuth) {
       // С /verify уходим только когда почта действительно подтверждена:
       // иначе холодный старт без /me успел бы мигнуть в приложение и обратно.
-      if (!onVerify || me?.emailVerified === true) go(nextPath);
+      if (!onVerify || me?.emailVerified === true || justVerified) go(nextPath);
     } else if (!hasSession && !inAuth && !isJoin && !isPublicDocs) go('/login');
-  }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify, me?.emailVerified, me?.email]);
+  }, [ready, segments, router, params.next, pathname, sessionState, pendingVerify, me?.emailVerified, me?.email, emailVerifiedAt]);
 
   return (
     <GestureHandlerRootView style={{ flex: 1, backgroundColor: theme.background }}>

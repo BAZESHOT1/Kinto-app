@@ -95,6 +95,13 @@ interface AppState {
   /** Почта, ожидающая подтверждения кодом сразу после регистрации: до ввода кода приложение не уходит с экрана подтверждения. */
   pendingVerifyEmail: string | null;
   setPendingVerifyEmail: (email: string | null) => void;
+  /**
+   * Когда почта была подтверждена на этом устройстве. Гарды не разворачивают
+   * пользователя обратно на /verify, пока свежий /me не подтвердит флаг:
+   * после успешного кода серверная реплика может ответить старым false.
+   */
+  emailVerifiedAt: number | null;
+  markEmailVerified: () => void;
   me: User | null;
   setMe: (u: User | null) => void;
   activeChat: Chat | null;
@@ -261,11 +268,18 @@ export const useStore = create<AppState>((set, get) => ({
   pushEvent: null,
   setPushEvent: (pushEvent) => set({ pushEvent }),
   session: null,
-  setSession: (session) => set({ session }),
+  setSession: (session) =>
+    set((state) => ({
+      session,
+      // Другой аккаунт или выход: окно «только что подтвердили почту» не переносим.
+      ...(session?.userId !== state.session?.userId ? { emailVerifiedAt: null } : null),
+    })),
   ready: false,
   setReady: (ready) => set({ ready }),
   pendingVerifyEmail: null,
   setPendingVerifyEmail: (email) => set({ pendingVerifyEmail: email }),
+  emailVerifiedAt: null,
+  markEmailVerified: () => set({ emailVerifiedAt: Date.now() }),
   me: null,
   setMe: (me) => set({ me }),
   activeChat: null,
