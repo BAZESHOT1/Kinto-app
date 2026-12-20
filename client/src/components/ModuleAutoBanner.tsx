@@ -3,7 +3,7 @@
  * Показывается поверх любого экрана приложения.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
@@ -11,6 +11,7 @@ import { useTheme } from '../theme/useTheme';
 import { useReducedMotion } from './useReducedMotion';
 import { useModuleConnection } from '../modules/ModuleProvider';
 import { useStore } from '../state/useStore';
+import { LottieLoader } from './lottie/LottieLoader';
 
 export function ModuleAutoBanner() {
   const theme = useTheme();
@@ -88,7 +89,7 @@ export function ModuleAutoBanner() {
             {connected ? (
               <Ionicons name="checkmark-circle" size={22} color={theme.success} />
             ) : connecting ? (
-              <ActivityIndicator color={theme.accent} />
+              <LottieLoader size={32} />
             ) : failed ? (
               <Ionicons name="alert-circle-outline" size={22} color={theme.danger} />
             ) : (

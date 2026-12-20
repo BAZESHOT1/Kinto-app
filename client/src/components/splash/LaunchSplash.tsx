@@ -1,16 +1,23 @@
 /**
- * Экран запуска Kinto: оранжевая «диафрагма», знак, словесный знак, фирменная
- * Lottie-загрузка и круговое раскрытие приложения.
+ * Экран запуска Kinto: оранжевая «диафрагма», словесный знак «KINTO»,
+ * фирменная Lottie-загрузка, полоса реального прогресса запуска и круговое
+ * раскрытие приложения.
  *
  * Сценарий (навык react-native-design: движение — пружиной, прогресс/прозрачность
  * — таймингом; всё на UI-потоке Reanimated, без новых зависимостей):
  *  1. фон темы (чёрный/белый) плавно заполняется акцентным кругом;
- *  2. по центру пружиной появляется знак с мягким гало-кольцом, под ним
- *     проявляется «KINTO» и фирменная Lottie-анимация загрузки;
+ *  2. по центру ранней мягкой пружиной собирается «KINTO», следом фейдом
+ *     поднимаются Lottie-анимация загрузки и полоса прогресса;
  *  3. выход: контент гаснет, круг сжимается к центру пружиной и открывает уже
  *     смонтированное приложение под оверлеем (тот же трюк работает на web и
  *     native: масштаб огромного круга с borderRadius = половина стороны,
  *     без mask-image/clip-path и без MaskedView).
+ *
+ * Прогресс полосы — настоящий, из splashProgress: weighted этапы старта
+ * (тема, сессия, профиль, первый кадр, лента) помечает RootLayout по мере
+ * фактического завершения работ, фейкового таймера здесь нет. Ширина полосы
+ * едет к новому значению таймингом на UI-потоке; стор монотонный, поэтому
+ * полоса никогда не пятится назад.
  *
  * Диаметр круга больше диагонали экрана, поэтому при scale = 1 он закрывает
  * экран целиком, а при сжатии приложение открывается от краёв к центру.
@@ -19,7 +26,7 @@
  * фейдом. Тайминги экспортируются: по ним живущие в RootLayout гейт и failsafe.
  */
 import React from 'react';
-import { Image, Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Reanimated, {
   Easing,
@@ -35,28 +42,31 @@ import { useTheme } from '../../theme/useTheme';
 import { useEffectiveReduceMotion } from '../../theme/perf';
 import { tint } from '../auth/AuthBackground';
 import { LottieLoader } from '../lottie/LottieLoader';
+import { useSplashCurrentStep, useSplashProgress } from './splashProgress';
 
 /** Сколько живёт анимация выхода (круг + запас на пружину). */
 export const SPLASH_EXIT_MS = 700;
 /** Минимальная длительность экрана запуска: даже мгновенная готовность не мигает. */
 export const SPLASH_MIN_VISIBLE_MS = 1000;
 
-/* Таймлайн входа: к минимальной секунде композиция уже собрана. */
+/* Таймлайн входа: к минимальной секунде композиция уже собрана
+ * (все входы укладываются примерно в 800 мс). Логотипа больше нет —
+ * «KINTO» собирается ранней пружиной, индикатор и полоса следуют за ней. */
 const FILL_MS = 680;
-const LOGO_DELAY_MS = 220;
-const WORD_DELAY_MS = 380;
-const WORD_MS = 320;
-const LOTTIE_DELAY_MS = 500;
-const LOTTIE_MS = 260;
+const WORD_DELAY_MS = 160;
+const LOTTIE_DELAY_MS = 340;
+const LOTTIE_MS = 320;
+const BAR_DELAY_MS = 420;
+const BAR_MS = 300;
 /* Таймлайн выхода. */
 const CONTENT_OUT_MS = 130;
 const DISC_DELAY_MS = 80;
 const EXIT_SPRING = { damping: 26, stiffness: 170, mass: 0.9 };
-const LOGO_SPRING = { damping: 15, stiffness: 160, mass: 0.9 };
-
-// Логотип — статичный ассет: один require на модуль, без пересоздания источника.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const LOGO = require('../../../assets/logo.png');
+const WORD_SPRING = { damping: 19, stiffness: 150, mass: 0.9 };
+/* Полоса прогресса: ширина трека и ход к новому реальному значению. */
+const TRACK_WIDTH = 180;
+const TRACK_HEIGHT = 4;
+const PROGRESS_MS = 420;
 
 /** #RRGGBB → тот же цвет с умноженной яркостью (для градиента на круге). */
 function shade(color: string, factor: number): string {
@@ -75,9 +85,19 @@ function shade(color: string, factor: number): string {
 /**
  * Подпись долгого старта: появляется только если сессия грузится больше
  * секунды с запасом (detailed приходит на 600 мс, ещё 600 мс задержки).
- * Сама анимация загрузки уже играет выше, поэтому здесь только текст.
+ * Текст — текущий незавершённый этап из splashProgress (например,
+ * «Загружаем ленту…»), а не общая фраза; сама анимация загрузки уже
+ * играет выше, поэтому здесь только текст.
  */
-function LoadingHint({ detailed, color }: { detailed: boolean; color: string }) {
+function LoadingHint({
+  detailed,
+  color,
+  label,
+}: {
+  detailed: boolean;
+  color: string;
+  label?: string | null;
+}) {
   const reduced = useEffectiveReduceMotion();
   const p = useSharedValue(reduced ? 1 : 0);
 
@@ -98,7 +118,7 @@ function LoadingHint({ detailed, color }: { detailed: boolean; color: string }) 
       accessible={false}
       importantForAccessibility="no-hide-descendants"
     >
-      <Text style={[styles.hintText, { color }]}>Загружаем данные…</Text>
+      <Text style={[styles.hintText, { color }]}>{label ?? 'Загружаем данные…'}</Text>
     </Reanimated.View>
   );
 }
@@ -117,15 +137,20 @@ export function LaunchSplash({
   const theme = useTheme();
   const reduced = useEffectiveReduceMotion();
   const { width, height } = useWindowDimensions();
+  // Реальный прогресс старта (0..1) и текущий этап — из внешнего стора;
+  // RootLayout помечает этапы по мере фактического завершения работ.
+  const progress = useSplashProgress();
+  const currentStep = useSplashCurrentStep();
 
   // Диаметр с запасом больше диагонали: scale = 1 гарантированно закрывает экран.
   const discSize = Math.hypot(width, height) + 48;
 
   const fill = useSharedValue(reduced ? 1 : 0);
   const backdrop = useSharedValue(reduced ? 0 : 1);
-  const logo = useSharedValue(reduced ? 1 : 0);
   const word = useSharedValue(reduced ? 1 : 0);
   const lottie = useSharedValue(reduced ? 1 : 0);
+  const bar = useSharedValue(reduced ? 1 : 0);
+  const barProgress = useSharedValue(reduced ? progress : 0);
   const contentOut = useSharedValue(0);
   const exit = useSharedValue(0);
   const fade = useSharedValue(0);
@@ -140,28 +165,42 @@ export function LaunchSplash({
     onExitedRef.current?.();
   }, []);
 
-  // Вход: заполнение фоном, знак пружиной, словесный знак и Lottie фейдом.
+  // Вход: заполнение фоном, «KINTO» пружиной, Lottie и полоса прогресса фейдом.
   React.useEffect(() => {
     if (reduced) {
       fill.value = 1;
       backdrop.value = 0;
-      logo.value = 1;
       word.value = 1;
       lottie.value = 1;
+      bar.value = 1;
       return;
     }
     fill.value = withTiming(1, { duration: FILL_MS, easing: Easing.bezier(0.33, 0, 0.15, 1) });
     backdrop.value = withTiming(0, { duration: FILL_MS, easing: Easing.out(Easing.quad) });
-    logo.value = withDelay(LOGO_DELAY_MS, withSpring(1, LOGO_SPRING));
-    word.value = withDelay(
-      WORD_DELAY_MS,
-      withTiming(1, { duration: WORD_MS, easing: Easing.out(Easing.cubic) }),
-    );
+    word.value = withDelay(WORD_DELAY_MS, withSpring(1, WORD_SPRING));
     lottie.value = withDelay(
       LOTTIE_DELAY_MS,
       withTiming(1, { duration: LOTTIE_MS, easing: Easing.out(Easing.quad) }),
     );
-  }, [backdrop, fill, lottie, logo, reduced, word]);
+    bar.value = withDelay(
+      BAR_DELAY_MS,
+      withTiming(1, { duration: BAR_MS, easing: Easing.out(Easing.quad) }),
+    );
+  }, [bar, backdrop, fill, lottie, reduced, word]);
+
+  // Полоса прогресса: ширина плавно едет к новому реальному значению на
+  // UI-потоке. Стор монотонный, поэтому откатов нет; в reduced-motion —
+  // значение без анимации.
+  React.useEffect(() => {
+    if (reduced) {
+      barProgress.value = progress;
+      return;
+    }
+    barProgress.value = withTiming(progress, {
+      duration: PROGRESS_MS,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [barProgress, progress, reduced]);
 
   // Выход: контент гаснет, круг сжимается; onExited — после пружины.
   React.useEffect(() => {
@@ -186,14 +225,15 @@ export function LaunchSplash({
     () => () => {
       cancelAnimation(fill);
       cancelAnimation(backdrop);
-      cancelAnimation(logo);
       cancelAnimation(word);
       cancelAnimation(lottie);
+      cancelAnimation(bar);
+      cancelAnimation(barProgress);
       cancelAnimation(contentOut);
       cancelAnimation(exit);
       cancelAnimation(fade);
     },
-    [backdrop, contentOut, exit, fade, fill, lottie, logo, word],
+    [bar, barProgress, backdrop, contentOut, exit, fade, fill, lottie, word],
   );
 
   const rootStyle = useAnimatedStyle(() => ({ opacity: 1 - fade.value }));
@@ -202,25 +242,23 @@ export function LaunchSplash({
     // clamp: пружина с лёгким перелётом не уводит масштаб в минус.
     transform: [{ scale: Math.max(0, fill.value * (1 - exit.value)) }],
   }));
-  const haloStyle = useAnimatedStyle(() => ({
-    opacity: logo.value * (1 - contentOut.value) * 0.9,
-    transform: [{ scale: 0.72 + 0.28 * logo.value }],
-  }));
-  const logoStyle = useAnimatedStyle(() => ({
-    opacity: logo.value * (1 - contentOut.value),
-    transform: [
-      { translateY: (1 - logo.value) * 10 },
-      { scale: (0.72 + 0.28 * logo.value) * (1 - 0.04 * contentOut.value) },
-    ],
-  }));
   const wordStyle = useAnimatedStyle(() => ({
     opacity: word.value * (1 - contentOut.value),
-    transform: [{ translateY: (1 - word.value) * 6 }],
+    transform: [{ translateY: (1 - word.value) * 8 }],
   }));
   const lottieStyle = useAnimatedStyle(() => ({
     opacity: lottie.value * (1 - contentOut.value),
     transform: [{ translateY: (1 - lottie.value) * 4 }],
   }));
+  const barStyle = useAnimatedStyle(() => ({
+    opacity: bar.value * (1 - contentOut.value),
+    transform: [{ translateY: (1 - bar.value) * 4 }],
+  }));
+  const barFillStyle = useAnimatedStyle(() => ({
+    width: Math.max(0, Math.min(1, barProgress.value)) * TRACK_WIDTH,
+  }));
+
+  const percent = Math.round(progress * 100);
 
   return (
     <Reanimated.View
@@ -229,7 +267,7 @@ export function LaunchSplash({
       accessible
       accessibilityRole="progressbar"
       accessibilityLabel="Kinto загружается"
-      accessibilityValue={{ text: 'Загрузка' }}
+      accessibilityValue={{ min: 0, max: 100, now: percent, text: `${percent}%` }}
       accessibilityElementsHidden={!visible}
       importantForAccessibility={visible ? 'auto' : 'no-hide-descendants'}
     >
@@ -282,41 +320,8 @@ export function LaunchSplash({
         </Reanimated.View>
       )}
 
-      {/* Знак, словесный знак и Lottie поверх круга. */}
+      {/* «KINTO», Lottie, полоса реального прогресса и подсказка поверх круга. */}
       <View pointerEvents="none" style={styles.content}>
-        <View style={styles.logoWrap}>
-          {/* Мягкое гало-кольцо: глубина без размытия и лишних слоёв. */}
-          <Reanimated.View
-            style={[
-              styles.halo,
-              { borderColor: tint(theme.onAccent, 0.34), backgroundColor: tint(theme.onAccent, 0.08) },
-              haloStyle,
-            ]}
-          />
-          <Reanimated.View
-            style={[
-              styles.logoPlate,
-              {
-                backgroundColor: theme.dark ? 'rgba(255,255,255,0.94)' : '#FFFFFF',
-                borderColor: tint(theme.onAccent, 0.28),
-                ...Platform.select({
-                  ios: {
-                    shadowColor: '#000',
-                    shadowOpacity: 0.22,
-                    shadowRadius: 18,
-                    shadowOffset: { width: 0, height: 8 },
-                  },
-                  android: { elevation: 8 },
-                  default: {},
-                }),
-              },
-              logoStyle,
-            ]}
-          >
-            <Image source={LOGO} resizeMode="contain" style={styles.logoImage} />
-          </Reanimated.View>
-        </View>
-
         <Reanimated.View style={wordStyle}>
           <Text style={[styles.wordmark, { color: theme.onAccent }]}>KINTO</Text>
         </Reanimated.View>
@@ -333,7 +338,30 @@ export function LaunchSplash({
           />
         </Reanimated.View>
 
-        <LoadingHint detailed={detailed} color={tint(theme.onAccent, 0.72)} />
+        {/* Полоса реального прогресса: ширина — вес завершённых этапов
+            старта (splashProgress), трек — приглушённый onAccent. */}
+        <Reanimated.View style={[styles.barWrap, barStyle]}>
+          <View
+            style={[
+              styles.barTrack,
+              { backgroundColor: tint(theme.onAccent, 0.28) },
+            ]}
+          >
+            <Reanimated.View
+              style={[
+                styles.barFill,
+                { backgroundColor: theme.onAccent },
+                barFillStyle,
+              ]}
+            />
+          </View>
+        </Reanimated.View>
+
+        <LoadingHint
+          detailed={detailed}
+          color={tint(theme.onAccent, 0.72)}
+          label={currentStep}
+        />
       </View>
     </Reanimated.View>
   );
@@ -348,28 +376,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 24,
   },
-  logoWrap: { alignItems: 'center', justifyContent: 'center' },
-  halo: {
-    position: 'absolute',
-    width: 132,
-    height: 132,
-    borderRadius: 66,
-    borderWidth: 1,
-    // Центрируем относительно плашки 84×84 (halo больше неё на 48).
-    left: -24,
-    top: -24,
-  },
-  logoPlate: {
-    width: 84,
-    height: 84,
-    borderRadius: 26,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  logoImage: { width: 60, height: 60, borderRadius: 16 },
   wordmark: {
-    marginTop: 16,
     fontSize: 20,
     fontWeight: '800',
     letterSpacing: 7,
@@ -377,6 +384,20 @@ const styles = StyleSheet.create({
     paddingLeft: 7,
   },
   lottieWrap: { marginTop: 14 },
+  barWrap: { alignItems: 'center', marginTop: 18 },
+  barTrack: {
+    width: TRACK_WIDTH,
+    height: TRACK_HEIGHT,
+    borderRadius: TRACK_HEIGHT / 2,
+    overflow: 'hidden',
+  },
+  barFill: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    height: TRACK_HEIGHT,
+    borderRadius: TRACK_HEIGHT / 2,
+  },
   hintWrap: { alignItems: 'center', marginTop: 10 },
   hintText: { fontSize: 11.5, fontWeight: '600', letterSpacing: 0.2 },
 });

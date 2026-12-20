@@ -5,7 +5,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -24,6 +23,7 @@ import { Avatar } from '../Avatar';
 import * as api from '../../data/api';
 import { REACTION_STICKER_PREFIX } from '../../data/api';
 import { humanError } from '../../data/queries';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { ReactionGlyph } from './ReactionRow';
 
 function GroupEmoji({ emoji }: { emoji: string }) {
@@ -129,7 +129,7 @@ export function ReactorsSheet({
           <ScrollView style={styles.list} contentContainerStyle={{ paddingVertical: 6, gap: 14 }} showsVerticalScrollIndicator={false}>
             {loading ? (
               <View style={styles.state}>
-                <ActivityIndicator color={theme.accent} />
+                <LottieLoader size={72} />
               </View>
             ) : error ? (
               <View style={styles.state}>

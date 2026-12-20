@@ -10,6 +10,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useStore } from '../state/useStore';
 import { useTheme } from '../theme/useTheme';
 import { Glass } from './Glass';
+import { LottieLoader } from './lottie/LottieLoader';
 import * as api from '../data/api';
 import { ShellMetricsContext, type ShellMetrics } from './AppShell';
 import { useLayoutInsets } from '../theme/useLayoutInsets';
@@ -76,14 +77,14 @@ export function SuspendedOverlay() {
             <View style={{ flex: 1, borderRadius: 20, overflow: 'hidden', backgroundColor: theme.background, borderWidth: 1, borderColor: theme.line }}>
               {supportId ? (
                 <ShellMetricsContext.Provider value={embedded}>
-                  <React.Suspense fallback={<ActivityIndicator style={{ marginTop: 40 }} color={theme.accent} />}>
+                  <React.Suspense fallback={<View style={{ marginTop: 40, alignItems: 'center' }}><LottieLoader size={84} /></View>}>
                     <SupportChatScreen forcedId={supportId} />
                   </React.Suspense>
                 </ShellMetricsContext.Provider>
               ) : supportErr ? (
                 <Text style={{ color: theme.danger, padding: 20, textAlign: 'center' }}>{supportErr}</Text>
               ) : (
-                <ActivityIndicator style={{ marginTop: 40 }} color={theme.accent} />
+                <View style={{ marginTop: 40, alignItems: 'center' }}><LottieLoader size={84} /></View>
               )}
             </View>
           </View>

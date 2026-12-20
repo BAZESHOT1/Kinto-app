@@ -39,6 +39,7 @@ import {
   saveMe,
   saveProfile,
 } from './cache';
+import { prefetchFeedFirstPage } from '../components/feed/feedQuery';
 
 export const CHATS_KEY = 'chats';
 export const CHANNELS_KEY = 'channels';
@@ -126,6 +127,7 @@ async function prefetchChatKeys(chats: Array<{ id: string; encryption?: string }
 }
 
 export function useChats() {
+  const qc = useQueryClient();
   const me = useStore((s) => s.me);
   const username = me?.username;
   // Фоновый слив очереди отправки живёт, пока смонтирован список чатов
@@ -174,6 +176,10 @@ export function useChats() {
     return runAfterFirstFrame(() => {
       const list = dataRef.current;
       if (list?.length) void prefetchChatKeys(list);
+      // Первые 5 постов ленты — в фоне следом за чатами: открытие /feed затем
+      // мгновенно из кэша. Хелпер сам дедуплицирует за сессию, пропускает
+      // LoRa-путь и глотает ошибки; старт чатов он не блокирует.
+      void prefetchFeedFirstPage(qc, { transportOnline: useStore.getState().transportOnline });
     }, 800);
   }, [hasChats]);
 

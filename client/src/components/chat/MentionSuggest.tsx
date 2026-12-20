@@ -15,13 +15,14 @@
  * он сбрасывается, чтобы не управлять курсором постоянно (это ломает IME).
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { useQuery } from '@tanstack/react-query';
 import { Avatar } from '../Avatar';
 import { Glass } from '../Glass';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import * as api from '../../data/api';
 import type { AvatarInfo, ChatMember } from '../../data/api';
 
@@ -431,7 +432,7 @@ export function MentionSuggest({
         ListEmptyComponent={
           loading ? (
             <View style={styles.loadingRow}>
-              <ActivityIndicator size="small" color={theme.accent} />
+              <LottieLoader size={36} />
               <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Ищем людей…</Text>
             </View>
           ) : null

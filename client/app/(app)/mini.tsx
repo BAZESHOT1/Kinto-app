@@ -30,6 +30,7 @@ import { Glass, GLASS_FILL_BUTTON } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { Avatar } from '../../src/components/Avatar';
 import { AppIcon } from '../../src/components/mini/AppIcon';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import {
   AppRow,
   FilterChip,
@@ -413,7 +414,11 @@ function MiniScreen() {
                   <EmptyState title="Ничего не найдено" subtitle="Попробуйте другой запрос или категорию" icon="search-outline" />
                 </View>
               ) : null}
-              {results.isFetchingNextPage ? <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>Загрузка…</Text> : null}
+              {results.isFetchingNextPage ? (
+                <View style={{ alignItems: 'center', paddingVertical: 4 }}>
+                  <LottieLoader size={44} accessibilityLabel="Загрузка…" />
+                </View>
+              ) : null}
               {results.hasNextPage && resultApps.length ? (
                 <Pressable
                   onPress={() => void results.fetchNextPage()}

@@ -4,11 +4,12 @@
  * (или создаёт) диалог. Пока ищем — короткий индикатор.
  */
 import React from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { useQueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import { useStore } from '../../state/useStore';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 export function directPeerFromParam(id: string): string | null {
   const raw = decodeURIComponent(id || '');
@@ -57,7 +58,7 @@ export function DirectChatResolver({ username, render }: { username: string; ren
   if (chatId) return render(chatId);
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10 }}>
-      {error ? <Text style={{ color: theme.danger }}>{error}</Text> : <ActivityIndicator color={theme.accent} />}
+      {error ? <Text style={{ color: theme.danger }}>{error}</Text> : <LottieLoader size={84} />}
     </View>
   );
 }

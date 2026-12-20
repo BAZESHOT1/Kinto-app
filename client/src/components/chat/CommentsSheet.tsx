@@ -15,7 +15,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Alert,
   AppState,
   KeyboardAvoidingView as RNKeyboardAvoidingView,

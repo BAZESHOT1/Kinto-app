@@ -8,7 +8,7 @@
  * expo-image-picker; после возврата показываем превью с «Переснять»/«Прикрепить».
  */
 import React from 'react';
-import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../../theme/useTheme';
@@ -19,6 +19,7 @@ import { fromB64 } from '../../../crypto/core';
 import { bytesToDataUri } from '../MediaMessage';
 import { bytesFromDataUrl } from './helpers';
 import { WebInput } from './WebInput';
+import { LottieLoader } from '../../lottie/LottieLoader';
 
 const WebVideo = 'video' as unknown as React.FC<
   React.VideoHTMLAttributes<HTMLVideoElement> & { ref?: React.Ref<HTMLVideoElement> }
@@ -160,7 +161,7 @@ function WebCamera({
         ) : shot ? (
           <Image source={{ uri: bytesToDataUri(shot.bytes, shot.mime) }} resizeMode="cover" style={StyleSheet.absoluteFill} />
         ) : null}
-        {phase === 'starting' ? <ActivityIndicator color="#fff" /> : null}
+        {phase === 'starting' ? <LottieLoader size={72} color="#fff" mutedColor="rgba(255,255,255,0.55)" /> : null}
         {phase === 'error' ? (
           <View style={styles.centerBox}>
             <Ionicons name="videocam-off-outline" size={38} color="#fff" />
@@ -300,7 +301,7 @@ function NativeCamera({
         )}
         {busy ? (
           <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.35)' }]}>
-            <ActivityIndicator color="#fff" />
+            <LottieLoader size={64} color="#fff" mutedColor="rgba(255,255,255,0.55)" />
           </View>
         ) : null}
       </View>

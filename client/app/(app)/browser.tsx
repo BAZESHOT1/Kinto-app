@@ -29,7 +29,7 @@
  * восстанавливает живую страницу.
  */
 import React from 'react';
-import { ActivityIndicator, BackHandler, Linking, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
+import { BackHandler, Linking, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Animated, { cancelAnimation, Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
@@ -37,6 +37,7 @@ import { MiniFrame, type MiniFrameControls, type MiniInit, type MiniRpcResult } 
 import { useShellMetrics } from '../../src/components/AppShell';
 import { useTheme } from '../../src/theme/useTheme';
 import { useEffectiveReduceMotion } from '../../src/theme/perf';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { setBrowserPill } from '../../src/components/mini/browserPill';
 
 /**
@@ -338,7 +339,7 @@ export default function BrowserScreen() {
       <View style={{ flex: 1, backgroundColor: theme.background }}>
         {toolbar}
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 }}>
-          <ActivityIndicator color={theme.accent} />
+          <LottieLoader size={72} />
           <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>Открываем в Kinto…</Text>
         </View>
       </View>
@@ -392,7 +393,7 @@ export default function BrowserScreen() {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }} pointerEvents="none">
             <Ionicons name="globe-outline" size={56} color={theme.textSecondary} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{host || 'Сайт'}</Text>
-            <ActivityIndicator color={theme.accent} />
+            <LottieLoader size={72} />
           </View>
         ) : hintDue && !hintDismissed ? (
           // Сайт мог запретить встраивание, но кадр «загрузился» (error-страница

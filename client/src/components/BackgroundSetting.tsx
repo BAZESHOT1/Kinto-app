@@ -5,7 +5,7 @@
  * (по умолчанию выключена).
  */
 import React from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, Switch, Text, View } from 'react-native';
+import { Modal, Pressable, ScrollView, Switch, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { AvatarInfo } from '../data/api';
 import { pickImage, uploadImage, type UploadedImage } from '../data/imageUpload';
@@ -15,6 +15,7 @@ import { useTheme } from '../theme/useTheme';
 import { PROCEDURAL_LIBRARY, makeProcedural, parseProcedural, type ProceduralId, type ProceduralSettings } from '../backgrounds/catalog';
 import { ProceduralBackground } from '../backgrounds/ProceduralBackground';
 import { Btn } from './Btn';
+import { LottieLoader } from './lottie/LottieLoader';
 import { Wallpaper } from './Wallpaper';
 
 const ACCENT_LIST = Object.keys(ACCENTS) as AccentName[];
@@ -253,7 +254,11 @@ export function BackgroundSetting({
                   <Btn title={busy ? 'Сохранение…' : 'Применить'} loading={busy} disabled={busy || removing} onPress={() => void applyProcedural()} />
                 </>
               )}
-              {busy && tab === 'library' ? <ActivityIndicator color={theme.accent} /> : null}
+              {busy && tab === 'library' ? (
+                <View style={{ alignItems: 'center', paddingVertical: 16 }}>
+                  <LottieLoader size={56} />
+                </View>
+              ) : null}
             </ScrollView>
           </Pressable>
         </Pressable>

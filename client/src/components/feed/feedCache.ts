@@ -60,6 +60,58 @@ export function getCachedFeedPage(): FeedPage | null {
   return getCachedFeedSnapshot()?.page ?? null;
 }
 
+/* ----------------------- позиция чтения (якорь прокрутки) ------------------ */
+
+/** Ключ якоря прокрутки ленты в syncKv. */
+export const FEED_ANCHOR_KEY = 'sg:feed-anchor-v1';
+/** Сколько id после якоря храним: нужен запас, чтобы после фильтра просмотренного
+ *  найти первый непросмотренный пост после места чтения. */
+const MAX_ANCHOR_AFTER = 50;
+
+/**
+ * Якорь прокрутки: первый видимый пост и его индекс в показанном списке на
+ * момент ухода с ленты, плюс следующие id (до 50) для восстановления после
+ * того, как якорный пост будет отфильтрован как просмотренный.
+ */
+export interface FeedScrollAnchor {
+  id: string;
+  index: number;
+  afterIds: string[];
+  at: number;
+}
+
+/** Сохранённый якорь из syncKv; null — нет или битый. */
+export function getFeedAnchor(): FeedScrollAnchor | null {
+  try {
+    const raw = syncKv.getJSON<Partial<FeedScrollAnchor> & { afterIds?: unknown }>(FEED_ANCHOR_KEY);
+    if (!raw || typeof raw.id !== 'string' || !raw.id) return null;
+    const afterIds = Array.isArray(raw.afterIds)
+      ? raw.afterIds.filter((v): v is string => typeof v === 'string' && Boolean(v)).slice(0, MAX_ANCHOR_AFTER)
+      : [];
+    const index = typeof raw.index === 'number' && Number.isFinite(raw.index) && raw.index >= 0 ? Math.floor(raw.index) : 0;
+    const at = typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : 0;
+    return { id: raw.id, index, afterIds, at };
+  } catch {
+    return null;
+  }
+}
+
+/** Запомнить позицию чтения (вызывает экран при уходе с ленты/в фон/с выгрузки). */
+export function saveFeedAnchor(anchor: FeedScrollAnchor | null | undefined): void {
+  try {
+    if (!anchor || typeof anchor.id !== 'string' || !anchor.id) return;
+    const clean: FeedScrollAnchor = {
+      id: anchor.id,
+      index: Math.max(0, Math.floor(anchor.index) || 0),
+      afterIds: (anchor.afterIds ?? []).filter((v) => typeof v === 'string' && Boolean(v)).slice(0, MAX_ANCHOR_AFTER),
+      at: anchor.at && Number.isFinite(anchor.at) ? anchor.at : Date.now(),
+    };
+    syncKv.setJSON(FEED_ANCHOR_KEY, clean);
+  } catch {
+    /* хранилище недоступно — позиция просто не восстановится */
+  }
+}
+
 /** Сохранить первую страницу ленты (вызывает экран после успешного ответа). */
 export function saveFeedPage(page: FeedPage | null | undefined): void {
   try {

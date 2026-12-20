@@ -13,10 +13,11 @@
  * источники при сохранении проходят квадрат 512×512, если пользователь уже не сделал это сам.
  */
 import React from 'react';
-import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import {
   STICKER_SIZE,
   bytesToSourceUri,
@@ -208,7 +209,7 @@ export function StickerEditor({
               {previewUri ? (
                 <Image source={{ uri: previewUri }} style={{ width: '100%', height: '100%' }} contentFit="contain" accessibilityLabel="Предпросмотр стикера" />
               ) : (
-                <ActivityIndicator size="large" color={theme.accent} />
+                <LottieLoader size={84} />
               )}
               {isWeb && text.trim() ? (
                 <View pointerEvents="none" style={{ position: 'absolute', left: 8, right: 8, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center' }}>
@@ -229,7 +230,7 @@ export function StickerEditor({
               ) : null}
               {busy ? (
                 <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.overlay }}>
-                  <ActivityIndicator size="large" color={theme.accent} />
+                  <LottieLoader size={84} />
                 </View>
               ) : null}
             </View>

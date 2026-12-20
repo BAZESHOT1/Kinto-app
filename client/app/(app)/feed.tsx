@@ -7,11 +7,17 @@
  *    старте (офлайн показывает последнее состояние);
  *  - бесконечная прокрутка FlashList: onEndReached с щедрым запасом, спиннер
  *    в футере, финальная надпись «все посты просмотрены» без кнопки «ещё»;
- *  - при открытии приложения/возврате из фона первая страница «Подборки»
- *    обновляется в фоне один раз (дебаунс по окну свежести): старый список
- *    виден всё время, пока не придёт свежий, без полноэкранного лоадера;
- *  - локальный кэш просмотренного (feedSeen.ts): уже виденные в прошлых
- *    сессиях посты не показываются повторно, но остаются в кэше страниц;
+ *  - первые 5 постов загружаются в фоне при старте приложения
+ *    (prefetchFeedFirstPage, см. отложенные задачи в app/_layout.tsx):
+ *    открытие ленты мгновенно из кэша, без скелетона и экрана загрузки;
+ *  - возврат на ленту и возврат приложения из фона сеть НЕ дёргают и список
+ *    не меняют: свежее приносят только стартовая фоновая загрузка и явное
+ *    обновление пользователем (pull-to-refresh / кнопка в шапке);
+ *  - локальный кэш просмотренного (feedSeen.ts): снимок («baseline»)
+ *    продвигается при уходе с экрана/в фон, поэтому виденные в прошлый визит
+ *    посты при возвращении отфильтрованы, но остаются в кэше страниц;
+ *    внутри одного визита карточки из-под пальца не исчезают. Позиция чтения
+ *    (якорь в syncKv, feedCache.ts) восстанавливается после фильтрации;
  *  - pull-to-refresh и кнопка обновления в шапке;
  *  - скелетоны на первую загрузку, пустое состояние, баннер ошибки с retry;
  *  - строки memo: точечный патч кэша меняет объект только затронутого поста.
@@ -60,19 +66,20 @@ import { FeedSearchResults } from '../../src/components/feed/FeedSearchResults';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { FeedEndState } from '../../src/components/feed/FeedEndState';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
-import { getCachedFeedSnapshot, saveFeedPage } from '../../src/components/feed/feedCache';
+import { getCachedFeedSnapshot, getFeedAnchor, saveFeedAnchor, saveFeedPage } from '../../src/components/feed/feedCache';
 import { flushFeedSeen, getFeedSeenSnapshot, markFeedPostSeen } from '../../src/components/feed/feedSeen';
 import { useRecentSearches } from '../../src/components/feed/feedRecentSearches';
 import {
   FEED_QUERY_KEY,
   FEED_STALE_MS,
-  feedRefreshDue,
+  fetchFeedPage,
+  feedNextPageParam,
+  mergeFeedFirstPage,
   optimisticToggleReaction,
   patchFeedChannel,
   patchFeedReactions,
   patchFeedViews,
   readFeedPost,
-  replaceFeedFirstPage,
 } from '../../src/components/feed/feedQuery';
 import {
   normalizeFeedPage,
@@ -125,8 +132,6 @@ const LIST_ESTIMATED_ROW = 280;
 const MEDIA_ESTIMATED_ROW = 400;
 /** Запас onEndReached: следующая страница стартует заранее, без «дёрганья» у конца. */
 const END_REACHED_THRESHOLD = 0.8;
-/** «У верха»: в этой зоне автообновление при открытии не сдвигает чтение. */
-const OPEN_REFRESH_TOP_OFFSET = 240;
 /** Сколько страниц подряд добора при полностью просмотренном списке до отката фильтра. */
 const MAX_SEEN_AUTOLOAD = 6;
 /** Доля карточки на экране, после которой пост считается просмотренным. */
@@ -158,7 +163,8 @@ function FeedScreen() {
   // Отступ оболочки: список тянется до края экрана, первый пост остаётся на
   // месте за счёт paddingTop контента (listContentStyle ниже).
   const shell = useShellMetrics();
-  // Фокус вкладки: первое открытие за сессию принудительно обновляет подборку.
+  // Фокус вкладки: возврат на ленту сеть не дёргает; уход завершает визит
+  // (baseline просмотренного + якорь прокрутки, см. endVisitCycle ниже).
   const focused = useIsFocused();
   const qc = useQueryClient();
   // Локальные фильтры ленты: скрытые/приглушённые каналы и веса тем.
@@ -224,30 +230,42 @@ function FeedScreen() {
   // монтирование: синхронно из syncKv (web — Map поверх localStorage, native —
   // MMKV), без ожидания сети.
   const cached = React.useMemo(() => getCachedFeedSnapshot(), []);
+  // Состояние кэша запроса на первое открытие: фоновая загрузка при старте
+  // приложения могла уже положить первую страницу в FEED_QUERY_KEY до
+  // монтирования экрана. Такие данные — живые (ответ сети этой сессии), а не
+  // офлайн-снимок: по их времени решается и refetchOnMount, и фильтр
+  // просмотренного ниже.
+  const mountQueryState = React.useMemo(() => {
+    const state = qc.getQueryState(FEED_QUERY_KEY);
+    return {
+      hasData: state?.status === 'success',
+      updatedAt: state?.dataUpdatedAt ?? 0,
+    };
+  }, [qc]);
 
   const feed = useInfiniteQuery({
     queryKey: FEED_QUERY_KEY,
-    queryFn: async ({ pageParam }) => normalizeFeedPage(await api.api.feed(pageParam || undefined)),
+    // Первая страница — маленькая (5 постов, как фоновая загрузка), дальше
+    // opaque-курсор с серверным размером страницы.
+    queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
     initialPageParam: '',
-    // Останавливаемся и на пустом курсоре, и на повторе предыдущего: защита от
-    // сервера, который вернул тот же opaque-курсор или не отдал его вовсе.
-    getNextPageParam: (last, _pages, lastPageParam) => {
-      const next = last.nextCursor;
-      return next && next !== lastPageParam ? next : undefined;
-    },
+    getNextPageParam: feedNextPageParam,
     // Снимок первой страницы стартует запрос уже с данными: первый кадр рисует
-    // посты сразу, без скелетона и без ожидания сети.
+    // посты сразу, без скелетона и без ожидания сети. Если фоновая загрузка
+    // уже успела положить страницу в кэш, побеждает она (initialData
+    // применяется только к пустому запросу).
     initialData: cached ? { pages: [cached.page], pageParams: [''] } : undefined,
     initialDataUpdatedAt: cached?.at ?? 0,
     // Смена ключа (будущие параметры выборки) не должна гасить показанный список.
     placeholderData: keepPreviousData,
-    // Окно свежести: в нём открытие «Ленты» не дёргает сеть повторно. Фоновое
-    // обновление при открытии живёт в refreshFirstPage и дебаунсится тем же окном.
+    // Щедрое окно свежести + запрет автообновлений: открытие ленты и возврат
+    // на неё сеть не дёргают. Обновляют только фоновая загрузка при старте и
+    // явное действие пользователя (см. onRefresh с mergeFeedFirstPage).
     staleTime: FEED_STALE_MS,
-    // При наличии снимка полный refetch бесконечного запроса при монтировании не
-    // нужен: он тянет ВСЕ загруженные страницы подряд, а свежесть первой страницы
-    // даёт refreshFirstPage (один запрос, в фоне, поверх показанных постов).
-    refetchOnMount: !cached,
+    refetchOnWindowFocus: false,
+    // При наличии снимка или уже загруженной фоновой страницы монтирование
+    // сеть не дёргает: полный refetch тянет ВСЕ страницы подряд.
+    refetchOnMount: !cached && !mountQueryState.hasData,
   });
 
   // Все страницы одним списком без дублей (одна и та же публикация может
@@ -265,28 +283,38 @@ function FeedScreen() {
     return out;
   }, [feed.data]);
 
-  // Локальный кэш просмотренного: снимок на монтирование. Отметки, сделанные
-  // в этой сессии, сохраняются, но снимок не меняют — иначе карточки исчезали
-  // бы из-под пальца прямо при прокрутке.
-  const seenBaselineRef = React.useRef<Set<string> | null>(null);
-  if (seenBaselineRef.current === null) seenBaselineRef.current = getFeedSeenSnapshot();
-  /** Фильтр включается после первого реального ответа сети: офлайн-снимок остаётся. */
-  const [seenFilterOn, setSeenFilterOn] = React.useState(false);
+  // Локальный кэш просмотренного: baseline — снимок на начало визита.
+  // Отметки, сделанные в этом визите, сохраняются, но снимок не меняют —
+  // иначе карточки исчезали бы из-под пальца прямо при прокрутке. Снимок
+  // продвигается при уходе с экрана/в фон (endVisitCycle ниже): вернувшись,
+  // пользователь видит только непросмотренное.
+  const [seenBaseline, setSeenBaseline] = React.useState<Set<string>>(() => getFeedSeenSnapshot());
+  /**
+   * Фильтр включается после первого реального ответа сети: офлайн-снимок сам
+   * по себе фильтр не включает. Живые данные при старте даёт фоновая
+   * загрузка (dataUpdatedAt не старше снимка) — тогда фильтр включён сразу.
+   */
+  const [seenFilterOn, setSeenFilterOn] = React.useState(
+    () => mountQueryState.updatedAt > 0 && mountQueryState.updatedAt >= (cached?.at ?? 0),
+  );
   /** Защитный откат: слишком длинная цепочка полностью скрытых страниц. */
   const [seenFilterMuted, setSeenFilterMuted] = React.useState(false);
   const seenAutoLoadsRef = React.useRef(0);
 
   /**
    * Режим повтора: новых постов нет - показываем уже просмотренные.
-   * Латч на сессию: когда придут новые, список не подменится целиком, а новые
-   * встанут в начало очереди поверх уже показанных.
+   * Латч на один визит: endVisitCycle сбрасывает его при уходе, поэтому при
+   * возвращении сначала в фоне добираются следующие страницы (эффект ниже),
+   * и повтор включается только если непросмотренного так и не нашлось.
+   * Когда придут новые, список не подменится целиком, а новые встанут в
+   * начало очереди поверх уже показанных.
    */
   const seenReplayRef = React.useRef(false);
 
   const unseenPosts = React.useMemo(() => {
     if (!seenFilterOn || seenFilterMuted) return posts;
-    const baseline = seenBaselineRef.current;
-    if (!baseline || !baseline.size) return posts;
+    const baseline = seenBaseline;
+    if (!baseline.size) return posts;
     if (seenReplayRef.current) return posts;
     const fresh = posts.filter((post) => !baseline.has(post.id));
     if (fresh.length) return fresh;
@@ -295,12 +323,21 @@ function FeedScreen() {
     // добавятся в очередь сверху (режим повтора уже включён).
     if (posts.length && !feed.hasNextPage && !feed.isFetchingNextPage) seenReplayRef.current = true;
     return seenReplayRef.current ? posts : fresh;
-  }, [posts, seenFilterOn, seenFilterMuted, feed.hasNextPage, feed.isFetchingNextPage]);
+  }, [posts, seenFilterOn, seenFilterMuted, seenBaseline, feed.hasNextPage, feed.isFetchingNextPage]);
 
   // Фильтр «меньше такого/скрыть канал» применяется только к показу: страницы
   // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
   const visiblePosts = React.useMemo(() => applyFeedPrefs(unseenPosts, prefs), [unseenPosts, prefs]);
   const filteredCount = unseenPosts.length - visiblePosts.length;
+
+  // Ссылки на списки и актуальный показанный ряд: якорь прокрутки сохраняется
+  // из колбэков сворачивания фокуса/фона, где рендерного снимка уже нет.
+  const listRef = React.useRef<FlashList<FeedPost> | null>(null);
+  const masonryListRef = React.useRef<any>(null);
+  const visiblePostsRef = React.useRef<FeedPost[]>(visiblePosts);
+  visiblePostsRef.current = visiblePosts;
+  /** Первый по-настоящему видимый пост (из viewability): якорь чтения. */
+  const firstVisibleRef = React.useRef<{ id: string; index: number } | null>(null);
 
   /**
    * «В тренде» для правого рельса: верхние посты текущей ленты по вовлечённости.
@@ -337,19 +374,34 @@ function FeedScreen() {
 
   const [refreshing, setRefreshing] = React.useState(false);
   const refreshingRef = React.useRef(false);
+  /** Ручное обновление не удалось: баннер с retry поверх сохранённого списка. */
+  const [refreshFailed, setRefreshFailed] = React.useState(false);
+  /**
+   * Явное обновление пользователем (pull-to-refresh / кнопка в шапке) — единственный
+   * сетевой путь после открытия. Свежая первая страница НЕ заменяет список
+   * целиком (refetch перезагрузил бы все страницы): mergeFeedFirstPage ставит
+   * новые посты в начало существующей очереди, страницы и курсоры остаются, а
+   * позиция чтения не выбрасывается. Размер — серверный, чтобы догнать и
+   * большой всплеск новых постов за один жест.
+   */
   const onRefresh = React.useCallback(async () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     setRefreshing(true);
     try {
-      const result = await feedRef.current.refetch();
+      const fresh = normalizeFeedPage(await api.api.feed());
+      mergeFeedFirstPage(qc, fresh);
       // Успешный ответ сети включает фильтр просмотренного (офлайн-снимок не трогаем).
-      if (!result.isError) setSeenFilterOn(true);
+      setSeenFilterOn(true);
+      setRefreshFailed(false);
+    } catch {
+      // Старый список остаётся на экране; сверху — баннер с повтором.
+      setRefreshFailed(true);
     } finally {
       refreshingRef.current = false;
       setRefreshing(false);
     }
-  }, []);
+  }, [qc]);
 
   // Защита от повторной догрузки: onEndReached и авто-добор могут сработать
   // в одном кадре, до того как isFetchingNextPage успеет обновиться.
@@ -370,11 +422,14 @@ function FeedScreen() {
     loadMore();
   }, [posts.length, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, loadMore]);
 
-  // Первый реальный ответ сети (в том числе автоматический fetch при
-  // монтировании) включает фильтр просмотренного.
+  // Первый реальный ответ сети включает фильтр просмотренного: fetch после
+  // монтирования либо данные новее офлайн-снимка (фоновая загрузка при старте
+  // могла прийти уже после монтирования экрана).
   React.useEffect(() => {
-    if (feed.isFetchedAfterMount) setSeenFilterOn(true);
-  }, [feed.isFetchedAfterMount]);
+    if (feed.isFetchedAfterMount || (feed.dataUpdatedAt > 0 && feed.dataUpdatedAt > (cached?.at ?? 0))) {
+      setSeenFilterOn(true);
+    }
+  }, [feed.isFetchedAfterMount, feed.dataUpdatedAt, cached]);
 
   // Всё показанное уже просмотрено: тихо добираем следующую страницу.
   // Цепочка ограничена: после MAX_SEEN_AUTOLOAD фильтр отключается, иначе
@@ -394,104 +449,157 @@ function FeedScreen() {
     loadMore();
   }, [seenFilterOn, seenFilterMuted, unseenPosts.length, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, loadMore]);
 
-  /* ------------------- обновление подборки при открытии приложения ------ */
+  /* ------------- визит: якорь чтения, baseline просмотренного, фон -------
+   * Политика: уход с ленты (blur), уход приложения в фон и выгрузка экрана
+   * завершают визит: отметки досбрасываются на диск, baseline продвигается
+   * свежим снимком, латч повтора и счётчик автодобора сбрасываются, позиция
+   * чтения сохраняется якорем. Возврат фокуса/фона сеть не дёргает: фильтр
+   * прячет просмотренное прошлым визитом, список остаётся на месте, а якорь
+   * восстанавливается уже после фильтрации (restoreScrollAnchor).
+   */
 
   const scrollYRef = React.useRef(0);
-  const pendingOpenRefreshRef = React.useRef(false);
-  const firstPageRefreshRef = React.useRef<Promise<void> | null>(null);
-  const [openRefreshing, setOpenRefreshing] = React.useState(false);
+  const pendingRestoreRef = React.useRef(true);
+  const restoreAttemptsRef = React.useRef(0);
+  const [appActiveTick, setAppActiveTick] = React.useState(0);
 
-  /**
-   * Свежая первая страница без ожидания сети: старая подборка остаётся на
-   * экране, пока не придёт ответ (аналог placeholderData). У верха списка
-   * подборка заменяется целиком, глубже — только первая страница, чтобы не
-   * выдернуть читаемый пост из-под пальца.
-   */
-  const refreshFirstPage = React.useCallback(async () => {
-    if (firstPageRefreshRef.current) return firstPageRefreshRef.current;
-    // Один запрос за раз и не чаще окна свежести: живое состояние запроса, а не
-    // снимок из рендера (fetch мог стартовать в этом же кадре до нашего эффекта),
-    // плюс дебаунс от последнего успешного обновления данных. Иначе открытие
-    // вкладки делало бы второй запрос поверх автоматического и дёргало сервер
-    // на каждый быстрый возврат «назад → в ленту».
-    if (!feedRefreshDue(qc)) return;
-    const run = (async () => {
-      setOpenRefreshing(true);
-      try {
-        const page = normalizeFeedPage(await api.api.feed());
-        replaceFeedFirstPage(qc, page, scrollYRef.current <= OPEN_REFRESH_TOP_OFFSET);
-        setSeenFilterOn(true);
-      } catch {
-        // Старая подборка остаётся: баннер ошибки с retry уже есть в списке.
-      } finally {
-        setOpenRefreshing(false);
-        firstPageRefreshRef.current = null;
+  /** Якорь из актуальных ссылок: первый видимый пост + следующие показанное id. */
+  const saveScrollAnchorNow = React.useCallback(() => {
+    const vis = visiblePostsRef.current;
+    const fv = firstVisibleRef.current;
+    let anchorIdx = fv?.id ? vis.findIndex((p) => p.id === fv.id) : -1;
+    if (anchorIdx < 0) anchorIdx = 0;
+    const anchorPost = vis[anchorIdx];
+    if (!anchorPost) return;
+    saveFeedAnchor({
+      id: anchorPost.id,
+      index: anchorIdx,
+      afterIds: vis.slice(anchorIdx + 1, anchorIdx + 1 + 50).map((p) => p.id),
+      at: Date.now(),
+    });
+  }, []);
+
+  /** Досброс конца визита без смены состояния: отметки + якорь (и на выгрузку). */
+  const persistVisitEnd = React.useCallback(() => {
+    flushFeedSeen();
+    saveScrollAnchorNow();
+  }, [saveScrollAnchorNow]);
+
+  /** Конец визита: persist + продвинуть baseline и сбросить латчи следующего. */
+  const endVisitCycle = React.useCallback(() => {
+    persistVisitEnd();
+    seenReplayRef.current = false;
+    seenAutoLoadsRef.current = 0;
+    setSeenFilterMuted(false);
+    restoreAttemptsRef.current = 0;
+    pendingRestoreRef.current = true;
+    setSeenBaseline(getFeedSeenSnapshot());
+  }, [persistVisitEnd]);
+
+  const restoreFnRef = React.useRef<(() => void) | null>(null);
+  const restoreScrollAnchor = React.useCallback(() => restoreFnRef.current?.(), []);
+  restoreFnRef.current = () => {
+    if (!pendingRestoreRef.current) return;
+    const anchor = getFeedAnchor();
+    if (!anchor) {
+      pendingRestoreRef.current = false;
+      return;
+    }
+    const vis = visiblePostsRef.current;
+    if (!vis.length) return; // подождём автодобора/данных: эффект прогонит ещё раз
+    let target = vis.findIndex((p) => p.id === anchor.id);
+    if (target < 0) {
+      // Якорный отфильтрован как просмотренный: первый непросмотренный после него.
+      for (const afterId of anchor.afterIds) {
+        const i = vis.findIndex((p) => p.id === afterId);
+        if (i >= 0) {
+          target = i;
+          break;
+        }
       }
-    })();
-    firstPageRefreshRef.current = run;
-    return run;
-  }, [qc]);
-
-  /** Обновить при открытии; если пользователь читает глубже — отложить до верха. */
-  const requestOpenRefresh = React.useCallback(() => {
-    if (scrollYRef.current > OPEN_REFRESH_TOP_OFFSET) {
-      pendingOpenRefreshRef.current = true;
+    }
+    if (target < 0) target = 0; // и якорь, и запас просмотрены: первый непросмотренный
+    const list = masonryListRef.current ?? listRef.current;
+    if (list?.scrollToIndex) {
+      try {
+        list.scrollToIndex({ index: target, animated: false });
+        pendingRestoreRef.current = false;
+        restoreAttemptsRef.current = 0;
+        return;
+      } catch {
+        /* измерение ещё не готово: повтор ниже / onScrollToIndexFailed */
+      }
+    }
+    if (restoreAttemptsRef.current >= 3) {
+      pendingRestoreRef.current = false;
       return;
     }
-    pendingOpenRefreshRef.current = false;
-    void refreshFirstPage();
-  }, [refreshFirstPage]);
+    restoreAttemptsRef.current += 1;
+    setTimeout(() => restoreFnRef.current?.(), 80);
+  };
 
-  // Первое открытие вкладки за сессию: подборка всегда свежая.
-  const openedOnceRef = React.useRef(false);
-  /** Пока лента была не в фокусе, приложение вернулось из фона: обновим при показе. */
-  const foregroundWhileAwayRef = React.useRef(false);
+  /** FlashList не измерил строки: ограниченный повтор с guard по попыткам. */
+  const onScrollToIndexFailed = React.useRef(
+    ({ index }: { index: number; averageItemLength: number }) => {
+      if (restoreAttemptsRef.current >= 3) {
+        pendingRestoreRef.current = false;
+        return;
+      }
+      restoreAttemptsRef.current += 1;
+      setTimeout(() => {
+        const list = masonryListRef.current ?? listRef.current;
+        try {
+          list?.scrollToIndex({ index, animated: false });
+          pendingRestoreRef.current = false;
+          restoreAttemptsRef.current = 0;
+        } catch {
+          if (restoreAttemptsRef.current >= 3) pendingRestoreRef.current = false;
+        }
+      }, 80);
+    },
+  ).current;
+
+  // Уход с ленты завершает визит; возврат фокуса сам по себе ничего не грузит:
+  // baseline уже продвинут на уходе, а якорь восстановит эффект ниже.
   React.useEffect(() => {
-    if (!focused) return;
-    if (!openedOnceRef.current) {
-      openedOnceRef.current = true;
-      requestOpenRefresh();
-      return;
-    }
-    if (foregroundWhileAwayRef.current) {
-      foregroundWhileAwayRef.current = false;
-      requestOpenRefresh();
-    }
-  }, [focused, requestOpenRefresh]);
+    if (focused) return;
+    endVisitCycle();
+  }, [focused, endVisitCycle]);
 
-  // Возврат из фона: то же обновление, но только когда экран реально виден.
+  // Восстановление якоря после фильтрации: на возврате фокуса, на приходе
+  // непросмотренных страниц автодобора и на возврате приложения из фона.
+  React.useEffect(() => {
+    if (!focused || !pendingRestoreRef.current) return;
+    if (AppState.currentState && AppState.currentState !== 'active') return;
+    if (!visiblePosts.length) return;
+    restoreScrollAnchor();
+  }, [focused, visiblePosts, appActiveTick, restoreScrollAnchor]);
+
+  // Фон завершает визит так же, как blur; возврат из фона сеть не дёргает —
+  // только триггерит восстановление якоря под уже продвинутый baseline.
   React.useEffect(() => {
     let prev = AppState.currentState;
     const sub = AppState.addEventListener('change', (next) => {
       const wasActive = prev === 'active';
       prev = next;
-      // Уход в фон: досбросить отметки просмотренного, пока таймеры живы.
       if (next !== 'active') {
-        flushFeedSeen();
+        endVisitCycle();
         return;
       }
       if (wasActive) return;
-      if (focused) requestOpenRefresh();
-      else foregroundWhileAwayRef.current = true;
+      setAppActiveTick((tick) => tick + 1);
     });
     return () => sub.remove();
-  }, [focused, requestOpenRefresh]);
+  }, [endVisitCycle]);
 
-  /**
-   * Прокрутка: автоскрытие шапки (его владелец — отдельный регион) плюс
-   * отложенное обновление, когда пользователь вернулся к началу.
-   */
+  /** Прокрутка: только автоскрытие шапки; загрузок по позиции больше нет. */
   const handleListScroll = React.useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const y = event.nativeEvent.contentOffset.y;
       scrollYRef.current = y;
       autoHideHeader.onScroll(y);
-      if (pendingOpenRefreshRef.current && y <= OPEN_REFRESH_TOP_OFFSET) {
-        pendingOpenRefreshRef.current = false;
-        void refreshFirstPage();
-      }
     },
-    [autoHideHeader.onScroll, refreshFirstPage],
+    [autoHideHeader.onScroll],
   );
 
   /* ---------------------------- отметки просмотренного ------------------- */
@@ -503,17 +611,23 @@ function FeedScreen() {
   }).current;
   const onViewableItemsChanged = React.useRef(({ viewableItems }: { viewableItems: ViewToken[] }) => {
     const ids: string[] = [];
+    let first: { id: string; index: number } | null = null;
     for (const token of viewableItems) {
       if (!token.isViewable) continue;
       const item = token.item as FeedPost | undefined;
-      if (item?.id) ids.push(item.id);
+      if (!item?.id) continue;
+      ids.push(item.id);
+      const idx = token.index ?? 0;
+      if (!first || idx < first.index) first = { id: item.id, index: idx };
     }
+    if (first) firstVisibleRef.current = first;
     if (ids.length) markFeedPostSeen(ids);
   }).current;
 
-  // Уход с экрана: не терять последнюю пачку отметок (на web syncKv ещё и
-  // сбрасывает всё на pagehide).
-  React.useEffect(() => () => flushFeedSeen(), []);
+  // Выгрузка экрана: не терять последнюю пачку отметок и якорь чтения (на web
+  // syncKv ещё и сбрасывает всё на pagehide). Baseline при этом не трогаем —
+  // компонента уже нет, свежий снимок подхватит следующее монтирование.
+  React.useEffect(() => () => persistVisitEnd(), [persistVisitEnd]);
 
   /** Подписка на канал: сеть → точечный патч кэша (одна карточка, не список). */
   const subscribe = React.useCallback(
@@ -699,7 +813,7 @@ function FeedScreen() {
 
   const empty = React.useMemo(() => {
     if (feed.isLoading) return <FeedSkeleton />;
-    if (feed.isError) {
+    if (feed.isError || refreshFailed) {
       return (
         <View style={{ minHeight: 320 }}>
           <EmptyState
@@ -750,6 +864,7 @@ function FeedScreen() {
   }, [
     feed.isLoading,
     feed.isError,
+    refreshFailed,
     waitingForMore,
     onRefresh,
     unseenPosts.length,
@@ -790,7 +905,7 @@ function FeedScreen() {
   const listBanners = (
     <>
       {/* Ошибка обновления при уже показанных постах: лента остаётся, сверху retry. */}
-      {!searchActive && feed.isError && posts.length ? (
+      {!searchActive && (feed.isError || refreshFailed) && posts.length ? (
         <Pressable
           onPress={() => void onRefresh()}
           accessibilityRole="button"
@@ -858,7 +973,7 @@ function FeedScreen() {
             onSearchSubmit={rememberSearch}
             onSearchFocus={() => setSearchFocused(true)}
             onSearchBlur={() => setSearchFocused(false)}
-            refreshing={refreshing || openRefreshing}
+            refreshing={refreshing}
             onRefresh={() => void onRefresh()}
             prefsCount={prefsCount}
             onOpenPrefs={() => setManageOpen(true)}
@@ -884,6 +999,7 @@ function FeedScreen() {
           // ПК: masonry в 2–3 колонки, чтобы карточки разной высоты не оставляли
           // дыр под короткими постами, а ширина панели распределялась целиком.
           <MasonryFlashList
+            ref={masonryListRef}
             key={`feed-masonry-${columns}`}
             style={listBleedStyle}
             data={visiblePosts}
@@ -905,9 +1021,10 @@ function FeedScreen() {
             }}
             onEndReached={loadMore}
             onEndReachedThreshold={END_REACHED_THRESHOLD}
-            // Прокрутка: автоскрытие шапки + отложенное обновление у верха.
+            // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
             onScroll={handleListScroll}
             scrollEventThrottle={32}
+            onScrollToIndexFailed={onScrollToIndexFailed}
             viewabilityConfig={viewabilityConfig}
             onViewableItemsChanged={onViewableItemsChanged}
             onRefresh={onRefresh}
@@ -922,6 +1039,7 @@ function FeedScreen() {
           />
         ) : (
           <FlashList
+            ref={listRef}
             key="feed-list"
             style={listBleedStyle}
             data={visiblePosts}
@@ -931,9 +1049,10 @@ function FeedScreen() {
             estimatedItemSize={LIST_ESTIMATED_ROW}
             onEndReached={loadMore}
             onEndReachedThreshold={END_REACHED_THRESHOLD}
-            // Прокрутка: автоскрытие шапки + отложенное обновление у верха.
+            // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
             onScroll={handleListScroll}
             scrollEventThrottle={32}
+            onScrollToIndexFailed={onScrollToIndexFailed}
             viewabilityConfig={viewabilityConfig}
             onViewableItemsChanged={onViewableItemsChanged}
             onRefresh={onRefresh}

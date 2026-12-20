@@ -49,6 +49,7 @@ import { useLayoutInsets } from '../../theme/useLayoutInsets';
 import { motion } from '../../theme/motion';
 import { useReducedMotion } from '../useReducedMotion';
 import { Avatar } from '../Avatar';
+import { LottieLoader } from '../lottie/LottieLoader';
 import type { ViewMessage } from '../../data/messaging';
 import { getCachedMediaUri, loadMediaUri, releaseMediaCacheOutside, dataUriToBytes, loadMediaFile, mediaFileName } from '../chat/mediaCache';
 import { useDataSaverActive } from '../../data/dataSaver';
@@ -194,7 +195,7 @@ function LoadingOverlay({
         />
       ) : null}
       <View style={styles.loadBadge}>
-        <ActivityIndicator color="#fff" />
+        <LottieLoader size={56} color="#fff" mutedColor="rgba(255,255,255,0.55)" />
         <Text style={styles.loadLabel}>{label}</Text>
         <LoadingBar progress={progress} color="#fff" track="rgba(255,255,255,0.24)" reduced={reduced} />
       </View>

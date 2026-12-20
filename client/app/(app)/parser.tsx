@@ -8,6 +8,7 @@ import type { ParserBotParser } from '../../src/data/api';
 import { useTheme } from '../../src/theme/useTheme';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { KbButton } from '../../src/components/kb/KbButton';
+import { PageLoader } from '../../src/components/lottie/PageLoader';
 
 /**
  * Парсер-бот: Reddit/VK → канал. Конфиги и состояние живут в отдельном
@@ -450,7 +451,7 @@ export default function ParserBotScreen() {
       ) : null}
 
       {/* Список парсеров */}
-      {list.isLoading ? <Text style={{ color: theme.textSecondary }}>Загружаем парсеры…</Text> : null}
+      {list.isLoading ? <PageLoader label="Загружаем парсеры…" size={72} /> : null}
       {!list.isLoading && parsers.length === 0 ? (
         <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}>
           <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Парсеров пока нет</Text>

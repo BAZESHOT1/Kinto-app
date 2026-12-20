@@ -1,8 +1,9 @@
 import React from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useTheme } from '../../src/theme/useTheme';
 import { EmptyState } from '../../src/components/EmptyState';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { useCreateChat, useUserProfile } from '../../src/data/queries';
 import { setPendingBotStart } from '../../src/data/botStart';
 import * as api from '../../src/data/api';
@@ -75,7 +76,7 @@ export default function BotDeepLinkScreen() {
 
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 14, padding: 24 }}>
-      <ActivityIndicator color={theme.accent} />
+      <LottieLoader size={84} />
       <Text style={{ color: theme.textSecondary, fontSize: 14 }}>
         {chatError || `Открываем @${username}…`}
       </Text>

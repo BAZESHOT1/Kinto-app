@@ -21,6 +21,7 @@ import { firmwareLabel, firmwareUpdateAvailable, gatewayHops, gatewayHopsText, m
 import { useModuleConnection } from '../../src/modules/ModuleProvider';
 import { getMeshLinkState } from '../../src/call/meshLinkState';
 import { Btn } from '../../src/components/Btn';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { useTheme } from '../../src/theme/useTheme';
 import type { Tone } from '../../src/components/modules/kmeshHome';
 
@@ -84,7 +85,7 @@ export default function ModuleViewScreen() {
     return (
       <SettingsPage title="Модуль">
         <View style={{ alignItems: 'center', gap: 10, marginTop: 40 }}>
-          <IconTile icon="radio-outline" size={54} />
+          {k.modules.isLoading ? <LottieLoader size={84} /> : <IconTile icon="radio-outline" size={54} />}
           <Text style={{ color: theme.textSecondary, fontSize: 14, textAlign: 'center' }}>
             {k.modules.isLoading ? 'Загружаем…' : 'Модуль не найден в вашем аккаунте.'}
           </Text>

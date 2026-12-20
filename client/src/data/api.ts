@@ -3241,11 +3241,19 @@ export const api = {
 
   /* ---- лента ---- */
   /** Лента постов каналов: opaque-курсор из ответа передаётся обратно как ?cursor=.
-   *  Форма ответа не контрактная: экран /feed нормализует её защитно (feedTypes). */
-  feed: (cursor?: string) =>
-    req<{ items?: unknown[]; posts?: unknown[]; nextCursor?: string | null; cursor?: string | null }>(
-      `/v1/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`,
-    ),
+   *  limit необязателен: фоновая загрузка первой страницы просит 5 постов,
+   *  остальные страницы идут с серверным размером. Форма ответа не контрактная:
+   *  экран /feed нормализует её защитно (feedTypes). */
+  feed: (cursor?: string, limit?: number) => {
+    const params: string[] = [];
+    if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+    if (limit !== undefined && Number.isFinite(limit)) {
+      params.push(`limit=${Math.max(1, Math.min(60, Math.floor(limit)))}`);
+    }
+    return req<{ items?: unknown[]; posts?: unknown[]; nextCursor?: string | null; cursor?: string | null }>(
+      `/v1/feed${params.length ? `?${params.join('&')}` : ''}`,
+    );
+  },
   /** Поиск по тексту постов каналов и по каналам: форма нормализуется в feedTypes. */
   feedSearch: (q: string, limit = 20) =>
     req<{ posts?: unknown[]; channels?: unknown[] }>(

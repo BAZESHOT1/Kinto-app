@@ -13,7 +13,7 @@
  * на конкретный раздел, id разделов стабильны.
  */
 import React, { useMemo, useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
@@ -22,6 +22,7 @@ import { useIsWide } from '../../theme/useIsWide';
 import { useLayoutInsets } from '../../theme/useLayoutInsets';
 import { useStore } from '../../state/useStore';
 import { DocView } from '../DocView';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { findKbSection, kbEntries, kbGroups, kbMarkdown, searchKb, type KbEntry, type KbSpace } from '../../docs/kb';
 
 const MONO = Platform.OS === 'web' ? 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' : Platform.OS === 'ios' ? 'Menlo' : 'monospace';
@@ -230,7 +231,7 @@ export function KnowledgeBaseScreen({ space }: { space: KbSpace }) {
 
       {adminLoading ? (
         <View style={styles.denied}>
-          <ActivityIndicator color={theme.accent} />
+          <LottieLoader size={84} />
         </View>
       ) : accessDenied ? (
         <View style={styles.denied}>

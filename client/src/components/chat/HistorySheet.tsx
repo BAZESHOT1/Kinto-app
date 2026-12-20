@@ -12,7 +12,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -31,6 +30,7 @@ import * as api from '../../data/api';
 import { humanError } from '../../data/queries';
 import { decryptEnvelopeAuto } from '../../data/messaging';
 import { formatSentAt } from './MessageActionSheet';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 interface DecryptedVersion {
   text: string;
@@ -196,7 +196,7 @@ export function HistorySheet({
 
             {loading ? (
               <View style={styles.state}>
-                <ActivityIndicator color={theme.accent} />
+                <LottieLoader size={56} />
                 <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загружаем версии…</Text>
               </View>
             ) : error ? (

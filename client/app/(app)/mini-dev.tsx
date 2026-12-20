@@ -14,6 +14,7 @@ import { useTheme } from '../../src/theme/useTheme';
 import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { AppIcon } from '../../src/components/mini/AppIcon';
 import { KbButton } from '../../src/components/kb/KbButton';
+import { PageLoader } from '../../src/components/lottie/PageLoader';
 import { MiniAppButton, resolveMenuButtonColors } from '../../src/components/chat/MiniAppButton';
 
 const STATUS: Record<string, string> = { pending: 'На проверке', approved: 'Опубликовано', rejected: 'Отклонено', suspended: 'Приостановлено' };
@@ -356,7 +357,7 @@ function AppAnalytics({ app, summary }: { app: MiniApp; summary?: MiniAnalyticsS
       {open ? (
         <View style={{ gap: 10 }}>
           <View style={{ flexDirection: 'row', gap: 6 }}>{chip(7, '7 дней')}{chip(30, '30 дней')}</View>
-          {q.isLoading ? <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>Загружаем аналитику…</Text> : null}
+          {q.isLoading ? <PageLoader label="Загружаем аналитику…" size={56} /> : null}
           {q.isError ? (
             <Pressable onPress={() => void q.refetch()} accessibilityRole="button">
               <Text style={{ color: theme.danger, fontSize: 12.5 }}>Аналитика недоступна. Повторить</Text>
@@ -465,7 +466,7 @@ function BotsSection({ apps, onRotateRequest }: { apps: MiniApp[]; onRotateReque
         </Text>
       </Pressable>
 
-      {bots.isLoading ? <Text style={{ color: theme.textSecondary }}>Загружаем ваших ботов…</Text> : null}
+      {bots.isLoading ? <PageLoader label="Загружаем ваших ботов…" size={72} /> : null}
       {bots.isError ? (
         <View style={{ padding: 14, borderRadius: 18, borderWidth: 1, borderColor: theme.line, backgroundColor: theme.surface, gap: 4 }}>
           <Text style={{ color: theme.textPrimary, fontWeight: '700' }}>Список ботов недоступен</Text>
@@ -1012,7 +1013,7 @@ function ScenariosEditor({ bot, chats }: { bot: BotInfo; chats: Chat[] }) {
         В группе бот пишет от своего имени, в канале — от имени канала, если он администратор с правом публикации. Модерации нужно право удалять сообщения.
       </Text>
 
-      {list.isLoading ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Загружаем сценарии…</Text> : null}
+      {list.isLoading ? <PageLoader label="Загружаем сценарии…" size={56} /> : null}
       {list.isError ? <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Сценарии недоступны: нет соединения с Hub.</Text> : null}
       {!list.isLoading && !list.isError && (list.data ?? []).length === 0 ? (
         <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Сценариев пока нет.</Text>

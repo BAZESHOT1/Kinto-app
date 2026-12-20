@@ -29,6 +29,7 @@ import { formatDuration, formatSize, MediaLightbox } from '../chat/MediaMessage'
 import { getCachedMediaUri, loadMediaUri } from '../chat/mediaCache';
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { toggleVoice, useVoiceState } from '../chat/voicePlayback';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 /** Псевдо-ViewMessage из элемента «Общих медиа»: хватает полям openMessageFile/voicePlayback. */
 export function mediaItemToViewMessage(item: ChatMediaItem): ViewMessage {
@@ -399,7 +400,7 @@ export function ChatMediaList({
         ListFooterComponent={
           loadingMore ? (
             <View style={styles.footer}>
-              <ActivityIndicator size="small" color={theme.accent} />
+              <LottieLoader size={44} />
             </View>
           ) : !hasMore && items.length ? (
             <Text style={[styles.footerText, { color: theme.textDisabled }]}>Больше нет</Text>

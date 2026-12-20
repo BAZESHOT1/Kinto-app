@@ -5,6 +5,7 @@ import { useTheme } from '../../theme/useTheme';
 import { ProfileModal } from './ProfileModal';
 import { PressableScale } from './PressableScale';
 import { Btn } from '../Btn';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { useChats, useMySubscriptions, humanError } from '../../data/queries';
 import { useStore } from '../../state/useStore';
 import * as api from '../../data/api';
@@ -115,7 +116,7 @@ export function InviteToChatModal({
       <ScrollView style={{ maxHeight: 340, marginTop: 10 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {chatsQuery.isLoading ? (
           <View style={{ paddingVertical: 30, alignItems: 'center' }}>
-            <ActivityIndicator color={theme.accent} />
+            <LottieLoader size={72} />
           </View>
         ) : chatsQuery.isError ? (
           <View style={{ paddingVertical: 18, gap: 6 }}>

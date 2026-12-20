@@ -49,7 +49,7 @@
  * спросит заново, как и любой первый запуск на устройстве.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, BackHandler, Keyboard, Linking, Modal, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
+import { Alert, BackHandler, Keyboard, Linking, Modal, Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
 // Reanimated (не RN Animated): пружины сворачивания/разворачивания кадра и дока
 // считаются на UI-потоке, а сам кадр WebView/iframe остаётся смонтированным -
 // анимируется только обёртка, поэтому keep-alive не теряется.
@@ -64,6 +64,7 @@ import { useStore } from '../../state/useStore';
 import { MiniFrame, type MiniFrameControls, type MiniInit, type MiniRpcResult } from './MiniFrame';
 import { ConsentSheet, type ConsentRequest } from './ConsentSheet';
 import { AppIcon } from './AppIcon';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { loadAvatar } from '../Avatar';
 import { recordMiniLaunch } from '../../state/miniHome';
 import { getMiniLaunchCacheEntry, recordMiniLaunchCache } from '../../state/miniLaunchCache';
@@ -1804,7 +1805,7 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
           <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, backgroundColor: theme.background }} pointerEvents="none">
             <AppIcon app={iconApp} size={72} />
             <Text style={{ color: theme.textPrimary, fontSize: 17, fontWeight: '800', textAlign: 'center' }}>{displayName}</Text>
-            <ActivityIndicator color={theme.accent} />
+            <LottieLoader size={72} />
             {retrying ? (
               <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Переподключаемся…</Text>
             ) : progress > 0 && progress < 100 ? (

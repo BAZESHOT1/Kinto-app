@@ -13,12 +13,13 @@
  *    иначе рисуем прямую и честно подписываем её приблизительной.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { Alert, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery } from '@tanstack/react-query';
 import { useTheme } from '../../theme/useTheme';
 import { Btn } from '../Btn';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { StatusBadge } from '../settings/SettingsWidgets';
 import { CONTENT_BOTTOM_PAD } from '../../theme/layout';
 import * as api from '../../data/api';
@@ -446,7 +447,7 @@ export function GeoMapPanel() {
   }, []);
 
   if (state === 'loading') {
-    return <View style={{ padding: 24, alignItems: 'center' }}><ActivityIndicator color={theme.accent} /></View>;
+    return <View style={{ padding: 24, alignItems: 'center' }}><LottieLoader size={56} /></View>;
   }
   if (state === 'error') {
     return (

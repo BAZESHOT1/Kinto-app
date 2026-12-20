@@ -12,7 +12,6 @@ import { useLocalSearchParams, usePathname } from 'expo-router';
 import { chatHref } from '../../src/components/chat/DirectChatResolver';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Animated,
   Keyboard,
   PanResponder,
@@ -57,6 +56,7 @@ import { Avatar } from '../../src/components/Avatar';
 import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/Glass';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
 import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
@@ -3773,7 +3773,7 @@ function SearchHistoryPanel({
 function MeshLoadingBar({ theme, label }: { theme: ReturnType<typeof useTheme>; label: string }) {
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 6, paddingVertical: 8 }}>
-      <ActivityIndicator size="small" color={theme.accent} />
+      <LottieLoader size={28} />
       <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>{label}</Text>
       <MotiView
         from={{ opacity: 0.35 }}

@@ -35,6 +35,7 @@ import { Btn } from '../../src/components/Btn';
 import { PressableScale } from '../../src/components/profile/PressableScale';
 import { ModalButtons, ProfileModal } from '../../src/components/profile/ProfileModal';
 import { ConfirmModal } from '../../src/components/profile/ConfirmModal';
+import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { copyText } from '../../src/utils/clipboard';
 import { syncKv } from '../../src/storage/kv';
@@ -941,7 +942,7 @@ export default function WalletScreen() {
                     </>
                   ) : (
                     <View accessibilityLabel="Загрузка баланса" style={{ paddingVertical: 10, alignItems: 'center', gap: 8 }}>
-                      <ActivityIndicator color={theme.accent} />
+                      <LottieLoader size={56} />
                       {meshMode ? (
                         <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>kMesh · загрузка…</Text>
                       ) : null}

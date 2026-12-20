@@ -48,7 +48,7 @@ import { flushKoinTraffic } from '../src/modules/trafficReport';
 import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
-import { noteFeedReaction } from '../src/components/feed/feedQuery';
+import { noteFeedReaction, prefetchFeedFirstPage } from '../src/components/feed/feedQuery';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
 import { handleCallIncomingEvent, useCallStore } from '../src/call/callStore';
@@ -61,6 +61,7 @@ import { runAfterFirstFrame, useAfterFirstFrame } from '../src/utils/deferStartu
 import { ModuleProvider } from '../src/modules/ModuleProvider';
 import { previewTextOf } from '../src/data/voiceLabel';
 import { LaunchSplash, SPLASH_EXIT_MS, SPLASH_MIN_VISIBLE_MS } from '../src/components/splash/LaunchSplash';
+import { markSplashStepDone, useSplashCoreDone } from '../src/components/splash/splashProgress';
 
 /**
  * Звонковый UI грузится лениво: CallHost тянет LiveKit, CallStage, групповую
@@ -1353,14 +1354,33 @@ export default function RootLayout() {
   // (visible=false), а размонтирует только колбэк onExited (или failsafe).
   // Минимальная длительность: быстрый старт не должен «мигать» заставкой;
   // таймер ограничен теми же 4 с failsafe и ничего сверх него не ждёт.
+  // Дополнительно уход ждёт ядерных этапов реального прогресса (тема,
+  // сессия, первый кадр — splashProgress); startupTimedOut по-прежнему
+  // отпускает экран принудительно, поэтому медленная сеть/сессия за splash
+  // не запрут: сетевые этапы (/me, лента) в ядро не входят.
   const [splashMinElapsed, setSplashMinElapsed] = React.useState(false);
-  const splashExiting = startupReady && mounted && splashMinElapsed;
+  const splashCoreDone = useSplashCoreDone();
+  const splashExiting =
+    startupReady && mounted && splashMinElapsed && (splashCoreDone || startupTimedOut);
   const [splashDone, setSplashDone] = React.useState(false);
 
   useEffect(() => {
     const timer = setTimeout(() => setSplashMinElapsed(true), SPLASH_MIN_VISIBLE_MS);
     return () => clearTimeout(timer);
   }, []);
+
+  // Реальный прогресс запуска для полосы на splash: тема гидратирована,
+  // профиль уже в сторе (кэш или сеть), первый кадр смонтирован.
+  // Отметки идемпотентны; остальные этапы помечает сессионный эффект ниже.
+  useEffect(() => {
+    if (themeReady) markSplashStepDone('theme');
+  }, [themeReady]);
+  useEffect(() => {
+    if (me) markSplashStepDone('me');
+  }, [me]);
+  useEffect(() => {
+    if (mounted) markSplashStepDone('firstFrame');
+  }, [mounted]);
 
   // Навигационная тема прозрачна: ЕДИНСТВЕННЫЙ фон приложения — корневой
   // View ниже (плоский theme.background) + NeonBackground поверх него, первый
@@ -1546,6 +1566,8 @@ export default function RootLayout() {
       // Сеть (api.me, refresh) догружается в фоне — без интернета запуск не блокируется.
       useStore.getState().setReady(true);
       setReady(true);
+      markSplashStepDone('session');
+      if (!s) markSplashStepDone('me');
 
       if (s) {
         void (async () => {
@@ -1607,6 +1629,12 @@ export default function RootLayout() {
     // Хост звонка монтируем после кадра: вход в звонок тяжёлый, а входящий
     // рингтон показывает IncomingCallOverlay в (app)-лейауте.
     setCallHostReady(true);
+    // Этап «лента» реального прогресса splash: тот же дедуплицированный
+    // хелпер, что зовёт useChats следом за данными чатов, — повторный вызов
+    // здесь no-op в полёте/свежем кэше, а промис разрешается и при
+    // корректном пропуске (LoRa, свежий кэш). Этап не ядерный: не блокирует.
+    void prefetchFeedFirstPage(queryClient, { transportOnline: useStore.getState().transportOnline })
+      .then(() => markSplashStepDone('feed'));
   });
 
   useEffect(() => {

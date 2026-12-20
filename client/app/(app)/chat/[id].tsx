@@ -1,5 +1,6 @@
 import { useCallStore } from '../../../src/call/callStore';
 import { DirectChatResolver, chatHref, directPeerFromParam } from '../../../src/components/chat/DirectChatResolver';
+import { LottieLoader } from '../../../src/components/lottie/LottieLoader';
 import { safeBack } from '../../../src/navigation/safeBack';
 import { syncKv } from '../../../src/storage/kv';
 import { recordChatReveal } from '../../../src/perf/metrics';
@@ -5709,7 +5710,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   // prepend-списка и ломало компенсацию offset+Δh прыжком на высоту спиннера.
   const olderSpinner = (
     <View style={[styles.olderSpinner, { height: 44 }]} accessibilityLabel="Загружаем историю">
-      {loadingOlder ? <ActivityIndicator size="small" color={theme.textSecondary} /> : null}
+      {loadingOlder ? <LottieLoader size={44} /> : null}
     </View>
   );
   return (

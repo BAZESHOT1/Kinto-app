@@ -34,6 +34,7 @@ import { MAX_ATTACH_FILES } from './attachTypes';
 import { formatDuration, formatFileSize, mimeGroup, readWebInput } from './helpers';
 import { WebInput } from './WebInput';
 import { SkeletonBlock } from '../../skeletons/Skeleton';
+import { LottieLoader } from '../../lottie/LottieLoader';
 import type { Album, Asset } from 'expo-media-library';
 import {
   GALLERY_PAGE_SIZE,
@@ -500,8 +501,8 @@ function NativeGallery({ queue, onAdd, onRemove, onOpenCamera, onError }: MediaT
             }
             ListFooterComponent={
               loadingMore ? (
-                <View style={{ paddingVertical: 12 }}>
-                  <ActivityIndicator size="small" color={theme.accent} />
+                <View style={{ paddingVertical: 12, alignItems: 'center' }}>
+                  <LottieLoader size={44} />
                 </View>
               ) : null
             }
