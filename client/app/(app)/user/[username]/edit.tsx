@@ -1,10 +1,11 @@
 import { safeBack } from '../../../../src/navigation/safeBack';
 import React from 'react';
-import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTheme } from '../../../../src/theme/useTheme';
+import { LottieLoader } from '../../../../src/components/lottie/LottieLoader';
 import { Avatar, invalidateAvatar } from '../../../../src/components/Avatar';
 import { Btn } from '../../../../src/components/Btn';
 import { ConfirmModal } from '../../../../src/components/profile/ConfirmModal';
@@ -619,7 +620,7 @@ export default function UserEditScreen() {
               >
                 <View style={{ flex: 1, gap: 6 }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <ActivityIndicator size="small" color={theme.accent} />
+                    <LottieLoader size={20} />
                     <Text style={{ color: theme.textSecondary, fontSize: 12, flex: 1 }} numberOfLines={1}>
                       {avatarStep || 'Обработка…'}
                     </Text>

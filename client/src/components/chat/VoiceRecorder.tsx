@@ -14,10 +14,11 @@
  * Web — MediaRecorder, iOS/Android — expo-av (m4a).
  */
 import React from 'react';
-import { ActivityIndicator, AppState, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { AppState, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { useReducedMotion } from '../useReducedMotion';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
 import type { PickedFile } from '../file';
@@ -1432,7 +1433,7 @@ export function VoiceDraftChip({
         <View style={[styles.offerRow, { borderTopColor: theme.line }]}>
           {transcribing ? (
             <>
-              <ActivityIndicator size="small" color={theme.accent} />
+              <LottieLoader size={20} />
               <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '600' }}>{transcribingLabel}</Text>
             </>
           ) : (

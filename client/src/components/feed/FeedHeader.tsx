@@ -11,12 +11,13 @@
  * отдаёт текст наверх, поэтому он дешёвый и не тянет состояние ленты.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { AvatarInfo } from '../../data/api';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 export interface FeedHeaderProps {
   search: string;
@@ -57,7 +58,9 @@ export function FeedHeader({
   return (
     // Прозрачная шапка: никакой подложки/скрима, список уезжает под неё.
     // На ПК добавляем боковой отступ, чтобы заголовок и поиск не липли к краю колонки.
-    <View style={[styles.wrap, wide && styles.wrapWide]}>
+    // Нижний отступ на телефоне вдвое меньше: верх страницы плотнее, а список
+    // начинается сразу под шапкой.
+    <View style={[styles.wrap, { paddingBottom: wide ? 10 : 5 }, wide && styles.wrapWide]}>
       <View style={styles.titleRow}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text
@@ -106,7 +109,8 @@ export function FeedHeader({
         >
           <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
           {refreshing ? (
-            <ActivityIndicator size="small" color={theme.accent} />
+            // Та же фирменная анимация Kinto, что и у pull-to-refresh, только мелкая.
+            <LottieLoader size={24} play accessibilityLabel="Обновляем ленту" />
           ) : (
             <Ionicons name="refresh-outline" size={19} color={theme.textPrimary} />
           )}
@@ -149,7 +153,8 @@ export function FeedHeader({
 }
 
 const styles = StyleSheet.create({
-  wrap: { paddingTop: 2, paddingBottom: 10, gap: 10, backgroundColor: 'transparent' },
+  // paddingBottom задаётся по месту (на телефоне вдвое меньше), paddingTop общий.
+  wrap: { paddingTop: 2, gap: 10, backgroundColor: 'transparent' },
   // Тот же боковой отступ, что у списка постов: шапка и карточки на одной оси.
   wrapWide: { paddingHorizontal: 16 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },

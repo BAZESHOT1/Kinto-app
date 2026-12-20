@@ -18,6 +18,9 @@ import {
 } from '../crypto/core';
 import { useStore } from '../state/useStore';
 import { refreshCachedIdentity } from '../kmesh/v1/identity';
+import { queryClient } from './queryClient';
+import { FEED_QUERY_KEY } from '../components/feed/feedQuery';
+import { clearFeedSnapshot } from '../components/feed/feedCache';
 
 export interface AuthResult {
   session: api.Session;
@@ -228,6 +231,11 @@ export async function logout(): Promise<void> {
   await api.setSession(null);
   useStore.getState().setSession(null);
   keyBackupPasswordStash.value = null;
+  // Лента живёт в кэше весь сеанс (gcTime: Infinity): после смены аккаунта
+  // на этом устройстве посты прошлого пользователя не должны показаться
+  // следующему. Снимок в syncKv и якорь чтения чистим там же.
+  queryClient.removeQueries({ queryKey: FEED_QUERY_KEY });
+  clearFeedSnapshot();
 }
 
 export function fingerprintOf(deviceId: string): string {

@@ -4,7 +4,7 @@
  * бинарников идут через Hub; встроенные прошивки открывают визард /firmware.
  */
 import React from 'react';
-import { ActivityIndicator, Alert, Platform, Pressable, Switch, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { Alert, Platform, Pressable, Switch, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -15,6 +15,7 @@ import { GlassCard, SettingsSection } from '../settings/SettingsUI';
 import { SettingsConfirm, StatusBadge } from '../settings/SettingsWidgets';
 import { Btn } from '../Btn';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { motion } from '../../theme/motion';
 import { useEffectiveReduceMotion } from '../../theme/perf';
 import { MotiView } from 'moti';
@@ -94,7 +95,7 @@ function FwCard({ item, index, busy, wide, onAct, onDelete }: {
                   v{item.version} · {KIND_TEXT[item.kind]} · {item.chip}{item.isPublic ? ' · публичная' : ' · приватная'}
                 </Text>
               </View>
-              {busy ? <ActivityIndicator size="small" color={theme.accent} /> : (
+              {busy ? <LottieLoader size={20} /> : (
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 10, backgroundColor: theme.surfacePressed }}>
                   <Ionicons name={item.kind === 'builtin' ? 'open-outline' : item.kind === 'source' ? 'construct-outline' : 'download-outline'} size={14} color={theme.accent} />
                   <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>{action}</Text>

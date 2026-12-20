@@ -7,9 +7,10 @@
  * (владелец — всегда, admin/moderator — по матрице прав).
  */
 import React from 'react';
-import { ActivityIndicator, Image, Platform, Pressable, Text, View } from 'react-native';
+import { Image, Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { Avatar } from '../Avatar';
 import { Btn } from '../Btn';
 import { useStore } from '../../state/useStore';
@@ -361,7 +362,7 @@ export function ManageAvatar({
             backgroundColor: theme.dark ? 'rgba(10,14,20,0.4)' : 'rgba(255,255,255,0.7)',
           }}
         >
-          <ActivityIndicator size="small" color={theme.accent} />
+          <LottieLoader size={20} />
           <Text style={{ color: theme.textSecondary, fontSize: 12, flex: 1 }} numberOfLines={1}>
             {step || 'Обработка…'}
           </Text>

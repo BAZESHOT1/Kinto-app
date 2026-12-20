@@ -9,7 +9,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -20,6 +19,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../../theme/useTheme';
+import { LottieLoader } from '../../lottie/LottieLoader';
 import { EMOJI_CATEGORIES } from '../../../data/emoji';
 import type { ReplyTarget } from './model';
 
@@ -189,7 +189,7 @@ export function CommentsComposer({
             ]}
           >
             {sending ? (
-              <ActivityIndicator size="small" color={theme.onAccent} />
+              <LottieLoader size={20} color={theme.onAccent} mutedColor={theme.onAccent} />
             ) : (
               <Ionicons name="arrow-up" size={19} color={theme.onAccent} />
             )}

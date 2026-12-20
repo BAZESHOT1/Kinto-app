@@ -12,6 +12,7 @@ import { EmptyState } from '../EmptyState';
 import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { useStore } from '../../state/useStore';
 import { ManageBadge, ManageSection } from './ManageUI';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../lottie/LottieRefreshControl';
 import { manageActions, manageError, useJoinRequestsSafe, type JoinRequestItem } from './ManageData';
 import { ROLE_LABEL, formatWhen } from './ManageTypes';
 
@@ -167,9 +168,9 @@ export function ManageRequests({
             estimatedItemSize={112}
             nestedScrollEnabled
             showsVerticalScrollIndicator={false}
-            onRefresh={() => void requests.refetch()}
-            refreshing={requests.loading}
+            refreshControl={<LottieRefreshControl refreshing={requests.loading} onRefresh={() => void requests.refetch()} />}
           />
+          <RefreshLottieOverlay visible={requests.loading} top={2} />
         </View>
       )}
     </ManageSection>

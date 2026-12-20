@@ -16,6 +16,7 @@ import { Image } from 'expo-image';
 import { Gesture, GestureDetector, type GestureType } from 'react-native-gesture-handler';
 import { runOnJS } from 'react-native-reanimated';
 import { MotiView } from 'moti';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
@@ -1304,7 +1305,7 @@ function MediaAudio({ item, width = MEDIA_W, transfer, replyGesture }: { item: V
               ]}
             >
               {transcribeBusy ? (
-                <ActivityIndicator size="small" color={theme.accent} />
+                <LottieLoader size={20} />
               ) : (
                 <Ionicons
                   name="language-outline"

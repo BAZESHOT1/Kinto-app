@@ -9,6 +9,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as api from '../../data/api';
 import { useStore } from '../../state/useStore';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { Avatar } from '../Avatar';
 import { manageError } from './ManageData';
 
@@ -146,7 +147,7 @@ export function InviteMembersModal({ visible, chatId, title, onClose }: { visibl
                     </Text>
                   </View>
                   {busy === c.userId ? (
-                    <ActivityIndicator size="small" color={theme.accent} />
+                    <LottieLoader size={20} />
                   ) : done ? (
                     <Ionicons name="checkmark-circle" size={22} color={theme.success} />
                   ) : blocked ? (

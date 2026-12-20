@@ -1,5 +1,5 @@
 import React from 'react';
-import { Image as RNImage, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from 'react-native';
+import { Image as RNImage, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -15,6 +15,7 @@ import { ConfirmDialog } from '../../src/components/chat/ConfirmDialog';
 import { AppIcon } from '../../src/components/mini/AppIcon';
 import { KbButton } from '../../src/components/kb/KbButton';
 import { PageLoader } from '../../src/components/lottie/PageLoader';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../../src/components/lottie/LottieRefreshControl';
 import { MiniAppButton, resolveMenuButtonColors } from '../../src/components/chat/MiniAppButton';
 
 const STATUS: Record<string, string> = { pending: 'На проверке', approved: 'Опубликовано', rejected: 'Отклонено', suspended: 'Приостановлено' };
@@ -70,9 +71,10 @@ export default function MiniDevScreen() {
   };
 
   return (
+    <View style={{ flex: 1 }}>
     <ScrollView
       contentContainerStyle={{ paddingBottom: 120, gap: 12 }}
-      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+      refreshControl={<LottieRefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
     >
       <Pressable onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }} accessibilityRole="button">
         <Ionicons name="chevron-back" size={22} color={theme.textPrimary} />
@@ -164,6 +166,8 @@ export default function MiniDevScreen() {
         }}
       />
     </ScrollView>
+    <RefreshLottieOverlay visible={refreshing} top={6} />
+    </View>
   );
 }
 

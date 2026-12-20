@@ -71,13 +71,21 @@ const MAX_ANCHOR_AFTER = 50;
 /**
  * Якорь прокрутки: первый видимый пост и его индекс в показанном списке на
  * момент ухода с ленты, плюс следующие id (до 50) для восстановления после
- * того, как якорный пост будет отфильтрован как просмотренный.
+ * того, как якорный пост будет отфильтрован, и точное смещение прокрутки.
+ *
+ * offsetY нужен для возврата внутри одной сессии: если список не менялся
+ * сверху, scrollToOffset(offsetY) ставит пользователя ровно туда, где он был
+ * (scrollToIndex с viewPosition 0 привёл бы только к верхушке якорного поста).
+ * После перезапуска приложения список может сдвинуться (новые посты сверху),
+ * поэтому тогда честнее восстановление по id/индексу.
  */
 export interface FeedScrollAnchor {
   id: string;
   index: number;
   afterIds: string[];
   at: number;
+  /** Смещение прокрутки списка в момент сохранения, px (нет у старых якорей). */
+  offsetY?: number;
 }
 
 /** Сохранённый якорь из syncKv; null — нет или битый. */
@@ -90,7 +98,11 @@ export function getFeedAnchor(): FeedScrollAnchor | null {
       : [];
     const index = typeof raw.index === 'number' && Number.isFinite(raw.index) && raw.index >= 0 ? Math.floor(raw.index) : 0;
     const at = typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : 0;
-    return { id: raw.id, index, afterIds, at };
+    const offsetY =
+      typeof raw.offsetY === 'number' && Number.isFinite(raw.offsetY) && raw.offsetY >= 0
+        ? raw.offsetY
+        : undefined;
+    return { id: raw.id, index, afterIds, at, ...(offsetY !== undefined ? { offsetY } : {}) };
   } catch {
     return null;
   }
@@ -100,11 +112,16 @@ export function getFeedAnchor(): FeedScrollAnchor | null {
 export function saveFeedAnchor(anchor: FeedScrollAnchor | null | undefined): void {
   try {
     if (!anchor || typeof anchor.id !== 'string' || !anchor.id) return;
+    const offsetY =
+      typeof anchor.offsetY === 'number' && Number.isFinite(anchor.offsetY) && anchor.offsetY >= 0
+        ? Math.round(anchor.offsetY)
+        : undefined;
     const clean: FeedScrollAnchor = {
       id: anchor.id,
       index: Math.max(0, Math.floor(anchor.index) || 0),
       afterIds: (anchor.afterIds ?? []).filter((v) => typeof v === 'string' && Boolean(v)).slice(0, MAX_ANCHOR_AFTER),
       at: anchor.at && Number.isFinite(anchor.at) ? anchor.at : Date.now(),
+      ...(offsetY !== undefined ? { offsetY } : {}),
     };
     syncKv.setJSON(FEED_ANCHOR_KEY, clean);
   } catch {
@@ -127,5 +144,19 @@ export function saveFeedPage(page: FeedPage | null | undefined): void {
     syncKv.setString(FEED_CACHE_KEY, payload);
   } catch {
     /* хранилище недоступно — снимок просто не обновится */
+  }
+}
+
+/**
+ * Забыть снимок первой страницы и позицию чтения: выход из аккаунта не
+ * должен оставлять посты прошлого пользователя следующему входу на этом
+ * устройстве. Кэш react-query чистит вызывающий (data/auth.ts).
+ */
+export function clearFeedSnapshot(): void {
+  try {
+    syncKv.delete(FEED_CACHE_KEY);
+    syncKv.delete(FEED_ANCHOR_KEY);
+  } catch {
+    /* хранилище недоступно — нечего чистить */
   }
 }

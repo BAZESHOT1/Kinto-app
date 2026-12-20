@@ -13,6 +13,7 @@ import { SettingsInput } from '../settings/SettingsWidgets';
 import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { useStore } from '../../state/useStore';
 import { ManageBadge, ManageChoice, ManageEmpty, ManageSection } from './ManageUI';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../lottie/LottieRefreshControl';
 import { manageActions, manageError, useChatBansSafe, type ChatBanItem } from './ManageData';
 import { formatWhen, type ManageChat } from './ManageTypes';
 
@@ -265,9 +266,9 @@ export function ManageBans({
               estimatedItemSize={72}
               nestedScrollEnabled
               showsVerticalScrollIndicator={false}
-              onRefresh={() => void bans.refetch()}
-              refreshing={bans.loading}
+              refreshControl={<LottieRefreshControl refreshing={bans.loading} onRefresh={() => void bans.refetch()} />}
             />
+            <RefreshLottieOverlay visible={bans.loading} top={2} />
           </View>
         )}
       </ManageSection>

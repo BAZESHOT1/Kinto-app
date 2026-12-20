@@ -8,7 +8,6 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   AppState,
   Linking,
   Platform,
@@ -523,7 +522,7 @@ function NativeGallery({ queue, onAdd, onRemove, onOpenCamera, onError }: MediaT
             accessibilityLabel={`Добавить ${selected.length} вложений`}
             style={({ pressed }) => [styles.addBtn, { backgroundColor: theme.accent, opacity: busy ? 0.6 : pressed ? 0.85 : 1 }]}
           >
-            {busy ? <ActivityIndicator size="small" color={theme.onAccent} /> : <Ionicons name="add" size={16} color={theme.onAccent} />}
+            {busy ? <LottieLoader size={20} color={theme.onAccent} mutedColor={theme.onAccent} /> : <Ionicons name="add" size={16} color={theme.onAccent} />}
             <Text style={{ color: theme.onAccent, fontSize: 12.5, fontWeight: '700' }}>Добавить</Text>
           </Pressable>
         </View>

@@ -5,7 +5,7 @@
  * переводятся в понятный текст через koinErrorText.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../../theme/useTheme';
@@ -14,6 +14,7 @@ import { motion } from '../../../theme/motion';
 import { useStore } from '../../../state/useStore';
 import { api, formatKoin, koinErrorText, parseKoinToMilli } from '../../../data/api';
 import type { AttachChatType } from './attachTypes';
+import { LottieLoader } from '../../lottie/LottieLoader';
 
 const MAX_ACTIVATIONS = 10; // = MAX_CHECK_ACTIVATIONS �� Hub
 
@@ -197,7 +198,7 @@ export function TransferTab({
         ]}
       >
         {busy ? (
-          <ActivityIndicator size="small" color={theme.onAccent} />
+          <LottieLoader size={22} color={theme.onAccent} mutedColor={theme.onAccent} />
         ) : (
           <Ionicons name="gift-outline" size={17} color={theme.onAccent} />
         )}

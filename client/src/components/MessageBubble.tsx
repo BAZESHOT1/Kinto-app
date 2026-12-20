@@ -31,6 +31,7 @@ import { HeartBurst } from './chat/HeartBurst';
 import { roleColor } from './chat/roles';
 import { StickerView } from './stickers/StickerView';
 import { SendLoading } from './lottie/SendLoading';
+import { LottieLoader } from './lottie/LottieLoader';
 import { ReactionRow } from './chat/ReactionRow';
 import { useMessageVisible } from '../state/visibleMessages';
 import { openPreview } from '../state/previewBus';
@@ -603,7 +604,7 @@ function InlineButtons({ rows, chatId, messageId }: { rows: InlineButton[][]; ch
                 ]}
               >
                 {busy ? (
-                  <ActivityIndicator size="small" color={theme.accent} />
+                  <LottieLoader size={20} />
                 ) : (
                   <Text style={[inlineStyles.text, { color: theme.accent }]} numberOfLines={1}>
                     {btn.text}
@@ -834,7 +835,7 @@ function KoinCheckCard({ item, chatId, overlay = false }: { item: ViewMessage; c
           ]}
         >
           {busy ? (
-            <ActivityIndicator size="small" color={btnFg} />
+            <LottieLoader size={20} color={btnFg} mutedColor={btnFg} />
           ) : justAccepted ? (
             <MotiView
               from={{ scale: 0.6, opacity: 0 }}

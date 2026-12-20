@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { ProfileModal } from './ProfileModal';
@@ -174,7 +174,7 @@ export function InviteToChatModal({
                       style={[styles.inviteBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}
                     >
                       {pendingId === chat.id ? (
-                        <ActivityIndicator size="small" color={theme.accent} />
+                        <LottieLoader size={20} />
                       ) : (
                         <>
                           <Ionicons name="person-add-outline" size={14} color={theme.accent} />

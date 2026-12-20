@@ -10,7 +10,7 @@ import { installCrashLogHandlers } from '../src/diagnostics/crashLog';
 installAppLog();
 installCrashLogHandlers();
 import React, { useEffect } from 'react';
-import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { Stack, useLocalSearchParams, usePathname, useRouter, useSegments } from 'expo-router';
 import { ThemeProvider, DefaultTheme, DarkTheme } from '@react-navigation/native';
 import { AppState, Platform, View } from 'react-native';
@@ -49,6 +49,7 @@ import { MESH_VOICE_MIME, parseMeshVoiceText } from '../src/data/voiceMesh';
 import { isNonceSeen } from '../src/data/seenNonces';
 import { bumpChatInList } from '../src/data/chatListPatch';
 import { noteFeedReaction, prefetchFeedFirstPage } from '../src/components/feed/feedQuery';
+import { queryClient } from '../src/data/queryClient';
 import { useStore } from '../src/state/useStore';
 import { kv } from '../src/crypto/storage';
 import { handleCallIncomingEvent, useCallStore } from '../src/call/callStore';
@@ -72,10 +73,6 @@ import { markSplashStepDone, useSplashCoreDone } from '../src/components/splash/
 const LazyCallHost = React.lazy(() =>
   import('../src/call/CallHost').then((module) => ({ default: module.CallHost })),
 );
-
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
-});
 
 /** Одноразовое скрытие native splash: повторные вызовы (обычный путь + failsafe) безопасны. */
 let splashHideAttempted = false;
@@ -1569,6 +1566,23 @@ export default function RootLayout() {
       markSplashStepDone('session');
       if (!s) markSplashStepDone('me');
 
+      // Лента начинает грузиться уже во время экрана загрузки: первая страница
+      // уходит в сеть сразу после восстановления сессии, а после запуска
+      // дозагружается (новые посты встанут в начало кэша). Splash ждёт её не
+      // дольше 3 с: без интернета просто идём дальше, этап не ядерный.
+      if (s) {
+        void Promise.race([
+          prefetchFeedFirstPage(queryClient, { transportOnline: useStore.getState().transportOnline }),
+          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+        ]).then(
+          () => markSplashStepDone('feed'),
+          () => markSplashStepDone('feed'),
+        );
+      } else {
+        // Без сессии лента не грузится: этап неприменим, сразу отмечаем.
+        markSplashStepDone('feed');
+      }
+
       if (s) {
         void (async () => {
           try {
@@ -1629,12 +1643,6 @@ export default function RootLayout() {
     // Хост звонка монтируем после кадра: вход в звонок тяжёлый, а входящий
     // рингтон показывает IncomingCallOverlay в (app)-лейауте.
     setCallHostReady(true);
-    // Этап «лента» реального прогресса splash: тот же дедуплицированный
-    // хелпер, что зовёт useChats следом за данными чатов, — повторный вызов
-    // здесь no-op в полёте/свежем кэше, а промис разрешается и при
-    // корректном пропуске (LoRa, свежий кэш). Этап не ядерный: не блокирует.
-    void prefetchFeedFirstPage(queryClient, { transportOnline: useStore.getState().transportOnline })
-      .then(() => markSplashStepDone('feed'));
   });
 
   useEffect(() => {

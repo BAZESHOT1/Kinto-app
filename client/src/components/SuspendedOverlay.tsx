@@ -4,7 +4,7 @@
  * у заблокированного пользователя (Hub пропускает только его маршруты): он открывается поверх размытого приложения.
  */
 import React from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useStore } from '../state/useStore';
@@ -114,7 +114,7 @@ export function SuspendedOverlay() {
               accessibilityRole="button"
               style={({ pressed }) => ({ marginTop: 0, alignSelf: 'stretch', paddingVertical: 14, borderRadius: 16, alignItems: 'center', backgroundColor: theme.danger, opacity: pressed ? 0.85 : 1 })}
             >
-              {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontSize: 16, fontWeight: '800' }}>Выйти из аккаунта</Text>}
+              {busy ? <LottieLoader size={22} color="#fff" mutedColor="rgba(255,255,255,0.55)" /> : <Text style={{ color: '#fff', fontSize: 16, fontWeight: '800' }}>Выйти из аккаунта</Text>}
             </Pressable>
           </View>
         </View>

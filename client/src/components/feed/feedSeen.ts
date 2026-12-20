@@ -91,6 +91,20 @@ export function getFeedSeenSnapshot(): Set<string> {
   return new Set(known);
 }
 
+let launchSnapshot: Set<string> | null = null;
+
+/**
+ * Снимок просмотренного на запуск приложения: берётся один раз за процесс и
+ * больше не меняется. Экран ленты использует его как baseline весь запуск,
+ * поэтому возврат на ленту (в том числе после перемонтирования экрана) не
+ * прячет посты, просмотренные в этом же запуске, и позиция чтения не теряется.
+ * Новые посты при каждом запуске приходят сверху и в снимок не входят.
+ */
+export function getFeedSeenAtLaunch(): Set<string> {
+  if (!launchSnapshot) launchSnapshot = getFeedSeenSnapshot();
+  return launchSnapshot;
+}
+
 /** Отметить посты просмотренными. Дешёвая операция: диск пишется пачкой. */
 export function markFeedPostSeen(ids: readonly string[]): void {
   load();

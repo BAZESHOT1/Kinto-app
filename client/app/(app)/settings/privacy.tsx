@@ -4,9 +4,10 @@
  */
 import { isGeoEnabled, setGeoEnabled } from '../../../src/geo/geoCollector';
 import React from 'react';
-import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../../src/theme/useTheme';
+import { LottieLoader } from '../../../src/components/lottie/LottieLoader';
 import {
   GlassCard,
   SettingsPage,
@@ -220,7 +221,7 @@ function ExportDataSection() {
           subtitle="JSON со всеми вашими чатами и сообщениями"
           disabled={busy}
           onPress={() => void onExport()}
-          right={busy ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
+          right={busy ? <LottieLoader size={20} /> : undefined}
         />
       </GlassCard>
     </SettingsSection>
@@ -330,7 +331,7 @@ export default function PrivacyScreen() {
                           {option.subtitle}
                         </Text>
                       </View>
-                      {saving ? <ActivityIndicator size="small" color={theme.accent} /> : null}
+                      {saving ? <LottieLoader size={20} /> : null}
                     </Pressable>
                   </View>
                 );

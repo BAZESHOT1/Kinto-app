@@ -10,6 +10,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../theme/useTheme';
 import { SettingsRowsSkeleton } from '../skeletons/PageSkeletons';
 import { ManageBadge, ManageEmpty, ManageSection } from './ManageUI';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../lottie/LottieRefreshControl';
 import { useChatAuditSafe, type AuditItem } from './ManageData';
 import { auditActionLabel, formatWhen, type ManageChat } from './ManageTypes';
 
@@ -102,9 +103,11 @@ export function ManageAudit({ chat }: { chat: ManageChat }) {
             estimatedItemSize={AUDIT_ROW_H}
             nestedScrollEnabled
             showsVerticalScrollIndicator={false}
-            onRefresh={() => void refresh()}
-            refreshing={refreshing || audit.loading}
+            refreshControl={
+              <LottieRefreshControl refreshing={refreshing || audit.loading} onRefresh={() => void refresh()} />
+            }
           />
+          <RefreshLottieOverlay visible={refreshing || audit.loading} top={2} />
         </View>
       )}
     </ManageSection>

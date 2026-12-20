@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
+import { LottieLoader } from '../lottie/LottieLoader';
 import { useEffectiveReduceMotion } from '../../theme/perf';
 import { useIsWide } from '../../theme/useIsWide';
 import { type ViewMessage } from '../../data/messaging';
@@ -218,7 +219,7 @@ export function AttachmentsGallery({
 
         {loading && media.length > 0 && !viewer ? (
           <View style={[styles.loadingPill, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
-            <ActivityIndicator size="small" color={theme.accent} />
+            <LottieLoader size={20} />
             <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Загружаем превью…</Text>
           </View>
         ) : null}

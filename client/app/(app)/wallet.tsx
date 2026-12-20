@@ -6,11 +6,9 @@
  */
 import React from 'react';
 import {
-  ActivityIndicator,
   Image,
   Platform,
   Pressable,
-  RefreshControl,
   ScrollView,
   Share,
   StyleSheet,
@@ -36,6 +34,7 @@ import { PressableScale } from '../../src/components/profile/PressableScale';
 import { ModalButtons, ProfileModal } from '../../src/components/profile/ProfileModal';
 import { ConfirmModal } from '../../src/components/profile/ConfirmModal';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../../src/components/lottie/LottieRefreshControl';
 import { useReducedMotion } from '../../src/components/useReducedMotion';
 import { copyText } from '../../src/utils/clipboard';
 import { syncKv } from '../../src/storage/kv';
@@ -826,13 +825,14 @@ export default function WalletScreen() {
           style={[styles.iconBtn, { borderColor: theme.glassBorder }]}
         >
           {botBusy ? (
-            <ActivityIndicator size="small" color={theme.accent} />
+            <LottieLoader size={20} accessibilityLabel="Открываем чат с ботом" />
           ) : (
             <Ionicons name="chatbubble-ellipses-outline" size={19} color={theme.textPrimary} />
           )}
         </PressableScale>
       </View>
 
+      <View style={{ flex: 1 }}>
       <ScrollView
         ref={scrollRef}
         showsVerticalScrollIndicator={false}
@@ -849,7 +849,7 @@ export default function WalletScreen() {
           syncStage();
           if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 500) loadMoreHistory();
         }}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} />}
+        refreshControl={<LottieRefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
         contentContainerStyle={{ paddingBottom: CONTENT_BOTTOM_PAD + 12 }}
       >
         <View style={{ width: '100%', maxWidth: contentWidth.settings, alignSelf: 'center', paddingHorizontal: 16, paddingTop: 14 }}>
@@ -1369,6 +1369,8 @@ export default function WalletScreen() {
           </SettingsSection>
         </View>
       </ScrollView>
+      <RefreshLottieOverlay visible={refreshing} top={6} />
+      </View>
 
       {/* ----------------------------------------------------------- модалки -- */}
       <ProfileModal

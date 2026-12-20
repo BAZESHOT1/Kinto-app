@@ -7,18 +7,21 @@
  *    старте (офлайн показывает последнее состояние);
  *  - бесконечная прокрутка FlashList: onEndReached с щедрым запасом, спиннер
  *    в футере, финальная надпись «все посты просмотрены» без кнопки «ещё»;
- *  - первые 5 постов загружаются в фоне при старте приложения
- *    (prefetchFeedFirstPage, см. отложенные задачи в app/_layout.tsx):
- *    открытие ленты мгновенно из кэша, без скелетона и экрана загрузки;
+ *  - первые посты загружаются в фоне при запуске приложения, пока виден экран
+ *    загрузки (prefetchFeedFirstPage, см. восстановление сессии в
+ *    app/_layout.tsx): открытие ленты мгновенно из кэша, без скелетона и
+ *    экрана загрузки;
  *  - возврат на ленту и возврат приложения из фона сеть НЕ дёргают и список
- *    не меняют: свежее приносят только стартовая фоновая загрузка и явное
- *    обновление пользователем (pull-to-refresh / кнопка в шапке);
- *  - локальный кэш просмотренного (feedSeen.ts): снимок («baseline»)
- *    продвигается при уходе с экрана/в фон, поэтому виденные в прошлый визит
- *    посты при возвращении отфильтрованы, но остаются в кэше страниц;
- *    внутри одного визита карточки из-под пальца не исчезают. Позиция чтения
- *    (якорь в syncKv, feedCache.ts) восстанавливается после фильтрации;
- *  - pull-to-refresh и кнопка обновления в шапке;
+ *    не меняют: свежее приносят только стартовая загрузка и явное обновление
+ *    пользователем (pull-to-refresh / кнопка в шапке);
+ *  - локальный кэш просмотренного (feedSeen.ts): baseline берётся один раз на
+ *    запуск приложения и в течение сессии не продвигается, поэтому возврат
+ *    на ленту показывает тот же список на том же месте;
+ *  - кэш страниц живёт весь запуск (gcTime: Infinity): уход на другую
+ *    страницу не выбрасывает загруженное; позиция чтения (якорь в syncKv,
+ *    feedCache.ts) восстанавливается точно — по смещению прокрутки;
+ *  - pull-to-refresh (сильный свайп) и кнопка обновления в шапке; индикатор
+ *    обновления — фирменная Lottie-анимация, а не системный спиннер;
  *  - скелетоны на первую загрузку, пустое состояние, баннер ошибки с retry;
  *  - строки memo: точечный патч кэша меняет объект только затронутого поста.
  *
@@ -36,6 +39,7 @@ import {
   AppState,
   Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -67,13 +71,14 @@ import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { FeedEndState } from '../../src/components/feed/FeedEndState';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
 import { getCachedFeedSnapshot, getFeedAnchor, saveFeedAnchor, saveFeedPage } from '../../src/components/feed/feedCache';
-import { flushFeedSeen, getFeedSeenSnapshot, markFeedPostSeen } from '../../src/components/feed/feedSeen';
+import { flushFeedSeen, getFeedSeenAtLaunch, markFeedPostSeen } from '../../src/components/feed/feedSeen';
 import { useRecentSearches } from '../../src/components/feed/feedRecentSearches';
 import {
   FEED_QUERY_KEY,
   FEED_STALE_MS,
   fetchFeedPage,
   feedNextPageParam,
+  isFeedLaunchFetchPending,
   mergeFeedFirstPage,
   optimisticToggleReaction,
   patchFeedChannel,
@@ -138,6 +143,23 @@ const MAX_SEEN_AUTOLOAD = 6;
 const SEEN_VISIBLE_PERCENT = 50;
 /** Пост должен задержаться на экране: быстрый пролёт не считается просмотром. */
 const SEEN_MIN_VIEW_MS = 400;
+/**
+ * Зазор между шапкой и первым постом. На телефоне он вдвое меньше (плотный
+ * верх страницы), на ПК остаётся прежним.
+ */
+const HEADER_LIST_GAP = 2;
+/**
+ * Сколько постов снизу держим загруженными относительно якоря чтения.
+ *
+ * Гарантия при восстановлении места: 3 поста сверху и 5 снизу. Сверху их
+ * держит сам кэш страниц (страницы никогда не выбрасываются в пределах
+ * запуска), снизу — фоновый добор следующей страницы, если до конца списка
+ * меньше пяти постов. Такое окно нужно, чтобы возврат и подгрузка состояния
+ * ленты шли без прыжков: прокрутка в обе стороны от места чтения уже готова.
+ */
+const ANCHOR_KEEP_BELOW = 5;
+/** Пауза перед повтором восстановления, пока идёт стартовая догрузка ленты. */
+const RESTORE_WAIT_MS = 300;
 
 const keyPost = (post: FeedPost) => post.id;
 
@@ -230,11 +252,10 @@ function FeedScreen() {
   // монтирование: синхронно из syncKv (web — Map поверх localStorage, native —
   // MMKV), без ожидания сети.
   const cached = React.useMemo(() => getCachedFeedSnapshot(), []);
-  // Состояние кэша запроса на первое открытие: фоновая загрузка при старте
+  // Состояние кэша запроса на первое открытие: стартовая загрузка при запуске
   // приложения могла уже положить первую страницу в FEED_QUERY_KEY до
   // монтирования экрана. Такие данные — живые (ответ сети этой сессии), а не
-  // офлайн-снимок: по их времени решается и refetchOnMount, и фильтр
-  // просмотренного ниже.
+  // офлайн-снимок: по их времени решается, включать ли фильтр просмотренного.
   const mountQueryState = React.useMemo(() => {
     const state = qc.getQueryState(FEED_QUERY_KEY);
     return {
@@ -245,27 +266,32 @@ function FeedScreen() {
 
   const feed = useInfiniteQuery({
     queryKey: FEED_QUERY_KEY,
-    // Первая страница — маленькая (5 постов, как фоновая загрузка), дальше
-    // opaque-курсор с серверным размером страницы.
+    // Первая страница маленькая (FEED_FIRST_PAGE_LIMIT, как у стартовой
+    // загрузки), дальше opaque-курсор с серверным размером страницы.
     queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
     initialPageParam: '',
     getNextPageParam: feedNextPageParam,
     // Снимок первой страницы стартует запрос уже с данными: первый кадр рисует
-    // посты сразу, без скелетона и без ожидания сети. Если фоновая загрузка
+    // посты сразу, без скелетона и без ожидания сети. Если стартовая загрузка
     // уже успела положить страницу в кэш, побеждает она (initialData
     // применяется только к пустому запросу).
     initialData: cached ? { pages: [cached.page], pageParams: [''] } : undefined,
     initialDataUpdatedAt: cached?.at ?? 0,
     // Смена ключа (будущие параметры выборки) не должна гасить показанный список.
     placeholderData: keepPreviousData,
-    // Щедрое окно свежести + запрет автообновлений: открытие ленты и возврат
-    // на неё сеть не дёргают. Обновляют только фоновая загрузка при старте и
-    // явное действие пользователя (см. onRefresh с mergeFeedFirstPage).
+    // Щедрое окно свежести: открытие ленты и возврат на неё сеть не дёргают.
+    // Обновляют только стартовая загрузка при запуске и явное действие
+    // пользователя (см. onRefresh с mergeFeedFirstPage).
     staleTime: FEED_STALE_MS,
+    // Кэш живёт весь запуск приложения: уход на другую страницу и возврат не
+    // выбрасывают загруженные страницы, место чтения и список остаются.
+    gcTime: Infinity,
     refetchOnWindowFocus: false,
-    // При наличии снимка или уже загруженной фоновой страницы монтирование
-    // сеть не дёргает: полный refetch тянет ВСЕ страницы подряд.
-    refetchOnMount: !cached && !mountQueryState.hasData,
+    // Возврат сети/фокуса (в том числе из фона) не перезагружает ленту.
+    refetchOnReconnect: false,
+    // При наличии любых данных монтирование сеть не дёргает: полный refetch
+    // тянет ВСЕ страницы подряд. Без данных запрос и так стартует сам.
+    refetchOnMount: false,
   });
 
   // Все страницы одним списком без дублей (одна и та же публикация может
@@ -283,15 +309,14 @@ function FeedScreen() {
     return out;
   }, [feed.data]);
 
-  // Локальный кэш просмотренного: baseline — снимок на начало визита.
-  // Отметки, сделанные в этом визите, сохраняются, но снимок не меняют —
-  // иначе карточки исчезали бы из-под пальца прямо при прокрутке. Снимок
-  // продвигается при уходе с экрана/в фон (endVisitCycle ниже): вернувшись,
-  // пользователь видит только непросмотренное.
-  const [seenBaseline, setSeenBaseline] = React.useState<Set<string>>(() => getFeedSeenSnapshot());
+  // Локальный кэш просмотренного: baseline — снимок на запуск приложения.
+  // В течение сессии он не продвигается: отметки текущего визита сохраняются
+  // на диск, но фильтр по ним не пересчитывается, иначе карточки исчезали бы
+  // из-под пальца, а возврат на ленту терял бы место чтения.
+  const [seenBaseline] = React.useState<Set<string>>(() => getFeedSeenAtLaunch());
   /**
    * Фильтр включается после первого реального ответа сети: офлайн-снимок сам
-   * по себе фильтр не включает. Живые данные при старте даёт фоновая
+   * по себе фильтр не включает. Живые данные при старте даёт стартовая
    * загрузка (dataUpdatedAt не старше снимка) — тогда фильтр включён сразу.
    */
   const [seenFilterOn, setSeenFilterOn] = React.useState(
@@ -302,28 +327,39 @@ function FeedScreen() {
   const seenAutoLoadsRef = React.useRef(0);
 
   /**
-   * Режим повтора: новых постов нет - показываем уже просмотренные.
-   * Латч на один визит: endVisitCycle сбрасывает его при уходе, поэтому при
-   * возвращении сначала в фоне добираются следующие страницы (эффект ниже),
-   * и повтор включается только если непросмотренного так и не нашлось.
-   * Когда придут новые, список не подменится целиком, а новые встанут в
-   * начало очереди поверх уже показанных.
+   * Режим повтора: новых постов нет — показываем уже просмотренные.
+   * Латч живёт весь визит и НЕ сбрасывается при уходе с экрана: вернувшись,
+   * пользователь видит тот же список в том же месте. Когда придут новые, они
+   * окажутся в списке на своих местах, а не подменят его целиком.
    */
   const seenReplayRef = React.useRef(false);
 
+  /**
+   * Сколько загруженных постов ещё не просмотрено. Считается по загруженным
+   * страницам, а не по показанному списку: от него зависит фоновый добор.
+   */
+  const unseenCount = React.useMemo(() => {
+    if (!seenFilterOn || seenFilterMuted || !seenBaseline.size) return posts.length;
+    let count = 0;
+    for (const post of posts) if (!seenBaseline.has(post.id)) count += 1;
+    return count;
+  }, [posts, seenFilterOn, seenFilterMuted, seenBaseline]);
+
   const unseenPosts = React.useMemo(() => {
-    if (!seenFilterOn || seenFilterMuted) return posts;
-    const baseline = seenBaseline;
-    if (!baseline.size) return posts;
+    if (!seenFilterOn || seenFilterMuted || !seenBaseline.size) return posts;
+    // Латч повтора: раз вошли в него, список больше не подменяется целиком.
     if (seenReplayRef.current) return posts;
-    const fresh = posts.filter((post) => !baseline.has(post.id));
-    if (fresh.length) return fresh;
-    // Всё загруженное уже просмотрено и листать больше некуда: вместо тупика
-    // «вы всё просмотрели» повторяем просмотренные. Новые посты, когда придут,
-    // добавятся в очередь сверху (режим повтора уже включён).
-    if (posts.length && !feed.hasNextPage && !feed.isFetchingNextPage) seenReplayRef.current = true;
-    return seenReplayRef.current ? posts : fresh;
-  }, [posts, seenFilterOn, seenFilterMuted, seenBaseline, feed.hasNextPage, feed.isFetchingNextPage]);
+    if (unseenCount > 0) return posts.filter((post) => !seenBaseline.has(post.id));
+    if (!posts.length) return posts;
+    // Стартовая догрузка ещё может принести новые посты сверху: не фиксируем
+    // повтор раньше времени, иначе фильтр новых уже не включится.
+    if (isFeedLaunchFetchPending()) return posts;
+    // Всё загруженное уже просмотрено. Не тупик и не полноэкранная анимация:
+    // повторяем просмотренные (они остаются в списке), а следующая страница
+    // тихо добирается ниже, пока не появится непросмотренное или кончится лента.
+    seenReplayRef.current = true;
+    return posts;
+  }, [posts, unseenCount, seenFilterOn, seenFilterMuted, seenBaseline]);
 
   // Фильтр «меньше такого/скрыть канал» применяется только к показу: страницы
   // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
@@ -436,7 +472,7 @@ function FeedScreen() {
   // глубокая история могла бы крутить запросы бесконечно.
   React.useEffect(() => {
     if (!seenFilterOn || seenFilterMuted) return;
-    if (unseenPosts.length) {
+    if (unseenCount) {
       seenAutoLoadsRef.current = 0;
       return;
     }
@@ -447,23 +483,25 @@ function FeedScreen() {
     }
     seenAutoLoadsRef.current += 1;
     loadMore();
-  }, [seenFilterOn, seenFilterMuted, unseenPosts.length, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, loadMore]);
+  }, [seenFilterOn, seenFilterMuted, unseenCount, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, loadMore]);
 
-  /* ------------- визит: якорь чтения, baseline просмотренного, фон -------
+  /* ------------- визит: якорь чтения, фон, возврат ------------------------
    * Политика: уход с ленты (blur), уход приложения в фон и выгрузка экрана
-   * завершают визит: отметки досбрасываются на диск, baseline продвигается
-   * свежим снимком, латч повтора и счётчик автодобора сбрасываются, позиция
-   * чтения сохраняется якорем. Возврат фокуса/фона сеть не дёргает: фильтр
-   * прячет просмотренное прошлым визитом, список остаётся на месте, а якорь
-   * восстанавливается уже после фильтрации (restoreScrollAnchor).
+   * только досбрасывают отметки на диск и сохраняют якорь чтения. Baseline
+   * просмотренного, латч повтора, счётчик автодобора и откат фильтра НЕ
+   * трогаются: в пределах одного запуска приложения список и место чтения
+   * остаются прежними. Возврат фокуса/фона сеть не дёргает и ничего не
+   * перезагружает; якорь восстанавливается точно по сохранённому смещению.
    */
 
   const scrollYRef = React.useRef(0);
   const pendingRestoreRef = React.useRef(true);
   const restoreAttemptsRef = React.useRef(0);
+  /** Отдельно от повторов измерения: ожидание стартовой догрузки не съедает их лимит. */
+  const restoreWaitRef = React.useRef(0);
   const [appActiveTick, setAppActiveTick] = React.useState(0);
 
-  /** Якорь из актуальных ссылок: первый видимый пост + следующие показанное id. */
+  /** Якорь из актуальных ссылок: первый видимый пост, следующие id и смещение. */
   const saveScrollAnchorNow = React.useCallback(() => {
     const vis = visiblePostsRef.current;
     const fv = firstVisibleRef.current;
@@ -475,6 +513,8 @@ function FeedScreen() {
       id: anchorPost.id,
       index: anchorIdx,
       afterIds: vis.slice(anchorIdx + 1, anchorIdx + 1 + 50).map((p) => p.id),
+      // Точное место: по смещению возврат встаёт туда же, а не на верх поста.
+      offsetY: Math.max(0, scrollYRef.current),
       at: Date.now(),
     });
   }, []);
@@ -485,21 +525,42 @@ function FeedScreen() {
     saveScrollAnchorNow();
   }, [saveScrollAnchorNow]);
 
-  /** Конец визита: persist + продвинуть baseline и сбросить латчи следующего. */
+  /**
+   * Конец визита: только persist + готовность восстановить якорь на возврате.
+   * Никакого продвижения baseline и сброса латчей — список не меняется.
+   */
   const endVisitCycle = React.useCallback(() => {
     persistVisitEnd();
-    seenReplayRef.current = false;
-    seenAutoLoadsRef.current = 0;
-    setSeenFilterMuted(false);
     restoreAttemptsRef.current = 0;
+    restoreWaitRef.current = 0;
     pendingRestoreRef.current = true;
-    setSeenBaseline(getFeedSeenSnapshot());
   }, [persistVisitEnd]);
+
+  /**
+   * Окно вокруг якоря (3 сверху + 5 снизу): сверху посты держит сам кэш
+   * страниц (они не выбрасываются за запуск), снизу добираем страницу, если
+   * до конца загруженного меньше пяти постов.
+   */
+  const ensureAnchorWindow = React.useCallback((target: number) => {
+    const f = feedRef.current;
+    const total = visiblePostsRef.current.length;
+    if (total - target - 1 >= ANCHOR_KEEP_BELOW) return;
+    if (!f.hasNextPage || f.isFetchingNextPage) return;
+    loadMore();
+  }, [loadMore]);
 
   const restoreFnRef = React.useRef<(() => void) | null>(null);
   const restoreScrollAnchor = React.useCallback(() => restoreFnRef.current?.(), []);
   restoreFnRef.current = () => {
     if (!pendingRestoreRef.current) return;
+    // Стартовая загрузка может вставить новые посты сверху: восстанавливать
+    // место до неё — значит прыгнуть. Ждём ограниченное время, потом решаем.
+    if (isFeedLaunchFetchPending() && restoreWaitRef.current < 10) {
+      restoreWaitRef.current += 1;
+      setTimeout(() => restoreFnRef.current?.(), RESTORE_WAIT_MS);
+      return;
+    }
+    if (!isFeedLaunchFetchPending()) restoreWaitRef.current = 0;
     const anchor = getFeedAnchor();
     if (!anchor) {
       pendingRestoreRef.current = false;
@@ -509,7 +570,7 @@ function FeedScreen() {
     if (!vis.length) return; // подождём автодобора/данных: эффект прогонит ещё раз
     let target = vis.findIndex((p) => p.id === anchor.id);
     if (target < 0) {
-      // Якорный отфильтрован как просмотренный: первый непросмотренный после него.
+      // Якорный отфильтрован (настройки ленты): первый сохранившийся после него.
       for (const afterId of anchor.afterIds) {
         const i = vis.findIndex((p) => p.id === afterId);
         if (i >= 0) {
@@ -518,11 +579,32 @@ function FeedScreen() {
         }
       }
     }
-    if (target < 0) target = 0; // и якорь, и запас просмотрены: первый непросмотренный
+    if (target < 0) target = 0; // и якорь, и запас пропали: начало списка
+    ensureAnchorWindow(target);
     const list = masonryListRef.current ?? listRef.current;
+    // Список не сдвинулся сверху (тот же индекс) и уже был измерен в этой
+    // сессии (scrollYRef>0) — возвращаем точное смещение. На холодном старте
+    // список ещё не разложен, и scrollToOffset мог бы упереться в оценку
+    // высоты: там честнее восстановление по id/индексу.
+    const offsetY = anchor.offsetY;
+    if (
+      list?.scrollToOffset &&
+      offsetY !== undefined &&
+      target === anchor.index &&
+      (scrollYRef.current > 0 || offsetY === 0)
+    ) {
+      try {
+        list.scrollToOffset({ offset: offsetY, animated: false });
+        pendingRestoreRef.current = false;
+        restoreAttemptsRef.current = 0;
+        return;
+      } catch {
+        /* измерение ещё не готово: пробуем по индексу ниже */
+      }
+    }
     if (list?.scrollToIndex) {
       try {
-        list.scrollToIndex({ index: target, animated: false });
+        list.scrollToIndex({ index: target, animated: false, viewPosition: 0 });
         pendingRestoreRef.current = false;
         restoreAttemptsRef.current = 0;
         return;
@@ -559,24 +641,24 @@ function FeedScreen() {
     },
   ).current;
 
-  // Уход с ленты завершает визит; возврат фокуса сам по себе ничего не грузит:
-  // baseline уже продвинут на уходе, а якорь восстановит эффект ниже.
+  // Уход с ленты завершает визит (отметки + якорь); возврат фокуса ничего не
+  // грузит и список не меняет: якорь восстанавливает эффект ниже.
   React.useEffect(() => {
     if (focused) return;
     endVisitCycle();
   }, [focused, endVisitCycle]);
 
-  // Восстановление якоря после фильтрации: на возврате фокуса, на приходе
-  // непросмотренных страниц автодобора и на возврате приложения из фона.
+  // Восстановление якоря: на возврате фокуса, на приходе страниц (в том числе
+  // стартовой догрузки) и на возврате приложения из фона.
   React.useEffect(() => {
     if (!focused || !pendingRestoreRef.current) return;
     if (AppState.currentState && AppState.currentState !== 'active') return;
     if (!visiblePosts.length) return;
     restoreScrollAnchor();
-  }, [focused, visiblePosts, appActiveTick, restoreScrollAnchor]);
+  }, [focused, visiblePosts, appActiveTick, feed.dataUpdatedAt, restoreScrollAnchor]);
 
   // Фон завершает визит так же, как blur; возврат из фона сеть не дёргает —
-  // только триггерит восстановление якоря под уже продвинутый baseline.
+  // только триггерит восстановление якоря на то же место.
   React.useEffect(() => {
     let prev = AppState.currentState;
     const sub = AppState.addEventListener('change', (next) => {
@@ -833,7 +915,7 @@ function FeedScreen() {
     // Анимация подбора показывается только когда показывать нечего: при
     // кэшированных постах список никогда не подменяется полноэкранным лоадером
     // (фильтр просмотренного мог убрать все видимые, но добор идёт в фоне).
-    if (!unseenPosts.length && waitingForMore) {
+    if (!posts.length && waitingForMore) {
       // Фирменная Lottie-анимация вместо спиннера: подпись остаётся мелкой
       // строкой под ней, чтобы состояние было понятно и без анимации.
       return (
@@ -867,6 +949,7 @@ function FeedScreen() {
     refreshFailed,
     waitingForMore,
     onRefresh,
+    posts.length,
     unseenPosts.length,
     visiblePosts.length,
     loraPath,
@@ -887,18 +970,44 @@ function FeedScreen() {
     <FeedEndState compact />
   );
 
+  /** Зазор шапка → первый пост: на телефоне вдвое меньше (плотный верх страницы). */
+  const headerGap = wide ? HEADER_LIST_GAP : HEADER_LIST_GAP / 2;
   /** Общие отступы списка: контент стартует под шапкой, viewport — на весь экран. */
   const listContentStyle = {
     paddingBottom: CONTENT_BOTTOM_PAD,
-    // shell.paddingTop: viewport списка поднят до края экрана (marginTop ниже),
-    // поэтому первый пост должен начинаться там же, где и раньше, — под шапкой.
-    paddingTop: headerHeight + 2 + shell.paddingTop,
+    // shell.paddingTop: viewport списка поднят до края экрана (listBleedStyle
+    // ниже), поэтому первый пост начинается там же, где и раньше, — под шапкой.
+    paddingTop: headerHeight + headerGap + shell.paddingTop,
     // ПК: воздух по краям панели (на телефоне отступы даёт AppShell).
     paddingHorizontal: wide ? 16 : 0,
   };
   // Viewport списка на весь экран по вертикали: строки уходят под статус-бар
   // и прозрачную шапку, а не обрываются на верхней рамке контентной колонки.
-  const listBleedStyle = { marginTop: -shell.paddingTop };
+  //
+  // marginTop живёт на обёртке, а не на самом списке (как listPane в «Чатах»):
+  // FlashList 1.7.3 не пробрасывает style в ScrollView вообще, поэтому
+  // marginTop на списке молча игнорировался — на телефоне над лентой
+  // оставалась чёрная полоса высотой в отступ safe-area (на ПК отступ мал и
+  // полоса была незаметна). Обёртка с flex: 1 тянет viewport до края экрана.
+  const listBleedStyle = { flex: 1, marginTop: -shell.paddingTop, backgroundColor: 'transparent' };
+
+  /**
+   * Pull-to-refresh без системного спиннера: сам жест остаётся сильным свайпом
+   * сверху вниз, но индикатор RefreshControl прозрачный, а крутится фирменная
+   * Lottie поверх списка под шапкой (индикатор в JSX ниже). progressViewOffset
+   * выставляет невидимый индикатор ниже прозрачной шапки.
+   */
+  const refreshControl = (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={() => void onRefresh()}
+      progressViewOffset={headerHeight + shell.paddingTop}
+      tintColor="transparent"
+      titleColor="transparent"
+      colors={['transparent']}
+      progressBackgroundColor="transparent"
+    />
+  );
 
   // Баннеры живут в списке (ListHeaderComponent), а не над ним: так список
   // занимает всю высоту и уезжает под прозрачную шапку вместе с ними.
@@ -959,29 +1068,41 @@ function FeedScreen() {
             высоту, а его контент начинается с отступа на высоту шапки, поэтому
             строки уезжают ПОД шапку при скролле, как в «Чатах». */}
         <Animated.View
-          style={[styles.headerOverlay, autoHideHeader.animatedStyle]}
+          style={[
+            styles.headerOverlay,
+            // Оверлей продолжается в safe-area (прозрачный фон ничего не
+            // перекрывает), а контент шапки остаётся на прежнем месте:
+            // отрицательный top компенсирован paddingTop.
+            { top: -shell.paddingTop, paddingTop: shell.paddingTop },
+            autoHideHeader.animatedStyle,
+          ]}
           pointerEvents={autoHideHeader.hidden ? 'none' : 'auto'}
-          onLayout={(e) => {
-            const h = e.nativeEvent.layout.height;
-            setHeaderHeight((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
-          }}
         >
-          <FeedHeader
-            search={search}
-            onSearchChange={setSearch}
-            onSearchClear={clearSearch}
-            onSearchSubmit={rememberSearch}
-            onSearchFocus={() => setSearchFocused(true)}
-            onSearchBlur={() => setSearchFocused(false)}
-            refreshing={refreshing}
-            onRefresh={() => void onRefresh()}
-            prefsCount={prefsCount}
-            onOpenPrefs={() => setManageOpen(true)}
-            username={myUsername}
-            avatar={me?.avatar ?? null}
-            onOpenProfile={openProfile}
-            wide={wide}
-          />
+          {/* Меряем именно шапку без safe-area: headerHeight — видимая высота,
+              от неё считаются отступ списка и позиция индикатора обновления. */}
+          <View
+            onLayout={(e) => {
+              const h = e.nativeEvent.layout.height;
+              setHeaderHeight((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
+            }}
+          >
+            <FeedHeader
+              search={search}
+              onSearchChange={setSearch}
+              onSearchClear={clearSearch}
+              onSearchSubmit={rememberSearch}
+              onSearchFocus={() => setSearchFocused(true)}
+              onSearchBlur={() => setSearchFocused(false)}
+              refreshing={refreshing}
+              onRefresh={() => void onRefresh()}
+              prefsCount={prefsCount}
+              onOpenPrefs={() => setManageOpen(true)}
+              username={myUsername}
+              avatar={me?.avatar ?? null}
+              onOpenProfile={openProfile}
+              wide={wide}
+            />
+          </View>
         </Animated.View>
 
         {searchActive ? (
@@ -998,75 +1119,96 @@ function FeedScreen() {
         ) : columns > 1 ? (
           // ПК: masonry в 2–3 колонки, чтобы карточки разной высоты не оставляли
           // дыр под короткими постами, а ширина панели распределялась целиком.
-          <MasonryFlashList
-            ref={masonryListRef}
-            key={`feed-masonry-${columns}`}
-            style={listBleedStyle}
-            data={visiblePosts}
-            renderItem={renderMasonryPost}
-            numColumns={columns}
-            keyExtractor={keyPost}
-            getItemType={getItemType}
-            estimatedItemSize={LIST_ESTIMATED_ROW}
-            // Раскладываем следующий пост в самую короткую колонку по оценке
-            // высоты: при простом круге одна колонка уезжает по высоте далеко
-            // вперёд из-за медиа-карточек, и низ страницы выглядит пустым.
-            // optimizeItemArrangement требует overrideItemLayout (FlashList
-            // бросает InvariantViolation и весь экран падал в error boundary):
-            // оценка высоты по типу поста, по одной колонке на элемент.
-            optimizeItemArrangement
-            overrideItemLayout={(layout, post: FeedPost) => {
-              layout.span = 1;
-              layout.size = post.media ? MEDIA_ESTIMATED_ROW : LIST_ESTIMATED_ROW;
-            }}
-            onEndReached={loadMore}
-            onEndReachedThreshold={END_REACHED_THRESHOLD}
-            // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
-            onScroll={handleListScroll}
-            scrollEventThrottle={32}
-            onScrollToIndexFailed={onScrollToIndexFailed}
-            viewabilityConfig={viewabilityConfig}
-            onViewableItemsChanged={onViewableItemsChanged}
-            onRefresh={onRefresh}
-            refreshing={refreshing}
-            progressViewOffset={headerHeight + shell.paddingTop}
-            ListHeaderComponent={listBanners}
-            ListEmptyComponent={empty}
-            ListFooterComponent={visiblePosts.length ? footer : null}
-            contentContainerStyle={listContentStyle}
-            showsVerticalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-          />
+          <View style={listBleedStyle}>
+            <MasonryFlashList
+              ref={masonryListRef}
+              key={`feed-masonry-${columns}`}
+              data={visiblePosts}
+              renderItem={renderMasonryPost}
+              numColumns={columns}
+              keyExtractor={keyPost}
+              getItemType={getItemType}
+              estimatedItemSize={LIST_ESTIMATED_ROW}
+              // Раскладываем следующий пост в самую короткую колонку по оценке
+              // высоты: при простом круге одна колонка уезжает по высоте далеко
+              // вперёд из-за медиа-карточек, и низ страницы выглядит пустым.
+              // optimizeItemArrangement требует overrideItemLayout (FlashList
+              // бросает InvariantViolation и весь экран падал в error boundary):
+              // оценка высоты по типу поста, по одной колонке на элемент.
+              optimizeItemArrangement
+              overrideItemLayout={(layout, post: FeedPost) => {
+                layout.span = 1;
+                layout.size = post.media ? MEDIA_ESTIMATED_ROW : LIST_ESTIMATED_ROW;
+              }}
+              onEndReached={loadMore}
+              onEndReachedThreshold={END_REACHED_THRESHOLD}
+              // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
+              onScroll={handleListScroll}
+              scrollEventThrottle={32}
+              onScrollToIndexFailed={onScrollToIndexFailed}
+              viewabilityConfig={viewabilityConfig}
+              onViewableItemsChanged={onViewableItemsChanged}
+              onRefresh={onRefresh}
+              refreshing={refreshing}
+              // Явный прозрачный индикатор: жест остаётся, спиннер рисует Lottie.
+              refreshControl={refreshControl}
+              progressViewOffset={headerHeight + shell.paddingTop}
+              // Список сам добирает место до края экрана: safe-area не должна
+              // добавлять собственный верхний инсет (чёрная полоса над лентой).
+              contentInsetAdjustmentBehavior="never"
+              automaticallyAdjustContentInsets={false}
+              ListHeaderComponent={listBanners}
+              ListEmptyComponent={empty}
+              ListFooterComponent={visiblePosts.length ? footer : null}
+              contentContainerStyle={listContentStyle}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+            />
+          </View>
         ) : (
-          <FlashList
-            ref={listRef}
-            key="feed-list"
-            style={listBleedStyle}
-            data={visiblePosts}
-            renderItem={renderPost}
-            keyExtractor={keyPost}
-            getItemType={getItemType}
-            estimatedItemSize={LIST_ESTIMATED_ROW}
-            onEndReached={loadMore}
-            onEndReachedThreshold={END_REACHED_THRESHOLD}
-            // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
-            onScroll={handleListScroll}
-            scrollEventThrottle={32}
-            onScrollToIndexFailed={onScrollToIndexFailed}
-            viewabilityConfig={viewabilityConfig}
-            onViewableItemsChanged={onViewableItemsChanged}
-            onRefresh={onRefresh}
-            refreshing={refreshing}
-            // Спиннер pull-to-refresh не прячется за прозрачной шапкой.
-            progressViewOffset={headerHeight + shell.paddingTop}
-            ListHeaderComponent={listBanners}
-            ListEmptyComponent={empty}
-            ListFooterComponent={visiblePosts.length ? footer : null}
-            contentContainerStyle={listContentStyle}
-            showsVerticalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-          />
+          <View style={listBleedStyle}>
+            <FlashList
+              ref={listRef}
+              key="feed-list"
+              data={visiblePosts}
+              renderItem={renderPost}
+              keyExtractor={keyPost}
+              getItemType={getItemType}
+              estimatedItemSize={LIST_ESTIMATED_ROW}
+              onEndReached={loadMore}
+              onEndReachedThreshold={END_REACHED_THRESHOLD}
+              // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
+              onScroll={handleListScroll}
+              scrollEventThrottle={32}
+              onScrollToIndexFailed={onScrollToIndexFailed}
+              viewabilityConfig={viewabilityConfig}
+              onViewableItemsChanged={onViewableItemsChanged}
+              onRefresh={onRefresh}
+              refreshing={refreshing}
+              // Явный прозрачный индикатор: жест остаётся, спиннер рисует Lottie.
+              refreshControl={refreshControl}
+              progressViewOffset={headerHeight + shell.paddingTop}
+              // Список сам добирает место до края экрана: safe-area не должна
+              // добавлять собственный верхний инсет (чёрная полоса над лентой).
+              contentInsetAdjustmentBehavior="never"
+              automaticallyAdjustContentInsets={false}
+              ListHeaderComponent={listBanners}
+              ListEmptyComponent={empty}
+              ListFooterComponent={visiblePosts.length ? footer : null}
+              contentContainerStyle={listContentStyle}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+            />
+          </View>
         )}
+        {/* Индикатор ручного обновления: системный спиннер прозрачный, здесь
+            играет фирменная Lottie под шапкой (на web это единственный
+            индикатор, на native дублирует невидимый RefreshControl). */}
+        {refreshing ? (
+          <View pointerEvents="none" style={[styles.refreshOverlay, { top: headerHeight + 8 }]}>
+            <LottieLoader size={44} play={focused} />
+          </View>
+        ) : null}
         <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
       </View>
 
@@ -1189,6 +1331,8 @@ const styles = StyleSheet.create({
   column: { flex: 1, minWidth: 0 },
   // Прозрачная шапка: без фоновой полосы и скрима, список виден под ней.
   headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20, backgroundColor: 'transparent' },
+  // Индикатор ручного обновления под шапкой: Lottie вместо системного спиннера.
+  refreshOverlay: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 19 },
   filterBanner: {
     flexDirection: 'row',
     alignItems: 'center',

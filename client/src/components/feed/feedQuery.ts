@@ -19,30 +19,18 @@ export const FEED_QUERY_KEY = ['feed'] as const;
  * Окно свежести ленты (щедрое: 10 минут).
  *
  * Политика загрузки сознательно «липкая»: открытие ленты и возврат на неё НЕ
- * ходят в сеть и НЕ меняют список — react-query считает кэш свежим всё окно,
- * а экран дополнительно ставит refetchOnMount=false при наличии данных.
- * Свежие посты в ленту приносят только фоновая загрузка при старте приложения
- * (prefetchFeedFirstPage) и явное обновление пользователем (pull-to-refresh /
- * кнопка в шапке, см. mergeFeedFirstPage). Окно нужно, чтобы дедуплицировать
- * именно стартовый prefetch, а не чтобы «обновлять при открытии».
+ * ходят в сеть и НЕ меняют список. Свежие посты в ленту приносят только
+ * стартовая загрузка при запуске приложения (prefetchFeedFirstPage) и явное
+ * обновление пользователем (pull-to-refresh / кнопка в шапке, см.
+ * mergeFeedFirstPage). Окно больше не гейтит стартовую загрузку (она всегда
+ * одна на запуск) — оно оставляет экран спокойным между явными обновлениями.
  */
 export const FEED_STALE_MS = 10 * 60_000;
 
-/** Размер первой страницы фоновой загрузки и первого fetch экрана: 5 постов
- *  достаточно для первого кадра, остальные страницы идут серверным размером. */
-export const FEED_FIRST_PAGE_LIMIT = 5;
-
-/**
- * Пора ли делать фоновую загрузку первой страницы: ни один fetch не в полёте
- * (иначе он и принесёт свежее) и данные старше окна свежести (или их нет).
- * Живое состояние запроса, а не снимок из рендера: fetch мог стартовать в
- * этом же кадре до нашего вызова.
- */
-export function feedRefreshDue(qc: QueryClient, now = Date.now()): boolean {
-  const state = qc.getQueryState(FEED_QUERY_KEY);
-  if (state?.fetchStatus === 'fetching') return false;
-  return now - (state?.dataUpdatedAt ?? 0) >= FEED_STALE_MS;
-}
+/** Размер первой страницы стартовой загрузки и первого fetch экрана: 5–7
+ *  постов хватает для первого кадра, остальные страницы идут серверным
+ *  размером. */
+export const FEED_FIRST_PAGE_LIMIT = 7;
 
 /**
  * Идёт ли путь до шлюза через LoRa (та же проверка, что в meshHttp и на
@@ -75,17 +63,33 @@ export function feedNextPageParam(
   return next && next !== lastPageParam ? next : undefined;
 }
 
-let feedPrefetchInFlight: Promise<void> | null = null;
+let feedLaunchFetch: Promise<void> | null = null;
+let feedLaunchFetchSettled = false;
 
 /**
- * Фоновая загрузка первых постов ленты после входа в приложение.
+ * Стартовая загрузка ленты ещё идёт. Экран ленты ждёт её перед восстановлением
+ * места чтения: ответ может вставить новые посты сверху и сдвинуть список.
+ */
+export function isFeedLaunchFetchPending(): boolean {
+  return feedLaunchFetch !== null && !feedLaunchFetchSettled;
+}
+
+/**
+ * Стартовая загрузка первых постов ленты: один раз за запуск приложения.
  *
- * Кладет первую страницу (FEED_FIRST_PAGE_LIMIT постов) в бесконечный кэш
- * FEED_QUERY_KEY до открытия экрана: /feed затем рендерится мгновенно, без
- * скелетона и сетевого ожидания. Дедупликация: один запуск за сессию
- * (модульный флаг), пропуск при свежем кэше или идущем fetch (feedRefreshDue).
- * LoRa-путь пропускается (страница по LoRa не ходит — см. meshHttp), офлайн
- * без модуля — тоже просто пропускаем тихо: снимок в syncKv покажет экран.
+ * Вызывается из RootLayout сразу после восстановления сессии, ещё пока виден
+ * экран загрузки: /feed затем открывается мгновенно, без скелетона и сетевого
+ * ожидания. Особенности:
+ *  - дедупликация и «готово» — один модульный промис: повторные вызовы
+ *    (отложенные задачи, монтирование чатов) не ходят в сеть второй раз;
+ *  - всегда ровно один fetch за запуск, даже если снимок в syncKv свежий:
+ *    пользователь должен увидеть новые посты при каждом запуске. Поэтому
+ *    при уже загруженном кэше страница не заменяет его, а сливается через
+ *    mergeFeedFirstPage (новые посты встают в начало, страницы и курсор
+ *    сохраняются); на пустом кэше это обычный первый fetch бесконечного
+ *    запроса, к которому присоединится открытый экран;
+ *  - LoRa-путь пропускается (страница по LoRa не ходит — см. meshHttp);
+ *    офлайн без модуля тоже просто пропускаем тихо: снимок покажет экран.
  * Ошибки глотаются молча: экран сам покажет снимок или баннер с повтором.
  */
 export function prefetchFeedFirstPage(
@@ -93,27 +97,38 @@ export function prefetchFeedFirstPage(
   opts?: { transportOnline?: boolean },
 ): Promise<void> {
   if (opts?.transportOnline === false && feedPathUsesLora()) return Promise.resolve();
-  if (feedPrefetchInFlight) return feedPrefetchInFlight;
-  if (!feedRefreshDue(qc)) return Promise.resolve();
+  if (feedLaunchFetch) return feedLaunchFetch;
   const run = (async (): Promise<void> => {
     try {
-      await qc.prefetchInfiniteQuery({
-        queryKey: FEED_QUERY_KEY,
-        queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
-        initialPageParam: '',
-        getNextPageParam: feedNextPageParam,
-        staleTime: FEED_STALE_MS,
-      });
-      const data = qc.getQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY);
-      if (data?.pages[0]) saveFeedPage(data.pages[0]);
+      if (!qc.getQueryData(FEED_QUERY_KEY)) {
+        // Первый запуск без снимка: обычный fetch бесконечного запроса. Экран,
+        // открытый в этот момент, присоединится к тому же запросу, а не
+        // запустит второй.
+        await qc.fetchInfiniteQuery({
+          queryKey: FEED_QUERY_KEY,
+          queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
+          initialPageParam: '',
+          getNextPageParam: feedNextPageParam,
+          staleTime: FEED_STALE_MS,
+          // Как и у экрана: страница живёт весь запуск и не выбрасывается.
+          gcTime: Infinity,
+        });
+        const data = qc.getQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY);
+        if (data?.pages[0]) saveFeedPage(data.pages[0]);
+      } else {
+        // Данные уже есть (снимок прошлого запуска или кэш): всегда тянем
+        // свежую первую страницу и сливаем её - новые посты встают в начало,
+        // страницы и курсор сохраняются.
+        const fresh = await fetchFeedPage('');
+        mergeFeedFirstPage(qc, fresh);
+      }
     } catch {
-      /* фоновая загрузка не критична: экран покажет снимок или ошибку с retry */
+      /* стартовая загрузка не критична: экран покажет снимок или ошибку с retry */
+    } finally {
+      feedLaunchFetchSettled = true;
     }
   })();
-  feedPrefetchInFlight = run;
-  void run.finally(() => {
-    if (feedPrefetchInFlight === run) feedPrefetchInFlight = null;
-  });
+  feedLaunchFetch = run;
   return run;
 }
 

@@ -14,7 +14,6 @@ import {
   Image,
   Linking,
   Pressable,
-  RefreshControl,
   StyleSheet,
   Text,
   View,
@@ -30,6 +29,7 @@ import { getCachedMediaUri, loadMediaUri } from '../chat/mediaCache';
 import { isAutoLoadAllowed, useDataSaverActive } from '../../data/dataSaver';
 import { toggleVoice, useVoiceState } from '../chat/voicePlayback';
 import { LottieLoader } from '../lottie/LottieLoader';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../lottie/LottieRefreshControl';
 
 /** Псевдо-ViewMessage из элемента «Общих медиа»: хватает полям openMessageFile/voicePlayback. */
 export function mediaItemToViewMessage(item: ChatMediaItem): ViewMessage {
@@ -385,6 +385,7 @@ export function ChatMediaList({
 
   return (
     <>
+      <View style={{ flex: 1 }}>
       <FlatList
         key={`${kind}-${kind === 'media' ? 'grid' : 'list'}`}
         data={items}
@@ -396,7 +397,7 @@ export function ChatMediaList({
         showsVerticalScrollIndicator={false}
         onEndReached={onEndReached}
         onEndReachedThreshold={0.4}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} colors={[theme.accent]} />}
+        refreshControl={<LottieRefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
         ListFooterComponent={
           loadingMore ? (
             <View style={styles.footer}>
@@ -407,6 +408,8 @@ export function ChatMediaList({
           ) : null
         }
       />
+      <RefreshLottieOverlay visible={refreshing} top={4} />
+      </View>
       {kind === 'media' ? (
         <MediaLightbox items={lightboxItems} index={viewerIndex != null && viewerIndex >= 0 ? viewerIndex : null} onClose={() => setViewerId(null)} />
       ) : null}

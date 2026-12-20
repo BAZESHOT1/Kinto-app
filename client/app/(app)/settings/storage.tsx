@@ -13,10 +13,11 @@
  * Очистка — только для кэшей (медиа/голос/аватарки/стикеры): сообщения и данные аккаунта не трогаем.
  */
 import React from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../../src/theme/useTheme';
 import { SkeletonBlock } from '../../../src/components/skeletons/Skeleton';
+import { LottieLoader } from '../../../src/components/lottie/LottieLoader';
 import {
   GlassCard,
   SettingsPage,
@@ -549,7 +550,7 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
                 ]}
               >
                 {cleanupBusy ? (
-                  <ActivityIndicator size="small" color={theme.accent} />
+                  <LottieLoader size={20} />
                 ) : (
                   <Ionicons name="trash-outline" size={15} color={theme.accent} />
                 )}

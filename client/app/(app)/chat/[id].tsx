@@ -6,7 +6,6 @@ import { syncKv } from '../../../src/storage/kv';
 import { recordChatReveal } from '../../../src/perf/metrics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
   Image,
   Animated,
@@ -5854,7 +5853,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
         {seeking ? (
           <View style={[styles.seekPill, { backgroundColor: theme.surfaceElevated, borderColor: theme.accent }]} accessibilityLabel="Переход к сообщению">
-            <ActivityIndicator size="small" color={theme.accent} />
+            <LottieLoader size={20} />
             <Text style={{ color: theme.textPrimary, fontSize: 12.5, fontWeight: '600' }}>Переход к сообщению…</Text>
           </View>
         ) : null}

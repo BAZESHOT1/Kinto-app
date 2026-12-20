@@ -14,7 +14,7 @@
  * боковую панель категорий и сетки, мобильная остаётся одной колонкой.
  */
 import React from 'react';
-import { Animated, Pressable, RefreshControl, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { Animated, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
@@ -31,6 +31,7 @@ import { EmptyState } from '../../src/components/EmptyState';
 import { Avatar } from '../../src/components/Avatar';
 import { AppIcon } from '../../src/components/mini/AppIcon';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../../src/components/lottie/LottieRefreshControl';
 import {
   AppRow,
   FilterChip,
@@ -348,7 +349,7 @@ function MiniScreen() {
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
         scrollEventThrottle={32}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} progressViewOffset={headerH + shell.paddingTop} tintColor={theme.accent} colors={[theme.accent]} progressBackgroundColor={theme.surface} />}
+        refreshControl={<LottieRefreshControl refreshing={refreshing} onRefresh={onRefresh} progressViewOffset={headerH + shell.paddingTop} />}
       >
         <View style={{ width: '100%', maxWidth: wide ? 1180 : undefined, alignSelf: 'center', gap: 16 }}>
 
@@ -502,6 +503,7 @@ function MiniScreen() {
           )}
         </View>
       </ScrollView>
+      <RefreshLottieOverlay visible={refreshing} top={headerH + shell.paddingTop + 6} />
       <MiniDetailSheet app={detail} onClose={() => setDetail(null)} onLaunch={(a) => { setDetail(null); open(a); }} />
       {section ? (
         <SectionSheet

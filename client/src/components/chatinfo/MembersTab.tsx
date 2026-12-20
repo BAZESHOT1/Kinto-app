@@ -9,6 +9,7 @@ import { GlassCard } from '../profile/Glass';
 import { SettingsConfirm, SettingsModal } from '../settings/SettingsWidgets';
 import { Btn } from '../Btn';
 import { ROLE_LABEL } from './ManageTypes';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../lottie/LottieRefreshControl';
 
 export interface ChatMemberRow {
   userId: string;
@@ -311,9 +312,11 @@ export function MembersTab({
             estimatedItemSize={MEMBER_ROW_H}
             nestedScrollEnabled
             showsVerticalScrollIndicator={false}
-            onRefresh={onRefresh ? handleRefresh : undefined}
-            refreshing={onRefresh ? refreshing : undefined}
+            refreshControl={
+              onRefresh ? <LottieRefreshControl refreshing={refreshing} onRefresh={handleRefresh} /> : undefined
+            }
           />
+          {onRefresh ? <RefreshLottieOverlay visible={refreshing} top={2} /> : null}
         </View>
       )}
 

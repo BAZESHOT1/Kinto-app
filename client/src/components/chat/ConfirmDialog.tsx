@@ -3,13 +3,14 @@
  * Не блокирует интерфейс дольше, чем нужно; закрывается по фону и Esc на web.
  */
 import React from 'react';
-import { ActivityIndicator, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MotiView } from 'moti';
 import { useTheme } from '../../theme/useTheme';
 import { useReducedMotion } from '../useReducedMotion';
 import { motion } from '../../theme/motion';
 import { usePerfReduced } from '../../theme/perf';
+import { LottieLoader } from '../lottie/LottieLoader';
 
 export function ConfirmDialog({
   visible,
@@ -96,7 +97,7 @@ export function ConfirmDialog({
               ]}
             >
               {busy ? (
-                <ActivityIndicator color="#fff" size="small" />
+                <LottieLoader size={20} color="#fff" mutedColor="rgba(255,255,255,0.55)" />
               ) : (
                 <Text style={{ color: '#fff', fontWeight: '800', fontSize: 14 }}>{confirmLabel}</Text>
               )}

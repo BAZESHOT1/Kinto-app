@@ -57,6 +57,7 @@ import { Glass, GLASS_FILL_BUTTON, GLASS_FILL_DOCK } from '../../src/components/
 import { EmptyState } from '../../src/components/EmptyState';
 import { SkeletonChatList } from '../../src/components/skeletons/Skeleton';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
+import { LottieRefreshControl, RefreshLottieOverlay } from '../../src/components/lottie/LottieRefreshControl';
 import { HeaderCreateMenu } from '../../src/components/HeaderCreateMenu';
 import { ModuleStatusPill } from '../../src/components/ModuleStatusPill';
 import { ConnectionIndicator, useConnectionPhase } from '../../src/components/ConnectionStatus';
@@ -3380,10 +3381,16 @@ export function ChatsList() {
             onEndReached={() => setChatPage((n) => n + 30)}
             onEndReachedThreshold={0.6}
             keyboardShouldPersistTaps="handled"
-            onRefresh={() => void refreshAll()}
-            refreshing={refreshing}
-            // Спиннер pull-to-refresh — ниже прозрачной шапки, а не под ней.
-            progressViewOffset={topChromeH + shell.paddingTop}
+            // Жест обновления остаётся нативным, но индикатор - фирменный Lottie
+            // поверх списка (RefreshLottieOverlay ниже): системный спиннер прозрачный.
+            refreshControl={
+              <LottieRefreshControl
+                refreshing={refreshing}
+                onRefresh={() => void refreshAll()}
+                // Спиннер pull-to-refresh — ниже прозрачной шапки, а не под ней.
+                progressViewOffset={topChromeH + shell.paddingTop}
+              />
+            }
             onScrollBeginDrag={() => {
               if (!swipingRef.current) setOpenRowId(null);
             }}
@@ -3428,7 +3435,7 @@ export function ChatsList() {
           />
         </View>
       )}
-
+      <RefreshLottieOverlay visible={refreshing} top={topChromeH + shell.paddingTop + 6} />
 
       {/* Поиск поверх списка чатов: история и результаты. Под входом подложки
           нет — только прозрачный слой, который на мобильной по тапу прячет
