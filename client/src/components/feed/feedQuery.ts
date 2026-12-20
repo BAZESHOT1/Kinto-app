@@ -10,7 +10,7 @@
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import { getMeshLinkState } from '../../call/meshLinkState';
-import { saveFeedPage } from './feedCache';
+import { getCachedFeedSnapshot, saveFeedSnapshot } from './feedCache';
 import { normalizeFeedPage, type FeedChannel, type FeedPage, type FeedReaction } from './feedTypes';
 
 export const FEED_QUERY_KEY = ['feed'] as const;
@@ -83,11 +83,10 @@ export function isFeedLaunchFetchPending(): boolean {
  *  - дедупликация и «готово» — один модульный промис: повторные вызовы
  *    (отложенные задачи, монтирование чатов) не ходят в сеть второй раз;
  *  - всегда ровно один fetch за запуск, даже если снимок в syncKv свежий:
- *    пользователь должен увидеть новые посты при каждом запуске. Поэтому
- *    при уже загруженном кэше страница не заменяет его, а сливается через
- *    mergeFeedFirstPage (новые посты встают в начало, страницы и курсор
- *    сохраняются); на пустом кэше это обычный первый fetch бесконечного
- *    запроса, к которому присоединится открытый экран;
+ *    пользователь должен увидеть новые посты при каждом запуске. Снимок
+ *    прошлого запуска сначала поднимается в кэш, а свежая страница сливается
+ *    через mergeFeedFirstPage (новые посты встают в начало, страницы и курсор
+ *    сохраняются) — офлайн-запас из нескольких страниц не теряется;
  *  - LoRa-путь пропускается (страница по LoRa не ходит — см. meshHttp);
  *    офлайн без модуля тоже просто пропускаем тихо: снимок покажет экран.
  * Ошибки глотаются молча: экран сам покажет снимок или баннер с повтором.
@@ -101,27 +100,23 @@ export function prefetchFeedFirstPage(
   const run = (async (): Promise<void> => {
     try {
       if (!qc.getQueryData(FEED_QUERY_KEY)) {
-        // Первый запуск без снимка: обычный fetch бесконечного запроса. Экран,
-        // открытый в этот момент, присоединится к тому же запросу, а не
-        // запустит второй.
-        await qc.fetchInfiniteQuery({
-          queryKey: FEED_QUERY_KEY,
-          queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
-          initialPageParam: '',
-          getNextPageParam: feedNextPageParam,
-          staleTime: FEED_STALE_MS,
-          // Как и у экрана: страница живёт весь запуск и не выбрасывается.
-          gcTime: Infinity,
-        });
-        const data = qc.getQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY);
-        if (data?.pages[0]) saveFeedPage(data.pages[0]);
-      } else {
-        // Данные уже есть (снимок прошлого запуска или кэш): всегда тянем
-        // свежую первую страницу и сливаем её - новые посты встают в начало,
-        // страницы и курсор сохраняются.
-        const fresh = await fetchFeedPage('');
-        mergeFeedFirstPage(qc, fresh);
+        // Снимок прошлого запуска сразу в кэш: свежая страница сольётся с
+        // офлайн-запасом, а не заменит его одной страницей. updatedAt: 0 -
+        // снимок сам по себе не «живой ответ» и не включает фильтр
+        // просмотренного до успешной сети.
+        const cached = getCachedFeedSnapshot();
+        if (cached) {
+          qc.setQueryData(
+            FEED_QUERY_KEY,
+            { pages: cached.pages, pageParams: cached.pageParams },
+            { updatedAt: 0 },
+          );
+        }
       }
+      // Всегда тянем свежую первую страницу и сливаем её: новые посты встают
+      // в начало, страницы и курсор сохраняются.
+      const fresh = await fetchFeedPage('');
+      mergeFeedFirstPage(qc, fresh);
     } catch {
       /* стартовая загрузка не критична: экран покажет снимок или ошибку с retry */
     } finally {
@@ -198,8 +193,8 @@ export function patchFeedViews(qc: QueryClient, postId: string, views: number): 
  * в кэше) встают в начало первой страницы, а уже знакомые посты первой
  * страницы получают свежие объекты (счётчики/реакции) на своих местах.
  * Форма InfiniteData сохраняется: её читает экран ленты и FeedComments.
- * Снимок первой страницы в syncKv обновляется сразу — холодное открытие
- * покажет уже смерженное состояние.
+ * Снимок в syncKv обновляется сразу и целиком — холодное открытие покажет
+ * уже смерженное состояние со всеми страницами.
  *
  * Свежая страница должна быть уже нормализована (normalizeFeedPage).
  */
@@ -224,7 +219,12 @@ export function mergeFeedFirstPage(qc: QueryClient, page: FeedPage): void {
     mergedFirst = merged;
     return { ...old, pages: [merged, ...rest] };
   });
-  if (mergedFirst) saveFeedPage(mergedFirst);
+  // Снимок для офлайна обновляется сразу и целиком (все страницы, не только
+  // первая): холодное открытие покажет уже смерженное состояние.
+  if (mergedFirst) {
+    const next = qc.getQueryData<FeedPages>(FEED_QUERY_KEY);
+    if (next) saveFeedSnapshot(next);
+  }
 }
 
 /**

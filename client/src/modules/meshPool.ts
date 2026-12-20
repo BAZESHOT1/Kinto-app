@@ -28,7 +28,14 @@ export type ModuleKind = 'own' | 'granted' | 'public';
 export { DEFAULT_SWITCH_HYSTERESIS, isBetterModule, MODULE_SCORE_WEIGHTS, scoreModule } from './meshScore';
 export type { ModuleScoreInput, ModuleScoreKind } from './meshScore';
 /** limit 0 — сколько поддерживает телефон. */
-export interface PoolSettings { mode: PoolMode; limit: number; selected: string[]; reconnect: boolean }
+export interface PoolSettings {
+  mode: PoolMode;
+  limit: number;
+  selected: string[];
+  reconnect: boolean;
+  /** mod6 устройств, которые не подключаются автоматически: шлюз, ретранслятор, любой модуль. */
+  disabled: string[];
+}
 export interface PoolLink { id: string; mod6: string; kind: ModuleKind; transport: ModuleConnection; info: ModuleInfo }
 export interface NearbyModule extends ScannedModuleInfo { mod6: string; kind: ModuleKind | 'private' | 'free' }
 
@@ -37,7 +44,7 @@ const KEY = 'kl:mesh-pool';
 const PLATFORM_MAX = 5;
 const WEIGHT: Record<ModuleKind, number> = { own: 3, granted: 2, public: 1 };
 
-let settings: PoolSettings = { mode: 'auto', limit: 3, selected: [], reconnect: true };
+let settings: PoolSettings = { mode: 'auto', limit: 3, selected: [], reconnect: true, disabled: [] };
 let links: PoolLink[] = [];
 let nearby: NearbyModule[] = [];
 let snapshot = { settings, links, nearby };
@@ -73,7 +80,13 @@ export function useMeshPool() {
 export const poolReady: Promise<void> = (async () => {
   try {
     const raw = JSON.parse(String((await kv.get(KEY)) ?? 'null')) as Partial<PoolSettings> | null;
-    if (raw) settings = { ...settings, ...raw };
+    if (raw) {
+      settings = { ...settings, ...raw };
+      // Старые сохранённые настройки не знали об исключениях: пустой список.
+      settings.disabled = Array.isArray(settings.disabled)
+        ? settings.disabled.filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase())
+        : [];
+    }
   } catch {
     /* настройки по умолчанию */
   }
@@ -85,6 +98,23 @@ export function setPoolSettings(patch: Partial<PoolSettings>): void {
   void kv.set(KEY, JSON.stringify(settings));
   if (settings.mode === 'manual') void closePool();
   changed();
+}
+
+/** Исключить устройство из автоподключения или вернуть его обратно. */
+export function setDeviceDisabled(mod6: string, disabled: boolean): void {
+  const id = mod6.toLowerCase();
+  const next = new Set(settings.disabled);
+  if (disabled) next.add(id);
+  else {
+    next.delete(id);
+    // Вернули в автоподключение - больше не ждём десятиминутную паузу после ручного отключения.
+    retryAt.delete(id);
+  }
+  setPoolSettings({
+    disabled: [...next],
+    // Исключённое устройство не остаётся «выбранным»: два списка не должны противоречить друг другу.
+    selected: disabled ? settings.selected.filter((x) => x !== id) : settings.selected,
+  });
 }
 
 /** Чей модуль и можно ли к нему подключаться. */
@@ -201,6 +231,8 @@ export function autoCandidates(list: NearbyModule[], exclude: Set<string> = new 
   return list
     .filter((d): d is NearbyModule & { kind: ModuleKind } => d.kind in WEIGHT)
     .filter((d) => settings.mode === 'auto' || (settings.mode === 'selected' && settings.selected.includes(d.mod6)))
+    // Исключённое пользователем устройство не подключаем автоматически ни в одном режиме.
+    .filter((d) => !settings.disabled.includes(d.mod6))
     .filter((d) => !exclude.has(d.mod6) && (d.kind === 'own' || !d.adv || d.adv.free > 0))
     .filter((d) => (retryAt.get(d.mod6)?.at ?? 0) <= Date.now())
     .map((d) => ({ d, score: scoreModule({ kind: d.kind, rssi: d.rssi }) }))
@@ -292,7 +324,7 @@ function drop(id: string): PoolLink | null {
  */
 export function takeBest(needGateway: boolean, opts: TakeBestOptions = {}): PoolLink | null {
   const best = links
-    .filter((l) => l.transport.isOpen && (!needGateway || linkSeesGateway(l.info)))
+    .filter((l) => l.transport.isOpen && !settings.disabled.includes(l.mod6) && (!needGateway || linkSeesGateway(l.info)))
     .map((link) => ({ link, score: scoreLink(link, opts) }))
     .sort((a, b) => b.score - a.score)[0];
   if (!best) return null;

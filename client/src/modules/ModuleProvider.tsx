@@ -321,8 +321,10 @@ export function ModuleProvider({ children }: { children: React.ReactNode }) {
         v1UnsubRef.current = null;
         unsubDisconnectRef.current?.();
         unsubDisconnectRef.current = null;
-        // Прежний рабочий модуль не отключаем: он остаётся запасным.
-        if (Platform.OS !== 'web' && previous.isOpen && previousInfo && getPool().settings.mode !== 'manual') {
+        // Прежний рабочий модуль не отключаем: он остаётся запасным. Исключённый
+        // пользователем из автоподключения закрываем, чтобы он не занимал соединение.
+        const prevMod6 = previousInfo ? String(previousInfo.bleMod6 ?? previousInfo.hardwareId.slice(-6)).toLowerCase() : '';
+        if (Platform.OS !== 'web' && previous.isOpen && previousInfo && getPool().settings.mode !== 'manual' && !getPool().settings.disabled.includes(prevMod6)) {
           addLink(previous, previousInfo, kindOf(previousInfo));
         } else {
           await previous.close().catch(() => undefined);

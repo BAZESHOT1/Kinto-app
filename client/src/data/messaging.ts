@@ -996,7 +996,10 @@ export async function scheduleMessage(
 
 /** Свои отложенные сообщения чата с сервера, расшифрованные в пузыри (для сверки при входе в чат). */
 export async function loadScheduledMessages(chat: Chat, myUsername: string): Promise<ViewMessage[]> {
-  const rows = await scheduledRequest<ScheduledServerRow[]>(`/v1/chats/${chat.id}/scheduled`);
+  const all = await scheduledRequest<ScheduledServerRow[]>(`/v1/chats/${chat.id}/scheduled`);
+  // В канале владелец/админ получает все отложенные строки (инструменты автора).
+  // В ленте сообщений показываем только свои: чужие пузыри нельзя выдавать за mine.
+  const rows = all.filter((r) => !r.senderUsername || r.senderUsername === myUsername);
   if (!rows.length) return [];
   const envs: Envelope[] = rows.map((r) => ({
     id: `sched:${r.id}`,
@@ -1042,6 +1045,24 @@ export async function loadScheduledMessages(chat: Chat, myUsername: string): Pro
 
 export async function cancelScheduledMessage(scheduledId: string): Promise<void> {
   await scheduledRequest<{ ok: true }>(`/v1/scheduled/${encodeURIComponent(scheduledId)}`, { method: 'DELETE' });
+}
+
+/**
+ * Отложенные публикации чата для экрана управления. В канале владелец и
+ * администратор получают все pending-строки (Hub решает по роли), остальные —
+ * только свои. Контент остаётся зашифрованным: показываем вид, время и автора.
+ */
+export async function listScheduledPosts(chatId: string): Promise<ScheduledServerRow[]> {
+  const rows = await scheduledRequest<ScheduledServerRow[]>(`/v1/chats/${chatId}/scheduled`);
+  return Array.isArray(rows) ? rows : [];
+}
+
+/** Перенести время отложенной публикации (автор или владелец/админ канала). */
+export async function rescheduleScheduledMessage(scheduledId: string, sendAt: string): Promise<ScheduledServerRow> {
+  return scheduledRequest<ScheduledServerRow>(`/v1/scheduled/${encodeURIComponent(scheduledId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ sendAt }),
+  });
 }
 
 /* -------------------------------------------------------------- получение */

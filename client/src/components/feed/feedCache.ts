@@ -1,30 +1,49 @@
 /**
- * Офлайн-снимок первой страницы ленты.
+ * Офлайн-снимок ленты: несколько страниц для чтения без сети.
  *
- * Тот же приём, что у витрины Mini: последний успешный ответ лежит в syncKv
+ * Тот же приём, что у витрины Mini: последние успешные страницы лежат в syncKv
  * (web — hydrated Map поверх localStorage, native — MMKV), поэтому первый кадр
  * /feed рендерится из снимка синхронно, а сеть в фоне заменяет его свежим.
- * При чтении данные ещё раз прогоняются через нормализацию: хранилище может
- * быть повреждено или устареть после смены формата.
+ * Хранится не одна первая страница, а до MAX_SNAPSHOT_PAGES страниц вместе с
+ * pageParams (курсорами), чтобы после возврата в сеть пагинация продолжалась
+ * с того же места, а не с начала. При чтении данные ещё раз прогоняются через
+ * нормализацию: хранилище может быть повреждено или устареть после смены формата.
  *
- * Кап: 30 постов и ~300 КБ на снимок, хвост режется с конца.
+ * Кап: 60 постов и ~600 КБ на весь снимок, хвост (старые страницы и посты)
+ * режется с конца; первая страница важнее последней. Старый формат v1
+ * (одна страница, {posts,nextCursor}) читается как одна страница.
  */
 import { syncKv } from '../../storage/kv';
 import { normalizeFeedPost, type FeedPage, type FeedPost } from './feedTypes';
 
 export const FEED_CACHE_KEY = 'sg:feed-v1';
-const MAX_POSTS = 30;
-const MAX_CHARS = 300_000;
+/** Сколько страниц держим офлайн: первая + две следующие — реальный запас чтения. */
+export const MAX_SNAPSHOT_PAGES = 3;
+/** Потолок постов в снимке: страницы обрезаются с хвоста. */
+const MAX_POSTS = 60;
+const MAX_CHARS = 600_000;
+
+/** Страница в снимке: тот же FeedPage, но посты ещё не нормализованы. */
+interface FeedSnapshotPage {
+  posts?: unknown[];
+  nextCursor?: string;
+}
 
 interface FeedSnapshot {
   at?: number;
-  nextCursor?: string;
+  /** v2: страницы в порядке ленты. */
+  pages?: FeedSnapshotPage[];
+  /** v2: параметры страниц (курсоры) для продолжения пагинации. */
+  pageParams?: unknown[];
+  /** v1: одна первая страница. */
   posts?: unknown[];
+  nextCursor?: string;
 }
 
-/** Снимок первой страницы и время, когда он был сохранён. */
+/** Снимок ленты (страницы + параметры) и время, когда он был сохранён. */
 export interface CachedFeedSnapshot {
-  page: FeedPage;
+  pages: FeedPage[];
+  pageParams: string[];
   /**
    * Мс эпохи сохранения (0 у старых/битых снимков). Идёт в
    * initialDataUpdatedAt: свежий снимок react-query не считает протухшим,
@@ -33,23 +52,54 @@ export interface CachedFeedSnapshot {
   at: number;
 }
 
-/** Первая страница из syncKv вместе со временем снимка; null — нет или битый. */
+function normalizeSnapshotPage(raw: FeedSnapshotPage | undefined): FeedPage | null {
+  if (!raw || !Array.isArray(raw.posts)) return null;
+  const posts: FeedPost[] = [];
+  for (const p of raw.posts) {
+    const post = normalizeFeedPost(p);
+    if (post) posts.push(post);
+  }
+  if (!posts.length) return null;
+  const nextCursor = typeof raw.nextCursor === 'string' && raw.nextCursor ? raw.nextCursor : undefined;
+  return { posts, ...(nextCursor ? { nextCursor } : {}) };
+}
+
+/** Снимок ленты из syncKv вместе со временем; null — нет или битый. */
 export function getCachedFeedSnapshot(): CachedFeedSnapshot | null {
   try {
     const raw = syncKv.getJSON<FeedSnapshot>(FEED_CACHE_KEY);
-    if (!raw || !Array.isArray(raw.posts)) return null;
-    const posts: FeedPost[] = [];
-    for (const p of raw.posts) {
-      const post = normalizeFeedPost(p);
-      if (post) posts.push(post);
+    if (!raw) return null;
+    // v1: одна страница {posts,nextCursor}; v2: {pages,pageParams}.
+    const rawPages: FeedSnapshotPage[] = Array.isArray(raw.pages)
+      ? raw.pages
+      : Array.isArray(raw.posts)
+        ? [{ posts: raw.posts, nextCursor: raw.nextCursor }]
+        : [];
+    const pages: FeedPage[] = [];
+    for (const item of rawPages.slice(0, MAX_SNAPSHOT_PAGES)) {
+      const page = normalizeSnapshotPage(item);
+      if (!page) break; // дыра в цепочке: дальше не продолжаем
+      pages.push(page);
     }
-    if (!posts.length) return null;
-    const nextCursor = typeof raw.nextCursor === 'string' && raw.nextCursor ? raw.nextCursor : undefined;
+    if (!pages.length) return null;
+    // pageParams выравниваем по страницам: первый параметр всегда '', дальше
+    // курсор предыдущей страницы (или сохранённый параметр, если он строка).
+    const storedParams = Array.isArray(raw.pageParams) ? raw.pageParams : [];
+    const pageParams: string[] = [''];
+    for (let i = 1; i < pages.length; i += 1) {
+      const stored = storedParams[i];
+      const param = typeof stored === 'string' && stored ? stored : pages[i - 1]?.nextCursor;
+      if (!param) {
+        pages.length = i; // продолжение невозможно: оставляем согласованный префикс
+        break;
+      }
+      pageParams.push(param);
+    }
     // Снимок «из будущего» (сбитые часы) не должен считаться свежим вечно.
     const at = typeof raw.at === 'number' && Number.isFinite(raw.at) && raw.at > 0
       ? Math.min(raw.at, Date.now())
       : 0;
-    return { page: { posts, ...(nextCursor ? { nextCursor } : {}) }, at };
+    return { pages, pageParams, at };
   } catch {
     return null;
   }
@@ -57,7 +107,7 @@ export function getCachedFeedSnapshot(): CachedFeedSnapshot | null {
 
 /** Первая страница из syncKv; null — снимка нет или он пуст/битый. */
 export function getCachedFeedPage(): FeedPage | null {
-  return getCachedFeedSnapshot()?.page ?? null;
+  return getCachedFeedSnapshot()?.pages[0] ?? null;
 }
 
 /* ----------------------- позиция чтения (якорь прокрутки) ------------------ */
@@ -129,16 +179,43 @@ export function saveFeedAnchor(anchor: FeedScrollAnchor | null | undefined): voi
   }
 }
 
-/** Сохранить первую страницу ленты (вызывает экран после успешного ответа). */
-export function saveFeedPage(page: FeedPage | null | undefined): void {
+/**
+ * Сохранить снимок ленты для офлайна (вызывает экран после успешных ответов и
+ * при уходе в фон, а также слияние/перестройка первой страницы).
+ *
+ * Хвост режется в два прохода: сначала целые страницы (старые), потом посты
+ * последней оставшейся — первая страница всегда важнее. pageParams обрезаются
+ * вместе со страницами, чтобы продолжение пагинации осталось согласованным.
+ */
+export function saveFeedSnapshot(
+  data: { pages: readonly FeedPage[]; pageParams: readonly string[] } | null | undefined,
+): void {
   try {
-    if (!page || !Array.isArray(page.posts) || !page.posts.length) return;
-    const posts = page.posts.slice(0, MAX_POSTS);
-    const nextCursor = page.nextCursor;
-    let payload = JSON.stringify({ at: Date.now(), nextCursor, posts } satisfies FeedSnapshot);
-    while (payload.length > MAX_CHARS && posts.length > 1) {
-      posts.pop();
-      payload = JSON.stringify({ at: Date.now(), nextCursor, posts } satisfies FeedSnapshot);
+    if (!data || !Array.isArray(data.pages) || !data.pages.length) return;
+    const pages: FeedSnapshotPage[] = [];
+    let count = 0;
+    for (const page of data.pages.slice(0, MAX_SNAPSHOT_PAGES)) {
+      const posts = (page.posts ?? []).slice(0, Math.max(0, MAX_POSTS - count));
+      if (!posts.length) break;
+      count += posts.length;
+      pages.push({ posts, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) });
+      if (count >= MAX_POSTS) break;
+    }
+    if (!pages.length) return;
+    const pageParams = data.pageParams.slice(0, pages.length).map((p, i) => (i === 0 ? '' : p));
+    while (pageParams.length < pages.length) {
+      pageParams.push(pages[pageParams.length - 1]?.nextCursor ?? '');
+    }
+    const build = (): string => JSON.stringify({ at: Date.now(), pages, pageParams } satisfies FeedSnapshot);
+    let payload = build();
+    while (payload.length > MAX_CHARS && pages.length > 1) {
+      pages.pop();
+      pageParams.pop();
+      payload = build();
+    }
+    while (payload.length > MAX_CHARS && (pages[0]?.posts?.length ?? 0) > 1) {
+      pages[0]!.posts!.pop();
+      payload = build();
     }
     if (payload.length > MAX_CHARS) return;
     syncKv.setString(FEED_CACHE_KEY, payload);
@@ -148,9 +225,9 @@ export function saveFeedPage(page: FeedPage | null | undefined): void {
 }
 
 /**
- * Забыть снимок первой страницы и позицию чтения: выход из аккаунта не
- * должен оставлять посты прошлого пользователя следующему входу на этом
- * устройстве. Кэш react-query чистит вызывающий (data/auth.ts).
+ * Забыть снимок ленты и позицию чтения: выход из аккаунта не должен
+ * оставлять посты прошлого пользователя следующему входу на этом устройстве.
+ * Кэш react-query чистит вызывающий (data/auth.ts).
  */
 export function clearFeedSnapshot(): void {
   try {

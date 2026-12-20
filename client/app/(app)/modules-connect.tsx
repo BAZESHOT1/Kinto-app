@@ -8,7 +8,7 @@ import { api } from '../../src/data/api';
 import { humanError } from '../../src/data/queries';
 import { toast, useKmesh } from '../../src/components/modules/kmeshHome';
 import { parseModuleBleName } from '../../src/modules/identity';
-import { askOwner, connectNearby, disconnectLink, refreshNearby, setPoolSettings, type NearbyModule, type PoolMode } from '../../src/modules/meshPool';
+import { askOwner, connectNearby, disconnectLink, refreshNearby, setDeviceDisabled, setPoolSettings, type NearbyModule, type PoolMode } from '../../src/modules/meshPool';
 import { GlassCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from '../../src/components/settings/SettingsUI';
 import { StatusBadge } from '../../src/components/settings/SettingsWidgets';
 import { Btn } from '../../src/components/Btn';
@@ -29,12 +29,42 @@ const GROUPS: Array<[string, (d: NearbyModule) => boolean]> = [
   ['Личные модули рядом', (d) => d.kind === 'private' && d.adv?.guests !== false],
 ];
 
+/** mod6 так, как его называет модуль: BLE-поле, иначе хвост MAC. */
+const mod6Of = (info: { bleMod6?: string; hardwareId: string }): string =>
+  String(info.bleMod6 ?? info.hardwareId.slice(-6)).toLowerCase();
+
+/** Строка списка: скан, аккаунт, запасное соединение и рабочий модуль сведены по mod6. */
+interface PoolRow {
+  mod6: string;
+  name: string;
+  kind: NearbyModule['kind'];
+  rssi: number;
+  adv?: NearbyModule['adv'];
+  gateway: boolean;
+}
+
+/** Компактный переключатель в строке устройства (как у SettingsToggle). */
+function MiniSwitch({ value, onValueChange, label }: { value: boolean; onValueChange: (v: boolean) => void; label: string }) {
+  const theme = useTheme();
+  return (
+    <Pressable accessibilityRole="switch" accessibilityState={{ checked: value }}
+      accessibilityLabel={`${label}: ${value ? 'включено' : 'выключено'}`} hitSlop={6}
+      onPress={() => onValueChange(!value)}
+      style={{ width: 42, height: 24, borderRadius: 999, borderWidth: 1, padding: 2, justifyContent: 'center', backgroundColor: value ? theme.accent : theme.surfacePressed, borderColor: value ? theme.accent : theme.line }}>
+      <View style={{ width: 18, height: 18, borderRadius: 999, backgroundColor: value ? theme.onAccent : theme.textSecondary, alignSelf: value ? 'flex-end' : 'flex-start' }} />
+    </Pressable>
+  );
+}
+
 export default function ModulesConnectScreen() {
   const theme = useTheme();
   const k = useKmesh();
   const { settings, nearby, links } = k.pool;
+  const disabled = settings.disabled ?? [];
+  const primaryMod6 = k.primary ? mod6Of(k.primary) : '';
   const [asked, setAsked] = React.useState<string[]>([]);
   const [connecting, setConnecting] = React.useState('');
+  const [disconnecting, setDisconnecting] = React.useState('');
   const [scanNote, setScanNote] = React.useState('');
   const ownedKey = k.devices.map((d) => d.mod6).join(',');
   /* Пока страница открыта, сами осматриваемся: список «рядом» не должен зависеть от фонового автоподключения. */
@@ -61,13 +91,41 @@ export default function ModulesConnectScreen() {
       };
     }, [ownedKey]),
   );
-  // Свои модули видны в списке, даже когда их нет рядом: выбрать их можно заранее.
-  const list: NearbyModule[] = [
-    ...k.devices.filter((d) => !d.gateway).map((d) => ({ id: d.mac, name: d.name, rssi: 0, mod6: d.mod6, kind: 'own' as const })),
-    ...nearby.filter((n) => !k.devices.some((d) => d.mod6 === n.mod6)),
-  ];
-  const toggle = (mod6: string) =>
-    setPoolSettings({ selected: settings.selected.includes(mod6) ? settings.selected.filter((x) => x !== mod6) : [...settings.selected, mod6] });
+  /* Все устройства сводим по mod6: аккаунт (включая шлюз), скан, запасные соединения и рабочий модуль.
+   * Ни одно реально используемое устройство не должно пропасть из списка. */
+  const rows: PoolRow[] = [];
+  const rowAt = new Map<string, number>();
+  const put = (row: PoolRow) => {
+    const mod6 = row.mod6.toLowerCase();
+    const at = rowAt.get(mod6);
+    if (at === undefined) {
+      rowAt.set(mod6, rows.length);
+      rows.push({ ...row, mod6 });
+      return;
+    }
+    const prev = rows[at];
+    // Роль шлюза не теряем, даже если скан о ней не знает, а имя из аккаунта красивее BLE-имени.
+    rows[at] = { ...prev, rssi: row.rssi || prev.rssi, adv: row.adv ?? prev.adv, gateway: prev.gateway || row.gateway };
+  };
+  for (const d of k.devices) put({ mod6: d.mod6, name: d.name, kind: 'own', rssi: 0, gateway: d.gateway });
+  // Соединения важнее скана: подключённое устройство не должно спрятаться в «личных».
+  for (const l of links) put({ mod6: l.mod6, name: l.info.name || `Модуль ${l.mod6.toUpperCase()}`, kind: l.kind, rssi: l.info.rssi, gateway: l.info.role === 'gateway' || Boolean(l.info.gateway) });
+  if (k.primary) {
+    const info = k.primary;
+    const mod6 = mod6Of(info);
+    const own = !info.ownerPrefix || info.ownerPrefix === '00000000' || info.access === 'owner';
+    put({ mod6, name: info.name || `Модуль ${mod6.toUpperCase()}`, kind: own ? 'own' : info.isPublic ? 'public' : 'granted', rssi: info.rssi, gateway: info.role === 'gateway' || Boolean(info.gateway) });
+  }
+  for (const n of nearby) put({ mod6: n.mod6, name: n.name, kind: n.kind, rssi: n.rssi, adv: n.adv, gateway: false });
+  const toggle = (mod6: string) => {
+    if (settings.selected.includes(mod6)) {
+      setPoolSettings({ selected: settings.selected.filter((x) => x !== mod6) });
+      return;
+    }
+    // Явный выбор снимает исключение из автоподключения.
+    setDeviceDisabled(mod6, false);
+    setPoolSettings({ selected: [...settings.selected, mod6] });
+  };
   const ask = async (d: NearbyModule) => {
     if (!parseModuleBleName(d.name)) return;
     try {
@@ -88,6 +146,31 @@ export default function ModulesConnectScreen() {
       toast('error', humanError(e));
     } finally {
       setConnecting('');
+    }
+  };
+  /** Отключить устройство и не дать автоподключению вернуть его само. */
+  const disconnect = async (d: PoolRow) => {
+    setDisconnecting(d.mod6);
+    try {
+      // В авторежиме - исключение с переключателем, в «выбранных» - снятие выбора.
+      if (settings.mode === 'auto') setDeviceDisabled(d.mod6, true);
+      else if (settings.mode === 'selected') setPoolSettings({ selected: settings.selected.filter((x) => x !== d.mod6) });
+      await disconnectLink(d.mod6);
+      if (primaryMod6 === d.mod6) {
+        await k.connection.disconnect();
+        // В ручном режиме ничего не поднимаем сами. Иначе связь вернётся через другой
+        // модуль: исключённый шлюз больше не кандидат.
+        if (settings.mode !== 'manual') setTimeout(() => void k.connection.restore(), 800);
+      }
+      toast('info', settings.mode === 'selected'
+        ? 'Устройство отключено и снято с выбора'
+        : settings.mode === 'manual'
+          ? d.gateway ? 'Шлюз отключён' : 'Устройство отключено'
+          : d.gateway ? 'Шлюз отключён и исключён из автоподключения' : 'Устройство отключено и исключено из автоподключения');
+    } catch (e) {
+      toast('error', humanError(e));
+    } finally {
+      setDisconnecting('');
     }
   };
   const around = (mod6: string) => nearby.find((n) => n.mod6 === mod6);
@@ -137,14 +220,14 @@ export default function ModulesConnectScreen() {
       ) : null}
 
       {GROUPS.map(([title, match]) => {
-        const items = list.filter(match);
+        const items = rows.filter(match);
         if (!items.length) return null;
         return (
           <SettingsSection key={title} title={title}>
             <GlassCard>
               {items.map((d) => {
                 const link = links.find((l) => l.mod6 === d.mod6);
-                const active = k.primary?.bleMod6 === d.mod6;
+                const active = primaryMod6 === d.mod6;
                 const name = d.kind === 'own' ? d.name : `Модуль ${d.mod6.toUpperCase()}`;
                 const status = active ? 'В работе' : link ? 'Запасной' : null;
                 if (d.kind === 'private') {
@@ -153,17 +236,27 @@ export default function ModulesConnectScreen() {
                       right={d.adv?.requests === false ? undefined : <Btn title={asked.includes(d.mod6) ? 'Отправлено' : 'Запросить'} size="s" variant="ghost" disabled={asked.includes(d.mod6)} onPress={() => void ask(d)} />} />
                   );
                 }
-                if (settings.mode === 'selected') {
-                  return <SettingsToggle key={d.mod6} icon="radio-outline" title={name} subtitle={status ?? 'Не подключён'} value={settings.selected.includes(d.mod6)} onValueChange={() => toggle(d.mod6)} />;
-                }
                 const here = around(d.mod6);
+                const excluded = disabled.includes(d.mod6);
+                const chosen = settings.selected.includes(d.mod6);
+                const base = status ?? (here ? `Рядом, сигнал ${here.rssi} дБм` : 'Не подключён');
+                const notes = [
+                  settings.mode === 'auto' && excluded ? 'автоподключение выключено' : '',
+                  settings.mode === 'selected' ? (chosen ? 'выбран' : 'не выбран') : '',
+                ].filter(Boolean);
                 return (
-                  <SettingsRow key={d.mod6} icon="radio-outline" title={name}
-                    subtitle={status ? undefined : here ? `Рядом, сигнал ${here.rssi} дБм` : 'Не подключён'}
-                    right={link ? <Btn title="Отключить" size="s" variant="ghost" onPress={() => void disconnectLink(d.mod6)} />
-                      : status ? <StatusBadge text={status} tone="success" />
-                      : here ? <Btn title={connecting === d.mod6 ? 'Подключаем…' : 'Подключить'} size="s" variant="ghost" disabled={Boolean(connecting)} onPress={() => void connect(here)} />
-                      : undefined} />
+                  <SettingsRow key={d.mod6} icon={d.gateway ? 'wifi-outline' : 'radio-outline'} title={name}
+                    subtitle={notes.length ? `${base} · ${notes.join(' · ')}` : base}
+                    right={
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap', flexShrink: 1 }}>
+                        {d.gateway ? <StatusBadge text="Шлюз" tone="accent" /> : null}
+                        {active || link ? <Btn title={disconnecting === d.mod6 ? 'Отключаем…' : 'Отключить'} size="s" variant="ghost" disabled={Boolean(disconnecting)} onPress={() => void disconnect(d)} />
+                          : here && (settings.mode !== 'selected' || chosen) ? <Btn title={connecting === d.mod6 ? 'Подключаем…' : 'Подключить'} size="s" variant="ghost" disabled={Boolean(connecting)} onPress={() => void connect(here)} />
+                          : null}
+                        {settings.mode === 'auto' ? <MiniSwitch label="Не подключаться автоматически" value={excluded} onValueChange={(v) => setDeviceDisabled(d.mod6, v)} /> : null}
+                        {settings.mode === 'selected' ? <MiniSwitch label="Выбрано для подключения" value={chosen} onValueChange={() => toggle(d.mod6)} /> : null}
+                      </View>
+                    } />
                 );
               })}
             </GlassCard>

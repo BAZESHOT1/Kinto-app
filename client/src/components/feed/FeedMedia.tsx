@@ -37,6 +37,7 @@ import {
   type FeedMediaItem,
 } from './feedTypes';
 import { dataUriToBytes, getCachedMediaUri, loadMediaFile, loadMediaUri, mediaFileName } from '../chat/mediaCache';
+import { useStore } from '../../state/useStore';
 import type { ViewMessage } from '../../data/messaging';
 import { useDataSaverActive } from '../../data/dataSaver';
 import { MediaViewer, type MediaViewerItem } from '../media/MediaViewer';
@@ -159,11 +160,18 @@ function useFeedFile(
     [postId, media, item, index],
   );
   const saver = useDataSaverActive();
+  const online = useStore((s) => s.transportOnline);
+  const moduleConnected = useStore((s) => Boolean(s.transportModule));
+  // Офлайн без mesh-модуля медиа не загрузится: не запускаем загрузку и не
+  // крутим спиннер - витрина остаётся с blurhash-заглушкой (чистый placeholder).
+  // Кэш не новый: показывается то, что уже лежит в LRU медиа-кэша или в
+  // expo-image (memory-disk).
+  const reachable = online || moduleConnected;
   const [uri, setUri] = React.useState<string | null>(() => (message ? getCachedMediaUri(message) : null));
   const [failed, setFailed] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [requested, setRequested] = React.useState(false);
-  const enabled = loadPreview && Boolean(message) && (!saver || requested);
+  const enabled = loadPreview && Boolean(message) && reachable && (!saver || requested);
   const loadedRef = React.useRef<((uri: string) => void) | null>(null);
 
   React.useEffect(() => {
@@ -321,6 +329,9 @@ function MediaTile({
             contentFit="cover"
             transition={120}
             autoplay={kind === 'gif' ? true : undefined}
+            // Существующий слой кэша expo-image (без своего blob-кэша): офлайн
+            // показывается то, что уже декодировано/на диске.
+            cachePolicy="memory-disk"
             style={StyleSheet.absoluteFill as never}
           />
         ) : blur ? (

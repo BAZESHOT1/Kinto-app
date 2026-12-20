@@ -1330,6 +1330,54 @@ export interface ChannelComment {
   /** У корня — все ответы ветки, у остальных — прямые ответы. */
   repliesCount?: number;
   reactions?: CommentReaction[];
+  /** Комментарий скрыт модератором: обычной выдачей он не приходит. */
+  hidden?: boolean;
+  hiddenAt?: string | null;
+  /** Зритель может скрыть/показать комментарий (право модерации канала). */
+  canHide?: boolean;
+}
+
+/** Комментарий в очереди модерации канала (GET /chats/:id/comments/review). */
+export interface ChannelCommentReview {
+  id: string;
+  messageId: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  createdAt: string;
+  hidden: boolean;
+  hiddenAt: string | null;
+  hiddenByUsername: string;
+  reactions: number;
+  postSeq: number;
+  postCreatedAt: string;
+}
+
+/** Пост в статистике канала: счётчики Hub по этому сообщению. */
+export interface ChannelPostStats {
+  id: string;
+  seq: number;
+  createdAt: string;
+  asChannel: boolean;
+  senderUsername: string;
+  views: number;
+  reactions: number;
+  comments: number;
+}
+
+/** Статистика канала за период (GET /chats/:id/stats?days=7|30|90). */
+export interface ChannelStats {
+  periodDays: number;
+  summary: {
+    subscribers: number;
+    newSubscribers: number;
+    posts: number;
+    views: number;
+    reactions: number;
+    comments: number;
+    hiddenComments: number;
+  };
+  posts: ChannelPostStats[];
 }
 
 /** Группа в каталоге поиска. */
@@ -3227,6 +3275,26 @@ export const api = {
     }),
   deleteChannelComment: (chatId: string, messageId: string, commentId: string) =>
     req<{ ok: true }>(`/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}`, { method: 'DELETE' }),
+  /** Очередь модерации комментариев канала: все посты, свежие первыми. */
+  channelCommentsReview: (chatId: string, filter: 'all' | 'hidden' | 'visible' = 'all') =>
+    req<ChannelCommentReview[]>(
+      `/v1/chats/${chatId}/comments/review?filter=${encodeURIComponent(filter)}`,
+    ),
+  /** Мягко скрыть комментарий (модерация канала). */
+  hideChannelComment: (chatId: string, messageId: string, commentId: string) =>
+    req<{ ok: true; hidden: boolean }>(
+      `/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}/hide`,
+      { method: 'POST' },
+    ),
+  /** Вернуть скрытый комментарий в обсуждение. */
+  unhideChannelComment: (chatId: string, messageId: string, commentId: string) =>
+    req<{ ok: true; hidden: boolean }>(
+      `/v1/chats/${chatId}/posts/${messageId}/comments/${commentId}/hide`,
+      { method: 'DELETE' },
+    ),
+  /** Сводка и посты канала за 7/30/90 дней (владелец и администраторы). */
+  channelStats: (chatId: string, days: 7 | 30 | 90 = 7) =>
+    req<ChannelStats>(`/v1/chats/${chatId}/stats?days=${days}`),
   /** Реакция на комментарий: POST ставит, DELETE снимает; ответ — агрегаты. */
   addChannelCommentReaction: (chatId: string, messageId: string, commentId: string, emoji: string) =>
     req<CommentReaction[]>(

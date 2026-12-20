@@ -217,6 +217,8 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   const isOwner = Boolean(chat?.ownerUsername && chat.ownerUsername === myUsername);
   const myRole = roleOf(chat, myUsername);
   const manageAvailable = canOpenManage(chat, myUsername);
+  /** Подпись входа в управление зависит от роли: модератор видит только модерацию. */
+  const manageLabel = myRole === 'moderator' ? 'Модерация' : 'Управление';
   const canManagePeople =
     !isDirect && (myRole === 'owner' || (myRole === 'admin' && hasRight(chat, myUsername, 'manageMembers')));
   const canMutePeople =
@@ -796,7 +798,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
   if (managing && manageAvailable) {
     return (
       <>
-        <InfoPage title="Управление" onBack={() => setManaging(false)}>
+        <InfoPage title={myRole === 'moderator' ? 'Модерация' : 'Управление'} onBack={() => setManaging(false)}>
           <View style={{ marginTop: 12 }}>
             <ManageTab chat={chat} myUsername={myUsername} onChanged={loadChat} onDelete={() => setConfirm('delete')} />
           </View>
@@ -814,7 +816,7 @@ function ChatInfoScreen({ forcedId }: { forcedId?: string } = {}) {
         right={
           manageAvailable
             ? {
-                label: 'Изм.',
+                label: manageLabel,
                 badge: managePending || undefined,
                 accessibilityLabel: 'Управление чатом',
                 onPress: () => setManaging(true),

@@ -7,6 +7,10 @@
  *    старте (офлайн показывает последнее состояние);
  *  - бесконечная прокрутка FlashList: onEndReached с щедрым запасом, спиннер
  *    в футере, финальная надпись «все посты просмотрены» без кнопки «ещё»;
+ *    авто-добор ограничен: после страниц без прироста видимого он встаёт;
+ *  - показ по приоритету: непросмотренные по предпочтениям → непросмотренные →
+ *    просмотренные; нижние ярусы добирают показ, если верхний тесный, поэтому
+ *    экран не остаётся с одним постом;
  *  - первые посты загружаются в фоне при запуске приложения, пока виден экран
  *    загрузки (prefetchFeedFirstPage, см. восстановление сессии в
  *    app/_layout.tsx): открытие ленты мгновенно из кэша, без скелетона и
@@ -50,7 +54,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useIsFocused } from '@react-navigation/native';
-import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { FlashList, MasonryFlashList, type MasonryListRenderItemInfo, type ViewToken } from '@shopify/flash-list';
 import * as api from '../../src/data/api';
 import { getCachedMe } from '../../src/data/cache';
@@ -70,7 +74,7 @@ import { FeedSearchResults } from '../../src/components/feed/FeedSearchResults';
 import { FeedSkeleton } from '../../src/components/feed/FeedSkeleton';
 import { FeedEndState } from '../../src/components/feed/FeedEndState';
 import { LottieLoader } from '../../src/components/lottie/LottieLoader';
-import { getCachedFeedSnapshot, getFeedAnchor, saveFeedAnchor, saveFeedPage } from '../../src/components/feed/feedCache';
+import { getCachedFeedSnapshot, getFeedAnchor, saveFeedAnchor, saveFeedSnapshot } from '../../src/components/feed/feedCache';
 import { flushFeedSeen, getFeedSeenAtLaunch, markFeedPostSeen } from '../../src/components/feed/feedSeen';
 import { useRecentSearches } from '../../src/components/feed/feedRecentSearches';
 import {
@@ -90,6 +94,7 @@ import {
   normalizeFeedPage,
   normalizeFeedSearch,
   type FeedChannel,
+  type FeedPage,
   type FeedPost,
   type FeedSearchPost,
 } from '../../src/components/feed/feedTypes';
@@ -139,6 +144,12 @@ const MEDIA_ESTIMATED_ROW = 400;
 const END_REACHED_THRESHOLD = 0.8;
 /** Сколько страниц подряд добора при полностью просмотренном списке до отката фильтра. */
 const MAX_SEEN_AUTOLOAD = 6;
+/** Минимум постов в показе: одиночный пост на всю ленту выглядит поломкой. */
+const MIN_VISIBLE_POSTS = 3;
+/** Страниц подряд без прироста видимых постов, после которых авто-добор встаёт. */
+const MAX_DRY_PAGES = 2;
+/** «У верха» списка: до этой прокрутки ручное обновление перестраивает верх. */
+const REFRESH_TOP_OFFSET = 120;
 /** Доля карточки на экране, после которой пост считается просмотренным. */
 const SEEN_VISIBLE_PERCENT = 50;
 /** Пост должен задержаться на экране: быстрый пролёт не считается просмотром. */
@@ -246,9 +257,16 @@ function FeedScreen() {
         : 1;
   const myUsername = useStore((s) => s.session?.username ?? '');
   const transportOnline = useStore((s) => s.transportOnline);
+  const transportModule = useStore((s) => s.transportModule);
   const me = React.useMemo(() => getCachedMe(), []);
-  /** Путь через LoRa: лента по kMesh не отправляется (см. modules/meshHttp.ts). */
+  // Состояние mesh-канала (getMeshLinkState свежий в пределах минуты):
+  // интернета нет, но модуль на связи - загрузка идёт по kMesh, медленно.
+  const meshLink = !transportOnline && transportModule ? getMeshLinkState() : null;
+  const meshPath = meshLink !== null && meshLink.gateway;
+  /** Путь через LoRa: страница по нему идёт только при короткой очереди (см. modules/meshHttp.ts). */
   const loraPath = !transportOnline && meshPathUsesLora();
+  /** Совсем без связи: ни интернета, ни kMesh-туннеля. */
+  const offline = !transportOnline && !meshPath;
 
   // Поиск по постам/каналам: запрос уходит через 300 мс после ввода.
   const [search, setSearch] = React.useState('');
@@ -299,11 +317,12 @@ function FeedScreen() {
     queryFn: ({ pageParam }) => fetchFeedPage(pageParam),
     initialPageParam: '',
     getNextPageParam: feedNextPageParam,
-    // Снимок первой страницы стартует запрос уже с данными: первый кадр рисует
-    // посты сразу, без скелетона и без ожидания сети. Если стартовая загрузка
-    // уже успела положить страницу в кэш, побеждает она (initialData
-    // применяется только к пустому запросу).
-    initialData: cached ? { pages: [cached.page], pageParams: [''] } : undefined,
+    // Снимок (до трёх страниц) стартует запрос уже с данными: первый кадр
+    // рисует посты сразу, без скелетона и без ожидания сети, а пагинация
+    // продолжается с сохранённых курсоров. Если стартовая загрузка уже успела
+    // поднять страницы в кэш, побеждает она (initialData применяется только к
+    // пустому запросу).
+    initialData: cached ? { pages: cached.pages, pageParams: cached.pageParams } : undefined,
     initialDataUpdatedAt: cached?.at ?? 0,
     // Смена ключа (будущие параметры выборки) не должна гасить показанный список.
     placeholderData: keepPreviousData,
@@ -363,36 +382,82 @@ function FeedScreen() {
   const seenReplayRef = React.useRef(false);
 
   /**
-   * Сколько загруженных постов ещё не просмотрено. Считается по загруженным
-   * страницам, а не по показанному списку: от него зависит фоновый добор.
+   * Загруженное делится на непросмотренное и просмотренное по baseline
+   * запуска. Фильтр выключен (нет живых данных или откат) - всё считается
+   * непросмотренным, как и раньше.
    */
-  const unseenCount = React.useMemo(() => {
-    if (!seenFilterOn || seenFilterMuted || !seenBaseline.size) return posts.length;
-    let count = 0;
-    for (const post of posts) if (!seenBaseline.has(post.id)) count += 1;
-    return count;
+  const seenSplit = React.useMemo(() => {
+    if (!seenFilterOn || seenFilterMuted || !seenBaseline.size) {
+      return { unseen: posts, seen: [] as FeedPost[] };
+    }
+    const unseen: FeedPost[] = [];
+    const seen: FeedPost[] = [];
+    for (const post of posts) (seenBaseline.has(post.id) ? seen : unseen).push(post);
+    return { unseen, seen };
   }, [posts, seenFilterOn, seenFilterMuted, seenBaseline]);
+  const unseenPosts = seenSplit.unseen;
+  const seenPosts = seenSplit.seen;
+  const unseenCount = unseenPosts.length;
 
-  const unseenPosts = React.useMemo(() => {
-    if (!seenFilterOn || seenFilterMuted || !seenBaseline.size) return posts;
-    // Латч повтора: раз вошли в него, список больше не подменяется целиком.
-    if (seenReplayRef.current) return posts;
-    if (unseenCount > 0) return posts.filter((post) => !seenBaseline.has(post.id));
-    if (!posts.length) return posts;
-    // Стартовая догрузка ещё может принести новые посты сверху: не фиксируем
-    // повтор раньше времени, иначе фильтр новых уже не включится.
-    if (isFeedLaunchFetchPending()) return posts;
-    // Всё загруженное уже просмотрено. Не тупик и не полноэкранная анимация:
-    // повторяем просмотренные (они остаются в списке), а следующая страница
-    // тихо добирается ниже, пока не появится непросмотренное или кончится лента.
+  // Латч повтора: непросмотренного не осталось - фиксируем показ всего списка
+  // на визит, чтобы подгрузившаяся позже страница не подменила его целиком
+  // тесным ярусом «только новое». Ручное обновление латч снимает.
+  React.useEffect(() => {
+    if (seenReplayRef.current) return;
+    if (unseenPosts.length || !posts.length) return;
+    // Стартовая догрузка ещё может принести новые посты сверху.
+    if (isFeedLaunchFetchPending()) return;
     seenReplayRef.current = true;
-    return posts;
-  }, [posts, unseenCount, seenFilterOn, seenFilterMuted, seenBaseline]);
+  }, [unseenPosts.length, posts.length]);
 
-  // Фильтр «меньше такого/скрыть канал» применяется только к показу: страницы
-  // и opaque-курсор остаются нетронутыми, следующая страница грузится как обычно.
-  const visiblePosts = React.useMemo(() => applyFeedPrefs(unseenPosts, prefs), [unseenPosts, prefs]);
-  const filteredCount = unseenPosts.length - visiblePosts.length;
+  /**
+   * Приоритет показа (запрос пользователя):
+   *  1) непросмотренные с учётом предпочтений;
+   *  2) непросмотренные без предпочтений, если по предпочтениям закончились;
+   *  3) просмотренные с предпочтениями, затем просмотренные без них.
+   *
+   * Нижние ярусы не прячут посты насовсем: если верхний ярус пуст или в нём
+   * меньше MIN_VISIBLE_POSTS, добираем из следующего (дедуп, порядок яруса -
+   * первым). Поэтому настройки ленты не могут оставить экран с одним постом.
+   * После латча повтора показываем весь список - он не подменяется целиком,
+   * когда подгрузятся новые посты.
+   */
+  const visiblePosts = React.useMemo(() => {
+    const tiers: FeedPost[][] = seenReplayRef.current
+      ? // Повтор: весь загруженный список (новые посты встают на свои места),
+        // с предпочтениями - первым ярусом.
+        [applyFeedPrefs(posts, prefs), posts]
+      : [
+          applyFeedPrefs(unseenPosts, prefs),
+          unseenPosts,
+          applyFeedPrefs(seenPosts, prefs),
+          seenPosts,
+        ];
+    const primary = tiers[0] ?? [];
+    if (primary.length >= MIN_VISIBLE_POSTS) return primary;
+    const out = [...primary];
+    const ids = new Set(out.map((post) => post.id));
+    for (const tier of tiers.slice(1)) {
+      for (const post of tier) {
+        if (ids.has(post.id)) continue;
+        ids.add(post.id);
+        out.push(post);
+        if (out.length >= MIN_VISIBLE_POSTS) return out;
+      }
+    }
+    return out;
+  }, [posts, unseenPosts, seenPosts, prefs]);
+
+  /**
+   * Сколько постов реально убирают настройки ленты из загруженного (баннер
+   * «Скрыто постов: N»). Считаем по базовому пулу визита: скрытые не исчезают
+   * насовсем - нижние ярусы показывают их, когда предпочтённых не хватает.
+   */
+  const filteredCount = React.useMemo(() => {
+    const base = unseenPosts.length ? unseenPosts : seenPosts;
+    if (!base.length) return 0;
+    return Math.max(0, base.length - applyFeedPrefs(base, prefs).length);
+  }, [unseenPosts, seenPosts, prefs]);
 
   // Ссылки на списки и актуальный показанный ряд: якорь прокрутки сохраняется
   // из колбэков сворачивания фокуса/фона, где рендерного снимка уже нет.
@@ -421,14 +486,13 @@ function FeedScreen() {
       .map((entry) => entry.post);
   }, [posts]);
 
-  // Офлайн-снимок: только первая страница и только данные, обновлённые после
-  // монтирования. Снимок из syncKv не пересохраняется сам собой (иначе его
-  // время «освежалось» бы на каждом открытии), а ответы сети и фоновое
-  // обновление первой страницы (setQueryData) обновляют его.
+  // Офлайн-снимок: все загруженные страницы (до капа в feedCache) и только
+  // данные, обновлённые после монтирования. Снимок из syncKv не
+  // пересохраняется сам собой (иначе его время «освежалось» бы на каждом
+  // открытии), а ответы сети и слияние первой страницы обновляют его.
   React.useEffect(() => {
-    const first = feed.data?.pages[0];
-    if (!first || !feed.isFetchedAfterMount) return;
-    saveFeedPage(first);
+    if (!feed.data || !feed.isFetchedAfterMount) return;
+    saveFeedSnapshot(feed.data);
   }, [feed.data, feed.isFetchedAfterMount]);
 
   // Стабильные колбэки для memo-строк и FlashList: всегда зовут свежую версию
@@ -441,23 +505,82 @@ function FeedScreen() {
   /** Ручное обновление не удалось: баннер с retry поверх сохранённого списка. */
   const [refreshFailed, setRefreshFailed] = React.useState(false);
   /**
-   * Явное обновление пользователем (pull-to-refresh / кнопка в шапке) — единственный
-   * сетевой путь после открытия. Свежая первая страница НЕ заменяет список
-   * целиком (refetch перезагрузил бы все страницы): mergeFeedFirstPage ставит
-   * новые посты в начало существующей очереди, страницы и курсоры остаются, а
-   * позиция чтения не выбрасывается. Размер — серверный, чтобы догнать и
-   * большой всплеск новых постов за один жест.
+   * Последнее честное смещение прокрутки. Объявлено здесь, а не в visit-секции:
+   * нужно и ручному обновлению (у верха список перестраивается, в глубине —
+   * нет). Пишется в handleScrollList ниже.
+   */
+  const scrollYRef = React.useRef(0);
+  /** Отмена незавершённого восстановления места: ручное обновление ведёт пользователь. */
+  const cancelRestoreRef = React.useRef<() => void>(() => {});
+  /**
+   * Авто-добор: число страниц подряд без прироста видимого и пауза после них.
+   * Объявлены здесь, потому что сбрасываются и обновлением, и прокруткой.
+   */
+  const dryPagesRef = React.useRef(0);
+  const autoLoadPausedRef = React.useRef(false);
+  /**
+   * Явное обновление пользователем (pull-to-refresh / кнопка в шапке) —
+   * единственный сетевой путь после открытия. Размер страницы — серверный,
+   * чтобы догнать и большой всплеск новых постов за один жест.
+   *
+   * У верха списка свежий ответ ПЕРЕСТРАИВАЕТ верх очереди: порядок и объекты
+   * постов берутся из ответа, хвост прежней первой страницы остаётся после них,
+   * остальные страницы и курсоры не трогаются. Иначе при повторе тех же id
+   * (обычный случай у сервера) пользователь не видел бы никакой реакции.
+   * В глубине списка список не перестраиваем (mergeFeedFirstPage): иначе
+   * чтение сдвинулось бы с места.
+   *
+   * Если в ответе вообще нет новых для кэша постов - честный тост «Пока нет
+   * новых постов» вместо тишины; свежий порядок при этом всё равно применяется.
    */
   const onRefresh = React.useCallback(async () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     setRefreshing(true);
+    // Ручное обновление отменяет незавершённое восстановление места: список
+    // дальше ведёт пользователь, а не старый якорь.
+    cancelRestoreRef.current();
     try {
       const fresh = normalizeFeedPage(await api.api.feed());
-      mergeFeedFirstPage(qc, fresh);
+      const old = qc.getQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY);
+      const known = new Set<string>();
+      for (const page of old?.pages ?? []) for (const post of page.posts) known.add(post.id);
+      const hasNew = fresh.posts.some((post) => !known.has(post.id));
+      // «У верха» - одна точка решения: перестроить верх (и снять латч повтора)
+      // или просто влить новое, не трогая место чтения.
+      const atTop = scrollYRef.current <= REFRESH_TOP_OFFSET;
+      if (atTop) {
+        // Верх: свежий ответ вперёд, хвост старой первой страницы - следом.
+        qc.setQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY, (prev) => {
+          if (!prev || !prev.pages.length) return { pages: [fresh], pageParams: [''] };
+          const restIds = new Set<string>();
+          for (const page of prev.pages.slice(1)) for (const post of page.posts) restIds.add(post.id);
+          // Свежий ответ без постов, которые уже лежат ниже: без дублей.
+          const freshTop = fresh.posts.filter((post) => !restIds.has(post.id));
+          const freshIds = new Set(freshTop.map((post) => post.id));
+          const [first, ...rest] = prev.pages;
+          const leftovers = first.posts.filter((post) => !freshIds.has(post.id));
+          const merged: FeedPage = { ...first, posts: [...freshTop, ...leftovers] };
+          // Хвост старой страницы остался - цепочка к следующей держится на её курсоре.
+          if (!leftovers.length) merged.nextCursor = fresh.nextCursor;
+          return { ...prev, pages: [merged, ...rest] };
+        });
+        const next = qc.getQueryData<InfiniteData<FeedPage, string>>(FEED_QUERY_KEY);
+        if (next) saveFeedSnapshot(next);
+        // Новый верх снимает латч повтора: новые посты должны быть видны.
+        seenReplayRef.current = false;
+      } else {
+        // Глубина: только новые посты в начало, страницы и место чтения целы.
+        // Латч повтора не снимаем - иначе список подменился бы под пальцем.
+        mergeFeedFirstPage(qc, fresh);
+      }
       // Успешный ответ сети включает фильтр просмотренного (офлайн-снимок не трогаем).
       setSeenFilterOn(true);
+      // Ответ даёт авто-добору новый шанс в любом случае.
+      dryPagesRef.current = 0;
+      autoLoadPausedRef.current = false;
       setRefreshFailed(false);
+      if (!hasNew) useStore.getState().pushToast({ kind: 'info', message: 'Пока нет новых постов' });
     } catch {
       // Старый список остаётся на экране; сверху — баннер с повтором.
       setRefreshFailed(true);
@@ -470,7 +593,18 @@ function FeedScreen() {
   // Защита от повторной догрузки: onEndReached и авто-добор могут сработать
   // в одном кадре, до того как isFetchingNextPage успеет обновиться.
   const loadingMoreRef = React.useRef(false);
-  const loadMore = React.useCallback(() => {
+  /**
+   * opts.auto - добор без действия пользователя (onEndReached, цепочка
+   * просмотренного). Он встаёт на паузу после MAX_DRY_PAGES страниц подряд без
+   * прироста видимого: пул ленты бесконечный, и короткий список иначе крутил бы
+   * запросы вечно. Пауза снимается обновлением, прокруткой или сменой настроек.
+   */
+  const loadMore = React.useCallback((opts?: { auto?: boolean }) => {
+    if (opts?.auto && autoLoadPausedRef.current) return;
+    // Без интернета и без mesh-модуля запрос всё равно не уйдёт: не крутим
+    // попытки вхолостую (офлайн-снимок уже на экране).
+    const net = useStore.getState();
+    if (!net.transportOnline && !net.transportModule) return;
     const f = feedRef.current;
     if (loadingMoreRef.current || !f.hasNextPage || f.isFetchingNextPage) return;
     loadingMoreRef.current = true;
@@ -478,6 +612,28 @@ function FeedScreen() {
       loadingMoreRef.current = false;
     });
   }, []);
+  /** onEndReached - всегда авто-добор (без аргументов идёт событие, не opts). */
+  const onEndReached = React.useCallback(() => loadMore({ auto: true }), [loadMore]);
+
+  // Прирост видимого на каждую новую страницу: страницы без прироста «сухие»,
+  // и после MAX_DRY_PAGES подряд авто-добор останавливается.
+  const loadedPagesCount = feed.data?.pages.length ?? 0;
+  const lastVisibleForPagingRef = React.useRef(0);
+  React.useEffect(() => {
+    if (!loadedPagesCount) return;
+    const visible = visiblePostsRef.current.length;
+    if (visible > lastVisibleForPagingRef.current) dryPagesRef.current = 0;
+    else dryPagesRef.current += 1;
+    lastVisibleForPagingRef.current = visible;
+    if (dryPagesRef.current >= MAX_DRY_PAGES) autoLoadPausedRef.current = true;
+  }, [loadedPagesCount]);
+
+  // Смена настроек ленты меняет видимость постов - авто-добору новый шанс.
+  React.useEffect(() => {
+    dryPagesRef.current = 0;
+    autoLoadPausedRef.current = false;
+    lastVisibleForPagingRef.current = visiblePosts.length;
+  }, [prefs]);
 
   // Hub может отдать страницу без видимых постов (все отброшены как пустые),
   // но с курсором: не показываем «пусто», пока есть куда листать.
@@ -510,7 +666,7 @@ function FeedScreen() {
       return;
     }
     seenAutoLoadsRef.current += 1;
-    loadMore();
+    loadMore({ auto: true });
   }, [seenFilterOn, seenFilterMuted, unseenCount, feed.isLoading, feed.isFetchingNextPage, feed.hasNextPage, loadMore]);
 
   /* ------------- визит: якорь чтения, фон, возврат ------------------------
@@ -522,7 +678,8 @@ function FeedScreen() {
    * перезагружает; якорь восстанавливается точно по сохранённому смещению.
    */
 
-  const scrollYRef = React.useRef(0);
+  // scrollYRef объявлен выше (нужен и ручному обновлению); здесь только
+  // состояние восстановления места.
   /** Номер события прокрутки: на native по нему видно, дошла ли команда восстановления. */
   const scrollSeqRef = React.useRef(0);
   /** Фокус в ref: таймеры восстановления читают его без замыкания на рендер. */
@@ -575,6 +732,8 @@ function FeedScreen() {
     restorePlanRef.current = null;
     restoreWaitRef.current = 0;
   }, []);
+  // Ручное обновление отменяет незавершённое восстановление (см. onRefresh выше).
+  cancelRestoreRef.current = finishRestore;
 
   /**
    * Конец визита: persist + готовность восстановить якорь на возврате.
@@ -783,6 +942,9 @@ function FeedScreen() {
       prev = next;
       if (next !== 'active') {
         endVisitCycle();
+        // Уходя в фон, фиксируем снимок для офлайн-чтения: следующее открытие
+        // покажет весь загруженный запас, а не только то, что успело сохраниться.
+        saveFeedSnapshot(feedRef.current.data);
         return;
       }
       if (wasActive) return;
@@ -800,6 +962,12 @@ function FeedScreen() {
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const y = event.nativeEvent.contentOffset.y;
       if (focusedRef.current && (!AppState.currentState || AppState.currentState === 'active')) {
+        // Пользователь листает вверх - авто-добору новый шанс (на web колесо
+        // не даёт onScrollBeginDrag, а именно прокрутка - сигнал «ещё давай»).
+        if (y < scrollYRef.current - 8) {
+          dryPagesRef.current = 0;
+          autoLoadPausedRef.current = false;
+        }
         scrollYRef.current = y;
         scrollSeqRef.current += 1;
       }
@@ -808,9 +976,12 @@ function FeedScreen() {
     [autoHideHeader.onScroll],
   );
 
-  /** Пользователь сам взял прокрутку: навязанное восстановление прекращается. */
+  /** Пользователь сам взял прокрутку: восстановление прекращается, авто-добор оживает. */
   const handleScrollBeginDrag = React.useCallback(() => {
     if (pendingRestoreRef.current) finishRestore();
+    dryPagesRef.current = 0;
+    autoLoadPausedRef.current = false;
+    lastVisibleForPagingRef.current = visiblePostsRef.current.length;
   }, [finishRestore]);
 
   /* ---------------------------- отметки просмотренного ------------------- */
@@ -1031,17 +1202,25 @@ function FeedScreen() {
     (feed.hasNextPage && (!posts.length || (seenFilterOn && !seenFilterMuted && !unseenPosts.length)));
 
   const empty = React.useMemo(() => {
-    if (feed.isLoading) return <FeedSkeleton />;
-    if (feed.isError || refreshFailed) {
+    // Офлайн без данных: скелетон не крутим (запрос всё равно не уйдёт) -
+    // сразу честное состояние ниже.
+    if (feed.isLoading && !offline) return <FeedSkeleton />;
+    if (feed.isError || refreshFailed || offline) {
+      const title = loraPath
+        ? 'Лента по kMesh недоступна на LoRa'
+        : offline
+          ? 'Нет сети'
+          : 'Не удалось загрузить ленту';
+      const subtitle = loraPath
+        ? 'LoRa-канал сейчас занят. Показанные посты сохранены на устройстве; они обновятся при интернете или свободном kMesh.'
+        : offline
+          ? 'Сохранённые посты показаны выше; новые появятся после связи.'
+          : 'Проверьте соединение и попробуйте ещё раз';
       return (
         <View style={{ minHeight: 320 }}>
           <EmptyState
-            title={loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось загрузить ленту'}
-            subtitle={
-              loraPath
-                ? 'Узкий LoRa-канал не тянет страницу ленты. Показанные посты сохранены на устройстве; они обновятся при интернете или ESP-NOW.'
-                : 'Проверьте соединение и попробуйте ещё раз'
-            }
+            title={title}
+            subtitle={subtitle}
             actionLabel="Повторить"
             onAction={() => void onRefresh()}
             icon="cloud-offline-outline"
@@ -1058,7 +1237,9 @@ function FeedScreen() {
       return (
         <View style={styles.emptyLoader}>
           <LottieLoader size={84} play={focused} />
-          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>Подбираем посты…</Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13 }}>
+            {meshPath ? 'Медленная загрузка через kMesh…' : 'Подбираем посты…'}
+          </Text>
         </View>
       );
     }
@@ -1084,12 +1265,14 @@ function FeedScreen() {
     feed.isLoading,
     feed.isError,
     refreshFailed,
+    offline,
     waitingForMore,
     onRefresh,
     posts.length,
     unseenPosts.length,
     visiblePosts.length,
     loraPath,
+    meshPath,
     theme.textSecondary,
     focused,
   ]);
@@ -1102,6 +1285,9 @@ function FeedScreen() {
   const footer = feed.hasNextPage || feed.isFetchingNextPage ? (
     <View style={styles.footerLoader}>
       {feed.isFetchingNextPage ? <LottieLoader size={44} play={focused} /> : null}
+      {feed.isFetchingNextPage && meshPath ? (
+        <Text style={{ color: theme.textSecondary, fontSize: 12 }}>Медленная загрузка через kMesh</Text>
+      ) : null}
     </View>
   ) : (
     <FeedEndState compact />
@@ -1150,12 +1336,14 @@ function FeedScreen() {
   // занимает всю высоту и уезжает под прозрачную шапку вместе с ними.
   const listBanners = (
     <>
-      {/* Ошибка обновления при уже показанных постах: лента остаётся, сверху retry. */}
-      {!searchActive && (feed.isError || refreshFailed) && posts.length ? (
+      {/* Связи нет / ошибка обновления при уже показанных постах: лента
+          остаётся из снимка, сверху честное состояние и повтор. */}
+      {!searchActive && (feed.isError || refreshFailed || offline) && posts.length ? (
         <Pressable
-          onPress={() => void onRefresh()}
+          onPress={offline ? undefined : () => void onRefresh()}
+          disabled={offline}
           accessibilityRole="button"
-          accessibilityLabel={`${loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}. Повторить`}
+          accessibilityLabel={`${offline ? 'Нет сети' : loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}. Повторить`}
           style={({ pressed }) => [
             styles.errorBanner,
             { backgroundColor: pressed ? theme.surfacePressed : theme.surface, borderColor: theme.line },
@@ -1163,10 +1351,26 @@ function FeedScreen() {
         >
           <Ionicons name="cloud-offline-outline" size={17} color={theme.warning} />
           <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 13 }}>
-            {loraPath ? 'Лента по kMesh недоступна на LoRa' : 'Не удалось обновить ленту'}
+            {offline
+              ? 'Нет сети: показаны сохранённые посты'
+              : loraPath
+                ? 'Лента по kMesh недоступна на LoRa'
+                : 'Не удалось обновить ленту'}
           </Text>
-          <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 13 }}>Повторить</Text>
+          <Text style={{ color: offline ? theme.textSecondary : theme.accent, fontWeight: '800', fontSize: 13 }}>
+            {offline ? 'Ждём связь' : 'Повторить'}
+          </Text>
         </Pressable>
+      ) : null}
+
+      {/* Медленная загрузка по kMesh: тихая подсказка вместо ошибки. */}
+      {!searchActive && meshPath && (feed.isFetching || feed.isFetchingNextPage) && posts.length ? (
+        <View style={[styles.meshHint, { borderColor: theme.line }]}>
+          <LottieLoader size={18} play={focused} />
+          <Text numberOfLines={1} style={{ flex: 1, color: theme.textSecondary, fontSize: 12.5 }}>
+            Медленная загрузка через kMesh
+          </Text>
+        </View>
       ) : null}
 
       {/* Локальный фильтр: часть постов убрана, но страницы/курсор живы. */}
@@ -1277,7 +1481,7 @@ function FeedScreen() {
                 layout.span = 1;
                 layout.size = post.media ? MEDIA_ESTIMATED_ROW : LIST_ESTIMATED_ROW;
               }}
-              onEndReached={loadMore}
+              onEndReached={onEndReached}
               onEndReachedThreshold={END_REACHED_THRESHOLD}
               // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
               onScroll={handleListScroll}
@@ -1314,7 +1518,7 @@ function FeedScreen() {
               keyExtractor={keyPost}
               getItemType={getItemType}
               estimatedItemSize={LIST_ESTIMATED_ROW}
-              onEndReached={loadMore}
+              onEndReached={onEndReached}
               onEndReachedThreshold={END_REACHED_THRESHOLD}
               // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
               onScroll={handleListScroll}
@@ -1537,9 +1741,21 @@ const styles = StyleSheet.create({
   // Постоянная высота футера, пока есть следующая страница: при старте добора
   // Lottie появляется внутри уже занятого места, посты внизу не прыгают.
   footerLoader: {
-    height: 64,
+    minHeight: 64,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
+  },
+  // Тихая подсказка медленной загрузки по kMesh: без рамки-ошибки.
+  meshHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    height: 34,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 10,
   },
   // Пустое состояние на время добора: анимация по центру той же высоты, что
   // и обычная заглушка, чтобы список не прыгал между состояниями.

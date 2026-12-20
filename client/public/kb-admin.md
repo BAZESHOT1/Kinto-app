@@ -9,6 +9,7 @@
 - [Администрирование / Где что лежит в репозитории](#admin-repo-map)
 - [Hub / Архитектура Hub](#admin-hub-architecture)
 - [Hub / Маршруты Hub](#admin-hub-routes)
+- [Hub / Инструменты автора канала (Hub)](#admin-hub-channel-creator-tools)
 - [Hub / Обработка фото и видео (ffmpeg)](#admin-media-processing)
 - [Hub / Фоновые задачи](#admin-hub-background)
 - [Hub / Аутентификация, сессии и realtime](#admin-hub-auth-realtime)
@@ -205,7 +206,7 @@ docker ps --format '{{.Names}} {{.Status}}'
 - `auth.ts` - регистрация, вход, подтверждение email, refresh токена, восстановление пароля.
 - `users.ts`, `devices.ts` - профиль `/me`, username, устройства и prekeys.
 - `accountKeys.ts`, `keys.ts` - публичные ключи аккаунта (ECDH P-256) и резерв ключей.
-- `chats.ts`, `channels.ts`, `messages.ts`, `search.ts` - чаты, группы, каналы (комментарии с ветками и реакциями), сообщения, реакции, просмотры, приглашения, глобальный поиск каналов `/channels/search`.
+- `chats.ts`, `channels.ts`, `messages.ts`, `search.ts` - чаты, группы, каналы (комментарии с ветками и реакциями), сообщения, реакции, просмотры, приглашения, глобальный поиск каналов `/channels/search`. Инструменты автора канала - в `channels.ts` (`/chats/:id/stats`, `/chats/:id/comments/review`, скрытие комментариев) и `scheduled.ts` (список/перенос/отмена отложенных публикаций).
 - `objects.ts`, `nodes.ts` - хранение шифртекстов: `objects/init` → 3 реплики → `commit`; регистрация и heartbeat узлов.
 - `modules.ts` - модули аккаунта (устаревшая серверная модель), привязка, блокировка, передача, OTA-задачи.
 - `kmeshV1.ts`, `kmeshV2.ts` - всё про kMesh: presence, relay, архив, поиск, лента, downlink, топология, модули по MAC, OTA, баны.
@@ -237,6 +238,33 @@ R - случайные посты каналов, которые зритель 
 ## Realtime
 
 WebSocket `/ws?token=<access>` (см. `admin-hub-auth-realtime`).
+
+<a id="admin-hub-channel-creator-tools"></a>
+
+## Инструменты автора канала (Hub)
+
+## Где код
+
+- `services/hub/src/routes/channels.ts` - статистика канала, очередь модерации комментариев, скрытие/возврат комментария.
+- `services/hub/src/routes/scheduled.ts` - список отложенных публикаций, перенос времени, отмена; доставка в `deliverDueScheduled()` из тика `monitor.ts`.
+- `services/hub/src/routes/chats.ts` - матрица прав (`can`/`getMembership`), баны (`POST /chats/:id/bans`), аудит.
+- `services/hub/sql/130_channel_creator_tools.sql` - `post_comments.hidden_at/hidden_by`, индексы очереди и видимых комментариев.
+- Клиент: `client/src/components/chatinfo/Manage*.tsx`, `client/src/data/api.ts`, `client/src/data/messaging.ts`.
+
+## Эндпоинты
+
+- `GET /v1/chats/:id/stats?days=7|30|90` - сводка (подписчики, прирост, посты, просмотры, реакции, комментарии, скрытые) и последние 30 постов со счётчиками. Доступ: владелец или `chat_members.role = 'admin'` (роль, не матрица прав). Источники - `message_views`, `message_reactions`, `post_comments`, `chat_members.joined_at`.
+- `GET /v1/chats/:id/comments/review?filter=all|hidden|visible` - очередь комментариев канала (до 100, свежие первыми). Доступ: `deleteMessages` или `manageBans` (владелец всегда).
+- `POST /v1/chats/:id/posts/:messageId/comments/:commentId/hide` и `DELETE .../hide` - мягкое скрытие и возврат. Те же права, что у очереди. Пишется `chat_audit` (`comment_hidden`/`comment_unhidden`) и realtime-событие.
+- `GET /v1/chats/:id/scheduled` - в канале владелец/админ видят все pending-строки, остальные - только свои. `PATCH /v1/scheduled/:sid {sendAt}` - перенос времени, `DELETE /v1/scheduled/:sid` - отмена. Автор строки всегда может отменить/перенести свою; чужую в канале - только владелец/админ канала.
+
+## Правила и данные
+
+- Скрытый комментарий остаётся строкой: ответы, ветки и реакции целы, но обычная выдача (`GET .../comments`) его не отдаёт, и счётчик комментариев под постом (`messages.ts`) его не считает.
+- Планировать публикацию в канал может только владелец или администратор с правом `publish`; модератор с `publish` публикует сразу, но не планирует.
+- Перенос времени валидируется: будущее, не дальше 366 дней; строка должна быть `pending`. Конверт уже зашифрован, содержимое не меняется.
+- Воркер берёт due-строки `FOR UPDATE SKIP LOCKED`, клеймит `pending → delivering`, доставляет через `storeChatMessage` и удаляет строку; повторная доставка дедуплицируется `messages(chat_id, client_id)`.
+- Миграция идемпотентна (`IF NOT EXISTS`) и применяется при старте Hub вместе с остальными `services/hub/sql/*.sql`.
 
 <a id="admin-media-processing"></a>
 

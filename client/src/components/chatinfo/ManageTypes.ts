@@ -112,6 +112,37 @@ export const ROLE_LABEL: Record<ChatRole, string> = {
   member: 'Участник',
 };
 
+/** Карточка роли в шапке управления: что роль значит и что она может. */
+export const ROLE_META: Record<
+  ChatRole,
+  { label: string; summary: string; icon: 'ribbon-outline' | 'shield-checkmark-outline' | 'shield-half-outline' | 'person-outline'; tone: 'accent' | 'success' | 'warning' | 'neutral' }
+> = {
+  owner: {
+    label: 'Владелец',
+    summary: 'Полный доступ: настройки, права, участники, статистика, отложенные публикации и опасные действия.',
+    icon: 'ribbon-outline',
+    tone: 'accent',
+  },
+  admin: {
+    label: 'Администратор',
+    summary: 'Настройки и контент по матрице прав: модерация, статистика и отложенные публикации (если выдано право публикации).',
+    icon: 'shield-checkmark-outline',
+    tone: 'success',
+  },
+  moderator: {
+    label: 'Модератор',
+    summary: 'Только модерация: заявки, блокировки, комментарии и журнал. Настройки и статистика скрыты.',
+    icon: 'shield-half-outline',
+    tone: 'warning',
+  },
+  member: {
+    label: 'Участник',
+    summary: 'Управление недоступно: открыть его может владелец или роль с правами.',
+    icon: 'person-outline',
+    tone: 'neutral',
+  },
+};
+
 /** Понятные подписи типов видимости (с учётом рода: группа/канал). */
 export function visibilityLabel(v: ChatVisibility, type: 'group' | 'channel' = 'group'): string {
   if (v === 'public') return type === 'channel' ? 'Публичный' : 'Публичная';
@@ -203,6 +234,45 @@ export function canOpenManage(chat: ManageChat | null | undefined, username: str
   return PERMISSION_ITEMS.some((item) => perms[item.key]);
 }
 
+/** Модерация комментариев канала: владелец, либо право удалять сообщения/банить. */
+export function canModerateComments(chat: ManageChat | null | undefined, username: string): boolean {
+  if (!chat || chat.type !== 'channel') return false;
+  if (roleOf(chat, username) === 'owner') return true;
+  return hasRight(chat, username, 'deleteMessages') || hasRight(chat, username, 'manageBans');
+}
+
+/** Статистика постов: только владелец и администратор (управленческий инструмент). */
+export function canViewStats(chat: ManageChat | null | undefined, username: string): boolean {
+  if (!chat || chat.type === 'direct') return false;
+  const role = roleOf(chat, username);
+  return role === 'owner' || role === 'admin';
+}
+
+/** Отложенные публикации: владелец или администратор с правом публикации. */
+export function canManageScheduled(chat: ManageChat | null | undefined, username: string): boolean {
+  if (!chat || chat.type === 'direct' || chat.type === 'saved' || chat.type === 'support') return false;
+  const role = roleOf(chat, username);
+  if (role === 'owner') return true;
+  return role === 'admin' && hasRight(chat, username, 'publish');
+}
+
+/** Почему раздел недоступен роли: короткая строка для замка/подсказки. */
+export function manageDeniedReason(
+  chat: ManageChat | null | undefined,
+  username: string,
+  feature: 'comments' | 'stats' | 'scheduled' | 'settings',
+): string {
+  const role = roleOf(chat, username);
+  if (feature === 'comments') {
+    return chat?.type === 'channel'
+      ? 'Нужно право «Удаление сообщений» или «Блокировки».'
+      : 'Модерация комментариев доступна только в каналах.';
+  }
+  if (feature === 'stats') return 'Статистику видят владелец и администраторы.';
+  if (feature === 'scheduled') return 'Отложенные публикации ведут владелец и администраторы с правом публикации.';
+  return role === 'moderator' ? 'Настройки доступны владельцу и администраторам.' : 'Недостаточно прав.';
+}
+
 export function visibilityOf(chat: ManageChat | null | undefined): ChatVisibility {
   if (!chat) return 'public';
   return normalizeVisibility(chat.visibility, chat.isPublic === false ? 'private' : 'public');
@@ -270,6 +340,11 @@ export const AUDIT_ACTION_LABEL: Record<string, string> = {
   slowmode_changed: 'изменил медленный режим',
   ownership_transferred: 'передал владение',
   transfer_ownership: 'передал владение',
+  comment_hidden: 'скрыл комментарий',
+  comment_unhidden: 'вернул комментарий',
+  comment_deleted: 'удалил комментарий',
+  scheduled_rescheduled: 'перенёс отложенную публикацию',
+  scheduled_cancelled: 'отменил отложенную публикацию',
 };
 
 export function auditActionLabel(action: string): string {

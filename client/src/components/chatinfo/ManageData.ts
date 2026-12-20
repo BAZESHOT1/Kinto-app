@@ -13,9 +13,16 @@
  * заменить локальные интерфейсы на импорт из `src/data/api`.
  */
 import React from 'react';
+import { useQuery } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import * as queries from '../../data/queries';
 import { humanError } from '../../data/queries';
+import {
+  cancelScheduledMessage,
+  listScheduledPosts,
+  rescheduleScheduledMessage,
+} from '../../data/messaging';
+import type { ChannelCommentReview, ChannelStats } from '../../data/api';
 import {
   auditActionLabel,
   normalizeRole,
@@ -352,6 +359,91 @@ export function useInvitePreviewSafe(token: string) {
   };
 }
 
+/* --------------------------------------------------- инструменты автора -- */
+
+/** Сводка и посты канала за период; запрос идёт только когда раздел доступен. */
+export function useChannelStatsSafe(chatId: string, days: 7 | 30 | 90, enabled: boolean) {
+  const res = useQuery({
+    queryKey: ['channel-stats', chatId, days],
+    queryFn: () => api.api.channelStats(chatId, days),
+    enabled: enabled && Boolean(chatId),
+    staleTime: 30_000,
+  });
+  const data: ChannelStats | null = res.data ?? null;
+  return {
+    data,
+    loading: res.isLoading,
+    error: res.error ? manageError(res.error) : '',
+    refetch: React.useCallback(async () => {
+      await res.refetch();
+    }, [res]),
+  };
+}
+
+/** Очередь модерации комментариев канала. */
+export function useCommentReviewSafe(chatId: string, filter: 'all' | 'hidden' | 'visible', enabled: boolean) {
+  const res = useQuery({
+    queryKey: ['comment-review', chatId, filter],
+    queryFn: () => api.api.channelCommentsReview(chatId, filter),
+    enabled: enabled && Boolean(chatId),
+    staleTime: 15_000,
+  });
+  const data: ChannelCommentReview[] = res.data ?? [];
+  return {
+    data,
+    loading: res.isLoading,
+    error: res.error ? manageError(res.error) : '',
+    refetch: React.useCallback(async () => {
+      await res.refetch();
+    }, [res]),
+  };
+}
+
+export interface ScheduledPostItem {
+  id: string;
+  chatId: string;
+  kind: string;
+  sendAt: string;
+  status: string;
+  senderUsername: string;
+  asChannel: boolean;
+  createdAt: string;
+  mine: boolean;
+}
+
+/** Отложенные публикации: в канале админ видит все, остальные только свои. */
+export function useScheduledPostsSafe(chatId: string, myUsername: string, enabled: boolean) {
+  const res = useQuery({
+    queryKey: ['scheduled-posts', chatId, myUsername],
+    queryFn: () => listScheduledPosts(chatId),
+    enabled: enabled && Boolean(chatId),
+    staleTime: 15_000,
+  });
+  const data = React.useMemo<ScheduledPostItem[]>(
+    () =>
+      (res.data ?? []).map((row) => ({
+        id: row.id,
+        chatId: row.chatId,
+        kind: row.kind,
+        sendAt: row.sendAt,
+        status: row.status ?? 'pending',
+        senderUsername: row.senderUsername || myUsername,
+        asChannel: Boolean(row.asChannel),
+        createdAt: row.createdAt,
+        mine: !row.senderUsername || row.senderUsername === myUsername,
+      })),
+    [res.data, myUsername],
+  );
+  return {
+    data,
+    loading: res.isLoading,
+    error: res.error ? manageError(res.error) : '',
+    refetch: React.useCallback(async () => {
+      await res.refetch();
+    }, [res]),
+  };
+}
+
 /* ----------------------------------------------------------------- действия -- */
 
 export async function callManageApi<T = any>(name: string, ...args: any[]): Promise<T> {
@@ -442,6 +534,20 @@ export const manageActions = {
   deleteChatAvatar: (chatId: string) => callManageApi('deleteChatAvatar', chatId),
   previewInvite: (token: string) => callManageApi('invitePreview', token),
   joinInvite: (token: string) => callManageApi('joinInvite', token),
+};
+
+/** Действия автора канала: модерация комментариев и отложенные публикации. */
+export const creatorActions = {
+  hideComment: (chatId: string, messageId: string, commentId: string) =>
+    api.api.hideChannelComment(chatId, messageId, commentId),
+  unhideComment: (chatId: string, messageId: string, commentId: string) =>
+    api.api.unhideChannelComment(chatId, messageId, commentId),
+  deleteComment: (chatId: string, messageId: string, commentId: string) =>
+    api.api.deleteChannelComment(chatId, messageId, commentId),
+  banCommenter: (chatId: string, userId: string, reason: string) =>
+    manageActions.banMember(chatId, userId, { reason }),
+  reschedule: (scheduledId: string, sendAt: string) => rescheduleScheduledMessage(scheduledId, sendAt),
+  cancel: (scheduledId: string) => cancelScheduledMessage(scheduledId),
 };
 
 export interface JoinOutcome {

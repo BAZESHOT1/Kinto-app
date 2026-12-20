@@ -189,7 +189,7 @@ export function ManageChips({
   value,
   onChange,
 }: {
-  items: { key: string; label: string; badge?: number }[];
+  items: { key: string; label: string; badge?: number; icon?: keyof typeof Ionicons.glyphMap }[];
   value: string;
   onChange: (key: string) => void;
 }) {
@@ -214,6 +214,9 @@ export function ManageChips({
               },
             ]}
           >
+            {item.icon ? (
+              <Ionicons name={item.icon} size={13} color={active ? theme.onAccent : theme.textSecondary} />
+            ) : null}
             <Text style={{ color: active ? theme.onAccent : theme.textSecondary, fontSize: 12, fontWeight: '700' }}>
               {item.label}
             </Text>
@@ -228,6 +231,34 @@ export function ManageChips({
         );
       })}
     </ScrollView>
+  );
+}
+
+/**
+ * Раздел, недоступный роли: вместо пустого места — замок и причина.
+ * Действия внутри доступных разделов гасятся так же (disabled + подпись).
+ */
+export function ManageLocked({
+  icon = 'lock-closed-outline',
+  title,
+  reason,
+}: {
+  icon?: keyof typeof Ionicons.glyphMap;
+  title: string;
+  reason: string;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.locked, { borderColor: theme.line, backgroundColor: theme.surface }]}>
+      <View style={[styles.lockedIcon, { backgroundColor: theme.surfacePressed }]}>
+        <Ionicons name={icon} size={16} color={theme.textDisabled} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '700' }}>{title}</Text>
+        <Text style={{ color: theme.textDisabled, fontSize: 11.5, marginTop: 1, lineHeight: 15 }}>{reason}</Text>
+      </View>
+      <Ionicons name="lock-closed" size={14} color={theme.textDisabled} />
+    </View>
   );
 }
 
@@ -312,4 +343,6 @@ const styles = StyleSheet.create({
   },
   chipBadge: { minWidth: 15, height: 15, borderRadius: 8, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' },
   empty: { flexDirection: 'row', alignItems: 'center', gap: 9, borderWidth: 1, borderRadius: 12, padding: 12 },
+  locked: { flexDirection: 'row', alignItems: 'center', gap: 9, borderWidth: 1, borderRadius: 12, padding: 11, marginBottom: 8 },
+  lockedIcon: { width: 30, height: 30, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
 });

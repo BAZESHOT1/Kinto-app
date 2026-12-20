@@ -439,16 +439,36 @@ export function meshPathUsesLora(): boolean {
 }
 
 /**
+ * Нагрузка LoRa-канала (проценты, ld/kl из INFO модуля), до которой страница
+ * ленты ещё отправляется: эфир общий, а страница - это десятки пакетов.
+ */
+const FEED_LORA_LOAD_LIMIT = 40;
+
+/**
+ * Можно ли сейчас отправить страницу ленты по kMesh.
+ *
+ * ESP-NOW - быстрый путь: разрешаем всегда. LoRa узкая: «медленная загрузка»
+ * допустима только при короткой очереди (нагрузка канала ниже лимита), иначе
+ * честный отказ - экран покажет сохранённые посты и сообщение (feed.tsx).
+ * Нагрузку даёт сам модуль в служебном INFO, отдельной телеметрии не заводим.
+ */
+function meshFeedAllowed(): boolean {
+  if (!meshPathUsesLora()) return true;
+  const state = getMeshLinkState();
+  // Нагрузка неизвестна - не блокируем: пусть решат таймаут и туннель.
+  return !state || state.loraLoad < FEED_LORA_LOAD_LIMIT;
+}
+
+/**
  * Выполнить API-запрос через mesh. Возвращает null, если туннель недоступен, запрос слишком велик
  * или истёк таймаут — вызывающий покажет обычную сетевую ошибку.
  */
 export async function meshHttpFetch(path: string, init: RequestInit = {}, opts: { voice?: boolean } = {}): Promise<MeshHttpResponse | null> {
   const method = String(init.method || 'GET').toUpperCase();
-  // Лента по LoRa не отправляется: страница до 24 КБ — это минуты эфира в узком
-  // LoRa-канале. Экран показывает сохранённую первую страницу и честное
-  // состояние «Лента по kMesh недоступна на LoRa» (feed.tsx). ESP-NOW и
-  // интернет-путь продолжают работать как раньше.
-  if (method === 'GET' && /^\/v1\/feed(\?|$)/.test(path) && meshPathUsesLora()) return null;
+  // Лента по kMesh: медленная загрузка разрешена, когда эфир не загружен
+  // (LoRa - только при короткой очереди, ESP-NOW - всегда). Отказ - null:
+  // экран покажет сохранённые посты и честное состояние (feed.tsx).
+  if (method === 'GET' && /^\/v1\/feed(\?|$)/.test(path) && !meshFeedAllowed()) return null;
   // Класс срочности: сообщения/чат HIGH, файловые куски LOW, фоновые опросы LOWEST.
   // Голосовые части не должны стоять за bulk-очередью (mesh-part иначе LOW).
   const priority = opts.voice ? MESH_PRIORITY.high : priorityForPath(path, method);
