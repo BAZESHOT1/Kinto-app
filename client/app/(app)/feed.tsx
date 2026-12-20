@@ -160,6 +160,34 @@ const HEADER_LIST_GAP = 2;
 const ANCHOR_KEEP_BELOW = 5;
 /** Пауза перед повтором восстановления, пока идёт стартовая догрузка ленты. */
 const RESTORE_WAIT_MS = 300;
+/**
+ * Бюджет восстановления места чтения после возврата: экран может быть ещё не
+ * разложен (web снимает DOM у скрытой вкладки, FlashList меряет строки позже),
+ * поэтому одна команда прокрутки ничего не гарантирует — проверяем результат
+ * и повторяем в этом окне.
+ */
+const RESTORE_BUDGET_MS = 2000;
+/** Допуск: место считается восстановленным, если смещение отличается меньше. */
+const RESTORE_TOLERANCE = 12;
+/** Паузы между проверками (последняя повторяется). */
+const RESTORE_BACKOFF_MS = [60, 120, 180, 250, 320, 400, 500, 600];
+
+/** План восстановления места чтения: цель фиксируется на визит, попытки идут с backoff. */
+interface RestorePlan {
+  /** Целевой индекс в показанном списке (на момент первой попытки). */
+  index: number;
+  /** Точное смещение, если сверху ничего не добавилось (индекс якоря тот же). */
+  offsetY?: number;
+  startedAt: number;
+  /** Номер шага backoff. */
+  step: number;
+  /** Номер события прокрутки до команды: на native по нему видно, дошло ли оно. */
+  attemptSeq: number;
+  /** Проверка уже запланирована: повторный вызов не плодит таймеры. */
+  checkPending: boolean;
+  /** Первая успешная проверка: нужна вторая, раскладка могла пересоздать список. */
+  confirmed: boolean;
+}
 
 const keyPost = (post: FeedPost) => post.id;
 
@@ -495,10 +523,15 @@ function FeedScreen() {
    */
 
   const scrollYRef = React.useRef(0);
+  /** Номер события прокрутки: на native по нему видно, дошла ли команда восстановления. */
+  const scrollSeqRef = React.useRef(0);
+  /** Фокус в ref: таймеры восстановления читают его без замыкания на рендер. */
+  const focusedRef = React.useRef(focused);
+  focusedRef.current = focused;
   const pendingRestoreRef = React.useRef(true);
-  const restoreAttemptsRef = React.useRef(0);
-  /** Отдельно от повторов измерения: ожидание стартовой догрузки не съедает их лимит. */
   const restoreWaitRef = React.useRef(0);
+  /** Текущий план восстановления (см. RestorePlan): цель фиксируется на визит. */
+  const restorePlanRef = React.useRef<RestorePlan | null>(null);
   const [appActiveTick, setAppActiveTick] = React.useState(0);
 
   /** Якорь из актуальных ссылок: первый видимый пост, следующие id и смещение. */
@@ -509,12 +542,23 @@ function FeedScreen() {
     if (anchorIdx < 0) anchorIdx = 0;
     const anchorPost = vis[anchorIdx];
     if (!anchorPost) return;
+    const offsetY = Math.max(0, scrollYRef.current);
+    // Скрытая вкладка (web снимает DOM) может прислать сброс прокрутки в 0 без
+    // участия пользователя: сохранённое ненулевое место тем же якорем не
+    // затираем. На активном экране 0 честный (пользователь сам ушёл наверх).
+    if (offsetY === 0 && !focusedRef.current) {
+      const prev = getFeedAnchor();
+      if (prev && prev.id === anchorPost.id && (prev.offsetY ?? 0) > 0) {
+        saveFeedAnchor({ ...prev, at: Date.now() });
+        return;
+      }
+    }
     saveFeedAnchor({
       id: anchorPost.id,
       index: anchorIdx,
       afterIds: vis.slice(anchorIdx + 1, anchorIdx + 1 + 50).map((p) => p.id),
       // Точное место: по смещению возврат встаёт туда же, а не на верх поста.
-      offsetY: Math.max(0, scrollYRef.current),
+      offsetY,
       at: Date.now(),
     });
   }, []);
@@ -525,13 +569,20 @@ function FeedScreen() {
     saveScrollAnchorNow();
   }, [saveScrollAnchorNow]);
 
+  /** Завершить восстановление: план снят, проверки больше не повторяются. */
+  const finishRestore = React.useCallback(() => {
+    pendingRestoreRef.current = false;
+    restorePlanRef.current = null;
+    restoreWaitRef.current = 0;
+  }, []);
+
   /**
-   * Конец визита: только persist + готовность восстановить якорь на возврате.
+   * Конец визита: persist + готовность восстановить якорь на возврате.
    * Никакого продвижения baseline и сброса латчей — список не меняется.
    */
   const endVisitCycle = React.useCallback(() => {
     persistVisitEnd();
-    restoreAttemptsRef.current = 0;
+    restorePlanRef.current = null;
     restoreWaitRef.current = 0;
     pendingRestoreRef.current = true;
   }, [persistVisitEnd]);
@@ -551,10 +602,91 @@ function FeedScreen() {
 
   const restoreFnRef = React.useRef<(() => void) | null>(null);
   const restoreScrollAnchor = React.useCallback(() => restoreFnRef.current?.(), []);
+
+  /**
+   * Фактическое смещение списка.
+   *
+   * На web узел прокрутки читается напрямую (scrollTop) - это правда DOM даже
+   * когда вкладка скрыта. На native синхронного смещения нет: отдаём последнее
+   * из onScroll и помечаем недоверенным - проверка примет его только если
+   * после команды пришло новое событие прокрутки (scrollSeqRef).
+   */
+  const readListOffset = React.useCallback((): { value: number; trusted: boolean } | null => {
+    const list = masonryListRef.current ?? listRef.current;
+    if (!list) return null;
+    try {
+      const node = list.getScrollableNode?.() as { scrollTop?: unknown } | number | null | undefined;
+      if (node && typeof node === 'object' && typeof node.scrollTop === 'number') {
+        return { value: node.scrollTop, trusted: true };
+      }
+    } catch {
+      /* узел ещё не готов */
+    }
+    return { value: scrollYRef.current, trusted: false };
+  }, []);
+
+  /**
+   * Проверка результата с backoff. Одна команда прокрутки ничего не гарантирует:
+   * FlashList молча ничего не делает, если строка не измерена или узел скрыт
+   * (scrollToOffset/scrollToIndex - no-op без исключения), а контент в момент
+   * возврата может быть короче цели. Поэтому сверяем фактическое смещение и
+   * повторяем в пределах бюджета, пока экран в фокусе.
+   */
+  const scheduleRestoreCheck = React.useCallback(
+    (plan: RestorePlan) => {
+      if (plan.checkPending) return;
+      plan.checkPending = true;
+      const step = plan.step;
+      plan.step += 1;
+      const delay = RESTORE_BACKOFF_MS[Math.min(step, RESTORE_BACKOFF_MS.length - 1)];
+      setTimeout(() => {
+        plan.checkPending = false;
+        // План сменился/снят или экран больше не активен: молча выходим.
+        if (restorePlanRef.current !== plan || !pendingRestoreRef.current || !focusedRef.current) return;
+        if (Date.now() - plan.startedAt > RESTORE_BUDGET_MS) {
+          finishRestore();
+          return;
+        }
+        const got = readListOffset();
+        const eventAfter = scrollSeqRef.current > plan.attemptSeq;
+        // На подтверждающей проверке доверяем значению и без нового события:
+        // первая проверка уже доказала, что команда дошла.
+        const trusted = got !== null && (got.trusted || eventAfter || plan.confirmed);
+        const value = got?.value ?? 0;
+        const ok =
+          trusted &&
+          (plan.offsetY !== undefined
+            ? Math.abs(value - plan.offsetY) <= RESTORE_TOLERANCE
+            : plan.index === 0
+              ? value <= RESTORE_TOLERANCE
+              : value > 0);
+        if (ok) {
+          // Две подряд успешные проверки: смена числа колонок пересоздаёт
+          // список по key и сбрасывает прокрутку уже после первой проверки.
+          if (plan.confirmed) {
+            finishRestore();
+            return;
+          }
+          plan.confirmed = true;
+          scheduleRestoreCheck(plan);
+          return;
+        }
+        plan.confirmed = false;
+        // Не встало (список ещё не разложен, контент короче цели и т. п.) - повторяем.
+        restoreFnRef.current?.();
+      }, delay);
+    },
+    [finishRestore, readListOffset],
+  );
+
   restoreFnRef.current = () => {
     if (!pendingRestoreRef.current) return;
+    // Скрытая вкладка/фон: команда бессмысленна, проверка невозможна.
+    // Возврат фокуса снова вызовет восстановление из эффекта.
+    if (!focusedRef.current) return;
+    if (AppState.currentState && AppState.currentState !== 'active') return;
     // Стартовая загрузка может вставить новые посты сверху: восстанавливать
-    // место до неё — значит прыгнуть. Ждём ограниченное время, потом решаем.
+    // место до неё - значит прыгнуть. Ждём ограниченное время, потом решаем.
     if (isFeedLaunchFetchPending() && restoreWaitRef.current < 10) {
       restoreWaitRef.current += 1;
       setTimeout(() => restoreFnRef.current?.(), RESTORE_WAIT_MS);
@@ -563,7 +695,7 @@ function FeedScreen() {
     if (!isFeedLaunchFetchPending()) restoreWaitRef.current = 0;
     const anchor = getFeedAnchor();
     if (!anchor) {
-      pendingRestoreRef.current = false;
+      finishRestore();
       return;
     }
     const vis = visiblePostsRef.current;
@@ -581,65 +713,50 @@ function FeedScreen() {
     }
     if (target < 0) target = 0; // и якорь, и запас пропали: начало списка
     ensureAnchorWindow(target);
+    // План фиксируется на визит: автодобор и перестройка списка ниже цель не меняют.
+    let plan = restorePlanRef.current;
+    if (!plan) {
+      plan = {
+        index: target,
+        // Точное смещение - только если сверху ничего не добавилось: индекс
+        // якоря совпал с сохранённым. От scrollYRef не зависим: скрытая вкладка
+        // могла сбросить его в 0, а сам якорь остался верным.
+        offsetY: anchor.offsetY !== undefined && target === anchor.index ? anchor.offsetY : undefined,
+        startedAt: Date.now(),
+        step: 0,
+        attemptSeq: -1,
+        checkPending: false,
+        confirmed: false,
+      };
+      restorePlanRef.current = plan;
+    }
     const list = masonryListRef.current ?? listRef.current;
-    // Список не сдвинулся сверху (тот же индекс) и уже был измерен в этой
-    // сессии (scrollYRef>0) — возвращаем точное смещение. На холодном старте
-    // список ещё не разложен, и scrollToOffset мог бы упереться в оценку
-    // высоты: там честнее восстановление по id/индексу.
-    const offsetY = anchor.offsetY;
-    if (
-      list?.scrollToOffset &&
-      offsetY !== undefined &&
-      target === anchor.index &&
-      (scrollYRef.current > 0 || offsetY === 0)
-    ) {
-      try {
-        list.scrollToOffset({ offset: offsetY, animated: false });
-        pendingRestoreRef.current = false;
-        restoreAttemptsRef.current = 0;
-        return;
-      } catch {
-        /* измерение ещё не готово: пробуем по индексу ниже */
+    if (list) {
+      plan.attemptSeq = scrollSeqRef.current;
+      if (plan.offsetY !== undefined && list.scrollToOffset) {
+        try {
+          list.scrollToOffset({ offset: plan.offsetY, animated: false });
+        } catch {
+          /* список ещё не разложен: проверка ниже повторит */
+        }
+      } else if (list.scrollToIndex) {
+        try {
+          list.scrollToIndex({ index: plan.index, animated: false, viewPosition: 0 });
+        } catch {
+          /* список ещё не разложен: проверка ниже повторит */
+        }
       }
     }
-    if (list?.scrollToIndex) {
-      try {
-        list.scrollToIndex({ index: target, animated: false, viewPosition: 0 });
-        pendingRestoreRef.current = false;
-        restoreAttemptsRef.current = 0;
-        return;
-      } catch {
-        /* измерение ещё не готово: повтор ниже / onScrollToIndexFailed */
-      }
-    }
-    if (restoreAttemptsRef.current >= 3) {
-      pendingRestoreRef.current = false;
-      return;
-    }
-    restoreAttemptsRef.current += 1;
-    setTimeout(() => restoreFnRef.current?.(), 80);
+    scheduleRestoreCheck(plan);
   };
 
-  /** FlashList не измерил строки: ограниченный повтор с guard по попыткам. */
-  const onScrollToIndexFailed = React.useRef(
-    ({ index }: { index: number; averageItemLength: number }) => {
-      if (restoreAttemptsRef.current >= 3) {
-        pendingRestoreRef.current = false;
-        return;
-      }
-      restoreAttemptsRef.current += 1;
-      setTimeout(() => {
-        const list = masonryListRef.current ?? listRef.current;
-        try {
-          list?.scrollToIndex({ index, animated: false });
-          pendingRestoreRef.current = false;
-          restoreAttemptsRef.current = 0;
-        } catch {
-          if (restoreAttemptsRef.current >= 3) pendingRestoreRef.current = false;
-        }
-      }, 80);
-    },
-  ).current;
+  /**
+   * FlashList не измерил строки: повтор делает сам план восстановления
+   * (scheduleRestoreCheck), здесь только подталкиваем его чуть раньше.
+   */
+  const onScrollToIndexFailed = React.useRef(() => {
+    setTimeout(() => restoreFnRef.current?.(), 80);
+  }).current;
 
   // Уход с ленты завершает визит (отметки + якорь); возврат фокуса ничего не
   // грузит и список не меняет: якорь восстанавливает эффект ниже.
@@ -674,15 +791,27 @@ function FeedScreen() {
     return () => sub.remove();
   }, [endVisitCycle]);
 
-  /** Прокрутка: только автоскрытие шапки; загрузок по позиции больше нет. */
+  /**
+   * Прокрутка: автоскрытие шапки и запоминание последней честной позиции.
+   * События со скрытой вкладки (web снял DOM и прислал сброс в 0) позицию не
+   * затирают: иначе якорь сохранился бы с нулём.
+   */
   const handleListScroll = React.useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const y = event.nativeEvent.contentOffset.y;
-      scrollYRef.current = y;
+      if (focusedRef.current && (!AppState.currentState || AppState.currentState === 'active')) {
+        scrollYRef.current = y;
+        scrollSeqRef.current += 1;
+      }
       autoHideHeader.onScroll(y);
     },
     [autoHideHeader.onScroll],
   );
+
+  /** Пользователь сам взял прокрутку: навязанное восстановление прекращается. */
+  const handleScrollBeginDrag = React.useCallback(() => {
+    if (pendingRestoreRef.current) finishRestore();
+  }, [finishRestore]);
 
   /* ---------------------------- отметки просмотренного ------------------- */
 
@@ -709,7 +838,15 @@ function FeedScreen() {
   // Выгрузка экрана: не терять последнюю пачку отметок и якорь чтения (на web
   // syncKv ещё и сбрасывает всё на pagehide). Baseline при этом не трогаем —
   // компонента уже нет, свежий снимок подхватит следующее монтирование.
-  React.useEffect(() => () => persistVisitEnd(), [persistVisitEnd]);
+  // Запланированные проверки восстановления снимаем: экрана больше нет.
+  React.useEffect(
+    () => () => {
+      persistVisitEnd();
+      restorePlanRef.current = null;
+      pendingRestoreRef.current = false;
+    },
+    [persistVisitEnd],
+  );
 
   /** Подписка на канал: сеть → точечный патч кэша (одна карточка, не список). */
   const subscribe = React.useCallback(
@@ -1145,6 +1282,8 @@ function FeedScreen() {
               // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
               onScroll={handleListScroll}
               scrollEventThrottle={32}
+              // Пользователь взял прокрутку - восстановление места не навязываем.
+              onScrollBeginDrag={handleScrollBeginDrag}
               onScrollToIndexFailed={onScrollToIndexFailed}
               viewabilityConfig={viewabilityConfig}
               onViewableItemsChanged={onViewableItemsChanged}
@@ -1180,6 +1319,8 @@ function FeedScreen() {
               // Прокрутка: только автоскрытие шапки (загрузок при открытии нет).
               onScroll={handleListScroll}
               scrollEventThrottle={32}
+              // Пользователь взял прокрутку - восстановление места не навязываем.
+              onScrollBeginDrag={handleScrollBeginDrag}
               onScrollToIndexFailed={onScrollToIndexFailed}
               viewabilityConfig={viewabilityConfig}
               onViewableItemsChanged={onViewableItemsChanged}
