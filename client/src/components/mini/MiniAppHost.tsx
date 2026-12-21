@@ -1440,7 +1440,16 @@ function MiniEntry({ desc, active }: { desc: MiniAppDesc; active: boolean }) {
         let name = 'download';
         try { name = decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop() ?? '') || name; } catch { /* имя по умолчанию */ }
         name = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'download';
-        const path = `${dir}${name}`;
+        // Отдельный префикс: скачанные ресурсы мини-приложений учитываются и
+        // вытесняются общим кэшем медиа (mediaDisk), а не лежат безымянно.
+        const path = `${dir}mini-dl-${name}`;
+        // Сначала кэш: тот же URL уже скачан — не тратим трафик повторно.
+        const existing = await mod.getInfoAsync(path).catch(() => null);
+        if (existing?.exists && !existing.isDirectory && (existing.size ?? 0) > 0) {
+          toast('success', 'Файл уже в кэше');
+          if (mountedRef.current && activeRef.current) Alert.alert('Файл уже загружен', `Сохранён в кэше устройства:\n${path}`);
+          return;
+        }
         let lastPct = -1;
         const task = mod.createDownloadResumable(url, path, {}, (pr: { totalBytesWritten: number; totalBytesExpectedToWrite: number }) => {
           if (!(pr.totalBytesExpectedToWrite > 0)) return; // -1: сервер не дал Content-Length

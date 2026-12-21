@@ -13,6 +13,7 @@ import {
   dataUriToBytes,
   getCachedMediaEntry,
   getCachedMediaUri,
+  getCachedVideoSource,
   getVideoPoster,
   loadMediaFile,
   loadVideoPoster,
@@ -109,7 +110,27 @@ function AlbumTile({
       alive = false;
       URL.revokeObjectURL(url);
     };
-  }, [web, video, dl.opened, posterKey]);
+  }, [web, video, dl.opened, posterKey, thumb]);
+
+  // Native: файл ролика уже лёг в дисковый кэш (loadMediaFile) — снимаем первый
+  // кадр через expo-video-thumbnails и запоминаем по ключу, чтобы плитка не
+  // пересчитывала его при каждом рендере. Ошибка тихо оставляет иконку.
+  const nativePosterTried = React.useRef(false);
+  React.useEffect(() => {
+    if (web || !video || !dl.opened || thumb || poster || nativePosterTried.current) return undefined;
+    if (!dl.opened.mime.toLowerCase().startsWith('video/')) return undefined;
+    nativePosterTried.current = true;
+    let alive = true;
+    void getCachedVideoSource(message)
+      .then((path) => (path ? loadVideoPoster(posterKey, path) : null))
+      .then((made) => {
+        if (alive && made) setPoster(made);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [web, video, dl.opened, posterKey, thumb, poster, message]);
 
   // Видео не рисуем как картинку: localPreview у него — data-URI самого ролика,
   // а dl.uri у видео нет. Обложка: миниатюра Hub, затем первый кадр (web).

@@ -31,6 +31,7 @@ import {
   dataUriToBytes,
   getCachedMediaEntry,
   getCachedMediaUri,
+  getCachedVideoSource,
   getVideoPoster,
   loadMediaFile,
   loadVideoPoster,
@@ -732,9 +733,8 @@ function MediaVideoInner({ item, width = MEDIA_W, previewUri }: MediaVideoProps)
     };
   }, [web, dl.opened]);
 
-  // Постер (первый кадр) только на web: <video>+canvas. Native без
-  // expo-video-thumbnails кадр не достаёт: там обложка из миниатюры Hub или
-  // честная заглушка с иконкой и длительностью.
+  // Постер (первый кадр) на web: <video>+canvas. Native тоже умеет: ролик уже
+  // сохранён в дисковый кэш, expo-video-thumbnails снимает кадр по пути файла.
   React.useEffect(() => {
     if (!web || !sourceUrl || cover) return undefined;
     let alive = true;
@@ -745,6 +745,24 @@ function MediaVideoInner({ item, width = MEDIA_W, previewUri }: MediaVideoProps)
       alive = false;
     };
   }, [web, sourceUrl, cover, posterKey]);
+
+  // Native: одна попытка на смонтированную карточку (ключ компонента = файл).
+  const nativePosterTried = React.useRef(false);
+  React.useEffect(() => {
+    if (web || !dl.opened || cover || poster || nativePosterTried.current) return undefined;
+    if (!dl.opened.mime.toLowerCase().startsWith('video/')) return undefined;
+    nativePosterTried.current = true;
+    let alive = true;
+    void getCachedVideoSource(item)
+      .then((path) => (path ? loadVideoPoster(posterKey, path) : null))
+      .then((made) => {
+        if (alive && made) setPoster(made);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [web, dl.opened, cover, poster, posterKey, item]);
 
   // Свежее вложение: до ответа Hub с миниатюрой уже есть локальный preview
   // (data-URI видео). На web снимаем из него первый кадр, native показывает blurhash/иконку.

@@ -10,6 +10,7 @@ import { Platform } from 'react-native';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { isVoiceMessage } from '../../data/voiceLabel';
 import { syncKv } from '../../storage/kv';
+import { registerMediaStore } from './mediaBudget';
 import { isDataSaverActive } from '../../data/dataSaver';
 import { MESH_VOICE_MIME } from '../../data/voiceMesh';
 import { amplifyPcm16, VOICE_GAIN, VOICE_GAIN_MESH } from '../../data/voiceGain';
@@ -282,6 +283,8 @@ interface CacheEntry {
   name: string;
   /** Native: путь временного файла, чтобы переиспользовать запись на диск. */
   path?: string;
+  /** Время последнего касания: порядок глобального вытеснения в mediaBudget. */
+  lastUsed?: number;
 }
 const byteCache = new Map<string, CacheEntry>();
 let byteCacheBytes = 0;
@@ -291,6 +294,7 @@ function cacheGet(key: string): CacheEntry | undefined {
   if (!entry) return undefined;
   byteCache.delete(key);
   byteCache.set(key, entry);
+  entry.lastUsed = Date.now();
   return entry;
 }
 
@@ -319,6 +323,7 @@ function setCachePath(key: string, path: string): void {
 
 function cachePut(key: string, entry: CacheEntry): void {
   if (entry.bytes.length > CACHE_MAX_BYTES) return;
+  entry.lastUsed = Date.now();
   const prev = byteCache.get(key);
   if (prev) {
     byteCacheBytes -= prev.bytes.length;
@@ -400,6 +405,36 @@ export function clearVoiceCache(): void {
     cacheDelete(key);
   }
 }
+
+/* Регистрация в общем бюджете медиа: голосовые живут в памяти, поэтому у них
+ * остаётся свой потолок 128 МБ, а общий лимит может вытеснить их раньше. */
+registerMediaStore({
+  id: 'voice-memory',
+  kind: 'voice',
+  bytes: () => byteCacheBytes + ampCacheBytes,
+  count: () => byteCache.size + ampCache.size,
+  oldest: () => {
+    const key = byteCache.keys().next().value as string | undefined;
+    if (key !== undefined) return { key, lastUsed: byteCache.get(key)?.lastUsed ?? 0 };
+    const ampKey = ampCache.keys().next().value as string | undefined;
+    return ampKey !== undefined ? { key: ampKey, lastUsed: 0 } : null;
+  },
+  evictOldest: () => {
+    const key = byteCache.keys().next().value as string | undefined;
+    if (key !== undefined) {
+      const size = byteCache.get(key)?.bytes.length ?? 0;
+      cacheDelete(key);
+      return size;
+    }
+    const ampKey = ampCache.keys().next().value as string | undefined;
+    if (ampKey === undefined) return 0;
+    const size = ampCache.get(ampKey)?.length ?? 0;
+    ampCacheBytes -= size;
+    ampCache.delete(ampKey);
+    return size;
+  },
+  clear: () => clearVoiceCache(),
+});
 
 /**
  * Фоновый прогрев байтового кэша голосового без плеера (открытие чата):

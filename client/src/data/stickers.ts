@@ -10,6 +10,7 @@ import { decryptFileBytes, encryptFileBytes, fromB64u, toB64, toB64u } from '../
 import * as api from './api';
 import type { StickerInfo } from './api';
 import { downloadObject, uploadEnvelope } from './chatkit';
+import { registerMediaStore } from '../components/chat/mediaBudget';
 
 const PREFIX = '⁣stk:';
 
@@ -40,9 +41,48 @@ export async function uploadStickerFile(bytes: Uint8Array): Promise<{ objectId: 
 
 const files = new Map<string, Promise<Uint8Array>>();
 /** Уже загруженные и расшифрованные байты: позволяет показать стикер сразу, без скелетона. */
-const filesDone = new Map<string, Uint8Array>();
+interface StickerBytesEntry {
+  bytes: Uint8Array;
+  /** Время последнего касания: порядок глобального вытеснения в mediaBudget. */
+  lastUsed: number;
+}
+const filesDone = new Map<string, StickerBytesEntry>();
+/** Потолок записей в памяти: байтовый бюджет общий, но мелкие стикеры не копим сотнями. */
+const STICKER_MEMORY_MAX = 80;
+/** Разобранный Lottie-JSON и готовые data-URI: повторный рендер не парсит JSON и не кодирует base64 заново. */
+const jsonCache = new Map<string, object>();
+const dataUriCache = new Map<string, string>();
+const JSON_CACHE_MAX = 60;
+
+function touchEntry(objectId: string, entry: StickerBytesEntry): StickerBytesEntry {
+  filesDone.delete(objectId);
+  filesDone.set(objectId, entry);
+  entry.lastUsed = Date.now();
+  return entry;
+}
+
 export function peekStickerBytes(objectId: string): Uint8Array | null {
-  return filesDone.get(objectId) ?? null;
+  const hit = filesDone.get(objectId);
+  return hit ? touchEntry(objectId, hit).bytes : null;
+}
+
+/** Разобранный Lottie-JSON стикера (хит = без JSON.parse на каждый рендер). */
+export function getCachedStickerJson(objectId: string): object | null {
+  const hit = jsonCache.get(objectId);
+  if (!hit) return null;
+  jsonCache.delete(objectId);
+  jsonCache.set(objectId, hit);
+  return hit;
+}
+
+export function cacheStickerJson(objectId: string, value: object): void {
+  jsonCache.delete(objectId);
+  jsonCache.set(objectId, value);
+  while (jsonCache.size > JSON_CACHE_MAX) {
+    const oldest = jsonCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    jsonCache.delete(oldest);
+  }
 }
 
 /** Статистика in-memory кэша расшифрованных стикеров (экран «Хранилище»): сумма байтов готовых файлов. */
@@ -53,8 +93,8 @@ export interface StickerCacheStats {
 
 export function getStickerCacheStats(): StickerCacheStats {
   let bytes = 0;
-  filesDone.forEach((b) => {
-    bytes += b.length;
+  filesDone.forEach((e) => {
+    bytes += e.bytes.length;
   });
   return { bytes, count: filesDone.size };
 }
@@ -67,6 +107,8 @@ export function getStickerCacheStats(): StickerCacheStats {
 export function clearStickerCache(): void {
   filesDone.clear();
   files.clear();
+  jsonCache.clear();
+  dataUriCache.clear();
 }
 
 export function loadStickerBytes(objectId: string, key: string): Promise<Uint8Array> {
@@ -77,7 +119,14 @@ export function loadStickerBytes(objectId: string, key: string): Promise<Uint8Ar
       const enc = await downloadObject(objectId);
       if (!enc || !enc.length) throw new Error('sticker_unavailable');
       const out = decryptFileBytes(fromB64u(key), enc);
-      filesDone.set(objectId, out);
+      filesDone.set(objectId, { bytes: out, lastUsed: Date.now() });
+      while (filesDone.size > STICKER_MEMORY_MAX) {
+        const oldest = filesDone.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        filesDone.delete(oldest);
+        // Промис хранит те же байты: без удаления из files память не освобождается.
+        files.delete(oldest);
+      }
       return out;
     })();
     p.catch(() => files.delete(objectId));
@@ -86,11 +135,61 @@ export function loadStickerBytes(objectId: string, key: string): Promise<Uint8Ar
   return p;
 }
 
+/** Уже закодированный data-URI стикера/GIF из памяти (синхронно, без сети) или null. */
+export function peekStickerDataUri(objectId: string): string | null {
+  const hit = dataUriCache.get(objectId);
+  if (!hit) return null;
+  dataUriCache.delete(objectId);
+  dataUriCache.set(objectId, hit);
+  return hit;
+}
+
 const mimeOf = (f: StickerInfo['format']): string => (f === 'webp' ? 'image/webp' : f === 'dotlottie' ? 'application/zip' : 'application/json');
 export async function loadStickerDataUri(s: Pick<StickerInfo, 'objectId' | 'key' | 'format'>): Promise<string> {
+  const hit = dataUriCache.get(s.objectId);
+  if (hit) {
+    dataUriCache.delete(s.objectId);
+    dataUriCache.set(s.objectId, hit);
+    return hit;
+  }
   const bytes = await loadStickerBytes(s.objectId, s.key);
-  return `data:${mimeOf(s.format)};base64,${toB64(bytes)}`;
+  const uri = `data:${mimeOf(s.format)};base64,${toB64(bytes)}`;
+  dataUriCache.set(s.objectId, uri);
+  while (dataUriCache.size > JSON_CACHE_MAX) {
+    const oldest = dataUriCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    dataUriCache.delete(oldest);
+  }
+  return uri;
 }
+
+registerMediaStore({
+  id: 'sticker-memory',
+  kind: 'sticker',
+  bytes: () => {
+    let sum = 0;
+    filesDone.forEach((e) => {
+      sum += e.bytes.length;
+    });
+    return sum;
+  },
+  count: () => filesDone.size,
+  oldest: () => {
+    const first = filesDone.entries().next();
+    if (first.done) return null;
+    const [key, entry] = first.value;
+    return { key, lastUsed: entry.lastUsed };
+  },
+  evictOldest: () => {
+    const first = filesDone.entries().next();
+    if (first.done) return 0;
+    const [key, entry] = first.value;
+    filesDone.delete(key);
+    files.delete(key);
+    return entry.bytes.length;
+  },
+  clear: () => clearStickerCache(),
+});
 
 const META_TTL_MS = 60_000;
 const meta = new Map<string, { p: Promise<StickerInfo>; at: number }>();

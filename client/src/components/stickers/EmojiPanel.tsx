@@ -8,7 +8,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../data/api';
 import type { GifInfo, StickerInfo } from '../../data/api';
 import { EMOJI_CATEGORIES, searchEmoji } from '../../data/emoji';
-import { invalidateStickerInfo, loadStickerBytes, loadStickerDataUri, uploadStickerFile } from '../../data/stickers';
+import { invalidateStickerInfo, loadStickerBytes, loadStickerDataUri, peekStickerDataUri, uploadStickerFile } from '../../data/stickers';
 import { frequentStickers, recordStickerUse } from '../../state/stickerUse';
 import { useTheme } from '../../theme/useTheme';
 import { useStore } from '../../state/useStore';
@@ -358,13 +358,28 @@ function HoldPreview({ sticker }: { sticker: StickerInfo | null }) {
 }
 
 function GifThumb({ g, onPress }: { g: GifInfo; onPress: () => void }) {
-  const [uri, setUri] = React.useState<string | null>(null);
+  // MIME подменяем у готового data-URI: байты GIF-панели приходят как webp-контейнер.
+  const asMime = React.useCallback(
+    (u: string) => u.replace('image/webp', g.mime.startsWith('image/') ? g.mime : 'image/gif'),
+    [g.mime],
+  );
+  // Синхронный хит кэша: повторный монтаж плитки рисует GIF сразу, без мигания.
+  const [uri, setUri] = React.useState<string | null>(() => {
+    const hit = peekStickerDataUri(g.objectId);
+    return hit ? asMime(hit) : null;
+  });
   React.useEffect(() => {
-    if (g.blocked) return;
+    if (g.blocked) return undefined;
     let alive = true;
-    void loadStickerDataUri({ objectId: g.objectId, key: g.key, format: 'webp' }).then((u) => alive && setUri(u.replace('image/webp', g.mime.startsWith('image/') ? g.mime : 'image/gif'))).catch(() => undefined);
+    const hit = peekStickerDataUri(g.objectId);
+    if (hit) {
+      setUri(asMime(hit));
+      return () => { alive = false; };
+    }
+    void loadStickerDataUri({ objectId: g.objectId, key: g.key, format: 'webp' }).then((u) => alive && setUri(asMime(u))).catch(() => undefined);
     return () => { alive = false; };
-  }, [g]);
+    // Объект g пересоздаётся при обновлении списка: зависимости — стабильные поля.
+  }, [g.objectId, g.key, g.blocked, asMime]);
   return (
     <Pressable onPress={g.blocked ? () => useStore.getState().pushToast({ kind: 'error', message: BLOCKED_TEXT }) : onPress} style={{ width: '33.33%', padding: 3 }}>
       {g.blocked ? <BlockedMark size={90} hint={false} /> : uri ? <Image source={{ uri }} style={{ width: '100%', aspectRatio: 1, borderRadius: 10 }} contentFit="cover" /> : <View style={{ width: '100%', aspectRatio: 1, borderRadius: 10, backgroundColor: '#1C1C1E' }} />}

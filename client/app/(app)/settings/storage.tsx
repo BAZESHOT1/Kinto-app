@@ -1,16 +1,27 @@
 /**
  * «Хранилище»: размеры кэшей и локальных данных на этом устройстве + очистка.
  *
- * Источники размеров (все — только чтение, ошибки → «не удалось подсчитать» на строке):
- *  - Медиа: in-memory LRU mediaCache (исходные байты; data-URI в памяти длиннее) + настраиваемый лимит 32/128/512 МБ.
- *    Плюс срок хранения временных файлов на диске (7/30/90 дней / всегда) и их очистка по возрасту.
- *  - Голосовые: in-memory байтовый кэш voicePlayback (+ его native temp-файлы по записям).
- *  - Аватарки: постоянный кэш `sg:avatar:<objectId>` — web: localStorage, native: AsyncStorage.
- *  - Стикеры: in-memory расшифрованные байты + native временные dotLottie-файлы (stk-*) в cacheDirectory.
- *  - Данные приложения: syncKv (ключи перечисляются на обеих платформах) + служебная kv-таблица db.ts.
- *  - Черновики и очередь: persisted bytes (db.ts: файлы/IndexedDB) + записи outbox (только показ, без очистки).
+ * Медиа теперь один бюджет на все виды (mediaBudget):
+ *  - Фото — LRU расшифрованных картинок в памяти;
+ *  - Видео — индекс файлов (native: cacheDirectory, web: Cache Storage), он же
+ *    переживает перезапуск (syncKv);
+ *  - Голосовые — байтовый LRU voicePlayback;
+ *  - Стикеры и GIF — расшифрованные байты/JSON в памяти + временные файлы анимаций;
+ *  - Мини-приложения — временные файлы (подготовка картинок, скачанные ресурсы).
  *
- * Очистка — только для кэшей (медиа/голос/аватарки/стикеры): сообщения и данные аккаунта не трогаем.
+ * Лимит один: 2/5/15/25 ГБ или «без лимита» (0), по умолчанию 15 ГБ на native.
+ * На web действует та же настройка, но не выше ~80% квоты Cache Storage.
+ * Уменьшение лимита сразу вытесняет старейшие записи всех видов.
+ *
+ * Срок хранения временных файлов (7/30/90 дней / всегда) чистит дисковые копии
+ * всех видов при запуске и вручную.
+ *
+ * Источники размеров (только чтение, ошибки → «не удалось подсчитать» на строке):
+ *  - Аватарки: постоянный кэш `sg:avatar:<objectId>` — web: localStorage, native: AsyncStorage.
+ *  - Данные приложения: syncKv + служебная kv-таблица db.ts.
+ *  - Черновики и очередь: persisted bytes (db.ts) + записи outbox.
+ *
+ * Очистка — только для кэшей: сообщения и данные аккаунта не трогаем.
  */
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -28,20 +39,22 @@ import { HeaderIconButton, SettingsDivider, formatBytes } from '../../../src/com
 import { ConfirmDialog } from '../../../src/components/chat/ConfirmDialog';
 import { ErrorBoundary } from '../../../src/components/ErrorBoundary';
 import {
-  MEDIA_CACHE_MB_OPTIONS,
-  MEDIA_KEEP_DAYS_OPTIONS,
+  MEDIA_CACHE_LIMIT_OPTIONS_MB,
+  applyMediaCacheBudget,
   cleanupMediaCacheByAge,
-  clearMediaCache,
+  effectiveMediaBudgetBytes,
   getMediaCacheKeepDays,
   getMediaCacheMaxMb,
-  getMediaCacheStats,
   setMediaCacheKeepDays,
   setMediaCacheMaxMb,
-  type MediaCacheMb,
+  type MediaCacheLimitMb,
   type MediaKeepDays,
 } from '../../../src/components/chat/mediaCache';
-import { clearVoiceCache, getVoiceCacheStats } from '../../../src/components/chat/voicePlayback';
-import { clearStickerCache, getStickerCacheStats } from '../../../src/data/stickers';
+import { clearAllMediaStores, getMediaKindUsage, getMediaTotalBytes, type MediaKindUsage } from '../../../src/components/chat/mediaBudget';
+import { refreshMediaDiskStores } from '../../../src/data/mediaDisk';
+// Побочные импорты: эти модули регистрируют свои виды кэша в общем бюджете.
+import '../../../src/components/chat/voicePlayback';
+import '../../../src/data/stickers';
 import { clearAllCachedAvatars, getAvatarCacheStats } from '../../../src/data/cache';
 import { invalidateAvatar } from '../../../src/components/Avatar';
 import { getDbKvStats, getDraftsAndOutboxStats } from '../../../src/data/db';
@@ -58,6 +71,13 @@ function plural(n: number, forms: [string, string, string]): string {
   return forms[2];
 }
 
+/** Подпись пресета лимита: 2048 → «2 ГБ», 0 → «Без лимита». */
+function limitLabel(mb: number): string {
+  if (!mb) return 'Без лимита';
+  if (mb >= 1024) return `${Math.round(mb / 1024)} ГБ`;
+  return `${mb} МБ`;
+}
+
 interface CatState {
   loading: boolean;
   error: boolean;
@@ -68,84 +88,20 @@ interface CatState {
 const LOADING: CatState = { loading: true, error: false, bytes: null };
 const FAILED: CatState = { loading: false, error: true, bytes: null };
 
-/** Префиксы временных файлов стикеров в native cacheDirectory (StickerView: stk-<id>.lottie; редактор: sg-sticker-src-*). */
-const STICKER_FILE_PREFIXES = ['stk-', 'sg-sticker-src-'];
-/** Потолок сканирования каталога: cache-каталоги плоские, но тысячи файлов не перебираем. */
-const CACHE_SCAN_CAP = 500;
-
-interface DiskScan {
-  bytes: number;
-  count: number;
-  truncated: boolean;
-}
-
-function stickerFileNames(names: string[]): string[] {
-  return names.filter((n) => STICKER_FILE_PREFIXES.some((p) => n.startsWith(p)));
-}
-
-/** Ограниченный (только верхний уровень cacheDirectory, ≤500 файлов) подсчёт размера файлов стикеров. Web: пусто. */
-async function scanStickerDiskFiles(): Promise<DiskScan> {
-  if (Platform.OS === 'web') return { bytes: 0, count: 0, truncated: false };
-  const FS: any = await import('expo-file-system');
-  const dir: string | null = FS.cacheDirectory ?? null;
-  if (!dir) return { bytes: 0, count: 0, truncated: false };
-  const matched = stickerFileNames(await FS.readDirectoryAsync(dir));
-  const names = matched.slice(0, CACHE_SCAN_CAP);
-  let bytes = 0;
-  let count = 0;
-  for (const name of names) {
-    try {
-      const info = await FS.getInfoAsync(dir + name);
-      if (info?.exists && !info.isDirectory) {
-        bytes += info.size ?? 0;
-        count += 1;
-      }
-    } catch {
-      /* пропускаем недоступный файл */
-    }
-  }
-  return { bytes, count, truncated: matched.length > CACHE_SCAN_CAP };
-}
-
-async function deleteStickerDiskFiles(): Promise<void> {
-  if (Platform.OS === 'web') return;
-  const FS: any = await import('expo-file-system');
-  const dir: string | null = FS.cacheDirectory ?? null;
-  if (!dir) return;
-  const matched = stickerFileNames(await FS.readDirectoryAsync(dir)).slice(0, CACHE_SCAN_CAP);
-  for (const name of matched) {
-    try {
-      await FS.deleteAsync(dir + name, { idempotent: true });
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 /* ------------------------------------------------------------------ типы --- */
 
-type ClearKind = 'media' | 'voice' | 'avatars' | 'stickers';
+type ClearKind = 'media' | 'avatars';
 
 const CLEAR_COPY: Record<ClearKind, { title: string; message: string }> = {
   media: {
-    title: 'Очистить кэш медиа?',
+    title: 'Очистить весь кэш медиа?',
     message:
-      'Будут выгружены все картинки из кэша. Сами сообщения не удалятся — картинки скачаются заново при следующем открытии.',
-  },
-  voice: {
-    title: 'Очистить кэш голосовых?',
-    message:
-      'Будут удалены расшифрованные копии голосовых. Сейчас играющее голосовое не остановится; остальные подгрузятся заново при прослушивании.',
+      'Будут выгружены фото, видео, голосовые, стикеры/GIF и ресурсы мини-приложений из кэша. Сами сообщения не удалятся — медиа скачается заново при следующем открытии.',
   },
   avatars: {
     title: 'Очистить кэш аватарок?',
     message:
       'Будут удалены сохранённые копии фотографий профиля. Они скачаются заново при следующем показе (нужна сеть), до этого видны инициалы.',
-  },
-  stickers: {
-    title: 'Очистить кэш стикеров?',
-    message:
-      'Будет очищен кэш стикеров в памяти и временные файлы анимаций на устройстве. Стикеры скачаются заново при следующем показе.',
   },
 };
 
@@ -155,13 +111,13 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
   const theme = useTheme();
 
   const [media, setMedia] = React.useState<CatState>(LOADING);
-  const [voice, setVoice] = React.useState<CatState>(LOADING);
+  const [mediaUsage, setMediaUsage] = React.useState<MediaKindUsage[]>(() => getMediaKindUsage());
   const [avatars, setAvatars] = React.useState<CatState>(LOADING);
-  const [stickers, setStickers] = React.useState<CatState>(LOADING);
   const [appData, setAppData] = React.useState<CatState>(LOADING);
   const [drafts, setDrafts] = React.useState<CatState>(LOADING);
 
-  const [mediaMb, setMediaMb] = React.useState<MediaCacheMb>(() => getMediaCacheMaxMb());
+  const [mediaMb, setMediaMb] = React.useState<MediaCacheLimitMb>(() => getMediaCacheMaxMb());
+  const [effectiveBytes, setEffectiveBytes] = React.useState(0);
   const [keepDays, setKeepDays] = React.useState<MediaKeepDays>(() => getMediaCacheKeepDays());
   const [cleanupBusy, setCleanupBusy] = React.useState(false);
   const [cleanupInfo, setCleanupInfo] = React.useState<string | null>(null);
@@ -170,32 +126,27 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
 
   /* -------------------------------------------------------------- загрузчики -- */
 
-  const loadMedia = React.useCallback(() => {
+  const loadMedia = React.useCallback(async () => {
     try {
-      const s = getMediaCacheStats();
-      setMediaMb(s.maxMb);
+      // Дисковые индексы стикеров/мини-приложений пересобираются по каталогу.
+      await refreshMediaDiskStores();
+      const usage = getMediaKindUsage();
+      const total = getMediaTotalBytes();
+      const eff = await effectiveMediaBudgetBytes();
+      const count = usage.reduce((sum, u) => sum + u.count, 0);
+      setMediaUsage(usage);
+      setEffectiveBytes(eff);
+      setMediaMb(getMediaCacheMaxMb());
       setMedia({
         loading: false,
         error: false,
-        bytes: s.bytes,
-        detail: `${s.count} ${plural(s.count, ['картинка', 'картинки', 'картинок'])} · лимит ${s.maxMb} МБ`,
+        bytes: total,
+        detail: `${count} ${plural(count, ['файл', 'файла', 'файлов'])} · лимит ${limitLabel(getMediaCacheMaxMb())}${
+          Platform.OS === 'web' && eff > 0 ? ` · фактически ${formatBytes(eff)}` : ''
+        }`,
       });
     } catch {
       setMedia(FAILED);
-    }
-  }, []);
-
-  const loadVoice = React.useCallback(() => {
-    try {
-      const s = getVoiceCacheStats();
-      setVoice({
-        loading: false,
-        error: false,
-        bytes: s.bytes,
-        detail: `${s.count} ${plural(s.count, ['голосовое', 'голосовых', 'голосовых'])} в кэше`,
-      });
-    } catch {
-      setVoice(FAILED);
     }
   }, []);
 
@@ -210,30 +161,6 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
       });
     } catch {
       setAvatars(FAILED);
-    }
-  }, []);
-
-  const loadStickers = React.useCallback(async () => {
-    try {
-      const mem = getStickerCacheStats();
-      let disk: DiskScan = { bytes: 0, count: 0, truncated: false };
-      let diskFailed = false;
-      try {
-        disk = await scanStickerDiskFiles();
-      } catch {
-        diskFailed = true;
-      }
-      const parts: string[] = [`в памяти ${mem.count} ${plural(mem.count, ['стикер', 'стикера', 'стикеров'])}`];
-      if (Platform.OS !== 'web') {
-        parts.push(
-          diskFailed
-            ? 'на диске не удалось подсчитать'
-            : `на диске ${disk.count} ${plural(disk.count, ['файл', 'файла', 'файлов'])}${disk.truncated ? ' (первые 500)' : ''}`,
-        );
-      }
-      setStickers({ loading: false, error: false, bytes: mem.bytes + disk.bytes, detail: parts.join(' · ') });
-    } catch {
-      setStickers(FAILED);
     }
   }, []);
 
@@ -273,13 +200,11 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
   }, []);
 
   const loadAll = React.useCallback(() => {
-    loadMedia();
-    loadVoice();
+    void loadMedia();
     void loadAvatars();
-    void loadStickers();
     void loadAppData();
     void loadDrafts();
-  }, [loadAppData, loadAvatars, loadDrafts, loadMedia, loadStickers, loadVoice]);
+  }, [loadAppData, loadAvatars, loadDrafts, loadMedia]);
 
   React.useEffect(() => {
     onRegisterReload(loadAll);
@@ -292,19 +217,14 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
     setConfirmBusy(true);
     try {
       if (kind === 'media') {
-        clearMediaCache();
-        loadMedia();
-      } else if (kind === 'voice') {
-        clearVoiceCache();
-        loadVoice();
-      } else if (kind === 'avatars') {
+        // Все зарегистрированные виды: память + дисковые файлы стикеров/мини-приложений.
+        clearAllMediaStores();
+        await refreshMediaDiskStores();
+        await loadMedia();
+      } else {
         await clearAllCachedAvatars();
         invalidateAvatar();
         await loadAvatars();
-      } else {
-        clearStickerCache();
-        await deleteStickerDiskFiles();
-        await loadStickers();
       }
       useStore.getState().pushToast({ kind: 'success', message: 'Кэш очищен' });
     } catch {
@@ -315,12 +235,15 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
     }
   }
 
-  function changeMediaMb(mb: MediaCacheMb) {
+  function changeMediaMb(mb: MediaCacheLimitMb) {
     if (mb === mediaMb) return;
     const applied = setMediaCacheMaxMb(mb);
     setMediaMb(applied);
-    loadMedia();
-    useStore.getState().pushToast({ kind: 'success', message: `Лимит кэша медиа: ${applied} МБ` });
+    // Сначала вытеснение до нового лимита, потом свежие размеры.
+    void applyMediaCacheBudget()
+      .then(() => loadMedia())
+      .catch(() => loadMedia());
+    useStore.getState().pushToast({ kind: 'success', message: `Лимит кэша медиа: ${limitLabel(applied)}` });
   }
 
   /** Прогон возрастной очистки: удаляет только пересоздаваемые файлы кэша. */
@@ -339,9 +262,7 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
       );
       if (res.removed) {
         useStore.getState().pushToast({ kind: 'success', message: `Освобождено ${formatBytes(res.bytes)}` });
-        // Голосовые и стикеры держали временные файлы на диске — обновляем их размеры.
-        loadVoice();
-        void loadStickers();
+        await loadMedia();
       }
     } catch {
       useStore.getState().pushToast({ kind: 'error', message: 'Не удалось очистить старые файлы' });
@@ -365,7 +286,7 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
 
   /* ------------------------------------------------------------- производное -- */
 
-  const categories: CatState[] = [media, voice, avatars, stickers, appData, drafts];
+  const categories: CatState[] = [media, avatars, appData, drafts];
   const anyLoading = categories.some((c) => c.loading);
   const anyError = categories.some((c) => c.error);
   const totalBytes = categories.reduce((sum, c) => sum + (!c.error && c.bytes != null ? c.bytes : 0), 0);
@@ -420,17 +341,10 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
       <SettingsSection title="Категории" delay={0}>
         <GlassCard>
           <SettingsRow
-            icon="image-outline"
+            icon="download-outline"
             title="Медиа"
             subtitle={subtitleOf(media)}
             right={clearButton('media', 'Медиа', media)}
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="mic-outline"
-            title="Голосовые"
-            subtitle={subtitleOf(voice)}
-            right={clearButton('voice', 'Голосовые', voice)}
           />
           <SettingsDivider />
           <SettingsRow
@@ -438,13 +352,6 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
             title="Аватарки"
             subtitle={subtitleOf(avatars)}
             right={clearButton('avatars', 'Аватарки', avatars)}
-          />
-          <SettingsDivider />
-          <SettingsRow
-            icon="happy-outline"
-            title="Стикеры"
-            subtitle={subtitleOf(stickers)}
-            right={clearButton('stickers', 'Стикеры', stickers)}
           />
           <SettingsDivider />
           <SettingsRow icon="server-outline" title="Данные приложения" subtitle={subtitleOf(appData)} />
@@ -458,16 +365,17 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
         </Text>
       </SettingsSection>
 
-      {/* ------------------------------------------------- лимит медиа-кэша ---- */}
-      <SettingsSection title="Лимит кэша медиа" delay={30}>
+      {/* ----------------------------------------------------- кэш медиа ---- */}
+      <SettingsSection title="Кэш медиа" delay={30}>
         <GlassCard>
           <View style={{ paddingHorizontal: 10, paddingVertical: 10, gap: 10 }}>
             <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17 }}>
-              Максимум картинок сообщений в памяти устройства. При уменьшении лимита старые картинки выгружаются
-              сразу; уже открытые на экране не пострадают.
+              Один лимит на всё медиа: фото, видео, голосовые, стикеры и GIF, ресурсы мини-приложений. По умолчанию
+              15 ГБ на телефоне; при уменьшении старые файлы вытесняются сразу
+              {Platform.OS === 'web' ? ', а на web действует ещё и квота браузера' : ''}.
             </Text>
             <View style={styles.segmentedRow} accessibilityRole="radiogroup" accessibilityLabel="Лимит кэша медиа">
-              {MEDIA_CACHE_MB_OPTIONS.map((mb) => {
+              {MEDIA_CACHE_LIMIT_OPTIONS_MB.map((mb) => {
                 const selected = mb === mediaMb;
                 return (
                   <Pressable
@@ -475,7 +383,7 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
                     onPress={() => changeMediaMb(mb)}
                     accessibilityRole="radio"
                     accessibilityState={{ selected }}
-                    accessibilityLabel={`${mb} мегабайт`}
+                    accessibilityLabel={limitLabel(mb)}
                     style={({ pressed }) => [
                       styles.segment,
                       {
@@ -485,17 +393,59 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
                       },
                     ]}
                   >
-                    <Text style={{ color: selected ? theme.accent : theme.textSecondary, fontSize: 13.5, fontWeight: '700' }}>
-                      {mb} МБ
+                    <Text style={{ color: selected ? theme.accent : theme.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
+                      {limitLabel(mb)}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
+            {Platform.OS === 'web' && effectiveBytes > 0 && mediaMb * 1024 * 1024 > effectiveBytes ? (
+              <Text style={{ color: theme.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
+                Браузер разрешает хранить примерно {formatBytes(effectiveBytes)}: лимит применяется в этих пределах.
+              </Text>
+            ) : null}
+          </View>
+          {mediaUsage.map((u, idx) => (
+            <React.Fragment key={u.kind}>
+              {idx === 0 ? <SettingsDivider /> : null}
+              <SettingsRow
+                icon={
+                  u.kind === 'image'
+                    ? 'image-outline'
+                    : u.kind === 'video'
+                      ? 'videocam-outline'
+                      : u.kind === 'voice'
+                        ? 'mic-outline'
+                        : u.kind === 'sticker'
+                          ? 'happy-outline'
+                          : 'apps-outline'
+                }
+                title={u.label}
+                subtitle={`${formatBytes(u.bytes)}${u.count ? ` · ${u.count} ${plural(u.count, ['запись', 'записи', 'записей'])}` : ''}`}
+              />
+              <SettingsDivider />
+            </React.Fragment>
+          ))}
+          <View style={{ padding: 10 }}>
+            <Pressable
+              onPress={() => setConfirm('media')}
+              accessibilityRole="button"
+              accessibilityLabel="Очистить весь кэш медиа"
+              style={({ pressed }) => [
+                styles.cleanupBtn,
+                { borderColor: theme.danger, backgroundColor: pressed ? theme.dangerSoft : 'transparent' },
+              ]}
+            >
+              <Ionicons name="trash-outline" size={15} color={theme.danger} />
+              <Text style={{ color: theme.danger, fontSize: 13, fontWeight: '700' }}>Очистить весь кэш медиа</Text>
+            </Pressable>
           </View>
         </GlassCard>
         <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 4 }}>
-          Размер медиа выше считается по исходным байтам файлов; data-URI в памяти занимают примерно на треть больше.
+          Кэш хранится в открытом виде в песочнице приложения: фото и голосовые в памяти (data-URI), видео и файлы
+          стикеров/мини-приложений — во временном каталоге. Система может очистить его сама, а приложение пересоздаст
+          файлы при следующем показе.
         </Text>
       </SettingsSection>
 
@@ -505,11 +455,11 @@ function StorageContent({ onRegisterReload }: { onRegisterReload: (fn: () => voi
           <View style={{ paddingHorizontal: 10, paddingVertical: 10, gap: 10 }}>
             <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 17 }}>
               Сколько дней хранить временные файлы медиа на устройстве (копии голосовых, анимации стикеров,
-              просмотренные видео). Старше срока удаляются при запуске приложения и сразу при смене настройки.
-              Черновики и сохранённые вами файлы не удаляются.
+              просмотренные видео, ресурсы мини-приложений). Старше срока удаляются при запуске приложения и сразу
+              при смене настройки. Черновики и сохранённые вами файлы не удаляются.
             </Text>
             <View style={styles.segmentedRow} accessibilityRole="radiogroup" accessibilityLabel="Хранить медиа">
-              {MEDIA_KEEP_DAYS_OPTIONS.map((days) => {
+              {([7, 30, 90, 0] as const).map((days) => {
                 const selected = days === keepDays;
                 return (
                   <Pressable

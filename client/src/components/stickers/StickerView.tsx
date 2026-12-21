@@ -5,7 +5,7 @@ import { Image } from 'expo-image';
 import LottieView from 'lottie-react-native';
 import type { StickerInfo } from '../../data/api';
 import { BlockedMark } from './BlockedMark';
-import { loadStickerBytes, loadStickerDataUri, peekStickerBytes } from '../../data/stickers';
+import { loadStickerBytes, loadStickerDataUri, peekStickerBytes, getCachedStickerJson, cacheStickerJson } from '../../data/stickers';
 import { StickerSkeleton, usePlaySlot } from './stickerRuntime';
 import { utf8Decode } from '../../crypto/core';
 import { useEffectiveReduceMotion } from '../../theme/perf';
@@ -21,32 +21,49 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
   // Лимит одновременно играющих анимаций: остальные показывают статичный кадр. Ленивая загрузка — за счёт виртуализации списков (FlatList монтирует только видимое).
   const slot = usePlaySlot(animate && !playOnce && !reduced);
   const play = !reduced && (playOnce || slot);
-  const cached = !!bytes || !!peekStickerBytes(sticker.objectId);
+  const { objectId, key: stickerKey, format: stickerFormat, blocked } = sticker;
+  const cached = !!bytes || !!peekStickerBytes(objectId);
   const [uri, setUri] = React.useState<string | null>(null);
   const [json, setJson] = React.useState<object | null>(null);
   const [failed, setFailed] = React.useState(false);
 
+  // Зависимости — стабильные поля стикера, а не объект: родитель пересоздаёт
+  // StickerInfo на каждый рендер, и эффект заново качал бы/парсил тот же файл.
   React.useEffect(() => {
     let alive = true;
     setUri(null);
     setJson(null);
     setFailed(false);
-    if (sticker.blocked) return () => undefined;
+    if (blocked) return () => undefined;
     void (async () => {
       try {
-        if (sticker.format === 'webp') {
-          const u = bytes ? `data:image/webp;base64,${(await import('../../crypto/core')).toB64(bytes)}` : await loadStickerDataUri(sticker);
+        if (stickerFormat === 'webp') {
+          const u = bytes
+            ? `data:image/webp;base64,${(await import('../../crypto/core')).toB64(bytes)}`
+            : await loadStickerDataUri({ objectId, key: stickerKey, format: stickerFormat });
           if (alive) setUri(u);
-        } else if (sticker.format === 'lottie') {
-          const b = bytes ?? (await loadStickerBytes(sticker.objectId, sticker.key));
-          if (alive) setJson(JSON.parse(utf8Decode(b)));
+        } else if (stickerFormat === 'lottie') {
+          // Разобранный JSON переиспользуем: без JSON.parse на каждый рендер.
+          const hit = bytes ? null : getCachedStickerJson(objectId);
+          if (hit) {
+            if (alive) setJson(hit);
+            return;
+          }
+          const b = bytes ?? (await loadStickerBytes(objectId, stickerKey));
+          const parsed = JSON.parse(utf8Decode(b)) as object;
+          cacheStickerJson(objectId, parsed);
+          if (alive) setJson(parsed);
         } else {
           // dotLottie: на мобильных пишем во временный файл, веб использует StickerView.web.
+          // Файл уже есть нужного размера? Не перезаписываем: плеер читает его сам.
           const FS = await import('expo-file-system');
-          const { toB64 } = await import('../../crypto/core');
-          const b = bytes ?? (await loadStickerBytes(sticker.objectId, sticker.key));
           const path = `${FS.cacheDirectory}stk-${sticker.id}.lottie`;
-          await FS.writeAsStringAsync(path, toB64(b), { encoding: FS.EncodingType.Base64 });
+          const info = await FS.getInfoAsync(path).catch(() => null);
+          if (!info?.exists || (info.size ?? 0) <= 0) {
+            const { toB64 } = await import('../../crypto/core');
+            const b = bytes ?? (await loadStickerBytes(objectId, stickerKey));
+            await FS.writeAsStringAsync(path, toB64(b), { encoding: FS.EncodingType.Base64 });
+          }
           if (alive) setUri(path);
         }
       } catch {
@@ -56,7 +73,7 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
     return () => {
       alive = false;
     };
-  }, [sticker, bytes]);
+  }, [objectId, stickerKey, stickerFormat, blocked, bytes, sticker.id]);
 
   React.useEffect(() => {
     // playOnce: один проход анимации с начала, остановка на последнем кадре; иначе — как раньше.

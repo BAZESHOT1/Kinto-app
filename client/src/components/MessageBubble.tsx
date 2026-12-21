@@ -1815,9 +1815,10 @@ function initialTranslateState(id: string, text: string, target: string): Transl
  * истории не устраивает лавину запросов. Оригинал не скрывается никогда.
  *
  * Кнопка «Перевести» показывается, только если язык сообщения отличается от
- * целевого языка приложения (shouldOfferTranslation): неопределённый язык
- * (цифры, эмодзи, короткий текст) кнопку не прячет. Уже полученный перевод
- * остаётся на экране независимо от этой проверки.
+ * языка приложения (shouldOfferTranslation: письменность + franc-min в
+ * languageDetect): неопределённый язык (цифры, эмодзи, короткий текст) кнопку
+ * не прячет. Уже полученный перевод остаётся на экране независимо от этой
+ * проверки.
  *
  * В секретных (E2E) чатах блок не показывается: перевод требует отправить
  * открытый текст на Hub, что противоречит обещанию E2E.
@@ -1849,7 +1850,7 @@ function TranslateBlock({
   const appLanguage = locale || prefs.target;
   const tooLong = text.length > MAX_TRANSLATE_CHARS;
   // Язык сообщения против языка приложения: кнопку «Перевести» прячем только
-  // при уверенном совпадении. null - не прячем.
+  // при уверенном совпадении (сравнение по базовому коду locale). null - не прячем.
   const languageDiffers = React.useMemo(() => shouldOfferTranslation(text, appLanguage), [text, appLanguage]);
   const [state, setState] = React.useState<TranslateState>(() => initialTranslateState(messageId, text, prefs.target));
   /** Разовая (раз в месяц) подсказка «автоперевод можно отключить». */

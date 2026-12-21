@@ -754,30 +754,139 @@ function StateView({
   );
 }
 
-/** Кэш первого кадра видео из выбранных байтов: web <video>+canvas, native не умеет без новой зависимости. */
-function useVideoCover(file: PickedFile): string | null {
-  const [uri, setUri] = React.useState<string | null>(null);
-  React.useEffect(() => {
-    if (Platform.OS !== 'web') return undefined;
-    let alive = true;
+/** Кэш первого кадра видео из выбранных байтов: web <video>+canvas, native expo-video-thumbnails. */
+
+/**
+ * Обложка выбранного видео по стабильному ключу файла (имя + mime + размер):
+ * повторное открытие листа вложений не пересчитывает кадр. Значение — промис,
+ * чтобы несколько плиток одного файла ждали одну генерацию, а не считали параллельно.
+ * Записи ограничены по числу; при вытеснении/удалении из очереди native-файл миниатюры удаляется.
+ */
+interface VideoCoverEntry {
+  promise: Promise<string | null>;
+  uri: string | null;
+  refs: number;
+  /** Файл убрали из очереди: удалить кадр, как только размонтируются плитки. */
+  dropped?: boolean;
+}
+const videoCoverCache = new Map<string, VideoCoverEntry>();
+const VIDEO_COVER_CACHE_MAX = 24;
+
+function videoCoverKey(file: PickedFile): string {
+  return `${file.name}:${file.mime}:${file.bytes.length}`;
+}
+
+/** Удалить сгенерированную native-миниатюру (data-URI web не трогаем). */
+function deleteCoverFile(uri: string | null): void {
+  if (!uri || uri.startsWith('data:')) return;
+  void import('expo-file-system')
+    .then((FS) => FS.deleteAsync(uri, { idempotent: true }))
+    .catch(() => undefined);
+}
+
+function trimVideoCoverCache(): void {
+  if (videoCoverCache.size <= VIDEO_COVER_CACHE_MAX) return;
+  for (const key of [...videoCoverCache.keys()]) {
+    if (videoCoverCache.size <= VIDEO_COVER_CACHE_MAX) break;
+    const entry = videoCoverCache.get(key);
+    // Занятые записи не трогаем: их удалит release, когда плитки размонтируются.
+    if (!entry || entry.refs > 0) continue;
+    videoCoverCache.delete(key);
+    void entry.promise.then(deleteCoverFile).catch(() => undefined);
+  }
+}
+
+/** Снять первый кадр выбранного видео и положить в кэш по ключу файла. */
+function generateVideoCover(file: PickedFile): Promise<string | null> {
+  if (Platform.OS === 'web') {
     const url = URL.createObjectURL(new Blob([file.bytes as unknown as BlobPart], { type: file.mime || 'video/mp4' }));
-    void captureVideoPoster(url)
+    return captureVideoPoster(url)
+      .catch(() => null)
+      .finally(() => URL.revokeObjectURL(url));
+  }
+  return (async () => {
+    let FS: any;
+    try {
+      FS = await import('expo-file-system');
+    } catch {
+      return null;
+    }
+    const dir: string | undefined = FS.cacheDirectory;
+    if (!dir) return null;
+    const ext = (file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.') + 1) : '').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'mp4';
+    const src = `${dir}sg-vthumb-src-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${ext}`;
+    try {
+      const { toB64 } = await import('../../../crypto/core');
+      await FS.writeAsStringAsync(src, toB64(file.bytes), { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+      const VT = await import('expo-video-thumbnails');
+      // time 0 = первый кадр; файл миниатюры лежит в cacheDirectory приложения.
+      const res = await VT.getThumbnailAsync(src, { time: 0, quality: 0.6 });
+      return res?.uri ?? null;
+    } catch {
+      return null;
+    } finally {
+      void FS.deleteAsync(src, { idempotent: true }).catch(() => undefined);
+    }
+  })();
+}
+
+/** Убрать обложку из кэша вместе с файлом (файл убрали из очереди — кадр больше не нужен). */
+function dropVideoCover(file: PickedFile): void {
+  const key = videoCoverKey(file);
+  const entry = videoCoverCache.get(key);
+  if (!entry) return;
+  entry.dropped = true;
+  if (entry.refs > 0) return; // удалит release после размонтирования плиток
+  videoCoverCache.delete(key);
+  void entry.promise.then(deleteCoverFile).catch(() => undefined);
+}
+
+/**
+ * Кадр видео для очереди: хит кэша мгновенный, промах генерируется один раз на файл.
+ * На native путь ведёт в expo-video-thumbnails (зависимость уже в проекте), на web
+ * остаётся прежний captureVideoPoster. null — кадр не готов/не получился: иконка.
+ */
+function useVideoCover(file: PickedFile): string | null {
+  const key = videoCoverKey(file);
+  const fileRef = React.useRef(file);
+  fileRef.current = file;
+  const [uri, setUri] = React.useState<string | null>(() => videoCoverCache.get(key)?.uri ?? null);
+
+  React.useEffect(() => {
+    let alive = true;
+    let entry = videoCoverCache.get(key);
+    if (!entry) {
+      entry = { promise: generateVideoCover(fileRef.current), uri: null, refs: 0 };
+      videoCoverCache.set(key, entry);
+      trimVideoCoverCache();
+    }
+    const mine = entry;
+    mine.refs += 1;
+    // Компонент мог переиспользоваться под другой файл (ключ списка по индексу):
+    // не показываем чужой кадр, пока считается новый.
+    setUri(mine.uri);
+    void mine.promise
       .then((made) => {
+        if (videoCoverCache.get(key) === mine) mine.uri = made;
         if (alive && made) setUri(made);
       })
-      .catch(() => undefined)
-      .finally(() => URL.revokeObjectURL(url));
+      .catch(() => undefined);
     return () => {
       alive = false;
-      URL.revokeObjectURL(url);
+      mine.refs = Math.max(0, mine.refs - 1);
+      if (mine.refs === 0 && mine.dropped) {
+        if (videoCoverCache.get(key) === mine) videoCoverCache.delete(key);
+        void mine.promise.then(deleteCoverFile).catch(() => undefined);
+      }
     };
-  }, [file]);
+  }, [key]);
+
   return uri;
 }
 
 /**
- * Обложка видео в очереди выбранного: на web первый кадр, на native (и пока
- * кадр не готов) — прежняя иконка видеокамеры. Новых зависимостей нет.
+ * Обложка видео в очереди выбранного: первый кадр (web и native), пока кадр
+ * не готов или не получился — прежняя иконка видеокамеры.
  */
 function VideoCover({ file, iconSize = 18 }: { file: PickedFile; iconSize?: number }) {
   const theme = useTheme();
@@ -796,7 +905,10 @@ function QueueStrip({ queue, previews, onRemove }: { queue: PickedFile[]; previe
         return (
           <Pressable
             key={`${f.name}-${i}`}
-            onPress={() => onRemove(i)}
+            onPress={() => {
+              if (group === 'video') dropVideoCover(f);
+              onRemove(i);
+            }}
             accessibilityRole="button"
             accessibilityLabel={`Убрать ${f.name}`}
             style={[styles.queueItem, { borderColor: theme.line, backgroundColor: theme.surface }]}
@@ -948,7 +1060,10 @@ function QueueTile({
           </View>
         )}
         <Pressable
-          onPress={onRemove}
+          onPress={() => {
+            if (group === 'video') dropVideoCover(file);
+            onRemove();
+          }}
           hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel={`Убрать ${file.name}`}

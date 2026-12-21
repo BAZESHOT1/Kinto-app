@@ -28,16 +28,33 @@ import { isAnimatedWebp } from '../stickers/stickerImage';
 import { isDataSaverActive } from '../../data/dataSaver';
 import { dedupe, LruCache } from '../../utils/lru';
 import { preloadUris } from '../../utils/imagePreload';
+import { enforceMediaBudget, registerMediaStore } from './mediaBudget';
+import { refreshMediaDiskStores } from '../../data/mediaDisk';
 
 /**
- * Лимит кэша задаётся в настройках («Хранилище»): 32/128/512 МБ, ключ syncKv
- * `sg:media-cache-mb`, по умолчанию 128. Применяется к следующим вытеснениям;
- * при уменьшении лимита кэш сразу подрезается (setMediaCacheMaxMb → LruCache.configure).
+ * Лимит ВСЕГО кэша медиа задаётся в настройках («Хранилище»): пресеты
+ * 2/5/15/25 ГБ или «без лимита» (0). Ключ syncKv `sg:media-cache-limit-mb`
+ * (значение в МБ), по умолчанию 15 ГБ на native и 2 ГБ на web.
+ *
+ * На web реальный потолок задаёт квота Cache Storage: эффективный лимит =
+ * min(настройка, ~80% квоты браузера), поэтому большой пресет там не опасен.
+ * Старый ключ `sg:media-cache-mb` (32/128/512 МБ) больше не читается: лимит
+ * вырос, значение заменяется пресетом платформы.
+ *
+ * Применяется сразу: при уменьшении лимита старые записи всех видов
+ * вытесняются (enforceMediaBudget), уже открытые картинки не страдают.
  */
-export const MEDIA_CACHE_MB_OPTIONS = [32, 128, 512] as const;
-export type MediaCacheMb = (typeof MEDIA_CACHE_MB_OPTIONS)[number];
-export const MEDIA_CACHE_MB_KEY = 'sg:media-cache-mb';
-const DEFAULT_MEDIA_CACHE_MB: MediaCacheMb = 128;
+export const MEDIA_CACHE_LIMIT_OPTIONS_MB = [2048, 5120, 15360, 25600, 0] as const;
+export type MediaCacheLimitMb = (typeof MEDIA_CACHE_LIMIT_OPTIONS_MB)[number];
+export const MEDIA_CACHE_LIMIT_KEY = 'sg:media-cache-limit-mb';
+/** Старый ключ: только для миграции/очистки, новое значение его не читает. */
+export const LEGACY_MEDIA_CACHE_MB_KEY = 'sg:media-cache-mb';
+const DEFAULT_MEDIA_CACHE_MB_NATIVE = 15360;
+const DEFAULT_MEDIA_CACHE_MB_WEB = 2048;
+
+function defaultMediaCacheMb(): MediaCacheLimitMb {
+  return (Platform.OS === 'web' ? DEFAULT_MEDIA_CACHE_MB_WEB : DEFAULT_MEDIA_CACHE_MB_NATIVE) as MediaCacheLimitMb;
+}
 
 /**
  * Сколько дней хранить временные файлы медиа в cacheDirectory: 7/30/90 или
@@ -59,16 +76,21 @@ function loadMediaKeepDays(): MediaKeepDays {
   }
 }
 
-function loadMediaCacheMb(): MediaCacheMb {
+function loadMediaCacheMb(): MediaCacheLimitMb {
   try {
-    const raw = syncKv.getNumber(MEDIA_CACHE_MB_KEY, DEFAULT_MEDIA_CACHE_MB);
-    return (MEDIA_CACHE_MB_OPTIONS as readonly number[]).includes(raw) ? (raw as MediaCacheMb) : DEFAULT_MEDIA_CACHE_MB;
+    // Старый ключ (32/128/512 МБ) больше не действует: удаляем, чтобы не копить мёртвую настройку.
+    syncKv.delete(LEGACY_MEDIA_CACHE_MB_KEY);
+    const raw = syncKv.getNumber(MEDIA_CACHE_LIMIT_KEY, defaultMediaCacheMb());
+    return (MEDIA_CACHE_LIMIT_OPTIONS_MB as readonly number[]).includes(raw)
+      ? (raw as MediaCacheLimitMb)
+      : defaultMediaCacheMb();
   } catch {
-    return DEFAULT_MEDIA_CACHE_MB;
+    return defaultMediaCacheMb();
   }
 }
 
-let mediaCacheMb: MediaCacheMb = loadMediaCacheMb();
+let mediaCacheMb: MediaCacheLimitMb = loadMediaCacheMb();
+/** Байтовый лимит всего медиа-кэша; 0 — без лимита (только пределы записей). */
 let cacheMaxBytes = mediaCacheMb * 1024 * 1024;
 
 /** Жёсткий лимит записей: байтовый лимит сам по себе не мешает копить мелкие фото. */
@@ -118,32 +140,74 @@ export interface MediaCacheStats {
   bytes: number;
   count: number;
   maxBytes: number;
-  maxMb: MediaCacheMb;
+  maxMb: MediaCacheLimitMb;
 }
 
 export function getMediaCacheStats(): MediaCacheStats {
   return { bytes: cache.bytes, count: cache.size, maxBytes: cache.byteLimit, maxMb: mediaCacheMb };
 }
 
-export function getMediaCacheMaxMb(): MediaCacheMb {
+export function getMediaCacheMaxMb(): MediaCacheLimitMb {
   return mediaCacheMb;
 }
 
+/** Настроенный лимит в байтах (0 — без лимита). */
+export function getMediaCacheMaxBytes(): number {
+  return cacheMaxBytes;
+}
+
+/** Квота Cache Storage на web, ~80% от доступного браузеру (0 — неизвестна). */
+async function webQuotaBytes(): Promise<number> {
+  if (Platform.OS !== 'web') return 0;
+  try {
+    const nav = navigator as Navigator & { storage?: { estimate?: () => Promise<{ quota?: number }> } };
+    const est = await nav.storage?.estimate?.();
+    const quota = Number(est?.quota ?? 0);
+    if (Number.isFinite(quota) && quota > 0) return Math.floor(quota * 0.8);
+  } catch {
+    /* приватный режим/старый браузер */
+  }
+  return 0;
+}
+
 /**
- * Установить лимит кэша (32/128/512 МБ): значение не из списка откатывается к 128.
- * Сохраняется в syncKv и применяется сразу: при уменьшении старейшие записи вытесняются.
- * Уже открытые копии (data-URI в компонентах/lightbox) не страдают — строки иммутабельны.
+ * Эффективный лимит: настройка, на web дополнительно урезанная квотой браузера.
+ * 0 — без лимита (ни один вытесняющий проход не запускается).
  */
-export function setMediaCacheMaxMb(mb: number): MediaCacheMb {
-  const next = (MEDIA_CACHE_MB_OPTIONS as readonly number[]).includes(mb) ? (mb as MediaCacheMb) : DEFAULT_MEDIA_CACHE_MB;
+export async function effectiveMediaBudgetBytes(): Promise<number> {
+  if (!cacheMaxBytes) return 0;
+  if (Platform.OS !== 'web') return cacheMaxBytes;
+  const quota = await webQuotaBytes();
+  return quota > 0 ? Math.min(cacheMaxBytes, quota) : cacheMaxBytes;
+}
+
+/** Применить бюджет ко всем видам кэша: глобальное LRU-вытеснение до лимита. */
+export async function applyMediaCacheBudget(): Promise<{ total: number; evicted: number }> {
+  const limit = await effectiveMediaBudgetBytes();
+  const res = enforceMediaBudget(limit);
+  if (res.evicted > 0) persistVideoIndex();
+  return res;
+}
+
+/**
+ * Установить лимит всего медиа-кэша (2/5/15/25 ГБ или 0 = без лимита):
+ * значение не из списка откатывается к пресету платформы.
+ * Сохраняется в syncKv и применяется сразу: при уменьшении старейшие записи
+ * всех видов вытесняются. Уже открытые копии (data-URI в компонентах/lightbox)
+ * не страдают — строки иммутабельны.
+ */
+export function setMediaCacheMaxMb(mb: number): MediaCacheLimitMb {
+  const next = (MEDIA_CACHE_LIMIT_OPTIONS_MB as readonly number[]).includes(mb) ? (mb as MediaCacheLimitMb) : defaultMediaCacheMb();
   mediaCacheMb = next;
   cacheMaxBytes = next * 1024 * 1024;
   try {
-    syncKv.setNumber(MEDIA_CACHE_MB_KEY, next);
+    syncKv.setNumber(MEDIA_CACHE_LIMIT_KEY, next);
   } catch {
     /* хранилище недоступно — лимит живёт до перезапуска */
   }
   cache.configure({ maxBytes: cacheMaxBytes });
+  videoIndex.configure({ maxBytes: cacheMaxBytes, maxEntries: VIDEO_CACHE_MAX_ENTRIES });
+  void applyMediaCacheBudget().catch(() => undefined);
   return next;
 }
 
@@ -213,6 +277,8 @@ const AGE_CLEANABLE_PREFIXES = [
   'sg-compress-',
   'blur-',
   'mini-src-',
+  'mini-dl-',
+  'sg-vthumb-src-',
   'viewer-',
   'video-',
 ] as const;
@@ -332,12 +398,30 @@ export async function cleanupMediaCacheByAge(
     }
   }
   // Индекс видео не должен держать записи удалённых файлов: иначе они занимают
-  // место в лимите 256 МБ и вытесняют реальные ролики.
+  // место в лимите и вытесняют реальные ролики.
   if (removedNames.size) {
     for (const [key, entry] of [...videoIndex.entries()]) {
       if (removedNames.has(entry.name)) videoIndex.delete(key);
     }
     persistVideoIndex();
+  }
+  // Миниатюры expo-video-thumbnails лежат в подкаталоге VideoThumbnails:
+  // после перезапуска постерный LRU пуст, и без этой ветки файлы копились бы вечно.
+  try {
+    const sub = `${dir}VideoThumbnails`;
+    const subNames = await FS.readDirectoryAsync(sub);
+    for (const name of subNames.slice(0, AGE_SCAN_CAP)) {
+      const path = `${sub}/${name}`;
+      const info = await FS.getInfoAsync(path);
+      if (!info?.exists || info.isDirectory) continue;
+      const mtime = Number(info.modificationTime ?? 0) * 1000;
+      if (!mtime || mtime >= cutoff) continue;
+      await FS.deleteAsync(path, { idempotent: true });
+      removed += 1;
+      bytes += Number(info.size ?? 0);
+    }
+  } catch {
+    /* каталога миниатюр нет */
   }
   return { scanned, removed, bytes, truncated: names.length > AGE_SCAN_CAP };
 }
@@ -354,7 +438,13 @@ export function scheduleMediaCacheAgeCleanup(delayMs = 8000): void {
   ageCleanupScheduled = true;
   try {
     setTimeout(() => {
-      void cleanupMediaCacheByAge().catch(() => undefined);
+      // Один отложенный проход: пересобрать дисковые индексы, подрезать общий
+      // бюджет медиа (если лимит уменьшили) и удалить файлы старше срока хранения.
+      void (async () => {
+        await refreshMediaDiskStores().catch(() => undefined);
+        await applyMediaCacheBudget().catch(() => undefined);
+        await cleanupMediaCacheByAge().catch(() => undefined);
+      })();
     }, Math.max(0, delayMs));
   } catch {
     /* таймеры недоступны (тесты/сервер) */
@@ -403,7 +493,11 @@ export function loadMediaUri(
     })();
   }
   const hit = cache.get(key);
-  if (hit) return Promise.resolve(hit.uri);
+  if (hit) {
+    // Кэш-хит = использование: обновляем метку для глобального LRU (mediaBudget).
+    hit.lastUsed = Date.now();
+    return Promise.resolve(hit.uri);
+  }
   return dedupe(inflight, key, async (): Promise<string | null> => {
     const opened = await openMessageFile(item, opts);
     if (!opened) return null;
@@ -579,11 +673,10 @@ export async function loadMediaFile(
  * Кэш двухслойный, но без второго механизма учёта:
  *  - native — расшифрованный файл в cacheDirectory (`video-*`);
  *  - web — Cache Storage (`sg-media-video-v1`), байты переживают перезагрузку.
- * Индекс записей — тот же LruCache из utils/lru: честный лимит по байтам и
- * записям, при переполнении старейший файл удаляется с диска.
+ * Индекс записей — тот же LruCache из utils/lru: честный лимит по байтам
+ * (общий бюджет медиа) и записям, при переполнении старейший файл удаляется.
  */
-export const VIDEO_CACHE_MAX_BYTES = 256 * 1024 * 1024;
-export const VIDEO_CACHE_MAX_ENTRIES = 24;
+export const VIDEO_CACHE_MAX_ENTRIES = 400;
 const VIDEO_CACHE_INDEX_KEY = 'sg:video-cache-index';
 const VIDEO_CACHE_PREFIX = 'video-';
 const WEB_VIDEO_CACHE = 'sg-media-video-v1';
@@ -597,7 +690,7 @@ interface VideoCacheEntry {
 
 const videoIndex = new LruCache<string, VideoCacheEntry>({
   maxEntries: VIDEO_CACHE_MAX_ENTRIES,
-  maxBytes: VIDEO_CACHE_MAX_BYTES,
+  maxBytes: cacheMaxBytes,
   sizeOf: (entry) => entry.bytes,
 });
 
@@ -713,7 +806,7 @@ async function removeStoredVideo(entry: VideoCacheEntry): Promise<void> {
 function reserveVideoSpace(bytes: number): void {
   while (
     videoIndex.size > 0 &&
-    (videoIndex.bytes + bytes > VIDEO_CACHE_MAX_BYTES || videoIndex.size >= VIDEO_CACHE_MAX_ENTRIES)
+    ((cacheMaxBytes > 0 && videoIndex.bytes + bytes > cacheMaxBytes) || videoIndex.size >= VIDEO_CACHE_MAX_ENTRIES)
   ) {
     const oldest = videoIndex.keys().next().value as string | undefined;
     if (oldest === undefined) break;
@@ -817,7 +910,7 @@ export async function readCachedVideoFile(item: ViewMessage): Promise<OpenedMedi
 export async function storeVideoFile(item: ViewMessage, opened: OpenedMediaFile): Promise<boolean> {
   const key = videoCacheKey(item);
   const bytes = opened.bytes.length;
-  if (!key || !bytes || bytes > VIDEO_CACHE_MAX_BYTES) return false;
+  if (!key || !bytes || (cacheMaxBytes > 0 && bytes > cacheMaxBytes)) return false;
   const mime = opened.mime || item.file?.mime || 'video/mp4';
   const name = videoFileName(key, videoExt(item, mime));
   try {
@@ -825,7 +918,15 @@ export async function storeVideoFile(item: ViewMessage, opened: OpenedMediaFile)
       const store = await webVideoStore();
       if (!store) return false;
       const blob = new Blob([opened.bytes as unknown as BlobPart], { type: mime });
-      await store.put(webVideoRequest(name), new Response(blob, { headers: { 'content-type': mime } }));
+      const put = () => store.put(webVideoRequest(name), new Response(blob, { headers: { 'content-type': mime } }));
+      try {
+        await put();
+      } catch {
+        // Квота Cache Storage кончилась: вытесняем старейшие ролики и пробуем ещё раз.
+        // Если и это не помогло — плеер сыграет байты из памяти без кэша.
+        reserveVideoSpace(bytes);
+        await put();
+      }
     } else {
       const FS: any = await import('expo-file-system');
       const dir: string = FS.cacheDirectory ?? '';
@@ -896,7 +997,7 @@ export async function loadVideoSource(
  * и какой у кэша предел.
  */
 export function getVideoCacheStats(): { bytes: number; count: number; maxBytes: number } {
-  return { bytes: videoIndex.bytes, count: videoIndex.size, maxBytes: VIDEO_CACHE_MAX_BYTES };
+  return { bytes: videoIndex.bytes, count: videoIndex.size, maxBytes: cacheMaxBytes };
 }
 
 /**
@@ -1005,12 +1106,24 @@ export function fetchUrlFile(
 }
 
 /**
- * Первый кадр видео → сжатый JPEG data-URI (только web: <video> + canvas).
- * Native без expo-video-thumbnails (новая зависимость запрещена) кадр не достаёт:
- * там честная заглушка с иконкой и длительностью. null — кадр не получился.
+ * Первый кадр видео → сжатый JPEG.
+ *  - web: <video> + canvas, результат data-URI;
+ *  - native: expo-video-thumbnails, результат — путь файла в cacheDirectory.
+ * null — кадр не получился (вызывающий показывает иконку/заглушку).
  */
 export function captureVideoPoster(uri: string, atSec = 0.2): Promise<string | null> {
-  if (typeof document === 'undefined') return Promise.resolve(null);
+  if (typeof document === 'undefined') {
+    // Native: time в миллисекундах, 0 — самый первый кадр.
+    return (async () => {
+      try {
+        const VT = await import('expo-video-thumbnails');
+        const res = await VT.getThumbnailAsync(uri, { time: Math.max(0, Math.round(atSec * 1000)), quality: 0.6 });
+        return res?.uri ?? null;
+      } catch {
+        return null;
+      }
+    })();
+  }
   return new Promise((resolve) => {
     let settled = false;
     const done = (value: string | null) => {
@@ -1071,6 +1184,16 @@ export function getVideoPoster(key: string): string | null {
   return hit;
 }
 
+/** Выкинуть постер из кэша; native-файл миниатюры чистим, data-URI web не трогаем. */
+function dropPoster(key: string): void {
+  const value = posterCache.get(key);
+  posterCache.delete(key);
+  if (!value || value.startsWith('data:')) return;
+  void import('expo-file-system')
+    .then((FS) => FS.deleteAsync(value, { idempotent: true }))
+    .catch(() => undefined);
+}
+
 /** Снять первый кадр и запомнить его; повторный вызов для того же ключа кадр не пересчитывает. */
 export async function loadVideoPoster(key: string, uri: string): Promise<string | null> {
   const hit = getVideoPoster(key);
@@ -1080,8 +1203,59 @@ export async function loadVideoPoster(key: string, uri: string): Promise<string 
   while (posterCache.size >= POSTER_CACHE_MAX) {
     const oldest = posterCache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
-    posterCache.delete(oldest);
+    dropPoster(oldest);
   }
   posterCache.set(key, made);
   return made;
 }
+
+/* -------------------------------------- регистрация видов в общем бюджете медиа */
+
+/**
+ * Единый бюджет: фото (память) и видео (диск/Cache Storage) отдают свои
+ * индексы координатору mediaBudget. Голосовые, стикеры и мини-приложения
+ * регистрируются из своих модулей.
+ */
+registerMediaStore({
+  id: 'image-memory',
+  kind: 'image',
+  bytes: () => cache.bytes,
+  count: () => cache.size,
+  oldest: () => {
+    const key = cache.keys().next().value as string | undefined;
+    if (key === undefined) return null;
+    return { key, lastUsed: cache.peek(key)?.lastUsed ?? 0 };
+  },
+  evictOldest: () => {
+    const key = cache.keys().next().value as string | undefined;
+    if (key === undefined) return 0;
+    const entry = cache.peek(key);
+    cache.delete(key);
+    return entry?.bytesLen ?? 0;
+  },
+  clear: () => cache.clear(),
+});
+
+registerMediaStore({
+  id: 'video-disk',
+  kind: 'video',
+  bytes: () => videoIndex.bytes,
+  count: () => videoIndex.size,
+  oldest: () => {
+    const key = videoIndex.keys().next().value as string | undefined;
+    if (key === undefined) return null;
+    return { key, lastUsed: videoIndex.peek(key)?.lastUsed ?? 0 };
+  },
+  evictOldest: () => {
+    const key = videoIndex.keys().next().value as string | undefined;
+    if (key === undefined) return 0;
+    const entry = videoIndex.peek(key);
+    videoIndex.delete(key);
+    if (entry) void removeStoredVideo(entry);
+    persistVideoIndex();
+    return entry?.bytes ?? 0;
+  },
+  clear: () => {
+    void clearVideoCache();
+  },
+});
