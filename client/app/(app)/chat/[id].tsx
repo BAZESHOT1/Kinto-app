@@ -37,7 +37,7 @@ import {
   KeyboardController,
   useKeyboardHandler,
 } from 'react-native-keyboard-controller';
-import { runOnJS } from 'react-native-reanimated';
+import Reanimated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useLayoutInsets } from '../../../src/theme/useLayoutInsets';
@@ -555,6 +555,29 @@ function reactionsViewEqual(
   return aa.every((r, i) => shallowRecordEqual(r, bb[i]));
 }
 
+/**
+ * Следующее состояние реакций после тапа - точное зеркало PUT /reactions на Hub:
+ * одна реакция на пользователя, новая заменяет прежнюю, повторная снимает.
+ * Используется для оптимистичной анимации плашки до ответа сервера.
+ */
+function toggleReactionView(
+  reactions: ViewMessage['reactions'] | undefined,
+  emoji: string,
+): NonNullable<ViewMessage['reactions']> {
+  const current = reactions ?? [];
+  const removing = current.some((r) => r.mine && r.emoji === emoji);
+  const next = current
+    .map((r) => (r.mine ? { ...r, count: r.count - 1, mine: false } : { ...r }))
+    .filter((r) => r.count > 0);
+  if (!removing) {
+    const hit = next.find((r) => r.emoji === emoji);
+    if (hit) hit.count += 1;
+    else next.push({ emoji, count: 1, mine: true });
+    for (const r of next) r.mine = r.emoji === emoji;
+  }
+  return next;
+}
+
 function pollViewEqual(a: PollView | undefined, b: PollView | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -705,6 +728,10 @@ const OPEN_BOTTOM_GAP = 12;
 
 /** Доля высоты экрана: многострочный ввод растёт не больше чем до половины. */
 const INPUT_MAX_RATIO = 0.5;
+/** Развёрнутый режим длинного текста: больше половины, но диалог остаётся виден. */
+const INPUT_MAX_EXPANDED_RATIO = 0.85;
+/** Сколько едет высота поля ввода при росте/сжатии (мс). */
+const INPUT_GROW_MS = 120;
 /** Одна строка: такая же высота, как у кнопок по краям поля ввода. */
 const INPUT_MIN = 52;
 /**
@@ -913,6 +940,17 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   }, [slowWaitSec]);
   const [text, setText] = useState(() => (chatId ? getDraft(chatId) : ''));
   const [inputHeight, setInputHeight] = useState(INPUT_MIN);
+  /** Длинный текст развёрнут на 85% экрана (кнопка у поля ввода), а не на половину. */
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  /** Последняя измеренная высота контента TextInput: от неё считаем рост при смене лимита. */
+  const lastContentHeightRef = useRef(0);
+  // Высота поля анимируется на UI-потоке: рост на строку и сжатие при открытии
+  // клавиатуры идут без рывка, сам TextInput внутри скроллится.
+  const inputHeightSV = useSharedValue(INPUT_MIN);
+  const inputHeightStyle = useAnimatedStyle(() => ({ height: inputHeightSV.value }));
+  useEffect(() => {
+    inputHeightSV.value = reduced ? inputHeight : withTiming(inputHeight, { duration: INPUT_GROW_MS });
+  }, [inputHeight, reduced, inputHeightSV]);
   const [replyTo, setReplyTo] = useState<ViewMessage | null>(null);
   /** Пересылка: исходное сообщение в окне выбора получателя и черновик для этого чата. */
   const [forwardSource, setForwardSource] = useState<ViewMessage | null>(null);
@@ -1097,16 +1135,33 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /**
    * Предел высоты поля ввода: половина экрана, а с открытой клавиатурой —
    * половина оставшейся видимой области, чтобы ввод не закрыл диалог целиком.
+   * В развёрнутом режиме длинного текста - 85% видимой области.
    */
-  const composerMaxHeight = Math.max(
-    INPUT_MIN,
-    Math.round((windowH - (keyboardOpen ? keyboardHeight : 0)) * INPUT_MAX_RATIO),
-  );
-  // Клавиатура открылась/повернулся экран: уже набранный текст ужимается до
-  // нового предела, лишнее уходит во внутренний скролл поля (не прыгаем вверх).
+  const composerVisibleHeight = windowH - (keyboardOpen ? keyboardHeight : 0);
+  const composerBaseMax = Math.max(INPUT_MIN, Math.round(composerVisibleHeight * INPUT_MAX_RATIO));
+  const composerMaxHeight = composerExpanded
+    ? Math.max(composerBaseMax, Math.round(composerVisibleHeight * INPUT_MAX_EXPANDED_RATIO))
+    : composerBaseMax;
+  /** Поле уперлось в предел: текст скроллится внутри, показываем кнопку разворота. */
+  const inputAtCap = inputHeight >= composerMaxHeight - 1;
+  const showExpandControl = composerExpanded || inputAtCap;
+  // Клавиатура открылась/повернулся экран/поле развернули: пересчитываем высоту
+  // от последнего измеренного контента. Лишнее уходит во внутренний скролл поля
+  // (не прыгаем вверх), высота при этом анимируется.
   useEffect(() => {
-    setInputHeight((h) => Math.min(h, composerMaxHeight));
+    const raw = lastContentHeightRef.current;
+    if (!raw) {
+      setInputHeight((h) => Math.min(h, composerMaxHeight));
+      return;
+    }
+    // на web contentSize уже включает padding; на native его добавляем
+    const contentH = Platform.OS === 'web' ? raw : raw + 28;
+    setInputHeight(Math.min(composerMaxHeight, Math.max(INPUT_MIN, contentH)));
   }, [composerMaxHeight]);
+  // Пустой текст - развёрнутый режим больше не нужен (после отправки/отмены).
+  useEffect(() => {
+    if (!text) setComposerExpanded(false);
+  }, [text]);
 
   /* ---------------- оптимистичные сообщения и пагинация истории ---------------- */
   const [optimistic, setOptimistic] = useState<Record<string, ViewMessage>>({});
@@ -1119,6 +1174,13 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
   /** Троттлинг чистого прогресса загрузки в patchOptimistic: ≥150 мс, трейлинг — последним значением. */
   const progressThrottleRef = useRef(
     new Map<string, { at: number; pct: number; value: number; trailing: ReturnType<typeof setTimeout> | null; pending: number | null }>(),
+  );
+  /**
+   * Откат оптимистичной реакции: реакции сообщения до первого тапа и номер
+   * последнего запроса. Быстрые тапы не должны откатывать более новый результат.
+   */
+  const reactionRollbackRef = useRef(
+    new Map<string, { before: NonNullable<ViewMessage['reactions']>; token: number }>(),
   );
   const loadingOlderRef = useRef(false);
   /** Зеркало hasMore для стабильных колбэков (viewable/раннер префетча): синхронно с setHasMore(false) в loadOlder. */
@@ -1591,6 +1653,34 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       });
     },
     [allMessages, chatId, qc],
+  );
+
+  /**
+   * Точечно меняет реакции сообщения во всех источниках ленты (кэш запроса,
+   * подгруженная история, оптимистичные пузыри) - без полного refetch.
+   * Так плашка реакции пружинит сразу после тапа, а сервер потом подтверждает.
+   */
+  const applyReactionsLocally = useCallback(
+    (messageId: string, reactions: NonNullable<ViewMessage['reactions']>) => {
+      qc.setQueriesData<ViewMessage[]>({ queryKey: ['messages', chatId] }, (list) =>
+        Array.isArray(list) ? list.map((m) => (m.id === messageId ? { ...m, reactions } : m)) : list,
+      );
+      setOlder((list) => list.map((m) => (m.id === messageId ? { ...m, reactions } : m)));
+      setOptimistic((prev) => {
+        let changed = false;
+        const next: Record<string, ViewMessage> = {};
+        for (const [key, m] of Object.entries(prev)) {
+          if (m.id === messageId) {
+            next[key] = { ...m, reactions };
+            changed = true;
+          } else {
+            next[key] = m;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [chatId, qc],
   );
 
   // Сохраняем ленту на диск: 40 прочитанных + 40 непрочитанных, не больше.
@@ -4946,12 +5036,29 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
 
   async function reactTo(m: ViewMessage, emoji: string) {
     setSheetMessage(null);
+    // Свежие реакции из ленты: пока меню открыто, их могли изменить оптимистично.
+    const current = messageByIdRef.current.get(m.id)?.reactions ?? m.reactions ?? [];
+    const token = (reactionRollbackRef.current.get(m.id)?.token ?? 0) + 1;
+    const before = reactionRollbackRef.current.get(m.id)?.before ?? current;
+    reactionRollbackRef.current.set(m.id, { before, token });
+    // Предиктивная анимация: состояние ставится сразу, до ответа сервера.
+    // ReactionRow пружинит новую/изменённую плашку на UI-потоке.
+    applyReactionsLocally(m.id, toggleReactionView(current, emoji));
     try {
-      const action = (api.api as unknown as { setReaction?: (chatId: string, messageId: string, emoji: string) => Promise<unknown> }).setReaction;
-      if (!action) throw new Error('Реакции пока недоступны');
-      await action(chatId, m.id, emoji);
-      await chatQuery.refetch();
+      const server = await api.api.setReaction(chatId, m.id, emoji);
+      if (reactionRollbackRef.current.get(m.id)?.token !== token) return; // более новый тап владеет состоянием
+      reactionRollbackRef.current.delete(m.id);
+      // Сервер вернул полный список реакций сообщения - он и есть истина.
+      if (Array.isArray(server)) applyReactionsLocally(m.id, server);
     } catch (e: unknown) {
+      const entry = reactionRollbackRef.current.get(m.id);
+      if (entry?.token === token) {
+        reactionRollbackRef.current.delete(m.id);
+        // Плавный откат: ReactionRow гаснет, а не исчезает рывком.
+        applyReactionsLocally(m.id, entry.before);
+        // Если до этого успел пройти другой тап, сервер разошёлся с локальным - сверяемся.
+        void chatQuery.refetch();
+      }
       pushToast({ kind: 'error', message: humanError(e) });
     }
   }
@@ -5712,6 +5819,11 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
       {loadingOlder ? <LottieLoader size={44} /> : null}
     </View>
   );
+  // Живые реакции для меню: reactionTarget - снимок на момент открытия, а
+  // подсветка выбранного эмодзи должна видеть самую свежую (в т.ч. оптимистичную).
+  const holdMessage = reactionTarget ?? sheetMessage;
+  const holdReactions =
+    (holdMessage ? messageById.get(holdMessage.id)?.reactions : undefined) ?? holdMessage?.reactions ?? [];
   return (
     <Avoider
       style={{
@@ -6380,6 +6492,7 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             </Pressable>
           ) : null}
           <Glass radius={26} fill={GLASS_FILL_BUTTON} intensity={72} style={{ flex: 1, maxWidth: contentWidth.chat }}>
+          <Reanimated.View style={[inputHeightStyle, { width: '100%' }]}>
           <TextInput
             ref={inputRef}
             value={text}
@@ -6410,11 +6523,16 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
             accessibilityLabel="Поле ввода сообщения"
             onContentSizeChange={(e) => {
               const h = e.nativeEvent.contentSize.height;
+              lastContentHeightRef.current = h;
               // на web contentSize уже включает padding — не добавляем лишние 20px
               setInputHeight(
                 Math.min(composerMaxHeight, Math.max(INPUT_MIN, Platform.OS === 'web' ? h : h + 28)),
               );
             }}
+            // На пределе текст скроллится внутри поля (работает и с клавиатурой):
+            // высоту держит анимированная обёртка, а не сам TextInput. На web
+            // textarea скроллится сам, prop ему не нужен.
+            scrollEnabled={Platform.OS === 'web' ? undefined : inputAtCap}
             onKeyPress={(e) => {
               // Стрелки/Enter/Escape при открытой подсказке упоминаний забирает она.
               if (mention.handleKeyPress(e)) return;
@@ -6435,12 +6553,35 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                 color: theme.textPrimary,
                 borderWidth: 0,
                 maxWidth: contentWidth.chat,
-                height: inputHeight,
-                maxHeight: composerMaxHeight,
-                paddingRight: wide ? 18 : 48,
+                paddingRight: showExpandControl ? (wide ? 40 : 74) : wide ? 18 : 48,
               },
             ]}
           />
+          </Reanimated.View>
+          {showExpandControl ? (
+            <Pressable
+              onPress={() => setComposerExpanded((v) => !v)}
+              accessibilityRole="button"
+              accessibilityLabel={composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'}
+              accessibilityState={{ expanded: composerExpanded }}
+              hitSlop={8}
+              style={{
+                position: 'absolute',
+                right: wide ? 12 : 44,
+                top: 7,
+                width: 24,
+                height: 24,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Ionicons
+                name={composerExpanded ? 'contract-outline' : 'expand-outline'}
+                size={15}
+                color={theme.textSecondary}
+              />
+            </Pressable>
+          ) : null}
           {wide ? null : (
             <Pressable
               onPress={() => {
@@ -6651,6 +6792,9 @@ export function ChatScreen({ forcedId }: { forcedId?: string } = {}) {
                   closeHoldMenu();
                 }}
                 mine={Boolean((reactionTarget ?? sheetMessage)?.mine)}
+                // Первая «моя» реакция: одна на пользователя. Повторный тап по
+                // ней в пикере снимает отметку - сервер держит то же правило.
+                selected={holdReactions.filter((r) => r.mine).slice(0, 1).map((r) => r.emoji)}
               />
             )}
             actions={(onHeight, frame) => (

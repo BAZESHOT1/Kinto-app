@@ -29,6 +29,7 @@ import { useReducedMotion } from '../../useReducedMotion';
 import { motion } from '../../../theme/motion';
 import type { PickedFile } from '../../file';
 import { bytesToDataUri } from '../MediaMessage';
+import { captureVideoPoster } from '../mediaCache';
 import { MAX_ATTACH_FILES } from './attachTypes';
 import { formatDuration, formatFileSize, mimeGroup, readWebInput } from './helpers';
 import { WebInput } from './WebInput';
@@ -753,6 +754,38 @@ function StateView({
   );
 }
 
+/** Кэш первого кадра видео из выбранных байтов: web <video>+canvas, native не умеет без новой зависимости. */
+function useVideoCover(file: PickedFile): string | null {
+  const [uri, setUri] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (Platform.OS !== 'web') return undefined;
+    let alive = true;
+    const url = URL.createObjectURL(new Blob([file.bytes as unknown as BlobPart], { type: file.mime || 'video/mp4' }));
+    void captureVideoPoster(url)
+      .then((made) => {
+        if (alive && made) setUri(made);
+      })
+      .catch(() => undefined)
+      .finally(() => URL.revokeObjectURL(url));
+    return () => {
+      alive = false;
+      URL.revokeObjectURL(url);
+    };
+  }, [file]);
+  return uri;
+}
+
+/**
+ * Обложка видео в очереди выбранного: на web первый кадр, на native (и пока
+ * кадр не готов) — прежняя иконка видеокамеры. Новых зависимостей нет.
+ */
+function VideoCover({ file, iconSize = 18 }: { file: PickedFile; iconSize?: number }) {
+  const theme = useTheme();
+  const uri = useVideoCover(file);
+  if (!uri) return <Ionicons name="videocam-outline" size={iconSize} color={theme.textSecondary} />;
+  return <Image source={{ uri }} style={StyleSheet.absoluteFill as never} contentFit="cover" />;
+}
+
 /** Очередь выбранного: тап по миниатюре убирает файл. */
 function QueueStrip({ queue, previews, onRemove }: { queue: PickedFile[]; previews: (string | null)[]; onRemove: (index: number) => void }) {
   const theme = useTheme();
@@ -770,9 +803,16 @@ function QueueStrip({ queue, previews, onRemove }: { queue: PickedFile[]; previe
           >
             {previews[i] ? (
               <Image source={{ uri: previews[i]! }} style={StyleSheet.absoluteFill} contentFit="cover" />
+            ) : group === 'video' ? (
+              <>
+                <VideoCover file={f} iconSize={16} />
+                <View style={styles.queuePlayMini}>
+                  <Ionicons name="play" size={8} color="#fff" />
+                </View>
+              </>
             ) : (
               <Ionicons
-                name={(group === 'video' ? 'videocam-outline' : group === 'audio' ? 'musical-notes-outline' : 'document-outline') as keyof typeof Ionicons.glyphMap}
+                name={(group === 'audio' ? 'musical-notes-outline' : 'document-outline') as keyof typeof Ionicons.glyphMap}
                 size={18}
                 color={theme.textSecondary}
               />
@@ -888,16 +928,17 @@ function QueueTile({
       <View style={[styles.tile, styles.queueTile, { backgroundColor: theme.surface, borderColor: theme.line }]}>
         {preview ? (
           <Image source={{ uri: preview }} resizeMode="cover" style={StyleSheet.absoluteFill} />
+        ) : group === 'video' ? (
+          <>
+            <VideoCover file={file} iconSize={22} />
+            <View style={styles.queuePlayBadge}>
+              <Ionicons name="play" size={12} color="#fff" />
+            </View>
+          </>
         ) : (
           <View style={{ alignItems: 'center', gap: 5, paddingHorizontal: 4 }}>
             <Ionicons
-              name={
-                (group === 'video'
-                  ? 'videocam-outline'
-                  : group === 'audio'
-                    ? 'musical-notes-outline'
-                    : 'document-outline') as keyof typeof Ionicons.glyphMap
-              }
+              name={(group === 'audio' ? 'musical-notes-outline' : 'document-outline') as keyof typeof Ionicons.glyphMap}
               size={22}
               color={theme.textSecondary}
             />
@@ -994,6 +1035,28 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'rgba(0,0,0,0.6)',
+  },
+  queuePlayMini: {
+    position: 'absolute',
+    left: 2,
+    bottom: 2,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  queuePlayBadge: {
+    position: 'absolute',
+    left: 4,
+    bottom: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.55)',
   },
   asset: { flex: 1, borderRadius: 11, borderWidth: 2, overflow: 'hidden' },
   videoPlay: {

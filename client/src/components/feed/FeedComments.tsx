@@ -559,7 +559,14 @@ export function FeedCommentsScreen({
           patchFeedReactions(qc, post.id, reactions, total);
         })
         .catch(() => {
-          void qc.invalidateQueries({ queryKey: FEED_QUERY_KEY });
+          // Откат одной карточки, а не всей ленты: инвалидация перестроила бы
+          // список и сдвинула место чтения. Возвращаем состояние до патча.
+          patchFeedReactions(
+            qc,
+            post.id,
+            current.reactions,
+            current.reactionsTotal ?? current.reactions.reduce((sum, r) => sum + r.count, 0),
+          );
         });
     },
     [qc, feedPost.data],

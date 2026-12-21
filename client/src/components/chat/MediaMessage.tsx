@@ -40,6 +40,7 @@ import {
   type OpenedMediaFile,
 } from './mediaCache';
 import { useDataSaverActive } from '../../data/dataSaver';
+import { useMediaThumbUri } from './mediaThumb';
 import { copyText } from '../../utils/clipboard';
 import { openMediaViewer, type MediaViewerRect } from '../media/mediaViewerBus';
 import { MediaViewer, viewerItemIdForMessage, type MediaViewerItem } from '../media/MediaViewer';
@@ -681,7 +682,7 @@ function MediaImageInner({
   );
 }
 
-type MediaVideoProps = { item: ViewMessage; width?: number };
+type MediaVideoProps = { item: ViewMessage; width?: number; previewUri?: string };
 
 /** Видео: карточка с play, на web — blob URL и <video controls>, на native — скачивание.
  *  Ключуется по файлу (как MediaImage): канва пузыря под другим сообщением не показывает чужой кадр/постер. */
@@ -691,7 +692,7 @@ function MediaVideo(props: MediaVideoProps) {
   return <MediaVideoInner key={`${props.item.id}:${fileId}`} {...props} />;
 }
 
-function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
+function MediaVideoInner({ item, width = MEDIA_W, previewUri }: MediaVideoProps) {
   const theme = useTheme();
   const web = Platform.OS === 'web';
   const visible = useMessageVisible(item.id);
@@ -712,6 +713,11 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
     // Крупные видео ждут нажатия/просмотрщика (см. AUTO_VIDEO_MAX_BYTES).
     auto: Boolean(item.file?.id) && visible && !saverActive && sizeOk,
   });
+  // Обложка: серверная миниатюра Hub (есть и в истории, и у свежего видео),
+  // а на web при её отсутствии — первый кадр из уже скачанных байтов.
+  // В экономии трафика миниатюру не тянем, пока пользователь не запросил ролик.
+  const thumbUri = useMediaThumbUri(item, visible && (!saverActive || dl.phase !== 'idle'));
+  const cover = thumbUri ?? poster;
 
   // Готовые байты → blob URL для web (native играет через просмотрщик).
   React.useEffect(() => {
@@ -727,10 +733,10 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
   }, [web, dl.opened]);
 
   // Постер (первый кадр) только на web: <video>+canvas. Native без
-  // expo-video-thumbnails (новая зависимость запрещена) кадр не достаёт:
-  // там честная заглушка с иконкой и длительностью.
+  // expo-video-thumbnails кадр не достаёт: там обложка из миниатюры Hub или
+  // честная заглушка с иконкой и длительностью.
   React.useEffect(() => {
-    if (!web || !sourceUrl || poster) return undefined;
+    if (!web || !sourceUrl || cover) return undefined;
     let alive = true;
     void loadVideoPoster(posterKey, sourceUrl).then((made) => {
       if (alive && made) setPoster(made);
@@ -738,7 +744,20 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
     return () => {
       alive = false;
     };
-  }, [web, sourceUrl, poster, posterKey]);
+  }, [web, sourceUrl, cover, posterKey]);
+
+  // Свежее вложение: до ответа Hub с миниатюрой уже есть локальный preview
+  // (data-URI видео). На web снимаем из него первый кадр, native показывает blurhash/иконку.
+  React.useEffect(() => {
+    if (!web || !previewUri || cover) return undefined;
+    let alive = true;
+    void loadVideoPoster(`p:${posterKey}`, previewUri).then((made) => {
+      if (alive && made) setPoster(made);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [web, previewUri, cover, posterKey]);
 
   // Длительность из метаданных, если отправитель её не прислал.
   React.useEffect(() => {
@@ -784,7 +803,7 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
           controls: true,
           autoPlay: true,
           playsInline: true,
-          poster: poster ?? undefined,
+          poster: cover ?? undefined,
           style: { width: '100%', height: 190, display: 'block', backgroundColor: '#000' },
         })}
         {dl.phase !== 'ready' ? (
@@ -829,8 +848,8 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
           { width: '100%', height: '100%', backgroundColor: theme.surface, borderColor: theme.line, opacity: pressed ? 0.9 : 1 },
         ]}
       >
-        {poster ? (
-          <Image source={{ uri: poster }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
+        {cover ? (
+          <Image source={{ uri: cover }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
         ) : item.file?.blur ? (
           <Image
             source={null}
@@ -839,7 +858,7 @@ function MediaVideoInner({ item, width = MEDIA_W }: MediaVideoProps) {
             style={StyleSheet.absoluteFillObject as never}
           />
         ) : null}
-        <View style={[StyleSheet.absoluteFillObject, poster || item.file?.blur ? { backgroundColor: 'rgba(0,0,0,0.28)' } : null]} />
+        <View style={[StyleSheet.absoluteFillObject, cover || item.file?.blur ? { backgroundColor: 'rgba(0,0,0,0.28)' } : null]} />
         <View style={styles.playCircle}>
           {dl.phase === 'downloading' ? <ActivityIndicator color="#fff" /> : <Ionicons name="play" size={30} color="#fff" />}
         </View>
@@ -1544,7 +1563,7 @@ export function MediaMessage({
   }
 
   if (mime.startsWith('video/')) {
-    return <MediaVideo item={item} width={mediaW} />;
+    return <MediaVideo item={item} width={mediaW} previewUri={previewUri} />;
   }
 
   if (mime.startsWith('audio/') && (item.file?.name ?? '').toLowerCase().startsWith('voice-')) {

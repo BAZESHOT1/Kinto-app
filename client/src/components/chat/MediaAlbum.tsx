@@ -21,6 +21,7 @@ import {
   mimeLooksAnimated,
 } from './mediaCache';
 import { useDataSaverActive } from '../../data/dataSaver';
+import { useMediaThumbUri } from './mediaThumb';
 import { usePlaySlot } from '../stickers/stickerRuntime';
 import { useMessageVisible } from '../../state/visibleMessages';
 import { openMediaViewer } from '../media/mediaViewerBus';
@@ -93,8 +94,11 @@ function AlbumTile({
   const web = Platform.OS === 'web';
   const posterKey = mediaCacheKey(message) ?? message.id;
   const [poster, setPoster] = React.useState<string | null>(() => getVideoPoster(posterKey));
+  // Серверная миниатюра Hub: есть сразу, без скачивания самого ролика.
+  // В экономии трафика не тянем, пока пользователь не запросил ролик.
+  const thumb = useMediaThumbUri(message, video && visible && (!saverActive || dl.phase !== 'idle'));
   React.useEffect(() => {
-    if (!web || !video || !dl.opened) return undefined;
+    if (!web || !video || !dl.opened || thumb) return undefined;
     if (!dl.opened.mime.toLowerCase().startsWith('video/')) return undefined;
     const url = URL.createObjectURL(new Blob([dl.opened.bytes as unknown as BlobPart], { type: dl.opened.mime || 'video/mp4' }));
     let alive = true;
@@ -107,7 +111,10 @@ function AlbumTile({
     };
   }, [web, video, dl.opened, posterKey]);
 
-  const uri = message.localPreview ?? dl.uri ?? cachedUri;
+  // Видео не рисуем как картинку: localPreview у него — data-URI самого ролика,
+  // а dl.uri у видео нет. Обложка: миниатюра Hub, затем первый кадр (web).
+  const uri = video ? null : message.localPreview ?? dl.uri ?? cachedUri;
+  const videoCover = thumb ?? poster;
   const uploading = message.mine && message.pending && (message.uploadStage != null || (message.uploadProgress != null && message.uploadProgress < 1));
   const uploadPct = Math.round(Math.max(0, Math.min(1, message.uploadProgress ?? 0)) * 100);
 
@@ -177,8 +184,8 @@ function AlbumTile({
             placeholderContentFit="cover"
           />
         ) : video ? (
-          poster ? (
-            <BlurImage source={{ uri: poster }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
+          videoCover ? (
+            <BlurImage source={{ uri: videoCover }} style={StyleSheet.absoluteFillObject as never} contentFit="cover" />
           ) : (
             <View style={styles.tileCenter}>
               {dl.phase === 'downloading' ? (

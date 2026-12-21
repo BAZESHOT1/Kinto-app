@@ -44,10 +44,17 @@ export function ReactionPicker({
   inline = false,
   inlineFrame,
   onLayoutHeight,
+  selected = [],
 }: {
   visible: boolean;
   onClose: () => void;
   onPick: (emoji: string) => void;
+  /**
+   * Реакции, которые пользователь уже поставил этому сообщению. Подсвечиваем
+   * первую (правило Hub: одна реакция на пользователя), повторный тап по ней
+   * снимает отметку - ту же toggle-семантику держит сервер.
+   */
+  selected?: string[];
   /** Оставлено для совместимости: кнопка-шеврон раскрывает набор внутри панели. */
   onMore?: () => void;
   /** Экранные координаты сообщения — панель всплывает над ним. */
@@ -65,6 +72,17 @@ export function ReactionPicker({
   const reduced = useReducedMotion();
   const { width: screenW, height: screenH } = useWindowDimensions();
   const [expanded, setExpanded] = React.useState(false);
+  // Одна подсвеченная реакция на пользователя, даже если в легаси-данных их несколько.
+  const active = React.useMemo(() => new Set(selected.slice(0, 1)), [selected]);
+  // Выбранная реакция всегда видна в быстром ряду: если её там нет, она занимает
+  // место последней - иначе подсветку было бы негде увидеть.
+  const quickReactions = React.useMemo<readonly string[]>(() => {
+    const mine = selected[0];
+    if (!mine || mine.startsWith(api.REACTION_STICKER_PREFIX) || (QUICK_REACTIONS as readonly string[]).includes(mine)) {
+      return QUICK_REACTIONS;
+    }
+    return [mine, ...QUICK_REACTIONS.slice(0, -1)];
+  }, [selected]);
   // Стикеры, которые администрация разрешила для реакций.
   const stickerReactions = useQuery({ queryKey: ['stickers', 'reactions'], queryFn: () => api.api.stickerReactions(), enabled: visible && expanded, staleTime: 60_000 });
   React.useEffect(() => {
@@ -135,56 +153,89 @@ export function ReactionPicker({
         ) : null}
         {expanded ? (
           <ScrollView style={{ maxHeight: 232 }} showsVerticalScrollIndicator={false} contentContainerStyle={styles.grid}>
-            {MORE_REACTIONS.map((emoji) => (
-              <PressableScale
-                key={emoji}
-                pressedScale={0.86}
-                onPress={() => onPick(emoji)}
-                accessibilityRole="button"
-                accessibilityLabel={`Реакция ${emoji}`}
-                style={styles.gridCell}
-              >
-                <Text style={styles.emoji}>{emoji}</Text>
-              </PressableScale>
-            ))}
+            {MORE_REACTIONS.map((emoji) => {
+              const isActive = active.has(emoji);
+              return (
+                <PressableScale
+                  key={emoji}
+                  pressedScale={0.86}
+                  onPress={() => onPick(emoji)}
+                  accessibilityRole="button"
+                  accessibilityLabel={isActive ? `Убрать реакцию ${emoji}` : `Реакция ${emoji}`}
+                  accessibilityState={{ selected: isActive }}
+                  style={[styles.gridCell, isActive ? { backgroundColor: theme.accentSoft, borderRadius: 12 } : null]}
+                >
+                  <Text style={styles.emoji}>{emoji}</Text>
+                  {isActive ? (
+                    <View style={[styles.check, { backgroundColor: theme.accent, borderColor: theme.accentSoft }]}>
+                      <Ionicons name="checkmark" size={9} color={theme.onAccent} />
+                    </View>
+                  ) : null}
+                </PressableScale>
+              );
+            })}
             {stickerReactions.data?.stickers.length ? (
               <>
                 <Text style={[styles.section, { color: theme.textSecondary }]}>Стикеры</Text>
-                {stickerReactions.data.stickers.map((st) => (
-                  <PressableScale
-                    key={st.id}
-                    pressedScale={0.86}
-                    onPress={() => onPick(`${api.REACTION_STICKER_PREFIX}${st.id}`)}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Реакция-стикер ${st.emoji}`}
-                    style={styles.gridCell}
-                  >
-                    <StickerView sticker={st} size={38} animate />
-                  </PressableScale>
-                ))}
+                {stickerReactions.data.stickers.map((st) => {
+                  const key = `${api.REACTION_STICKER_PREFIX}${st.id}`;
+                  const isActive = active.has(key);
+                  return (
+                    <PressableScale
+                      key={st.id}
+                      pressedScale={0.86}
+                      onPress={() => onPick(key)}
+                      accessibilityRole="button"
+                      accessibilityLabel={isActive ? `Убрать реакцию-стикер ${st.emoji}` : `Реакция-стикер ${st.emoji}`}
+                      accessibilityState={{ selected: isActive }}
+                      style={[styles.gridCell, isActive ? { backgroundColor: theme.accentSoft, borderRadius: 12 } : null]}
+                    >
+                      <StickerView sticker={st} size={38} animate />
+                      {isActive ? (
+                        <View style={[styles.check, { backgroundColor: theme.accent, borderColor: theme.accentSoft }]}>
+                          <Ionicons name="checkmark" size={9} color={theme.onAccent} />
+                        </View>
+                      ) : null}
+                    </PressableScale>
+                  );
+                })}
               </>
             ) : null}
           </ScrollView>
         ) : (
           <View style={styles.row}>
-            {QUICK_REACTIONS.map((emoji, index) => (
-              <MotiView
-                key={emoji}
-                from={{ opacity: 0, scale: reduced ? 1 : 0.6, translateY: reduced ? 0 : 8 }}
-                animate={{ opacity: 1, scale: 1, translateY: 0 }}
-                transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.spring, delay: index * motion.staggerStepMs }}
-              >
-                <PressableScale
-                  pressedScale={0.84}
-                  onPress={() => onPick(emoji)}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Реакция ${emoji}`}
-                  style={styles.emojiBtn}
+            {quickReactions.map((emoji, index) => {
+              const isActive = active.has(emoji);
+              return (
+                <MotiView
+                  key={emoji}
+                  from={{ opacity: 0, scale: reduced ? 1 : 0.6, translateY: reduced ? 0 : 8 }}
+                  animate={{ opacity: 1, scale: 1, translateY: 0 }}
+                  transition={reduced ? { type: 'timing', duration: 0 } : { ...motion.spring, delay: index * motion.staggerStepMs }}
                 >
-                  <Text style={styles.emoji}>{emoji}</Text>
-                </PressableScale>
-              </MotiView>
-            ))}
+                  <PressableScale
+                    pressedScale={0.84}
+                    onPress={() => onPick(emoji)}
+                    accessibilityRole="button"
+                    accessibilityLabel={isActive ? `Убрать реакцию ${emoji}` : `Реакция ${emoji}`}
+                    accessibilityState={{ selected: isActive }}
+                    style={[
+                      styles.emojiBtn,
+                      isActive
+                        ? { backgroundColor: theme.accentSoft, borderColor: theme.accent, borderWidth: 1.5, borderRadius: 22 }
+                        : null,
+                    ]}
+                  >
+                    <Text style={styles.emoji}>{emoji}</Text>
+                    {isActive ? (
+                      <View style={[styles.check, { backgroundColor: theme.accent, borderColor: theme.accentSoft }]}>
+                        <Ionicons name="checkmark" size={9} color={theme.onAccent} />
+                      </View>
+                    ) : null}
+                  </PressableScale>
+                </MotiView>
+              );
+            })}
             <PressableScale
               pressedScale={0.9}
               onPress={() => setExpanded(true)}
@@ -218,6 +269,17 @@ const styles = StyleSheet.create({
   gridCell: { width: '12.5%', height: 44, alignItems: 'center', justifyContent: 'center' },
   emojiBtn: { width: 40, height: 44, alignItems: 'center', justifyContent: 'center' },
   emoji: { fontSize: 28 },
+  check: {
+    position: 'absolute',
+    top: 1,
+    right: 1,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   section: { width: '100%', fontSize: 12, fontWeight: '700', paddingHorizontal: 6, paddingTop: 10, paddingBottom: 4 },
   moreBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
 });

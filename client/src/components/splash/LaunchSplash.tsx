@@ -26,7 +26,7 @@
  * фейдом. Тайминги экспортируются: по ним живущие в RootLayout гейт и failsafe.
  */
 import React from 'react';
-import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Reanimated, {
   Easing,
@@ -158,6 +158,37 @@ export function LaunchSplash({
   const exitedRef = React.useRef(false);
   const onExitedRef = React.useRef(onExited);
   onExitedRef.current = onExited;
+  // Lottie грузится не в первом кадре: индикатор всё равно появляется только
+  // на LOTTIE_DELAY_MS. Монтирование в этот момент убирает из стартового кадра
+  // разбор 147 КБ JSON + перекраску (tintLoadingKinto) и инициализацию плеера;
+  // таймлайн входа при этом не меняется - фейд идёт по прежним значениям.
+  // Начальное значение всегда false: первый клиентский рендер обязан совпасть
+  // с SSR-разметкой (иначе hydration mismatch), reduced-motion монтирует
+  // Lottie сразу в эффекте.
+  const [lottieReady, setLottieReady] = React.useState(false);
+  React.useEffect(() => {
+    if (lottieReady) return undefined;
+    if (reduced) {
+      setLottieReady(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => setLottieReady(true), LOTTIE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [lottieReady, reduced]);
+  // Web: пока экран запуска на экране, системные панели (theme-color)
+  // окрашены в акцент, а не в фон темы, который выставил useBodyBackground
+  // ещё до первого кадра. Иначе над оранжевым splash висела бы чёрная полоса.
+  React.useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return undefined;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta) return undefined;
+    meta.setAttribute('content', theme.accent);
+    return () => {
+      // Возвращаем фон темы, только если там всё ещё наш акцент: иначе
+      // затираем более свежее значение useBodyBackground.
+      if (meta.getAttribute('content') === theme.accent) meta.setAttribute('content', theme.background);
+    };
+  }, [theme.accent, theme.background]);
   // Вызывается с JS-потока: мутации ref'ов внутри worklet не долетают до JS.
   const finishExit = React.useCallback(() => {
     if (exitedRef.current) return;
@@ -271,12 +302,14 @@ export function LaunchSplash({
       accessibilityElementsHidden={!visible}
       importantForAccessibility={visible ? 'auto' : 'no-hide-descendants'}
     >
-      {/* Фон темы: первый кадр совпадает с native splash, затем растворяется под кругом. */}
+      {/* Первый кадр - акцентный фон, тот же цвет, что у native splash и у
+          пре-пейнт оболочки web: переход от системной заставки к Kinto-экрану
+          без чёрной/кремовой вспышки. Затем фон растворяется под кругом. */}
       <Reanimated.View
         pointerEvents="none"
         style={[
           StyleSheet.absoluteFill,
-          { backgroundColor: theme.background },
+          { backgroundColor: theme.accent },
           backdropStyle,
         ]}
       />
@@ -327,15 +360,20 @@ export function LaunchSplash({
         </Reanimated.View>
 
         {/* Та же анимация, что в ленте и на страницах: на сплэше - цвета
-            onAccent, чтобы точки читались на оранжевом круге. */}
+            onAccent, чтобы точки читались на оранжевом круге. До
+            LOTTIE_DELAY_MS держим только распорку того же размера. */}
         <Reanimated.View style={[styles.lottieWrap, lottieStyle]}>
-          <LottieLoader
-            size={64}
-            play={visible}
-            color={theme.onAccent}
-            mutedColor={tint(theme.onAccent, 0.38)}
-            accessibilityLabel="Kinto загружается"
-          />
+          {lottieReady ? (
+            <LottieLoader
+              size={64}
+              play={visible}
+              color={theme.onAccent}
+              mutedColor={tint(theme.onAccent, 0.38)}
+              accessibilityLabel="Kinto загружается"
+            />
+          ) : (
+            <View style={styles.lottiePlaceholder} />
+          )}
         </Reanimated.View>
 
         {/* Полоса реального прогресса: ширина — вес завершённых этапов
@@ -384,6 +422,7 @@ const styles = StyleSheet.create({
     paddingLeft: 7,
   },
   lottieWrap: { marginTop: 14 },
+  lottiePlaceholder: { width: 64, height: 64 },
   barWrap: { alignItems: 'center', marginTop: 18 },
   barTrack: {
     width: TRACK_WIDTH,

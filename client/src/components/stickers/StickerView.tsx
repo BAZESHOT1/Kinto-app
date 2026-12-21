@@ -8,6 +8,7 @@ import { BlockedMark } from './BlockedMark';
 import { loadStickerBytes, loadStickerDataUri, peekStickerBytes } from '../../data/stickers';
 import { StickerSkeleton, usePlaySlot } from './stickerRuntime';
 import { utf8Decode } from '../../crypto/core';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 
 /**
  * animate: Lottie играет зацикленно только при animate=true (видимый стикер в диалоге или удержание в панели);
@@ -15,9 +16,11 @@ import { utf8Decode } from '../../crypto/core';
  */
 export function StickerView({ sticker, size = 160, animate = false, bytes, playOnce = false }: { sticker: StickerInfo; size?: number; animate?: boolean; bytes?: Uint8Array; playOnce?: boolean }) {
   const lottie = React.useRef<LottieView | null>(null);
+  // «Уменьшение движения» и режим «Скорость»: анимация не играет, остаётся статичный кадр.
+  const reduced = useEffectiveReduceMotion();
   // Лимит одновременно играющих анимаций: остальные показывают статичный кадр. Ленивая загрузка — за счёт виртуализации списков (FlatList монтирует только видимое).
-  const slot = usePlaySlot(animate && !playOnce);
-  const play = playOnce || slot;
+  const slot = usePlaySlot(animate && !playOnce && !reduced);
+  const play = !reduced && (playOnce || slot);
   const cached = !!bytes || !!peekStickerBytes(sticker.objectId);
   const [uri, setUri] = React.useState<string | null>(null);
   const [json, setJson] = React.useState<object | null>(null);
@@ -57,7 +60,8 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
 
   React.useEffect(() => {
     // playOnce: один проход анимации с начала, остановка на последнем кадре; иначе — как раньше.
-    if (playOnce) {
+    // При reduced motion play=false — не играем даже один проход, остаётся статичный кадр.
+    if (playOnce && play) {
       lottie.current?.reset();
       lottie.current?.play();
     } else if (play) lottie.current?.play();

@@ -1548,6 +1548,8 @@ export function ChatsList() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  /** Защита от повторного запуска: состояние обновляется асинхронно, жест - нет. */
+  const refreshingRef = useRef(false);
   /** Идёт поиск или обновление через kMesh (ответ Hub приходит через шлюз за несколько секунд). */
   const [meshRefreshing, setMeshRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -2974,8 +2976,12 @@ export function ChatsList() {
 
   /** Pull-to-refresh: принудительно обновляем всё, что влияет на список и поиск. */
   const refreshAll = useCallback(async () => {
-    if (refreshing) return;
+    // Ref, а не state: два быстрых нажатия в одном кадре видели refreshing=false.
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setRefreshing(true);
+    // Новая попытка: старый текст ошибки не висит поверх неё до ответа.
+    setError('');
     try {
       // Подпись «через kMesh» — только когда mesh-путь реально есть: нет
       // интернет-транспорта, подключён модуль (то же условие, что у req) и
@@ -2993,7 +2999,7 @@ export function ChatsList() {
         }
         return;
       }
-      await Promise.allSettled([
+      const results = await Promise.allSettled([
         chats.refetch(),
         archivedQ.refetch(),
         subs.refetch(),
@@ -3003,10 +3009,15 @@ export function ChatsList() {
         qc.invalidateQueries({ queryKey: ['users'] }),
         qc.invalidateQueries({ queryKey: ['channels'] }),
       ]);
+      // Раньше неудачи глотались молча: жест заканчивался без ответа. Теперь
+      // первая причина видна в баннере с «Повторить» (список при этом остаётся).
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failed) setError(humanError(failed.reason));
     } finally {
+      refreshingRef.current = false;
       setRefreshing(false);
     }
-  }, [archivedQ, chats, me, qc, refreshing, stats, subs]);
+  }, [archivedQ, chats, me, qc, stats, subs]);
 
   // Панель истории — при пустой строке. На широкой раскладке только в фокусе;
   // на мобильной — пока открыт поиск: скрытая клавиатура историю не сворачивает.
@@ -3331,15 +3342,6 @@ export function ChatsList() {
           </Pressable>
         </View>
       ) : null}
-      {meshRefreshing && !transportOnline && !search.trim() ? (
-        <MotiView
-          from={{ opacity: 0, translateY: -6 }}
-          animate={{ opacity: 1, translateY: 0 }}
-          transition={reduced ? { type: 'timing', duration: 0 } : motion.quick}
-        >
-          <MeshLoadingBar theme={theme} label="Обновление чатов через kMesh…" />
-        </MotiView>
-      ) : null}
       </Animated.View>
 
       {chats.isLoading ? (
@@ -3435,7 +3437,13 @@ export function ChatsList() {
           />
         </View>
       )}
-      <RefreshLottieOverlay visible={refreshing} top={topChromeH + shell.paddingTop + 6} />
+      <RefreshLottieOverlay
+        visible={refreshing}
+        top={topChromeH + shell.paddingTop + 6}
+        // Один индикатор на все случаи; kMesh отличается только подписью
+        // для скринридера (видимой второй анимации больше нет).
+        accessibilityLabel={meshRefreshing ? 'Обновление чатов через kMesh' : 'Обновление чатов'}
+      />
 
       {/* Поиск поверх списка чатов: история и результаты. Под входом подложки
           нет — только прозрачный слой, который на мобильной по тапу прячет

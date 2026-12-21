@@ -2,7 +2,8 @@ import { ScrollViewStyleReset } from 'expo-router/html';
 import type { PropsWithChildren } from 'react';
 import splash from '../src/web/splashList.json';
 
-/** HTML-оболочка для web-сборки: тёмный фон по умолчанию, светлый включается из JS. */
+/** HTML-оболочка для web-сборки: первый кадр - акцентный фон экрана запуска
+ *  (без чёрной вспышки до JS), тема применяется приложением после старта. */
 export default function Root({ children }: PropsWithChildren) {
   return (
     <html lang="ru">
@@ -10,20 +11,24 @@ export default function Root({ children }: PropsWithChildren) {
         <meta charSet="utf-8" />
         <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
-        <meta name="theme-color" content="#000000" />
-        {/* Pre-paint: фон первого кадра = сохранённая тема из localStorage (sg:theme /
-            klinto:sync:sg:theme), 'system' — по matchMedia. Порядок ключей совпадает
-            с readStoredTheme (useStore): sg:theme пишется синхронно, зеркало —
-            отложенно, поэтому оно только fallback. Цвета — токены theme.ts
-            (dark #000000 / light #FAF8F5), чтобы SSR/первый кадр не светили кремовой
-            подложкой светлой темы вокруг тёмного приложения (и наоборот).
+        <meta name="theme-color" content="#F5A623" />
+        {/* Pre-paint: первый кадр - акцентный оранжевый экрана запуска, а не
+            чёрный/кремовый фон темы. Так оболочка не мигает чёрным до JS, а
+            LaunchSplash стартует с того же цвета (native splash и web-шелл
+            совпадают). Тема по-прежнему читается из localStorage только для
+            color-scheme (цвет системных контролов), фон от неё не зависит.
             --sg-bg: тот же цвет для <body> из CSS ниже (скрипт в <head> ещё не
-            видит body) — без этого первый кадр красил body статичным тёмным CSS. */}
+            видит body). */}
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var t=null;try{t=localStorage.getItem('sg:theme')||localStorage.getItem('klinto:sync:sg:theme')}catch(e){}var light=t==='light'||((t!=='dark'&&t!=='light')&&window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches);var bg=light?'#FAF8F5':'#000000';var h=document.documentElement;h.style.backgroundColor=bg;h.style.colorScheme=light?'light':'dark';h.style.setProperty('--sg-bg',bg);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',bg)}catch(e){}})();`,
+            __html: `(function(){try{var t=null;try{t=localStorage.getItem('sg:theme')||localStorage.getItem('klinto:sync:sg:theme')}catch(e){}var light=t==='light'||((t!=='dark'&&t!=='light')&&window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches);var bg='#F5A623';var h=document.documentElement;h.style.backgroundColor=bg;h.style.colorScheme=light?'light':'dark';h.style.setProperty('--sg-bg',bg);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',bg)}catch(e){}})();`,
           }}
         />
+        {/* Первый сетевой запрос после старта идёт на Hub (сессия, /me, WS):
+            прогреваем DNS/TLS заранее, чтобы восстановление сессии не ждало
+            установки соединения. */}
+        <link rel="preconnect" href="https://hub.kintoapp.xyz" crossOrigin="" />
+        <link rel="dns-prefetch" href="https://hub.kintoapp.xyz" />
         <meta
           name="description"
           content="Kinto — приватный мессенджер на рое узлов: чаты, каналы, секретные диалоги и зашифрованное медиахранилище."
@@ -37,11 +42,13 @@ export default function Root({ children }: PropsWithChildren) {
         <link rel="icon" href="/favicon.ico?v=3" sizes="any" />
         <link rel="icon" type="image/svg+xml" href="/icon.svg?v=3" />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
+        {/* ?v=2: iOS кеширует стартовые картинки PWA по URL; без нового адреса
+            установленное приложение осталось бы с тёмной обложкой. */}
         {splash.map((x) => (
           <link
             key={x.file}
             rel="apple-touch-startup-image"
-            href={x.file}
+            href={`${x.file}?v=2`}
             media={`(device-width: ${x.w}px) and (device-height: ${x.h}px) and (-webkit-device-pixel-ratio: ${x.dpr}) and (orientation: portrait)`}
           />
         ))}
@@ -51,7 +58,7 @@ export default function Root({ children }: PropsWithChildren) {
         <style
       id="bg-root"
       dangerouslySetInnerHTML={{
-        __html: `html,body{margin:0;padding:0;background:var(--sg-bg,#000000);height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation}body{color:#E8F0FA;color-scheme:dark}html.full,html.full body{height:var(--full-h) !important;min-height:var(--full-h)}html.kb,html.kb body{height:var(--app-h) !important}html.kb body{position:fixed;left:0;right:0;top:var(--app-top,0px)}#scaling-root{display:none}#root{height:100%;overscroll-behavior:none;background:inherit}[style*="overflow-y: auto"],[style*="overflow-y: scroll"],[style*="overflow: auto"],[style*="overflow: scroll"]{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}*,*::before,*::after{-webkit-tap-highlight-color:transparent}[role=button],[role=button] *,button,button *,[role=tab],[role=tab] *,a{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}*{scrollbar-width:none}*::-webkit-scrollbar{width:0;height:0;display:none}@media (max-width:900px),(pointer:coarse){input,textarea,select{font-size:16px !important}html,body{touch-action:manipulation}}`,
+        __html: `html,body{margin:0;padding:0;background:var(--sg-bg,#F5A623);height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation}body{color:#E8F0FA;color-scheme:dark}html.full,html.full body{height:var(--full-h) !important;min-height:var(--full-h)}html.kb,html.kb body{height:var(--app-h) !important}html.kb body{position:fixed;left:0;right:0;top:var(--app-top,0px)}#scaling-root{display:none}#root{height:100%;overscroll-behavior:none;background:inherit}[style*="overflow-y: auto"],[style*="overflow-y: scroll"],[style*="overflow: auto"],[style*="overflow: scroll"]{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}*,*::before,*::after{-webkit-tap-highlight-color:transparent}[role=button],[role=button] *,button,button *,[role=tab],[role=tab] *,a{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}*{scrollbar-width:none}*::-webkit-scrollbar{width:0;height:0;display:none}@media (max-width:900px),(pointer:coarse){input,textarea,select{font-size:16px !important}html,body{touch-action:manipulation}}`,
       }}
     />
       </head>

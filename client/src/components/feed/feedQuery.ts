@@ -186,6 +186,22 @@ export function patchFeedViews(qc: QueryClient, postId: string, views: number): 
 }
 
 /**
+ * Одинаково ли содержимое двух версий поста. Нужно при слиянии свежей
+ * страницы: заменять объект поста стоит только при реальном изменении,
+ * иначе memo-строка FlashList перерисовывается на каждое обновление, хотя
+ * текст и счётчики те же. JSON-сравнение дешёвое: пост - маленький плоский
+ * объект, страница - десятки постов.
+ */
+export function samePostContent(a: FeedPage['posts'][number], b: FeedPage['posts'][number]): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Слияние свежей первой страницы в существующий кэш (путь ручного обновления).
  *
  * В отличие от replaceFeedFirstPage ничего не выбрасывает: страницы, цепочка
@@ -214,7 +230,15 @@ export function mergeFeedFirstPage(qc: QueryClient, page: FeedPage): void {
     const [first, ...rest] = old.pages;
     const merged: FeedPage = {
       ...first,
-      posts: [...freshNew, ...first.posts.map((post) => freshById.get(post.id) ?? post)],
+      // Знакомый пост с тем же содержимым остаётся прежним объектом: memo-строка
+      // не перерисовывается, если Hub вернул те же данные.
+      posts: [
+        ...freshNew,
+        ...first.posts.map((post) => {
+          const fresh = freshById.get(post.id);
+          return fresh && !samePostContent(post, fresh) ? fresh : post;
+        }),
+      ],
     };
     mergedFirst = merged;
     return { ...old, pages: [merged, ...rest] };

@@ -17,7 +17,6 @@ import type { AvatarInfo } from '../../data/api';
 import { useTheme } from '../../theme/useTheme';
 import { Avatar } from '../Avatar';
 import { Glass, GLASS_FILL_BUTTON } from '../Glass';
-import { LottieLoader } from '../lottie/LottieLoader';
 
 export interface FeedHeaderProps {
   search: string;
@@ -102,18 +101,18 @@ export function FeedHeader({
         ) : null}
         <Pressable
           onPress={onRefresh}
+          disabled={refreshing}
           accessibilityRole="button"
           accessibilityLabel="Обновить ленту"
+          // Пока идёт обновление, кнопка не запускает второй запрос, а
+          // скринридер слышит «занято». Единственный индикатор обновления —
+          // фирменная Lottie поверх списка (в шапке второй анимации нет).
+          accessibilityState={{ busy: refreshing, disabled: refreshing }}
           hitSlop={4}
-          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
+          style={({ pressed }) => [styles.action, { opacity: refreshing ? 0.45 : pressed ? 0.6 : 1 }]}
         >
           <Glass radius={21} fill={GLASS_FILL_BUTTON} pointerEvents="none" style={StyleSheet.absoluteFill} />
-          {refreshing ? (
-            // Та же фирменная анимация Kinto, что и у pull-to-refresh, только мелкая.
-            <LottieLoader size={24} play accessibilityLabel="Обновляем ленту" />
-          ) : (
-            <Ionicons name="refresh-outline" size={19} color={theme.textPrimary} />
-          )}
+          <Ionicons name="refresh-outline" size={19} color={theme.textPrimary} />
         </Pressable>
       </View>
 

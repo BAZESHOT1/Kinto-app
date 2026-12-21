@@ -44,6 +44,7 @@ import { CallHistoryCard, parseCallEvent } from '../call/CallHistoryCard';
 import { linkify, openLinkSafely } from '../utils/linkify';
 import {
   MAX_TRANSLATE_CHARS,
+  claimAutoTranslateHint,
   classifyTranslateError,
   getCachedTranslation,
   shouldOfferTranslation,
@@ -1333,6 +1334,16 @@ function MessageBubbleBase({
         };
 
   const reactions = ext.reactions ?? [];
+  // Свёрнутый оригинал после перевода: состояние привязано к id сообщения,
+  // иначе FlashList перенёс бы его на соседний пузырь при рециклинге.
+  const [hiddenOriginal, setHiddenOriginal] = React.useState<{ id: string; hidden: boolean }>({ id: '', hidden: false });
+  const originalHidden = !overlay && hiddenOriginal.id === item.id && hiddenOriginal.hidden;
+  const setOriginalHidden = React.useCallback(
+    (hidden: boolean) => {
+      setHiddenOriginal((prev) => (prev.id === item.id && prev.hidden === hidden ? prev : { id: item.id, hidden }));
+    },
+    [item.id],
+  );
   // Кнопки — только у чужих (ботовых) сообщений; Hub срезает их у остальных.
   const inlineRows: InlineButton[][] = !item.mine
     ? (ext.inlineButtons ?? parseInlineButtons((item as unknown as { header?: unknown }).header) ?? [])
@@ -1550,14 +1561,16 @@ function MessageBubbleBase({
           ) : item.kind === 'koin_check' ? (
             <KoinCheckCard item={item} chatId={chatId} overlay={overlay} />
           ) : item.kind === 'media' ? null : item.text ? (
-            richText(
-              item.text,
-              highlight,
-              item.mine ? onMine : theme.textPrimary,
-              theme.accent,
-              theme.accentSoft,
-              item.mine,
-              overlay && !secret,
+            originalHidden ? null : (
+              richText(
+                item.text,
+                highlight,
+                item.mine ? onMine : theme.textPrimary,
+                theme.accent,
+                theme.accentSoft,
+                item.mine,
+                overlay && !secret,
+              )
             )
           ) : (
             <Text style={[styles.text, { color: item.mine ? onMine : theme.textSecondary, fontStyle: 'italic' }]}>🔒 Зашифрованное сообщение</Text>
@@ -1572,6 +1585,8 @@ function MessageBubbleBase({
               text={item.text}
               mine={item.mine}
               blocked={Boolean(overlay || secret || ext.scheme === 'e2e')}
+              originalHidden={originalHidden}
+              onOriginalHiddenChange={setOriginalHidden}
             />
           ) : null}
 
@@ -1812,21 +1827,35 @@ function TranslateBlock({
   text,
   mine,
   blocked,
+  originalHidden,
+  onOriginalHiddenChange,
 }: {
   messageId: string;
   text: string;
   mine: boolean;
   /** Секретный чат, E2E-схема или копия в оверлее - перевод не предлагаем. */
   blocked: boolean;
+  /** Оригинальный текст свёрнут: виден только перевод. */
+  originalHidden: boolean;
+  onOriginalHiddenChange: (hidden: boolean) => void;
 }) {
   const theme = useTheme();
   const visible = useMessageVisible(messageId);
   const prefs = useTranslationPrefs();
+  // Язык интерфейса (locale приложения): именно с ним сравниваем язык
+  // сообщения, чтобы не предлагать перевод там, где он не нужен. Если локаль
+  // ещё не выбрана - целевой язык перевода как честный запасной вариант.
+  const locale = useStore((s) => s.locale);
+  const appLanguage = locale || prefs.target;
   const tooLong = text.length > MAX_TRANSLATE_CHARS;
-  // Язык сообщения против языка приложения (целевого языка перевода): кнопку
-  // «Перевести» прячем только при уверенном совпадении. null - не прячем.
-  const languageDiffers = React.useMemo(() => shouldOfferTranslation(text, prefs.target), [text, prefs.target]);
+  // Язык сообщения против языка приложения: кнопку «Перевести» прячем только
+  // при уверенном совпадении. null - не прячем.
+  const languageDiffers = React.useMemo(() => shouldOfferTranslation(text, appLanguage), [text, appLanguage]);
   const [state, setState] = React.useState<TranslateState>(() => initialTranslateState(messageId, text, prefs.target));
+  /** Разовая (раз в месяц) подсказка «автоперевод можно отключить». */
+  const [hint, setHint] = React.useState(false);
+  /** Перевод запущен именно автопереводом, а не тапом по кнопке. */
+  const autoRan = React.useRef(false);
   // Номер запроса: ответ старого сообщения/языка не должен перебить новый.
   const seq = React.useRef(0);
 
@@ -1839,7 +1868,10 @@ function TranslateBlock({
     lastIdentity.current = { messageId, target: prefs.target, text };
     seq.current += 1;
     setState(initialTranslateState(messageId, text, prefs.target));
-  }, [messageId, text, prefs.target]);
+    // Новый текст/сообщение: свёрнутый оригинал больше не актуален.
+    onOriginalHiddenChange(false);
+    setHint(false);
+  }, [messageId, text, prefs.target, onOriginalHiddenChange]);
 
   // Пока состояние относится к другому сообщению (рециклинг), показываем «пусто».
   const current: TranslateState = state.id === messageId ? state : { id: messageId, status: 'idle' };
@@ -1850,12 +1882,21 @@ function TranslateBlock({
     try {
       const out = await translateMessage(messageId, text, prefs.target);
       if (seq.current !== token) return;
-      setState(out === text ? { id: messageId, status: 'same' } : { id: messageId, status: 'done', text: out, shown: true });
+      if (out === text) {
+        // Язык уже целевой: перевода нет, оригинал остаётся на месте.
+        setState({ id: messageId, status: 'same' });
+        onOriginalHiddenChange(false);
+        return;
+      }
+      setState({ id: messageId, status: 'done', text: out, shown: true });
+      // Перевод готов: оригинал можно свернуть, оставив читаемый перевод.
+      onOriginalHiddenChange(true);
     } catch (error) {
       if (seq.current !== token) return;
       setState({ id: messageId, status: classifyTranslateError(error) });
+      onOriginalHiddenChange(false);
     }
-  }, [messageId, text, prefs.target]);
+  }, [messageId, text, prefs.target, onOriginalHiddenChange]);
 
   // Автоперевод выключили - уже показанные переводы сворачиваем (оригинал на месте),
   // вернуть можно ссылкой «Показать перевод». Включение ничего не прячет.
@@ -1865,16 +1906,50 @@ function TranslateBlock({
     prevAuto.current = prefs.auto;
     if (was && !prefs.auto) {
       setState((prev) => (prev.status === 'done' && prev.shown ? { ...prev, shown: false } : prev));
+      onOriginalHiddenChange(false);
+      setHint(false);
     }
-  }, [prefs.auto]);
+  }, [prefs.auto, onOriginalHiddenChange]);
 
-  // Автоперевод: входящие, видимые, ещё не переведённые, с задержкой.
+  // Автоперевод: входящие, видимые, язык отличается от языка приложения,
+  // ещё не переведённые, с задержкой.
   React.useEffect(() => {
-    if (!prefs.auto || mine || blocked || tooLong || !visible) return;
+    if (!prefs.auto || mine || blocked || tooLong || !visible || !languageDiffers) return;
     if (current.status !== 'idle') return;
-    const timer = setTimeout(() => void run(), 600);
+    const timer = setTimeout(() => {
+      autoRan.current = true;
+      void run();
+    }, 600);
     return () => clearTimeout(timer);
-  }, [prefs.auto, mine, blocked, tooLong, visible, current.status, run]);
+  }, [prefs.auto, mine, blocked, tooLong, visible, languageDiffers, current.status, run]);
+
+  // Подсказка «автоперевод можно отключить»: не чаще раза в месяц, только
+  // после реально показанного автоперевода. claimAutoTranslateHint сам
+  // разрешает показать её только одному пузырю и пишет отметку времени.
+  React.useEffect(() => {
+    // visible обязателен: иначе кэшированный перевод в невидимой строке
+    // израсходовал бы месячную подсказку, которую никто не увидел.
+    if (!autoRan.current || !prefs.auto || mine || blocked || !visible || current.status !== 'done' || !current.shown) return;
+    let alive = true;
+    void claimAutoTranslateHint().then((ok) => {
+      if (alive && ok) setHint(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [prefs.auto, mine, blocked, visible, current.status, current.shown]);
+
+  // Кэшированный перевод при входе в чат ведёт себя как только что полученный:
+  // в авторежиме оригинал тоже сворачивается один раз на сообщение/текст.
+  // Ручное «Показать оригинал» эффект не переигрывает - ключ уже израсходован.
+  const foldedFor = React.useRef('');
+  React.useEffect(() => {
+    if (!prefs.auto || mine || blocked || current.status !== 'done' || !current.shown) return;
+    const key = `${messageId}\u0000${prefs.target}\u0000${text}`;
+    if (foldedFor.current === key) return;
+    foldedFor.current = key;
+    onOriginalHiddenChange(true);
+  }, [prefs.auto, mine, blocked, current.status, current.shown, messageId, prefs.target, text, onOriginalHiddenChange]);
 
   if (blocked || !text.trim()) return null;
   if (tooLong) {
@@ -1916,19 +1991,69 @@ function TranslateBlock({
 
       {current.status === 'done' && current.shown ? (
         <View style={[styles.translateBox, { borderLeftColor: theme.accent, backgroundColor: theme.accentSoft }]}>
-          <Text selectable style={[styles.translateText, { color: theme.textSecondary }]}>
+          <Text
+            selectable
+            style={[
+              styles.translateText,
+              // Оригинал свёрнут - перевод становится основным текстом и крупнее.
+              originalHidden
+                ? { color: theme.textPrimary, fontStyle: 'normal', fontSize: 14.5, lineHeight: 19 }
+                : { color: theme.textSecondary },
+            ]}
+          >
             {current.text}
           </Text>
-          <Pressable
-            onPress={() => setState((prev) => (prev.id === messageId && prev.status === 'done' ? { ...prev, shown: false } : prev))}
-            accessibilityRole="button"
-            accessibilityLabel="Скрыть перевод"
-            hitSlop={6}
-            style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
-          >
-            <Text style={[styles.translateAction, { color: theme.accent }]}>Скрыть перевод</Text>
-          </Pressable>
+          <View style={styles.translateActions}>
+            <Pressable
+              onPress={() => onOriginalHiddenChange(!originalHidden)}
+              accessibilityRole="button"
+              accessibilityLabel={originalHidden ? 'Показать оригинал' : 'Скрыть оригинал'}
+              hitSlop={6}
+              style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
+            >
+              <Text style={[styles.translateAction, { color: theme.accent }]}>
+                {originalHidden ? 'Показать оригинал' : 'Скрыть оригинал'}
+              </Text>
+            </Pressable>
+            <Text style={{ color: theme.textDisabled, fontSize: 11.5 }}>·</Text>
+            <Pressable
+              onPress={() => {
+                setState((prev) => (prev.id === messageId && prev.status === 'done' ? { ...prev, shown: false } : prev));
+                onOriginalHiddenChange(false);
+                setHint(false);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Скрыть перевод"
+              hitSlop={6}
+              style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
+            >
+              <Text style={[styles.translateHint, { color: theme.textSecondary }]}>Скрыть перевод</Text>
+            </Pressable>
+          </View>
         </View>
+      ) : null}
+
+      {hint ? (
+        <Pressable
+          onPress={() => {
+            setHint(false);
+            // Наводка ведёт к переключателю автоперевода (главный экран настроек).
+            router.push('/settings' as never);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Автоперевод можно отключить в настройках"
+          hitSlop={4}
+          style={({ pressed }) => [
+            styles.translateHintRow,
+            { borderColor: theme.line, opacity: pressed ? 0.7 : 1 },
+          ]}
+        >
+          <Ionicons name="information-circle-outline" size={13} color={theme.textSecondary} />
+          <Text style={[styles.translateHint, { color: theme.textSecondary, flex: 1 }]}>
+            Перевод автоматический. Отключить можно в настройках.
+          </Text>
+          <Ionicons name="chevron-forward" size={12} color={theme.textDisabled} />
+        </Pressable>
       ) : null}
 
       {current.status === 'done' && !current.shown ? (
@@ -2053,6 +2178,16 @@ const styles = StyleSheet.create({
   // Перевод: компактный блок под текстом, не спорит с мета-строкой.
   translateWrap: { marginTop: 5, gap: 4 },
   translateRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  translateActions: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+  translateHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+  },
   translateAction: { fontSize: 11.5, fontWeight: '700' },
   translateHint: { fontSize: 11, lineHeight: 15 },
   translateBox: { borderLeftWidth: 2, borderRadius: 8, paddingHorizontal: 7, paddingVertical: 5, gap: 3 },

@@ -2013,8 +2013,8 @@ Bridge слушает `127.0.0.1:8787` и даёт браузеру: списо�
 ## Где это в коде
 
 - Маршрут: `services/hub/src/routes/translate.ts`, регистрация в `services/hub/src/index.ts`.
-- Клиент: `client/src/data/translation.ts` (настройки, кэш, дедупликация), кнопка и блок перевода - в `client/src/components/MessageBubble.tsx`, настройки - в `client/app/(app)/language.tsx`.
-- Определение языка для кнопки «Перевести»: `detectTextLanguage` / `shouldOfferTranslation` в `client/src/data/translation.ts` - письменность по диапазонам Unicode, короткие списки служебных слов ru/uk/en и диакритика латиницы. Неопределённый язык (`null`) кнопку не прячет; совпадение с целевым языком (`target`) - прячет. Уже полученный перевод остаётся видимым.
+- Клиент: `client/src/data/translation.ts` (настройки, кэш, дедупликация, подсказка про отключение), кнопка и блок перевода - в `client/src/components/MessageBubble.tsx`, настройки - в `client/app/(app)/settings.tsx` (переключатель) и `client/app/(app)/language.tsx` (язык перевода).
+- Определение языка для кнопки «Перевести»: `detectTextLanguage` / `shouldOfferTranslation` в `client/src/data/translation.ts` - письменность по диапазонам Unicode, короткие списки служебных слов ru/uk/en и диакритика латиницы. Неопределённый язык (`null`) кнопку не прячет; совпадение с языком приложения (`locale`) - прячет. Уже полученный перевод остаётся видимым.
 - Миграций и таблиц нет: кэш и настройки живут в памяти/на устройстве.
 
 ## API

@@ -336,7 +336,9 @@ function systemLanguage(): string {
   return 'ru';
 }
 
-let prefs: TranslatePrefs = { auto: false, target: systemLanguage() };
+// Автоперевод включён по умолчанию (пользователь может выключить в настройках):
+// основная аудитория - люди, читающие чужие сообщения на неродном языке.
+let prefs: TranslatePrefs = { auto: true, target: systemLanguage() };
 const prefListeners = new Set<() => void>();
 let prefsHydrated = false;
 let prefsHydrating: Promise<void> | null = null;
@@ -404,6 +406,57 @@ export function useTranslationPrefs(): TranslatePrefs {
     ensureTranslationPrefs();
   }, []);
   return React.useSyncExternalStore(subscribePrefs, getPrefs, getPrefs);
+}
+
+/* ------------------------------------------------------------ подсказка -- */
+
+const HINT_KEY = 'sg:translate-hint-at';
+/** Подсказка про отключение автоперевода - не чаще раза в 30 дней. */
+export const AUTO_TRANSLATE_HINT_EVERY_MS = 30 * 24 * 60 * 60 * 1000;
+
+let hintClaimed = false;
+let hintShownAt: number | null = null;
+let hintLoading: Promise<void> | null = null;
+
+/**
+ * Можно ли показать разовую подсказку «автоперевод можно отключить».
+ *
+ * Вызывается из каждого переведённого пузыря, поэтому:
+ * - в пределах запуска приложения подсказку забирает только первый вызов
+ *   (hintClaimed), остальные сразу получают false;
+ * - отметка времени хранится в kv и обновляется в момент показа, а не
+ *   закрытия: даже если подсказку не закрыли, второй раз за месяц её нет;
+ * - ошибки хранилища не показывают подсказку повторно - молчаливое «нет»
+ *   безопаснее навязчивого «да».
+ */
+export async function claimAutoTranslateHint(): Promise<boolean> {
+  if (hintClaimed) return false;
+  hintClaimed = true;
+  try {
+    if (hintShownAt === null) {
+      if (!hintLoading) {
+        hintLoading = kv
+          .get(HINT_KEY)
+          .then((raw) => {
+            const at = raw ? Number(raw) : 0;
+            hintShownAt = Number.isFinite(at) ? at : 0;
+          })
+          .catch(() => {
+            hintShownAt = 0;
+          })
+          .finally(() => {
+            hintLoading = null;
+          });
+      }
+      await hintLoading;
+    }
+    if (Date.now() - (hintShownAt ?? 0) < AUTO_TRANSLATE_HINT_EVERY_MS) return false;
+    hintShownAt = Date.now();
+    await kv.set(HINT_KEY, String(hintShownAt)).catch(() => undefined);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /* ---------------------------------------------------------------------- кэш */

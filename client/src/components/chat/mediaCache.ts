@@ -21,6 +21,7 @@
  * отложенно при запуске и из экрана «Хранилище». In-memory LRU это не трогает:
  * у него свой байтовый лимит, а файлы на диске пересоздаются при показе.
  */
+import { Platform } from 'react-native';
 import { openMessageFile, type ViewMessage } from '../../data/messaging';
 import { syncKv } from '../../storage/kv';
 import { isAnimatedWebp } from '../stickers/stickerImage';
@@ -213,6 +214,7 @@ const AGE_CLEANABLE_PREFIXES = [
   'blur-',
   'mini-src-',
   'viewer-',
+  'video-',
 ] as const;
 
 /** Никогда не удаляем: неотправленный черновик записи голосового. */
@@ -276,6 +278,22 @@ export async function cleanupMediaCacheByAge(
   const empty: MediaAgeCleanupResult = { scanned: 0, removed: 0, bytes: 0, truncated: false };
   const maxAgeDays = opts.maxAgeDays ?? mediaKeepDays;
   if (!maxAgeDays || maxAgeDays <= 0) return empty;
+  // Web: файлового кэша нет, но видео лежат в Cache Storage с lastUsed в индексе.
+  // Тот же срок хранения применяем к ним, чтобы настройка работала и в браузере.
+  if (Platform.OS === 'web') {
+    const cutoff = (opts.now ?? Date.now()) - maxAgeDays * 24 * 60 * 60 * 1000;
+    let removed = 0;
+    let bytes = 0;
+    for (const [key, entry] of [...videoIndex.entries()]) {
+      if (!entry.lastUsed || entry.lastUsed >= cutoff) continue;
+      videoIndex.delete(key);
+      removed += 1;
+      bytes += entry.bytes;
+      void removeStoredVideo(entry);
+    }
+    if (removed) persistVideoIndex();
+    return { scanned: removed, removed, bytes, truncated: false };
+  }
   let FS: any;
   try {
     FS = await import('expo-file-system');
@@ -292,6 +310,7 @@ export async function cleanupMediaCacheByAge(
   }
   const cutoff = (opts.now ?? Date.now()) - maxAgeDays * 24 * 60 * 60 * 1000;
   const pins = new Set(loadPins());
+  const removedNames = new Set<string>();
   let scanned = 0;
   let removed = 0;
   let bytes = 0;
@@ -307,9 +326,18 @@ export async function cleanupMediaCacheByAge(
       await FS.deleteAsync(dir + name, { idempotent: true });
       removed += 1;
       bytes += Number(info.size ?? 0);
+      removedNames.add(name);
     } catch {
       /* файл занят или уже удалён — пропускаем */
     }
+  }
+  // Индекс видео не должен держать записи удалённых файлов: иначе они занимают
+  // место в лимите 256 МБ и вытесняют реальные ролики.
+  if (removedNames.size) {
+    for (const [key, entry] of [...videoIndex.entries()]) {
+      if (removedNames.has(entry.name)) videoIndex.delete(key);
+    }
+    persistVideoIndex();
   }
   return { scanned, removed, bytes, truncated: names.length > AGE_SCAN_CAP };
 }
@@ -517,16 +545,377 @@ export function cacheOpenedMedia(item: ViewMessage, opened: OpenedMediaFile): st
  * opt.signal реально прерывает сетевой запрос (openMessageFile → XHR), но
  * частичные байты не сохраняются: диапазонного докачивания у транспорта нет,
  * поэтому повтор после отмены начинается с нуля.
+ * Видео при этом идёт через дисковый кэш: хит отдаётся без сети, а скачанный
+ * ролик сохраняется для пузыря, альбома и просмотрщика.
  */
 export async function loadMediaFile(
   item: ViewMessage,
   opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
 ): Promise<OpenedMediaFile | null> {
+  // Видео сначала ищем в дисковом кэше: повторный показ не тянет файл из сети.
+  if ((item.file?.mime ?? '').toLowerCase().startsWith('video/')) {
+    const cached = await readCachedVideoFile(item);
+    if (cached) {
+      opts.onProgress?.(1);
+      return cached;
+    }
+  }
   const opened = await openMessageFile(item, opts);
   if (!opened) return null;
-  // Картинку кладём в LRU: пузырь, альбом и просмотрщик переиспользуют один URI.
-  cacheOpenedMedia(item, opened);
+  if (opened.mime.toLowerCase().startsWith('video/')) {
+    // Кэшируем расшифрованный ролик: пузырь, альбом и просмотрщик переиспользуют файл.
+    await storeVideoFile(item, opened).catch(() => false);
+  } else {
+    // Картинку кладём в LRU: пузырь, альбом и просмотрщик переиспользуют один URI.
+    cacheOpenedMedia(item, opened);
+  }
   return opened;
+}
+
+/* ------------------------------------------ видео: файловый кэш (LRU + диск) */
+
+/**
+ * Видео в байтовый LRU картинок не кладём: ролик в памяти дороже пользы.
+ * Кэш двухслойный, но без второго механизма учёта:
+ *  - native — расшифрованный файл в cacheDirectory (`video-*`);
+ *  - web — Cache Storage (`sg-media-video-v1`), байты переживают перезагрузку.
+ * Индекс записей — тот же LruCache из utils/lru: честный лимит по байтам и
+ * записям, при переполнении старейший файл удаляется с диска.
+ */
+export const VIDEO_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+export const VIDEO_CACHE_MAX_ENTRIES = 24;
+const VIDEO_CACHE_INDEX_KEY = 'sg:video-cache-index';
+const VIDEO_CACHE_PREFIX = 'video-';
+const WEB_VIDEO_CACHE = 'sg-media-video-v1';
+
+interface VideoCacheEntry {
+  /** Имя файла (native) или ключ Cache Storage (web). */
+  name: string;
+  bytes: number;
+  lastUsed: number;
+}
+
+const videoIndex = new LruCache<string, VideoCacheEntry>({
+  maxEntries: VIDEO_CACHE_MAX_ENTRIES,
+  maxBytes: VIDEO_CACHE_MAX_BYTES,
+  sizeOf: (entry) => entry.bytes,
+});
+
+(() => {
+  try {
+    const raw = syncKv.getJSON<unknown>(VIDEO_CACHE_INDEX_KEY);
+    if (!Array.isArray(raw)) return;
+    for (const row of raw as unknown[]) {
+      if (!Array.isArray(row) || row.length !== 2) continue;
+      const [key, value] = row as [unknown, unknown];
+      if (typeof key !== 'string' || !value || typeof value !== 'object') continue;
+      const entry = value as Partial<VideoCacheEntry>;
+      if (typeof entry.name !== 'string' || !Number.isFinite(entry.bytes)) continue;
+      videoIndex.set(key, {
+        name: entry.name,
+        bytes: Math.max(0, Number(entry.bytes)),
+        lastUsed: Number(entry.lastUsed) || 0,
+      });
+    }
+  } catch {
+    /* индекс не прочитался — кэш начнётся заново */
+  }
+})();
+
+function persistVideoIndex(): void {
+  try {
+    syncKv.setJSON(VIDEO_CACHE_INDEX_KEY, [...videoIndex.entries()]);
+  } catch {
+    /* хранилище недоступно — индекс живёт до перезапуска */
+  }
+}
+
+/**
+ * Ключ видео: файл + ключ файла + размер. Один и тот же ролик в пузыре,
+ * альбоме и просмотрщике даёт один ключ; размер страхует от коллизии
+ * перекодированного файла с тем же objectId.
+ */
+export function videoCacheKey(item: ViewMessage): string | null {
+  const base = mediaCacheKey(item);
+  const size = item.file?.size ?? 0;
+  if (base) return `${base}:s:${size}`;
+  return item.id ? `m:${item.id}:s:${size}` : null;
+}
+
+function videoExt(item: ViewMessage, mime: string): string {
+  // Сначала MIME: имя файла может быть без расширения или с чужим (clip.bin).
+  const m = mime.toLowerCase();
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('quicktime')) return 'mov';
+  if (m.includes('matroska')) return 'mkv';
+  if (m.includes('3gpp')) return '3gp';
+  if (m.includes('ogg')) return 'ogv';
+  if (m.startsWith('video/')) return 'mp4';
+  const name = item.file?.name ?? '';
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
+  return ext && /^[a-z0-9]{1,5}$/.test(ext) ? ext : 'mp4';
+}
+
+function videoFileName(key: string, ext: string): string {
+  // Читаемая голова + FNV-хеш всего ключа: длинный ключ (id+base64 ключ+размер)
+  // не обрезается до коллизии двух разных роликов.
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i += 1) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  const hash = (h >>> 0).toString(16);
+  const head = key.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
+  return `${VIDEO_CACHE_PREFIX}${head}-${hash}.${ext}`;
+}
+
+/** atob → байты: та же бинарная строка, что у dataUriToBytes, без обёртки data:. */
+function b64ToBytes(b64: string): Uint8Array {
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+function webVideoRequest(name: string): Request {
+  // Ключ Cache Storage: свой же origin, чтобы put/match не упирались в
+  // cross-origin ответ. Сам URL никогда не запрашивается в сеть.
+  const origin = typeof location !== 'undefined' && location.origin ? location.origin : 'https://sg-video-cache.local';
+  return new Request(`${origin}/__sg-video-cache__/${encodeURIComponent(name)}`);
+}
+
+async function webVideoStore(): Promise<Cache | null> {
+  try {
+    if (typeof caches === 'undefined') return null;
+    return await caches.open(WEB_VIDEO_CACHE);
+  } catch {
+    return null; // приватный режим/нет Cache Storage: играем без кэша
+  }
+}
+
+async function removeStoredVideo(entry: VideoCacheEntry): Promise<void> {
+  try {
+    if (Platform.OS === 'web') {
+      const store = await webVideoStore();
+      await store?.delete(webVideoRequest(entry.name));
+      return;
+    }
+    const FS: any = await import('expo-file-system');
+    const dir: string = FS.cacheDirectory ?? '';
+    if (dir) await FS.deleteAsync(dir + entry.name, { idempotent: true });
+  } catch {
+    /* файл уже удалён */
+  }
+}
+
+/** Освободить место под новую запись, вытесняя старейшие файлы вместе с диском. */
+function reserveVideoSpace(bytes: number): void {
+  while (
+    videoIndex.size > 0 &&
+    (videoIndex.bytes + bytes > VIDEO_CACHE_MAX_BYTES || videoIndex.size >= VIDEO_CACHE_MAX_ENTRIES)
+  ) {
+    const oldest = videoIndex.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const entry = videoIndex.peek(oldest);
+    videoIndex.delete(oldest);
+    if (entry) void removeStoredVideo(entry);
+  }
+}
+
+/**
+ * Готовый источник видео без сети: web — blob URL (вызывающий освобождает),
+ * native — путь файла. null — в кэше нет/файл пропал.
+ */
+export async function getCachedVideoSource(item: ViewMessage): Promise<string | null> {
+  const key = videoCacheKey(item);
+  if (!key) return null;
+  const entry = videoIndex.get(key);
+  if (!entry) return null;
+  try {
+    if (Platform.OS === 'web') {
+      const store = await webVideoStore();
+      const res = store ? await store.match(webVideoRequest(entry.name)) : undefined;
+      if (!res) {
+        videoIndex.delete(key);
+        persistVideoIndex();
+        return null;
+      }
+      const blob = await res.blob();
+      if (!blob.size) return null;
+      entry.lastUsed = Date.now();
+      persistVideoIndex();
+      return URL.createObjectURL(blob);
+    }
+    const FS: any = await import('expo-file-system');
+    const dir: string = FS.cacheDirectory ?? '';
+    if (!dir) return null;
+    const path = dir + entry.name;
+    const info = await FS.getInfoAsync(path);
+    if (!info?.exists || info.isDirectory) {
+      videoIndex.delete(key);
+      persistVideoIndex();
+      return null;
+    }
+    if (entry.bytes > 0 && info.size != null && info.size !== entry.bytes) return null;
+    entry.lastUsed = Date.now();
+    persistVideoIndex();
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+/** Байты видео из кэша для inline-плеера/сохранения; null — промах. */
+export async function readCachedVideoFile(item: ViewMessage): Promise<OpenedMediaFile | null> {
+  const key = videoCacheKey(item);
+  if (!key) return null;
+  const entry = videoIndex.get(key);
+  if (!entry) return null;
+  const mime = item.file?.mime || 'video/mp4';
+  try {
+    if (Platform.OS === 'web') {
+      const store = await webVideoStore();
+      const res = store ? await store.match(webVideoRequest(entry.name)) : undefined;
+      if (!res) {
+        videoIndex.delete(key);
+        persistVideoIndex();
+        return null;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!bytes.length) return null;
+      entry.lastUsed = Date.now();
+      persistVideoIndex();
+      return { bytes, mime: res.headers.get('content-type') ?? mime, name: mediaFileName(item) };
+    }
+    const FS: any = await import('expo-file-system');
+    const dir: string = FS.cacheDirectory ?? '';
+    if (!dir) return null;
+    const path = dir + entry.name;
+    const info = await FS.getInfoAsync(path);
+    if (!info?.exists) {
+      videoIndex.delete(key);
+      persistVideoIndex();
+      return null;
+    }
+    if (entry.bytes > 0 && info.size != null && info.size !== entry.bytes) return null;
+    const b64 = await FS.readAsStringAsync(path, { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+    const bytes = b64ToBytes(String(b64 ?? ''));
+    if (!bytes.length) return null;
+    entry.lastUsed = Date.now();
+    persistVideoIndex();
+    return { bytes, mime, name: mediaFileName(item) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Положить расшифрованное видео в кэш. false — не влезло в лимит или
+ * хранилище недоступно (плеер тогда просто играет байты из памяти).
+ */
+export async function storeVideoFile(item: ViewMessage, opened: OpenedMediaFile): Promise<boolean> {
+  const key = videoCacheKey(item);
+  const bytes = opened.bytes.length;
+  if (!key || !bytes || bytes > VIDEO_CACHE_MAX_BYTES) return false;
+  const mime = opened.mime || item.file?.mime || 'video/mp4';
+  const name = videoFileName(key, videoExt(item, mime));
+  try {
+    if (Platform.OS === 'web') {
+      const store = await webVideoStore();
+      if (!store) return false;
+      const blob = new Blob([opened.bytes as unknown as BlobPart], { type: mime });
+      await store.put(webVideoRequest(name), new Response(blob, { headers: { 'content-type': mime } }));
+    } else {
+      const FS: any = await import('expo-file-system');
+      const dir: string = FS.cacheDirectory ?? '';
+      if (!dir) return false;
+      const path = dir + name;
+      const info = await FS.getInfoAsync(path).catch(() => null);
+      if (!info?.exists || info.size !== bytes) {
+        const { toB64 } = await import('../../crypto/core');
+        await FS.writeAsStringAsync(path, toB64(opened.bytes), { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+      }
+    }
+  } catch {
+    return false;
+  }
+  const prev = videoIndex.peek(key);
+  if (prev) videoIndex.delete(key);
+  reserveVideoSpace(bytes);
+  videoIndex.set(key, { name, bytes, lastUsed: Date.now() });
+  if (prev && prev.name !== name) void removeStoredVideo(prev);
+  persistVideoIndex();
+  return true;
+}
+
+/** Временный файл на случай недоступного кэша: просмотр работает, файл уберёт возрастная очистка. */
+async function transientVideoPath(item: ViewMessage, opened: OpenedMediaFile): Promise<string | null> {
+  try {
+    const FS: any = await import('expo-file-system');
+    const dir: string = FS.cacheDirectory ?? '';
+    if (!dir) return null;
+    const path = `${dir}viewer-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${videoExt(item, opened.mime)}`;
+    const { toB64 } = await import('../../crypto/core');
+    await FS.writeAsStringAsync(path, toB64(opened.bytes), { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Источник видео для плеера: хит дискового кэша отдаётся без сети, промах
+ * качается один раз и сохраняется. Web — blob URL (revoke у вызывающего),
+ * native — путь файла. null — файл не открылся.
+ */
+export async function loadVideoSource(
+  item: ViewMessage,
+  opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {},
+): Promise<string | null> {
+  const hit = await getCachedVideoSource(item);
+  if (hit) {
+    opts.onProgress?.(1);
+    return hit;
+  }
+  const opened = await openMessageFile(item, opts);
+  if (!opened) return null;
+  const stored = await storeVideoFile(item, opened).catch(() => false);
+  if (!stored) {
+    // Кэш недоступен (приватный режим/нет места): играем скачанные байты без сохранения.
+    if (Platform.OS === 'web') {
+      return URL.createObjectURL(new Blob([opened.bytes as unknown as BlobPart], { type: opened.mime || 'video/mp4' }));
+    }
+    return transientVideoPath(item, opened);
+  }
+  return getCachedVideoSource(item);
+}
+
+/**
+ * Статистика кэша видео для экрана «Хранилище»: сколько занимают ролики
+ * и какой у кэша предел.
+ */
+export function getVideoCacheStats(): { bytes: number; count: number; maxBytes: number } {
+  return { bytes: videoIndex.bytes, count: videoIndex.size, maxBytes: VIDEO_CACHE_MAX_BYTES };
+}
+
+/**
+ * Полностью очистить кэш видео: файлы/Cache Storage и LRU-индекс.
+ * Вызывать при выходе из аккаунта или из «Хранилища» (пока не подключено к UI).
+ */
+export async function clearVideoCache(): Promise<void> {
+  const entries = [...videoIndex.entries()];
+  videoIndex.clear();
+  persistVideoIndex();
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof caches !== 'undefined') await caches.delete(WEB_VIDEO_CACHE);
+      return;
+    } catch {
+      /* приватный режим */
+    }
+  }
+  await Promise.all(entries.map(([, entry]) => removeStoredVideo(entry)));
 }
 
 /** Имя файла медиа-сообщения: серверное имя или нейтральное по mime. */

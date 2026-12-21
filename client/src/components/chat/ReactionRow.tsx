@@ -50,10 +50,24 @@ export function ReactionGlyph({ emoji, playOnce }: { emoji: string; playOnce: bo
   return failed ? <Ionicons name="ban-outline" size={14} color={theme.textSecondary} /> : <View style={{ width: 20, height: 20 }} />;
 }
 
-function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: number; onPress?: () => void; style?: StyleProp<ViewStyle> }) {
+function ReactionChip({
+  r,
+  pulse,
+  onPress,
+  style,
+  exiting = false,
+}: {
+  r: ReactionItem;
+  pulse: number;
+  onPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+  /** Плашка убрана: коротко гаснет вместо мгновенного исчезновения (откат ошибки или снятие). */
+  exiting?: boolean;
+}) {
   const theme = useTheme();
   const reduced = useEffectiveReduceMotion();
   const scale = useSharedValue(1);
+  const opacity = useSharedValue(1);
   const flash = useSharedValue(0);
   const mine = useSharedValue(r.mine ? 1 : 0);
 
@@ -76,7 +90,22 @@ function ReactionChip({ r, pulse, onPress, style }: { r: ReactionItem; pulse: nu
     flash.value = withTiming(0, { duration: 750 });
   }, [pulse, reduced, scale, flash]);
 
-  const wrapStyle = useAnimatedStyle(() => ({ transform: [{ scale: scale.value }] }));
+  React.useEffect(() => {
+    if (!exiting) {
+      // Откат вернул реакцию раньше таймера удаления: плавно возвращаем плашку.
+      opacity.value = reduced ? 1 : withTiming(1, { duration: 120 });
+      return;
+    }
+    if (reduced) {
+      opacity.value = 0;
+      scale.value = 0.6;
+      return;
+    }
+    scale.value = withTiming(0.55, { duration: 160 });
+    opacity.value = withTiming(0, { duration: 160 });
+  }, [exiting, reduced, opacity, scale]);
+
+  const wrapStyle = useAnimatedStyle(() => ({ transform: [{ scale: scale.value }], opacity: opacity.value }));
   const chipStyle = useAnimatedStyle(() => ({
     backgroundColor: interpolateColor(mine.value, [0, 1], [theme.surface, theme.accentSoft]),
   }));
@@ -117,6 +146,7 @@ export function ReactionRow({ reactions, align, onPress }: { reactions: Reaction
       return r;
     });
   }, [reactions]);
+  const reduced = useEffectiveReduceMotion();
   const prev = React.useRef<Map<string, ReactionItem> | null>(null);
   const [pulses, setPulses] = React.useState<Record<string, number>>({});
   const tick = React.useRef(0);
@@ -132,9 +162,51 @@ export function ReactionRow({ reactions, align, onPress }: { reactions: Reaction
     }
     prev.current = new Map(items.map((r) => [r.emoji, r]));
   }, [items]);
+
+  // Исчезающие плашки доживают 220 мс с анимацией затухания: оптимистичная
+  // реакция, откатившаяся по ошибке, не пропадает рывком.
+  const [exiting, setExiting] = React.useState<ReactionItem[]>([]);
+  const exitTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevItems = React.useRef<ReactionItem[]>(items);
+  React.useEffect(() => {
+    const before = prevItems.current;
+    prevItems.current = items;
+    if (reduced) {
+      setExiting([]);
+      return;
+    }
+    const currentKeys = new Set(items.map((r) => r.emoji));
+    const gone = before.filter((r) => !currentKeys.has(r.emoji));
+    if (!gone.length) return;
+    const goneKeys = new Set(gone.map((r) => r.emoji));
+    setExiting((prevList) => [...prevList.filter((r) => !goneKeys.has(r.emoji) && !currentKeys.has(r.emoji)), ...gone]);
+    if (exitTimer.current) clearTimeout(exitTimer.current);
+    exitTimer.current = setTimeout(() => {
+      exitTimer.current = null;
+      setExiting([]);
+    }, 220);
+  }, [items, reduced]);
+  React.useEffect(
+    () => () => {
+      if (exitTimer.current) clearTimeout(exitTimer.current);
+    },
+    [],
+  );
+  const shown = [...items, ...exiting.filter((e) => !items.some((r) => r.emoji === e.emoji))];
   return (
     <View style={[styles.row, { justifyContent: align }]}>
-      {items.map((r) => <ReactionChip key={r.emoji} r={r} pulse={pulses[r.emoji] ?? 0} onPress={onPress ? () => onPress(r.emoji) : undefined} />)}
+      {shown.map((r) => {
+        const isExiting = !items.some((i) => i.emoji === r.emoji);
+        return (
+          <ReactionChip
+            key={r.emoji}
+            r={r}
+            pulse={pulses[r.emoji] ?? 0}
+            exiting={isExiting}
+            onPress={onPress && !isExiting ? () => onPress(r.emoji) : undefined}
+          />
+        );
+      })}
     </View>
   );
 }

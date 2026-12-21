@@ -6,6 +6,7 @@ import type { StickerInfo } from '../../data/api';
 import { BlockedMark } from './BlockedMark';
 import { StickerSkeleton, usePlaySlot } from './stickerRuntime';
 import { loadStickerBytes, peekStickerBytes } from '../../data/stickers';
+import { useEffectiveReduceMotion } from '../../theme/perf';
 
 /**
  * Рендерер dotLottie (canvas) иногда вызывает setFrame/_render при нулевом размере холста и бросает
@@ -95,7 +96,8 @@ export function StickerView({ sticker, size = 160, animate = false, bytes, playO
     };
   }, [blocked, wantLoad, objectId, key, format, bytes]);
 
-  const wantsPlay = (animate || playOnce) && inView && sized > 0;
+  const reduced = useEffectiveReduceMotion();
+  const wantsPlay = !reduced && (animate || playOnce) && inView && sized > 0;
   const slot = usePlaySlot(wantsPlay && !playOnce);
   const shouldPlay = playOnce ? wantsPlay : slot;
 

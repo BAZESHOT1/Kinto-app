@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kinto",
     "slug": "klinto",
-    "version": "1.32.69",
+    "version": "1.32.70",
     "orientation": "portrait",
     "scheme": "klinto",
     "userInterfaceStyle": "automatic",
@@ -23,11 +23,11 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#FAF8F5",
+          "backgroundColor": "#F5A623",
           "image": "./assets/splash-transparent.png",
           "resizeMode": "contain",
           "dark": {
-            "backgroundColor": "#000000",
+            "backgroundColor": "#F5A623",
             "image": "./assets/splash-transparent.png"
           }
         }

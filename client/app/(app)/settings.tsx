@@ -15,7 +15,13 @@ import {
   GlassCard,
   SettingsRow,
   SettingsSection,
+  SettingsToggle,
 } from '../../src/components/settings/SettingsUI';
+import {
+  setAutoTranslate,
+  translateLanguageLabel,
+  useTranslationPrefs,
+} from '../../src/data/translation';
 import { SettingsDivider } from '../../src/components/settings/SettingsWidgets';
 import { HoldToConfirm } from '../../src/components/settings/HoldToConfirm';
 import { SettingsDashboardSkeleton } from '../../src/components/skeletons/PageSkeletons';
@@ -130,6 +136,7 @@ function SettingsScreen() {
   const modules = useModules();
   const session = useStore((s) => s.session);
   const moduleLink = useStore((s) => s.transportModule);
+  const translatePrefs = useTranslationPrefs();
   const [query, setQuery] = React.useState('');
 
   React.useEffect(() => {
@@ -164,11 +171,21 @@ function SettingsScreen() {
 
   const modulesVisible = match(MODULES_ROW.title, MODULES_ROW.subtitle, ...MODULES_ROW.keywords);
   const koinVisible = match('koin', 'кошелёк', 'кошелек', 'баланс', 'деньги', 'перевод', 'эскроу');
+  // Автоперевод: переключатель здесь, целевой язык - на странице «Язык интерфейса».
+  const translateVisible = match(
+    'перевод',
+    'автоперевод',
+    'переводить',
+    'язык',
+    'translate',
+    'translation',
+  );
 
   const anyVisible =
     profileVisible ||
     modulesVisible ||
     koinVisible ||
+    translateVisible ||
     adminVisible ||
     tourVisible ||
     shortcutsVisible ||
@@ -287,6 +304,21 @@ function SettingsScreen() {
                     title="Koin-кошелёк"
                     subtitle="Баланс, переводы и покупка модулей"
                     onPress={() => go('/wallet')}
+                  />
+                </GlassCard>
+              </SettingsSection>
+            ) : null}
+
+            {/* --------------------------------------- перевод сообщений ---- */}
+            {translateVisible ? (
+              <SettingsSection title="Перевод" delay={35}>
+                <GlassCard>
+                  <SettingsToggle
+                    icon="language-outline"
+                    title="Автоперевод входящих"
+                    subtitle={`Переводить чужие сообщения на ${translateLanguageLabel(translatePrefs.target)}. Язык перевода меняется в «Внешний вид → Язык интерфейса».`}
+                    value={translatePrefs.auto}
+                    onValueChange={setAutoTranslate}
                   />
                 </GlassCard>
               </SettingsSection>

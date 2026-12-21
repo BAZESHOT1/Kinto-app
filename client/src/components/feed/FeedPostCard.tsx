@@ -2,14 +2,20 @@
  * Карточка поста ленты (гибрид Telegram-канала и Reddit-строки):
  *
  *  [аватар] Имя канала · @username · 12,4 тыс. подписчиков   [Подписаться]
- *  текст поста
+ *  текст поста (длинный свёрнут до ~200 символов)
  *  медиа (фото-сетка / видео-постер / файл)
- *  подпись
+ *  подпись (тоже сворачивается)
  *  [реакции]                          [комментарии N]  дата
  *
  * Строка memo и получает стабильные колбэки: FlashList рециклит ячейки, а
  * точечный patch кэша (feedQuery.ts) заменяет объект только у затронутого
  * поста, так что соседние карточки не перерисовываются.
+ *
+ * Длинный текст раскрывается на месте кнопкой «Показать больше»/«Свернуть»
+ * (без перехода): само состояние раскрытия живёт на экране в Set по id поста,
+ * поэтому переживает рециклинг ячейки и обновление ленты. Карточка получает
+ * только boolean `expanded`, а колбэк стабилен, поэтому memo-строки соседних
+ * постов не перерисовываются.
  *
  * Тап по каналу открывает его чат, кнопка комментариев — пост в чате
  * (?msg=), где живёт обсуждение.
@@ -42,6 +48,23 @@ const DOUBLE_TAP_MS = 300;
 const BURST_MS = 620;
 
 /**
+ * Сколько символов поста/подписи видно в свёрнутой карточке. Дальше текст
+ * раскрывается кнопкой «Показать больше» на месте, без перехода.
+ */
+export const FEED_TEXT_PREVIEW_CHARS = 200;
+
+/**
+ * Первые `limit` символов строки с многоточием. Режем по кодовым точкам
+ * (Array.from), а не по UTF-16: эмодзи и составные символы не разваливаются
+ * на половинки. Короткий текст возвращается целиком.
+ */
+export function feedTextPreview(text: string, limit = FEED_TEXT_PREVIEW_CHARS): string {
+  const chars = Array.from(text);
+  if (chars.length <= limit) return text;
+  return `${chars.slice(0, limit).join('').replace(/\s+$/, '')}…`;
+}
+
+/**
  * Состояние наведения для ПК. Pressable сам обрабатывает onHoverIn/out на web
  * (на нативе события просто не приходят), поэтому хук безопасен везде.
  */
@@ -62,6 +85,13 @@ function useHover(): {
 
 export interface FeedPostCardProps {
   post: FeedPost;
+  /**
+   * Пост раскрыт: длинный текст и подпись показаны целиком. Состояние живёт
+   * на экране (Set по id поста), поэтому переживает рециклинг ячейки.
+   */
+  expanded?: boolean;
+  /** Переключить раскрытие поста (id). */
+  onToggleExpand?: (postId: string) => void;
   /** Открыть чат канала. */
   onOpenChannel: (chatId: string) => void;
   /** Открыть обсуждение поста. */
@@ -76,8 +106,44 @@ export interface FeedPostCardProps {
   onToggleReaction: (post: FeedPost, emoji: string) => void;
 }
 
+/**
+ * Кнопка раскрытия текста: «Показать больше» / «Свернуть».
+ *
+ * Pressable на web сам даёт клавиатуре фокус и Enter/Space (react-native-web),
+ * на native работает как обычная кнопка: роль, подпись и состояние раскрытия
+ * уходят в скринридер.
+ */
+function ExpandToggle({ expanded, onPress }: { expanded: boolean; onPress: (event: GestureResponderEvent) => void }) {
+  const theme = useTheme();
+  const hover = useHover();
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      accessibilityLabel={expanded ? 'Свернуть текст поста' : 'Показать текст поста полностью'}
+      hitSlop={8}
+      {...hover.hoverProps}
+      style={({ pressed }) => [
+        styles.moreBtn,
+        {
+          backgroundColor: hover.hovered ? theme.surfacePressed : 'transparent',
+          opacity: pressed ? 0.55 : 1,
+        },
+      ]}
+    >
+      <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>
+        {expanded ? 'Свернуть' : 'Показать больше'}
+      </Text>
+      <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={13} color={theme.accent} />
+    </Pressable>
+  );
+}
+
 export const FeedPostCard = React.memo(function FeedPostCard({
   post,
+  expanded = false,
+  onToggleExpand,
   onOpenChannel,
   onOpenComments,
   onSubscribe,
@@ -200,6 +266,25 @@ export const FeedPostCard = React.memo(function FeedPostCard({
       ? `Комментарии, ${post.commentsCount}`
       : 'Открыть обсуждение поста';
 
+  /* --------------------------------------------------- раскрытие текста --
+   * Длина считается по кодовым точкам один раз на пост: свёрнутая карточка
+   * показывает первые ~200 символов, раскрытая - весь текст. Состояние
+   * раскрытия у поста одно: кнопка под текстом раскрывает и подпись тоже
+   * (второй такой же кнопки под медиа не появляется). */
+  const textLong = post.text ? Array.from(post.text).length > FEED_TEXT_PREVIEW_CHARS : false;
+  const captionLong = post.caption ? Array.from(post.caption).length > FEED_TEXT_PREVIEW_CHARS : false;
+  const canExpand = textLong || captionLong;
+  const isExpanded = expanded && canExpand;
+  const handleExpandPress = React.useCallback(
+    (event: GestureResponderEvent) => {
+      // Кнопка живёт внутри зоны двойного тапа: не даём нажатию дойти до неё,
+      // иначе два быстрых нажатия по «Показать больше» поставили бы ❤️.
+      event.stopPropagation?.();
+      onToggleExpand?.(post.id);
+    },
+    [onToggleExpand, post.id],
+  );
+
   return (
     <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
       {/* ------------------------------------------------------ шапка канала -- */}
@@ -279,9 +364,12 @@ export const FeedPostCard = React.memo(function FeedPostCard({
         style={styles.contentZone}
       >
         {post.text ? (
-          <Text style={[styles.body, { color: theme.textPrimary }]} selectable>
-            {post.text}
-          </Text>
+          <View style={styles.textBlock}>
+            <Text style={[styles.body, { color: theme.textPrimary }]} selectable>
+              {isExpanded || !textLong ? post.text : feedTextPreview(post.text)}
+            </Text>
+            {textLong ? <ExpandToggle expanded={isExpanded} onPress={handleExpandPress} /> : null}
+          </View>
         ) : null}
         {post.poll ? (
           <View style={[styles.poll, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
@@ -295,9 +383,13 @@ export const FeedPostCard = React.memo(function FeedPostCard({
           <FeedMedia media={post.media} postId={post.id} createdAt={post.createdAt} channelName={channel.name} />
         ) : null}
         {post.caption ? (
-          <Text style={[styles.caption, { color: theme.textSecondary }]} selectable>
-            {post.caption}
-          </Text>
+          <View style={styles.textBlock}>
+            <Text style={[styles.caption, { color: theme.textSecondary }]} selectable>
+              {isExpanded || !captionLong ? post.caption : feedTextPreview(post.caption)}
+            </Text>
+            {/* Одна кнопка на пост: если текст уже длинный, она стоит под ним. */}
+            {captionLong && !textLong ? <ExpandToggle expanded={isExpanded} onPress={handleExpandPress} /> : null}
+          </View>
         ) : null}
         {burstAt ? (
           <Animated.View
@@ -424,10 +516,22 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   contentZone: { gap: 10 },
+  // Текст и кнопка раскрытия: кнопка идёт вплотную к тексту, а не на общий gap.
+  textBlock: { gap: 2, alignItems: 'flex-start' },
   // Ширина карточки может расти, но строка текста остаётся читаемой:
   // на 3 колонках ультраширокого экрана карточка шире комфортных ~70 символов.
   body: { fontSize: 15, lineHeight: 21, maxWidth: 560 },
   caption: { fontSize: 13, lineHeight: 18, marginTop: -2, maxWidth: 560 },
+  // Кнопка «Показать больше»: высота не меньше 32, чтобы палец не промахивался.
+  moreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    minHeight: 32,
+    paddingHorizontal: 8,
+    marginLeft: -8,
+    borderRadius: 10,
+  },
   burst: {
     position: 'absolute',
     width: 80,

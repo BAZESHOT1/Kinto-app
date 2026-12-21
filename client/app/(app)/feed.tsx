@@ -89,6 +89,7 @@ import {
   patchFeedReactions,
   patchFeedViews,
   readFeedPost,
+  samePostContent,
 } from '../../src/components/feed/feedQuery';
 import {
   normalizeFeedPage,
@@ -505,6 +506,22 @@ function FeedScreen() {
   /** Ручное обновление не удалось: баннер с retry поверх сохранённого списка. */
   const [refreshFailed, setRefreshFailed] = React.useState(false);
   /**
+   * Раскрытые посты: Set по id поста, а не состояние внутри карточки.
+   * FlashList переиспользует ячейки, а обновление ленты заменяет объекты
+   * постов - раскрытие должно пережить и рециклинг, и свежие данные. Карточки
+   * получают только boolean `expanded`, колбэк стабилен, поэтому memo-строки
+   * остальных постов не перерисовываются (двойного рендера списка нет).
+   */
+  const [expandedPosts, setExpandedPosts] = React.useState<Set<string>>(() => new Set());
+  const togglePostExpanded = React.useCallback((postId: string) => {
+    setExpandedPosts((prev) => {
+      const next = new Set(prev);
+      if (next.has(postId)) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+  }, []);
+  /**
    * Последнее честное смещение прокрутки. Объявлено здесь, а не в visit-секции:
    * нужно и ручному обновлению (у верха список перестраивается, в глубине —
    * нет). Пишется в handleScrollList ниже.
@@ -537,6 +554,8 @@ function FeedScreen() {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     setRefreshing(true);
+    // Новая попытка: баннер прошлой ошибки не висит поверх неё до ответа.
+    setRefreshFailed(false);
     // Ручное обновление отменяет незавершённое восстановление места: список
     // дальше ведёт пользователь, а не старый якорь.
     cancelRestoreRef.current();
@@ -560,7 +579,14 @@ function FeedScreen() {
           const freshIds = new Set(freshTop.map((post) => post.id));
           const [first, ...rest] = prev.pages;
           const leftovers = first.posts.filter((post) => !freshIds.has(post.id));
-          const merged: FeedPage = { ...first, posts: [...freshTop, ...leftovers] };
+          // Неизменившиеся посты остаются прежними объектами: memo-строки не
+          // перерисовываются на обновление, где ничего не поменялось.
+          const oldById = new Map(first.posts.map((post) => [post.id, post] as const));
+          const keptTop = freshTop.map((post) => {
+            const old = oldById.get(post.id);
+            return old && samePostContent(old, post) ? old : post;
+          });
+          const merged: FeedPage = { ...first, posts: [...keptTop, ...leftovers] };
           // Хвост старой страницы остался - цепочка к следующей держится на её курсоре.
           if (!leftovers.length) merged.nextCursor = fresh.nextCursor;
           return { ...prev, pages: [merged, ...rest] };
@@ -1108,8 +1134,15 @@ function FeedScreen() {
           patchFeedReactions(qc, post.id, reactions, total);
         })
         .catch((e) => {
-          // Откат: перечитываем ленту, тост объясняет причину (нет членства и т.п.).
-          void qc.invalidateQueries({ queryKey: FEED_QUERY_KEY });
+          // Откат только этой карточки: полная инвалидация перечитала бы все
+          // страницы и перестроила список под пользователем (место чтения
+          // прыгнуло бы). Возвращаем реакции к состоянию до оптимистичного патча.
+          patchFeedReactions(
+            qc,
+            post.id,
+            current.reactions,
+            current.reactionsTotal ?? current.reactions.reduce((sum, r) => sum + r.count, 0),
+          );
           useStore.getState().pushToast({ kind: 'error', message: humanError(e) });
         });
     },
@@ -1170,6 +1203,8 @@ function FeedScreen() {
       >
         <FeedPostCard
           post={item}
+          expanded={expandedPosts.has(item.id)}
+          onToggleExpand={togglePostExpanded}
           onOpenChannel={openChannel}
           onOpenComments={openComments}
           onSubscribe={subscribe}
@@ -1179,7 +1214,7 @@ function FeedScreen() {
         />
       </View>
     ),
-    [columns, hideChannel, openChannel, openComments, showLess, subscribe, toggleReaction],
+    [columns, expandedPosts, hideChannel, openChannel, openComments, showLess, subscribe, togglePostExpanded, toggleReaction],
   );
 
   const renderPost = React.useCallback(
@@ -1469,6 +1504,10 @@ function FeedScreen() {
               numColumns={columns}
               keyExtractor={keyPost}
               getItemType={getItemType}
+              // Раскрытие текста меняет только карточку, но FlashList должен
+              // узнать об изменении внешнего состояния: без extraData ячейки
+              // остались бы со старым boolean.
+              extraData={expandedPosts}
               estimatedItemSize={LIST_ESTIMATED_ROW}
               // Раскладываем следующий пост в самую короткую колонку по оценке
               // высоты: при простом круге одна колонка уезжает по высоте далеко
@@ -1517,6 +1556,8 @@ function FeedScreen() {
               renderItem={renderPost}
               keyExtractor={keyPost}
               getItemType={getItemType}
+              // См. masonry выше: раскрытие поста - внешнее состояние строк.
+              extraData={expandedPosts}
               estimatedItemSize={LIST_ESTIMATED_ROW}
               onEndReached={onEndReached}
               onEndReachedThreshold={END_REACHED_THRESHOLD}
@@ -1551,7 +1592,7 @@ function FeedScreen() {
             индикатор, на native дублирует невидимый RefreshControl). */}
         {refreshing ? (
           <View pointerEvents="none" style={[styles.refreshOverlay, { top: headerHeight + 8 }]}>
-            <LottieLoader size={44} play={focused} />
+            <LottieLoader size={44} play={focused} accessibilityLabel="Обновление ленты" />
           </View>
         ) : null}
         <FeedPrefsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />

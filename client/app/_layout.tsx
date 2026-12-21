@@ -1418,9 +1418,14 @@ export default function RootLayout() {
     };
   }, []);
 
-  // Native splash: скрываем после двойного rAF поверх кадра с поднятым стартовым гейтом.
+  // Native splash: скрываем после двойного rAF поверх первого кадра с
+  // LaunchSplash. Ждать сессию/тему больше не нужно: первый кадр Kinto-экрана
+  // того же акцентного цвета, что и native splash, поэтому передача
+  // непрерывна, а экран загрузки появляется на ~2 кадра раньше, чем при
+  // ожидании startupReady (медленное чтение сессии больше не держит
+  // системную заставку). Startup-гейт и его failsafe остаются как были.
   useEffect(() => {
-    if (!startupReady || !mounted) return undefined;
+    if (!mounted) return undefined;
     let cancelled = false;
     let inner = 0;
     const outer = requestAnimationFrame(() => {
@@ -1433,7 +1438,7 @@ export default function RootLayout() {
       cancelAnimationFrame(outer);
       if (inner) cancelAnimationFrame(inner);
     };
-  }, [startupReady, mounted]);
+  }, [mounted]);
 
   // Failsafe размонтирования экрана запуска: onExited может не прийти (прерванный
   // кадр, уход в фон), а оверлей не должен остаться поверх приложения.
